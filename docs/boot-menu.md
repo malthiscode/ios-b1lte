@@ -23,7 +23,7 @@ Entrées :
 1. **Boot iOS** (démarrer iOS), choisi automatiquement après 5 s sans touche. Option de build : `-D B2L_MENU_TIMEOUT_S=n` ; 0 veut dire pas de démarrage automatique.
 2. **Stay here** (ne pas démarrer) : le téléphone attend, sans chien de garde. Une touche ramène au menu.
 3. **Reboot to recovery** : écrit `INFORM3 = 0x12345674` et `SYSIP_DAT0 = 0xFF` dans le PMU (`0x15860000`), puis demande un reset. Ce sont les valeurs du noyau Samsung exynos9820 (`drivers/samsung/sec_reboot.c`, `drivers/soc/samsung/exynos-reboot.c`). **Pas encore testé sur le téléphone.**
-4. **Reboot** : `ResetSystem(EfiResetCold)`.
+4. **Reboot** : comme le noyau Samsung (`exynos-reboot.c`), `RST_STAT = 0` puis `SWRESET (0x3A00) = 1 << 1` dans le PMU ; `ResetSystem(EfiResetCold)` en secours. Le reset du firmware Silicium écrit `1` (valeur du 9810) et ne fait rien sur le S10 (vu en B1L-0216).
 
 ## Garanties
 

@@ -31,6 +31,11 @@
 #define B2L_PMU_BASE          0x15860000ULL
 #define B2L_PMU_INFORM3       0x080C
 #define B2L_PMU_SYSIP_DAT0    0x0810
+/* exynos-reboot.c (non-9810 path): clear RST_STAT, then SWRESET = 1 << 1. Silicium's S5E9820 ResetSystemLib writes
+ * 1 (the 9810 trigger bit), which does nothing on the S10: both reboot entries said "Reboot failed" in B1L-0216. */
+#define B2L_PMU_RST_STAT      0x0404
+#define B2L_PMU_SWRESET       0x3A00
+#define B2L_SWRESET_TRIGGER   (1u << 1)
 #define B2L_RESET_RECOVERY    0x12345674u
 #define B2L_REBOOT_RECOVERY   0xFFu
 
@@ -131,8 +136,11 @@ Reset(BOOLEAN Recovery)
         MmioWrite32(B2L_PMU_BASE + B2L_PMU_INFORM3, B2L_RESET_RECOVERY);
         MmioWrite32(B2L_PMU_BASE + B2L_PMU_SYSIP_DAT0, B2L_REBOOT_RECOVERY);
     }
-    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
-    /* ResetSystem returned: the firmware's reset library has no PMU mapping. Say so instead of hanging silently. */
+    MmioWrite32(B2L_PMU_BASE + B2L_PMU_RST_STAT, 0);
+    MmioWrite32(B2L_PMU_BASE + B2L_PMU_SWRESET, B2L_SWRESET_TRIGGER);
+    gBS->Stall(500 * 1000);
+    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);   /* fallback: the firmware's own reset */
+    /* Still here: neither reset took. Say so instead of hanging silently. */
     Print(L"\r\nReboot failed. Hold Power to switch the phone off.\r\n");
 }
 

@@ -7,9 +7,8 @@ p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('object_root',type=Path,help='DEVELOPMENT_ARM64_B2L object directory')
 p.add_argument('--objdump',default='llvm-objdump')
 a=p.parse_args()
-objects=[a.object_root/'bsd/DEVELOPMENT'/f'{x}.o' for x in ['b2l_native_cache','b2l_cache_core','CacheHfs','CacheSha','b2l_pacga_siphash']]
+objects=[a.object_root/'bsd/DEVELOPMENT'/f'{x}.o' for x in ['b2l_native_cache','b2l_cache_core','CacheHfs','CacheSha']]
 objects.append(a.object_root/'osfmk/DEVELOPMENT/b2l_arm64e_compat.o')
-objects.append(a.object_root/'bsd/DEVELOPMENT/siphash.o')
 objects.append(a.object_root/'iokit/DEVELOPMENT/B2LCPU.cpo')
 objects.append(a.object_root/'osfmk/DEVELOPMENT/b2l_early.o')
 for obj in objects:

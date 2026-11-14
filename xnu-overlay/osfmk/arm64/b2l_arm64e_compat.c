@@ -18,8 +18,6 @@
 #include <mach/arm/vm_param.h>
 #include <mach/vm_region.h>
 #include <pexpert/pexpert.h>
-/* Source-public sys/random.h contract, without mixing BSD and Mach types. */
-extern void read_frandom(void *, unsigned int);
 #include <vm/vm_map_internal.h>
 #include <vm/vm_map_xnu.h>
 #include <vm/vm_map_lock_internal.h>
@@ -30,19 +28,23 @@ extern void read_frandom(void *, unsigned int);
 extern void b2l_native_cache_observe(uint64_t,uint32_t);
 #endif
 #include "b2l_compat.h"
-#include "b2l_pacga_qarma5.h"
-extern uint64_t b2l_pacga_qarma5_asm(uint64_t, uint64_t, uint64_t, uint64_t);
-extern uint64_t b2l_pacga_siphash(uint64_t, uint64_t, const uint64_t[2]);
 
 static bool b2l_compat_requested;
-/* Written only at TUNABLES, before any userspace object can be signed. */
-static bool b2l_compat_siphash;
-static bool b2l_compat_pair;
+static bool b2l_compat_pair;   /* boot-arg b2l_pacga_pair=1: two adjacent PACGA in one trap */
+/*
+ * B2L_ARM64E_DIAG (build option, default 0): the measurements of B1L-0050..0110 -- trap counts by kind, a watched
+ * thread, the PACPROF hot-spot table (boot-arg b2l_pacprof=1), sampled timings, and the full execute-map check of the
+ * trap PC (boot-arg b2l_pac_fastcheck=0). Off, the trap path does none of it and the readers below return zeros.
+ */
+#ifndef B2L_ARM64E_DIAG
+#define B2L_ARM64E_DIAG 0
+#endif
+#if B2L_ARM64E_DIAG
 static bool b2l_compat_fastcheck = true;   /* B1L-0100: boot-arg b2l_pac_fastcheck (b2l_compat_validate_pc_fast) */
 static bool b2l_prof_on;   /* B1L-0110: the PAC trap profile (B1L-0101), boot-arg b2l_pacprof=1 */
 /* Samples cover successful wrapper work only, not exception entry/return. */
 static uint64_t b2l_compat_perf[6];
-struct b2l_compat_measurement { bool sample; uint64_t vm_ticks, hash_ticks; };
+struct b2l_compat_measurement { bool sample; uint64_t vm_ticks; };
 static uint64_t b2l_compat_telemetry[4];
 #ifndef B2L_COMPAT_HOST_TEST
 extern int proc_selfpid(void);
@@ -160,19 +162,51 @@ void b2l_arm64e_class_snapshot(uint64_t values[9])
 }
 void b2l_arm64e_compat_snapshot(uint64_t values[4])
 {
-    for(unsigned i=0;i<4;i++)values[i]=__atomic_load_n(&b2l_compat_telemetry[i],__ATOMIC_RELAXED);
+    for (unsigned i = 0; i < 4; i++) values[i] = __atomic_load_n(&b2l_compat_telemetry[i], __ATOMIC_RELAXED);
 }
-
 void
 b2l_arm64e_perf_snapshot(uint64_t values[6])
 {
-    for (unsigned i=0;i<6;i++) values[i]=__atomic_load_n(&b2l_compat_perf[i],__ATOMIC_RELAXED);
+    for (unsigned i = 0; i < 6; i++) values[i] = __atomic_load_n(&b2l_compat_perf[i], __ATOMIC_RELAXED);
 #ifndef B2L_COMPAT_HOST_TEST
-    for (unsigned i=1;i<=3;i++) {
-        uint64_t ns=0;absolutetime_to_nanoseconds(values[i],&ns);values[i]=ns;
+    for (unsigned i = 1; i <= 2; i++) {
+        uint64_t ns = 0; absolutetime_to_nanoseconds(values[i], &ns); values[i] = ns;
     }
 #endif
 }
+
+/* Before each trap is emulated: counts, profile, watched thread. Atomic: every core traps. */
+static void
+b2l_diag_trap(arm_saved_state_t *state, uint32_t instruction)
+{
+    uint64_t trap_pc = get_saved_state_pc(state);
+    bool in_cache = trap_pc >= UINT64_C(0x180000000) && trap_pc < UINT64_C(0x300000000);
+    unsigned kind = b2l_compat_class_of(instruction);
+    __atomic_fetch_add(&b2l_compat_telemetry[0], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&b2l_compat_class[kind], 1, __ATOMIC_RELAXED);
+    if (in_cache) __atomic_fetch_add(&b2l_compat_class[8], 1, __ATOMIC_RELAXED);
+#ifndef B2L_COMPAT_HOST_TEST
+    __atomic_store_n(&b2l_compat_telemetry[2], (uint64_t)proc_selfpid(), __ATOMIC_RELAXED);
+    if (b2l_prof_on)   /* B1L-0110: boot-arg b2l_pacprof=1 */
+        b2l_prof_note(trap_pc, get_saved_state_lr(state), instruction, (uint32_t)proc_selfpid());   /* B1L-0101 */
+    if (b2l_watch_thread != NULL && (void *)current_thread() == b2l_watch_thread) {   /* B1L-0077: only that thread writes */
+        b2l_watch_class[kind]++;
+        if (in_cache) b2l_watch_class[8]++;
+        unsigned k;
+        for (k = 0; k < B2L_WATCH_PCS && b2l_watch_pc[k] != 0 && b2l_watch_pc[k] != trap_pc; k++) {}
+        if (k < B2L_WATCH_PCS) { b2l_watch_pc[k] = trap_pc; b2l_watch_pc_n[k]++; } else b2l_watch_lost++;
+    }
+#endif
+    __atomic_store_n(&b2l_compat_telemetry[3], trap_pc, __ATOMIC_RELAXED);
+}
+#else   /* !B2L_ARM64E_DIAG: same entry points, nothing measured */
+void b2l_arm64e_watch(void *thread) { (void)thread; }
+void b2l_arm64e_watch_read(uint64_t *out) { memset(out, 0, (9 + 2 * 64 + 1) * sizeof(uint64_t)); }
+void b2l_arm64e_prof_report(void) {}
+void b2l_arm64e_class_snapshot(uint64_t values[9]) { memset(values, 0, 9 * sizeof(uint64_t)); }
+void b2l_arm64e_compat_snapshot(uint64_t values[4]) { memset(values, 0, 4 * sizeof(uint64_t)); }
+void b2l_arm64e_perf_snapshot(uint64_t values[6]) { memset(values, 0, 6 * sizeof(uint64_t)); }
+#endif  /* B2L_ARM64E_DIAG */
 
 static void
 b2l_compat_init(void)
@@ -180,9 +214,7 @@ b2l_compat_init(void)
     int requested = 0;
     b2l_compat_requested =
         PE_parse_boot_argn("b2l_arm64e_compat", &requested, sizeof(requested)) && requested == 1;
-    int siphash = 0;
-    b2l_compat_siphash = b2l_compat_requested &&
-        PE_parse_boot_argn("b2l_pacga_siphash", &siphash, sizeof(siphash)) && siphash == 1;
+#if B2L_ARM64E_DIAG
     {   /* B1L-0110 */
         int prof = 0;
         (void)PE_parse_boot_argn("b2l_pacprof", &prof, sizeof(prof));
@@ -193,6 +225,7 @@ b2l_compat_init(void)
         (void)PE_parse_boot_argn("b2l_pac_fastcheck", &fast, sizeof(fast));
         b2l_compat_fastcheck = fast != 0;
     }
+#endif
     int pair = 0;
     b2l_compat_pair = b2l_compat_requested &&
         PE_parse_boot_argn("b2l_pacga_pair", &pair, sizeof(pair)) && pair == 1;
@@ -201,8 +234,7 @@ b2l_compat_init(void)
          * already mapped, lock-free early framebuffer sink here. */
         const char *message = "B2L ARM64e: development stripped-pointer runtime enabled; hardware PAC unchanged\n";
         while (*message) b2l_early_putc(*message++);
-        /* The decoder computes PACGA itself (b2l_compat.c, ABI v2); b2l_pacga_siphash selects nothing any more. */
-        message = "B2L PACGA: ABI v2 (EOR Xn, Xm ROR #32), unkeyed; QARMA5/SipHash not used\n";
+        message = "B2L PACGA: ABI v2 (EOR Xn, Xm ROR #32), unkeyed\n";
         while (*message) b2l_early_putc(*message++);
         if (b2l_compat_pair) {
             message="B2L PACGA: bounded adjacent pair enabled; execute checks retained\n";
@@ -221,14 +253,8 @@ b2l_arm64e_compat_enabled(void)
 const char *
 b2l_arm64e_pacga_name(void)
 {
-    if (!b2l_compat_requested) return "disabled";
-    return "abi-v2";   /* what the decoder computes, whatever b2l_pacga_siphash says */
+    return b2l_compat_requested ? "abi-v2" : "disabled";
 }
-
-LCK_GRP_DECLARE(b2l_compat_lck_grp, "b2l_arm64e_compat");
-LCK_MTX_DECLARE(b2l_compat_key_lock, &b2l_compat_lck_grp);
-static uint64_t b2l_compat_key[2];
-static bool b2l_compat_key_ready;
 
 /* No top-byte/PAC guessing. Every access stays in the current EL0 address
  * space and remains faultable through copyin. End is exclusive. */
@@ -250,7 +276,7 @@ b2l_compat_read(uint64_t address, unsigned width, uint64_t *out, void *opaque __
 }
 
 static int
-b2l_compat_read_acquire(uint64_t address, unsigned width, uint64_t *out, void *opaque)
+b2l_compat_read_acquire(uint64_t address, unsigned width, uint64_t *out, void *opaque __unused)
 {
     /* Fault-recoverable scalar atomics, followed by a stronger acquire
      * barrier. Byte/halfword use their containing aligned user word; it cannot
@@ -276,20 +302,17 @@ b2l_compat_read_acquire(uint64_t address, unsigned width, uint64_t *out, void *o
     return error;
 }
 
+#if B2L_ARM64E_DIAG
+/* The full check of B1L-0099 and before (boot-arg b2l_pac_fastcheck=0), kept for measurements. */
 static int
 b2l_compat_validate_pc(uint64_t address, void *opaque)
 {
     uint32_t instruction;
-    static unsigned check_samples;
-    bool trace = check_samples < 2;
-    if (trace) { ++check_samples; b2l_early_trace("B2L COMPAT: execute-map check begin pc=0x%llx\n", address); }
     if ((address & 3u) || !b2l_user_range(address, sizeof(instruction))) return -1;
     /* Inspect only the exact instruction range under shared entry locks.
      * Constant/transparent submaps must resolve to the executable leaf, with
      * bounds translated/clamped back into the caller's parent address space.
-     * The region-info API also gathers object/share/refcount metadata, taking
-     * exclusive VM object locks even for SHORT_INFO. None of that metadata is
-     * needed for this permission check. Never cache an unlocked permission. */
+     * Never cache an unlocked permission. */
     struct b2l_compat_measurement *measurement=opaque;
     uint64_t began=measurement && measurement->sample ? mach_absolute_time() : 0;
     VM_MAP_LOCK_CTX_DECLARE(ctx);
@@ -310,55 +333,21 @@ b2l_compat_validate_pc(uint64_t address, void *opaque)
     if (measurement && measurement->sample) measurement->vm_ticks += mach_absolute_time()-began;
     if (!executable) return -1;
     /* Release all map locks BEFORE faultable instruction copyin. */
-    if (trace) b2l_early_trace("B2L COMPAT: execute-map check passed; copyin begin\n");
-    int error = copyin_atomic32(address, &instruction);
-    if (trace) b2l_early_trace("B2L COMPAT: execute-PC copyin result=%d\n", error);
-    return error ? -1 : 0;
+    return copyin_atomic32(address, &instruction) ? -1 : 0;
 }
+#endif
 
 /*
  * B1L-0100: the cheap check. The emulator only ever sets a user PC: whatever lies there is then fetched by the
  * processor at EL0, which enforces execute permission itself (a non-executable or unmapped target is an instruction
  * abort of that program, as it would be on a phone with PAC). So alignment and the user range are what keep the kernel
- * safe; the map walk (vm_map_range_sh_lock, ~3.5 us of the ~11 us each trap cost at B1L-0098) and the copyin only
- * restated what the hardware enforces. Two of them a trap, 20 000 to 80 000 traps a second in backboardd alone.
- * Boot-arg b2l_pac_fastcheck=0: the full check again.
+ * safe; the map walk (~3.5 us of the ~11 us each trap cost at B1L-0098) only restated what the hardware enforces.
  */
 static int
 b2l_compat_validate_pc_fast(uint64_t address, void *opaque)
 {
     (void)opaque;
     return ((address & 3u) || !b2l_user_range(address, sizeof(uint32_t))) ? -1 : 0;
-}
-
-static int
-b2l_compat_pacga(uint64_t a, uint64_t b, uint64_t *out, void *opaque)
-{
-    if (!out || !b2l_compat_requested) return -1;
-    struct b2l_compat_measurement *measurement=opaque;
-    uint64_t began=measurement && measurement->sample ? mach_absolute_time() : 0;
-    /* First invocation is an EL0 trap after BSD startup and PRNG registration.
-     * One key and one algorithm cover every task and CPU for the entire boot.
-     * Release publishes the completed key; acquire readers never need a mutex.
-     * The key is never replaced, persisted or printed. */
-    if (!__atomic_load_n(&b2l_compat_key_ready, __ATOMIC_ACQUIRE)) {
-        lck_mtx_lock(&b2l_compat_key_lock);
-        if (!__atomic_load_n(&b2l_compat_key_ready, __ATOMIC_RELAXED)) {
-            read_frandom(b2l_compat_key, sizeof(b2l_compat_key));
-            __atomic_store_n(&b2l_compat_key_ready, true, __ATOMIC_RELEASE);
-        }
-        lck_mtx_unlock(&b2l_compat_key_lock);
-    }
-    if (b2l_compat_siphash) {
-        /* BSD owns the SipHash context; do not mix its types into Mach VM.
-         * This experimental result ABI does not reproduce QARMA outputs. */
-        *out = b2l_pacga_siphash(a, b, b2l_compat_key);
-    } else {
-        *out = b2l_pacga_qarma5_asm(a, b,
-            b2l_compat_key[0], b2l_compat_key[1]);
-    }
-    if (measurement && measurement->sample) measurement->hash_ticks += mach_absolute_time()-began;
-    return 0;
 }
 
 /* FJCVTZS source: the user SIMD/FP registers, saved in the thread's PCB at exception entry from EL0 and restored on
@@ -386,38 +375,23 @@ b2l_compat_is_pacga(uint32_t instruction)
 bool
 b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
 {
-    static unsigned wrapper_samples;
-    bool trace = wrapper_samples < 2;
-    if (trace) { ++wrapper_samples; b2l_early_trace("B2L COMPAT: wrapper entered insn=0x%x\n", instruction); }
     if (!b2l_compat_requested || !state || !is_saved_state64(state) ||
         !PSR64_IS_USER64(get_saved_state_cpsr(state)) ||
         !b2l_arm64e_current_task()) return false;
-    if (trace) b2l_early_trace("B2L COMPAT: process and EL0 gates passed\n");
-    uint64_t ticket=__atomic_fetch_add(&b2l_compat_telemetry[0],1,__ATOMIC_RELAXED);
-    __atomic_fetch_add(&b2l_compat_class[b2l_compat_class_of(instruction)],1,__ATOMIC_RELAXED);
-    {
-        uint64_t trap_pc = get_saved_state_pc(state);
-        if (trap_pc >= UINT64_C(0x180000000) && trap_pc < UINT64_C(0x300000000))
-            __atomic_fetch_add(&b2l_compat_class[8],1,__ATOMIC_RELAXED);
-#ifndef B2L_COMPAT_HOST_TEST
-        if (b2l_prof_on) {   /* B1L-0110: boot-arg b2l_pacprof=1 */
-            b2l_prof_note(trap_pc, get_saved_state_lr(state), instruction, (uint32_t)proc_selfpid());   /* B1L-0101 */
-        }
-        if (b2l_watch_thread != NULL && (void *)current_thread() == b2l_watch_thread) {   /* B1L-0077 */
-            b2l_watch_class[b2l_compat_class_of(instruction)]++;
-            if (trap_pc >= UINT64_C(0x180000000) && trap_pc < UINT64_C(0x300000000)) b2l_watch_class[8]++;
-            unsigned k;
-            for (k = 0; k < B2L_WATCH_PCS && b2l_watch_pc[k] != 0 && b2l_watch_pc[k] != trap_pc; k++) {}
-            if (k < B2L_WATCH_PCS) { b2l_watch_pc[k] = trap_pc; b2l_watch_pc_n[k]++; } else b2l_watch_lost++;
-        }
+    struct b2l_compat_ops operations = {
+        .mode = B2L_COMPAT_MODE_STRIPPED,
+        .read = b2l_compat_read, .read_acquire = b2l_compat_read_acquire,
+        .validate_pc = b2l_compat_validate_pc_fast,
+        .read_d = b2l_compat_read_d
+    };
+#if B2L_ARM64E_DIAG
+    b2l_diag_trap(state, instruction);
+    uint64_t ticket = __atomic_load_n(&b2l_compat_telemetry[0], __ATOMIC_RELAXED);
+    struct b2l_compat_measurement measurement = { .sample = (ticket & 1023u) == 0 };
+    uint64_t began = measurement.sample ? mach_absolute_time() : 0;
+    operations.opaque = &measurement;
+    if (!b2l_compat_fastcheck) operations.validate_pc = b2l_compat_validate_pc;
 #endif
-    }
-    struct b2l_compat_measurement measurement={.sample=(ticket & 1023u)==0};
-    uint64_t began=measurement.sample ? mach_absolute_time() : 0;
-#ifndef B2L_COMPAT_HOST_TEST
-    __atomic_store_n(&b2l_compat_telemetry[2],(uint64_t)proc_selfpid(),__ATOMIC_RELAXED);
-#endif
-    __atomic_store_n(&b2l_compat_telemetry[3],get_saved_state_pc(state),__ATOMIC_RELAXED);
     struct b2l_compat_ctx context = {0};
     for (unsigned i = 0; i < 29; ++i) context.x[i] = get_saved_state_reg(state, i);
     context.x[29] = get_saved_state_fp(state);
@@ -425,67 +399,59 @@ b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
     context.sp = get_saved_state_sp(state);
     context.pc = get_saved_state_pc(state);
     context.cpsr = get_saved_state_cpsr(state);
-    if (!b2l_compat_fastcheck && b2l_compat_validate_pc(context.pc, &measurement)) return false;
-    if (b2l_compat_fastcheck && b2l_compat_validate_pc_fast(context.pc, NULL)) return false;   /* B1L-0100 */
-    const struct b2l_compat_ops operations = {
-        .mode = B2L_COMPAT_MODE_STRIPPED,
-        .read = b2l_compat_read, .read_acquire = b2l_compat_read_acquire,
-        .validate_pc = b2l_compat_fastcheck ? b2l_compat_validate_pc_fast : b2l_compat_validate_pc,
-        .pacga = b2l_compat_pacga,
-        .opaque = &measurement,
-        .read_d = b2l_compat_read_d
-    };
-    if (trace) b2l_early_trace("B2L COMPAT: decoder begin\n");
+    if (operations.validate_pc(context.pc, operations.opaque)) return false;
     enum b2l_compat_result result = b2l_compat_emulate(instruction, &context, &operations);
-    if (trace) b2l_early_trace("B2L COMPAT: decoder result=%u\n", result);
     if (result != B2L_COMPAT_OK) {
-        b2l_early_trace("B2L COMPAT: rejected result=%u pc=0x%llx x8=0x%llx x16=0x%llx lr=0x%llx\n",
-            result, context.pc, context.x[8], context.x[16], context.x[30]);
+        static unsigned rejected;   /* the program dies of it; a relaunch loop must not flood the log */
+        if (__atomic_fetch_add(&rejected, 1, __ATOMIC_RELAXED) < 64)
+            b2l_early_trace("B2L COMPAT: rejected result=%u pc=0x%llx insn=0x%08x x16=0x%llx lr=0x%llx\n",
+                result, context.pc, instruction, context.x[16], context.x[30]);
         return false;
     }
     if (b2l_compat_pair && !(context.cpsr & PSR64_SS) &&
         current_thread()->machine.DebugData == NULL && b2l_compat_is_pacga(instruction)) {
-        /* The first decoder has already validated its next PC as executable.
+        /* The first decoder has already validated its next PC.
          * Fetch only one following instruction through recoverable EL0 copyin.
          * Reuse the actual decoder for all operand/ZR/SP and next-PC checks.
          * Failure to consume the second instruction commits ONLY the first;
-         * the next EL0 instruction then executes/traps normally. No loop,
-         * branch, data operation or speculative cache entry is consumed.
+         * the next EL0 instruction then executes/traps normally.
          * Debug contexts and software single-step retain one-instruction traps. */
-        uint32_t following=0;
-        if (copyin_atomic32(context.pc,&following)) {
-            __atomic_fetch_add(&b2l_compat_perf[5],1,__ATOMIC_RELAXED);
-        } else if (b2l_compat_is_pacga(following)) {
-            struct b2l_compat_ctx candidate=context;
-            if (b2l_compat_emulate(following,&candidate,&operations)==B2L_COMPAT_OK) {
-                context=candidate;
-                __atomic_fetch_add(&b2l_compat_perf[4],1,__ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&b2l_compat_perf[5],1,__ATOMIC_RELAXED);
+        uint32_t following = 0;
+        bool paired = false;
+        if (!copyin_atomic32(context.pc, &following) && b2l_compat_is_pacga(following)) {
+            struct b2l_compat_ctx candidate = context;
+            if (b2l_compat_emulate(following, &candidate, &operations) == B2L_COMPAT_OK) {
+                context = candidate;
+                paired = true;
             }
         }
+#if B2L_ARM64E_DIAG
+        __atomic_fetch_add(&b2l_compat_perf[paired ? 4 : 5], 1, __ATOMIC_RELAXED);
+#else
+        (void)paired;
+#endif
     }
 #ifndef B2L_COMPAT_HOST_TEST
     /* Enqueue only after successful emulation, using the original PC. */
-    b2l_native_cache_observe(get_saved_state_pc(state),instruction);
+    b2l_native_cache_observe(get_saved_state_pc(state), instruction);
 #endif
-    __atomic_fetch_add(&b2l_compat_telemetry[1],1,__ATOMIC_RELAXED);
     for (unsigned i = 0; i < 29; ++i) set_user_saved_state_reg(state, i, context.x[i]);
     set_saved_state_fp(state, context.x[29]);
     set_user_saved_state_lr(state, context.x[30]);
     set_saved_state_sp(state, context.sp);
     set_user_saved_state_pc(state, context.pc);
-    {   /* only FJCVTZS changes NZCV; mode, masks and SS stay as the processor left them */
+    {   /* the decoder changes only NZCV of CPSR; mode, masks and SS stay as the processor left them */
         uint32_t old = get_saved_state_cpsr(state), nzcv = context.cpsr & UINT32_C(0xf0000000);
         if ((old & UINT32_C(0xf0000000)) != nzcv) mask_user_saved_state_cpsr(state, nzcv, UINT32_C(0xf0000000) & ~nzcv);
     }
+#if B2L_ARM64E_DIAG
+    __atomic_fetch_add(&b2l_compat_telemetry[1], 1, __ATOMIC_RELAXED);
     if (measurement.sample) {
-        __atomic_fetch_add(&b2l_compat_perf[0],1,__ATOMIC_RELAXED);
-        __atomic_fetch_add(&b2l_compat_perf[1],mach_absolute_time()-began,__ATOMIC_RELAXED);
-        __atomic_fetch_add(&b2l_compat_perf[2],measurement.vm_ticks,__ATOMIC_RELAXED);
-        __atomic_fetch_add(&b2l_compat_perf[3],measurement.hash_ticks,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&b2l_compat_perf[0], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&b2l_compat_perf[1], mach_absolute_time() - began, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&b2l_compat_perf[2], measurement.vm_ticks, __ATOMIC_RELAXED);
     }
-    /* Decoder preserves CPSR except NZCV after FJCVTZS; mode/masks are never modified. */
+#endif
     return true;
 }
 

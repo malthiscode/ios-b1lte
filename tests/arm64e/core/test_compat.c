@@ -20,14 +20,8 @@ static int read_mem(uint64_t a,unsigned w,uint64_t *out,void *v) {
 static int acquire_mem(uint64_t a,unsigned w,uint64_t *out,void *v) {
     struct memory *m=v;m->acquire_calls++;return read_mem(a,w,out,v);
 }
-static int pacga(uint64_t a,uint64_t b,uint64_t *out,void *v) {
-    struct memory *m=v;m->generic_calls++;m->arg_a=a;m->arg_b=b;
-    if(m->fail_generic)return 1;
-    /* A deterministic callback fixture, not production QARMA. */
-    *out=UINT64_C(0x12345678ffffffff);return 0;
-}
 static struct b2l_compat_ops ops(struct memory *m) {
-    struct b2l_compat_ops o={B2L_COMPAT_MODE_STRIPPED,read_mem,acquire_mem,pc,pacga,m,NULL};return o;
+    struct b2l_compat_ops o={B2L_COMPAT_MODE_STRIPPED,read_mem,acquire_mem,pc,m,NULL};return o;
 }
 static struct b2l_compat_ctx ctx(void) {
     struct b2l_compat_ctx c;memset(&c,0,sizeof(c));

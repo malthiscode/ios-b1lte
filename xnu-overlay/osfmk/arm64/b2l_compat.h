@@ -28,9 +28,9 @@ struct b2l_compat_ctx {
  * bounded EL0 access, support faults, and never access device/kernel mappings.
  * read_acquire must provide at least an architectural full acquire load, even
  * when destination is WZR/XZR. read is an ordinary data read.
- * validate_pc must reject unaligned/out-of-user-bounds/non-executable targets.
- * pacga returns a full64-bit architectural PACGA result (upper32 bits signature,
- * lower32 zero); it is required even for discarded XZR results.
+ * validate_pc must reject unaligned or out-of-user-bounds targets (the processor
+ * itself refuses a non-executable one when it fetches there).
+ * PACGA needs no callback: the decoder computes ABI v2 (Xn ^ ror(Xm, 32), upper 32 bits).
  * Callbacks must not mutate ctx; callback-owned statistics may change on fault.
  */
 struct b2l_compat_ops {
@@ -39,7 +39,6 @@ struct b2l_compat_ops {
     int (*read_acquire)(uint64_t address, unsigned width, uint64_t *out,
                         void *opaque);
     int (*validate_pc)(uint64_t address, void *opaque);
-    int (*pacga)(uint64_t a, uint64_t b, uint64_t *out, void *opaque);
     void *opaque;
     /* B2L: low 64 bits of the trapping thread's SIMD/FP register Vn (n < 32), for FJCVTZS. NULL: FJCVTZS faults. */
     int (*read_d)(unsigned n, uint64_t *out, void *opaque);

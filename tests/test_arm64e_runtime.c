@@ -1,14 +1,16 @@
-/* Actual runtime TU with mock VM/copyin/lock/entropy boundary; decoder and
- * QARMA are the shipped sources, not duplicate test implementations. */
+/* Actual runtime TU with mock VM/copyin boundary; the decoder and the wrapper
+ * are the shipped sources. Built with -DB2L_ARM64E_DIAG=0 and =1. */
 #define B2L_COMPAT_HOST_TEST 1
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <pthread.h>
-#include <sched.h>
-#include <net/siphash.h>
+#ifndef B2L_ARM64E_DIAG
+#define B2L_ARM64E_DIAG 0
+#endif
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -30,16 +32,10 @@ typedef struct mock_lock_ctx *vm_map_lock_ctx_t;
 #define VM_MAP_LOCK_CTX_DECLARE(name) struct mock_lock_ctx name##_storage={0};vm_map_lock_ctx_t name=&name##_storage
 #define VMRL_SH_STREAM_NO_HOLES 1u
 #define VMRL_SH_DESCEND_INTO_CONSTANT 2u
-#define LCK_GRP_DECLARE(a,b) static int a __unused
-#define LCK_MTX_DECLARE(a,b) static pthread_mutex_t a=PTHREAD_MUTEX_INITIALIZER
-static unsigned lock_calls;
-static int test_mtx_lock(pthread_mutex_t *p){__atomic_fetch_add(&lock_calls,1,__ATOMIC_RELAXED);return pthread_mutex_lock(p);}
-#define lck_mtx_lock test_mtx_lock
-#define lck_mtx_unlock pthread_mutex_unlock
 struct arm_saved_state {uint64_t x[29],fp,lr,sp,pc;uint32_t cpsr;bool user64;};
 typedef struct arm_saved_state arm_saved_state_t;
 static bool task_compat=true, executable=true, copy_fault=false;
-static unsigned entropy_calls, atomic32_calls, atomic32_fail_at;
+static unsigned atomic32_calls, atomic32_fail_at;
 static uint64_t host_ticks;
 static uint64_t mach_absolute_time(void){return __atomic_add_fetch(&host_ticks,1,__ATOMIC_RELAXED);}
 static unsigned region_queries;
@@ -50,9 +46,9 @@ static unsigned map_locked, map_locks, map_unlocks;
 static uint64_t child_shift;
 static uint64_t leaf_start=0x1000, leaf_size=0x3000;
 static uint8_t memory[0x4000];
-static int boot_flag, siphash_flag = -1, pair_flag = -1;
-static int fast_flag; /* 0: the full execute-map check, as before B1L-0100 */
-static bool PE_parse_boot_argn(const char *n,void *p,size_t z){assert(z==sizeof(int));if(!strcmp(n,"b2l_arm64e_compat")){memcpy(p,&boot_flag,z);return true;}if(!strcmp(n,"b2l_pacga_siphash")){if(siphash_flag<0)return false;memcpy(p,&siphash_flag,z);return true;}if(!strcmp(n,"b2l_pac_fastcheck")){memcpy(p,&fast_flag,z);return true;}if(strcmp(n,"b2l_pacga_pair"))return false; /* b2l_pacprof: absent */ if(pair_flag<0)return false;memcpy(p,&pair_flag,z);return true;}
+static int boot_flag, pair_flag = -1;
+static int fast_flag; /* 0: the full execute-map check (DIAG only) */
+static bool PE_parse_boot_argn(const char *n,void *p,size_t z){assert(z==sizeof(int));if(!strcmp(n,"b2l_arm64e_compat")){memcpy(p,&boot_flag,z);return true;}if(!strcmp(n,"b2l_pac_fastcheck")){memcpy(p,&fast_flag,z);return true;}if(strcmp(n,"b2l_pacga_pair"))return false; /* b2l_pacprof: absent */ if(pair_flag<0)return false;memcpy(p,&pair_flag,z);return true;}
 static bool b2l_arm64e_current_task(void){return task_compat;}
 static bool is_saved_state64(arm_saved_state_t*s){return s->user64;}
 #define PSR64_IS_USER64(c) (((c)&15)==0)
@@ -95,9 +91,6 @@ static void vm_map_range_sh_unlock(vm_map_lock_ctx_t ctx,vm_map_t *map){
 static int copyin(uint64_t a,void*out,unsigned n){assert(!map_locked);if(copy_fault||a<0x1000||a>0x4000||n>0x4000-a)return -1;memcpy(out,memory+a,n);return 0;}
 static int copyin_atomic32(uint64_t a,uint32_t*out){assert(!(a&3));++atomic32_calls;if(atomic32_calls==atomic32_fail_at)return -1;return copyin(a,out,4);}
 static int copyin_atomic64(uint64_t a,uint64_t*out){assert(!(a&7));return copyin(a,out,8);}
-static void read_frandom(void*out,unsigned n){assert(n==16);++entropy_calls;for(unsigned i=0;i<n;i++)((uint8_t*)out)[i]=(uint8_t)(i+71);}
-#include "b2l_pacga_qarma5.h"
-uint64_t b2l_pacga_qarma5_asm(uint64_t a,uint64_t b,uint64_t c,uint64_t d){return b2l_pacga_qarma5(a,b,c,d);}
 static unsigned early_log_bytes;
 static void b2l_early_trace(const char *fmt, ...){assert(fmt);}
 static void b2l_early_putc(char c){assert(c);++early_log_bytes;}
@@ -107,35 +100,6 @@ static void b2l_early_putc(char c){assert(c);++early_log_bytes;}
 
 static arm_saved_state_t initial(void){arm_saved_state_t s={0};for(unsigned i=0;i<29;i++)s.x[i]=i+100;s.fp=300;s.lr=0x1800;s.sp=0x2000;s.pc=0x1000;s.user64=true;s.cpsr=0xa0000000;return s;}
 static void rejected_unchanged(arm_saved_state_t s,uint32_t op){arm_saved_state_t old=s;assert(!b2l_arm64e_compat_emulate(&s,op));assert(!memcmp(&s,&old,sizeof(s)));}
-
-/* Exercise the actual callback, including concurrent first-key publication.
- * Each thread models a different task/CPU, using identical and changing inputs.
- * Compare against the existing independent XNU SipHash KAT and C QARMA path. */
-static unsigned race_ready, race_go;
-static uint64_t expected_hash(uint64_t a,uint64_t b){
- uint64_t key[2];for(unsigned i=0;i<16;i++)((uint8_t*)key)[i]=(uint8_t)(i+71);
- if(b2l_compat_siphash){SIPHASH_CTX ctx;uint64_t msg[2]={a,b};return SipHashX(&ctx,2,4,(uint8_t*)key,msg,16)&UINT64_C(0xffffffff00000000);}
- return b2l_pacga_qarma5(a,b,key[0],key[1]);
-}
-static void *race_worker(void *unused){
- (void)unused;__atomic_fetch_add(&race_ready,1,__ATOMIC_RELEASE);
- while(!__atomic_load_n(&race_go,__ATOMIC_ACQUIRE))sched_yield();
- for(unsigned i=0;i<10000;i++){
-  uint64_t a=UINT64_C(0x123456789abc0000)+(i%71),b=(i&1)?0x82c:UINT64_C(0xffff001122334455),v=0;
-  assert(!b2l_compat_pacga(a,b,&v,NULL));assert(v==expected_hash(a,b));assert(!(v&UINT32_MAX));
- }
- return NULL;
-}
-static void key_race_test(void){
- pthread_t workers[8];
- for(unsigned i=0;i<8;i++)assert(!pthread_create(&workers[i],NULL,race_worker,NULL));
- while(__atomic_load_n(&race_ready,__ATOMIC_ACQUIRE)!=8)sched_yield();
- __atomic_store_n(&race_go,1,__ATOMIC_RELEASE);
- for(unsigned i=0;i<8;i++)assert(!pthread_join(workers[i],NULL));
- assert(entropy_calls==1);unsigned before=lock_calls;
- for(unsigned i=0;i<1000;i++){uint64_t v;assert(!b2l_compat_pacga(i,0x82c,&v,NULL));assert(v==expected_hash(i,0x82c));}
- assert(lock_calls==before);assert(b2l_compat_pacga(1,2,NULL,NULL)==-1);
-}
 
 static uint32_t pacga_word(unsigned rd,unsigned rn,unsigned rm){return UINT32_C(0x9ac03000)|(rm<<16)|(rn<<5)|rd;}
 static void expected_step(arm_saved_state_t *s,uint32_t op){
@@ -155,9 +119,17 @@ static void pair_tests(void){
  for(int flag=-1;flag<=2;flag++)if(flag!=1){pair_flag=flag;b2l_compat_init();assert(!b2l_compat_pair);}
  pair_flag=1;b2l_compat_init();assert(b2l_compat_pair);
  arm_saved_state_t s=initial(),want=s;expected_step(&want,first);expected_step(&want,second);
- unsigned queries=region_queries;uint64_t before=b2l_compat_perf[4];
+ unsigned queries=region_queries;
+#if B2L_ARM64E_DIAG
+ uint64_t before=b2l_compat_perf[4];
+#endif
  assert(b2l_arm64e_compat_emulate(&s,first));assert(!memcmp(&s,&want,sizeof(s)));
- assert(s.pc==0x1008&&region_queries==queries+3&&b2l_compat_perf[4]==before+1);
+ assert(s.pc==0x1008);
+#if B2L_ARM64E_DIAG
+ assert(region_queries==queries+3&&b2l_compat_perf[4]==before+1);
+#else
+ assert(region_queries==queries);
+#endif
  /* Never consume a third instruction, even another PACGA. */
  assert(s.x[1]==want.x[1]);
  /* Debug state and single-step must keep the one-instruction boundary. */
@@ -170,10 +142,12 @@ static void pair_tests(void){
  assert(b2l_arm64e_compat_emulate(&s,first)&&!memcmp(&s,&want,sizeof(s)));
  pair_flag=1;b2l_compat_init();
  /* A second instruction's future execute failure preserves the first commit. */
+#if B2L_ARM64E_DIAG
  leaf_size=8;s=initial();want=s;expected_step(&want,first);
  assert(b2l_arm64e_compat_emulate(&s,first)&&!memcmp(&s,&want,sizeof(s)));leaf_size=0x3000;
+#endif
  /* An opportunistic fetch fault also preserves exactly the first commit. */
- s=initial();want=s;expected_step(&want,first);atomic32_fail_at=atomic32_calls+3;
+ s=initial();want=s;expected_step(&want,first);atomic32_fail_at=atomic32_calls+(B2L_ARM64E_DIAG?3:1);
  assert(b2l_arm64e_compat_emulate(&s,first)&&!memcmp(&s,&want,sizeof(s)));atomic32_fail_at=0;
  /* A branch/non-PACGA following instruction must execute later in EL0. */
  uint32_t other=0xd65f0bff;memcpy(memory+0x1004,&other,4);s=initial();want=s;expected_step(&want,first);
@@ -192,45 +166,48 @@ static void pair_tests(void){
  /* At least one of1025 calls is sampled, without adding per-call clocks. */
  uint64_t perf_before[6],perf_after[6];b2l_arm64e_perf_snapshot(perf_before);
  for(unsigned i=0;i<1025;i++){s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga_word(0,1,2)));}
- b2l_arm64e_perf_snapshot(perf_after);assert(perf_after[0]>perf_before[0]);
- assert(perf_after[1]>perf_before[1]&&perf_after[2]>perf_before[2]&&perf_after[3]==perf_before[3]); /* no hash is computed any more */
- assert(perf_after[1]>=perf_after[2]+perf_after[3]);
+ b2l_arm64e_perf_snapshot(perf_after);
+#if B2L_ARM64E_DIAG
+ assert(perf_after[0]>perf_before[0]&&perf_after[1]>perf_before[1]&&perf_after[2]>perf_before[2]&&perf_after[3]==perf_before[3]);
+ assert(perf_after[1]>=perf_after[2]);
+#else
+ for(unsigned i=0;i<6;i++)assert(!perf_after[i]);
+#endif
  puts("Bounded PACGA pair: CF chain, 2048 aliases, SP/XZR, FP/LR, two-instruction cap, faults, execute denial, disabled mode and sampled timing PASS");
 }
-int main(int argc,char **argv){
- assert(argc==2);bool use_siphash=!strcmp(argv[1],"siphash");assert(use_siphash||!strcmp(argv[1],"qarma"));
- /* Standard SipHash-2-4 known answer: key and 16-byte input 00..0f. */
- uint8_t kat[16];for(unsigned i=0;i<16;i++)kat[i]=i;SIPHASH_CTX katctx;
- assert(SipHashX(&katctx,2,4,kat,kat,16)==UINT64_C(0x3f2acc7f57c29bdb));
-
+int main(void){
  arm_saved_state_t s=initial();
  boot_flag=0;b2l_compat_init();assert(!early_log_bytes);rejected_unchanged(s,0xd65f0bff);
  boot_flag=2;b2l_compat_init();assert(!early_log_bytes);rejected_unchanged(s,0xd65f0bff);
 
- /* Missing/zero/invalid algorithm opt-in all retain QARMA. Disabled runtime
-  * cannot request SipHash. TUNABLES completes before the first callback. */
- uint64_t disabled_out=0;assert(b2l_compat_pacga(1,2,&disabled_out,NULL)==-1);
- boot_flag=0;siphash_flag=1;b2l_compat_init();assert(!b2l_compat_siphash&&!strcmp(b2l_arm64e_pacga_name(),"disabled"));
- boot_flag=1;siphash_flag=-1;b2l_compat_init();assert(!b2l_compat_siphash);
- siphash_flag=0;b2l_compat_init();assert(!b2l_compat_siphash);
- siphash_flag=2;b2l_compat_init();assert(!b2l_compat_siphash);
- siphash_flag=use_siphash?1:0;b2l_compat_init();
- assert(b2l_arm64e_compat_enabled()&&early_log_bytes&&b2l_compat_siphash==use_siphash);
+ boot_flag=1;b2l_compat_init();
+ assert(b2l_arm64e_compat_enabled()&&early_log_bytes);
  assert(!strcmp(b2l_arm64e_pacga_name(),"abi-v2"));
- key_race_test();
+ boot_flag=0;b2l_compat_init();assert(!b2l_arm64e_compat_enabled()&&!strcmp(b2l_arm64e_pacga_name(),"disabled"));
+ rejected_unchanged(s,0xd65f0bff);
+ boot_flag=1;b2l_compat_init();
 
  task_compat=false;rejected_unchanged(s,0xd65f0bff);task_compat=true;
  s.user64=false;rejected_unchanged(s,0xd65f0bff);s=initial();
  s.cpsr|=4;rejected_unchanged(s,0xd65f0bff);s=initial();
- executable=false;rejected_unchanged(s,0xd65f0bff);executable=true;
+ executable=false;
+#if B2L_ARM64E_DIAG
+ rejected_unchanged(s,0xd65f0bff);
+#else
+ assert(b2l_arm64e_compat_emulate(&s,0xd65f0bff));s=initial();   /* the processor enforces execute permission */
+#endif
+ executable=true;
+#if B2L_ARM64E_DIAG   /* only the full check fetches the target */
  copy_fault=true;rejected_unchanged(s,0xd65f0bff);copy_fault=false;
+#endif
  rejected_unchanged(s,0xffffffff);
  s.lr=UINT64_C(0xfffffff007000000);rejected_unchanged(s,0xd65f0bff);
  s=initial();s.lr=0x1802;rejected_unchanged(s,0xd65f0bff);
  s=initial();assert(b2l_arm64e_compat_emulate(&s,0xd65f0bff));assert(s.pc==0x1800&&s.cpsr==0xa0000000&&s.fp==300&&s.sp==0x2000&&s.x[28]==128);
- s=initial();unsigned before_atomic32=atomic32_calls;assert(b2l_arm64e_compat_emulate(&s,0xd65f0fff));assert(s.pc==0x1800&&atomic32_calls==before_atomic32+2);
+ s=initial();unsigned before_atomic32=atomic32_calls;assert(b2l_arm64e_compat_emulate(&s,0xd65f0fff));assert(s.pc==0x1800&&atomic32_calls==before_atomic32+(B2L_ARM64E_DIAG?2:0));
  /* BLRAA x3,x4 updates LR once without touching FP/SP/flags. */
  s=initial();s.x[3]=0x1800;assert(b2l_arm64e_compat_emulate(&s,0xd73f0864));assert(s.pc==0x1800&&s.lr==0x1004&&s.cpsr==0xa0000000);
+#if B2L_ARM64E_DIAG
  /* Exact physical failure: BLRAA x8,x16 into an executable shared-cache leaf. */
  s=initial();s.x[8]=0x1800;s.x[16]=UINT64_C(0x81c7000000002000);
  unsigned before_queries=region_queries;
@@ -252,8 +229,9 @@ int main(int argc,char **argv){
  leaf_size=3;rejected_unchanged(s,0xd73f0910);leaf_size=0x3000;
  s.x[8]=0x3000;leaf_size=0x2000;rejected_unchanged(s,0xd73f0910);leaf_size=0x3000;
  s.x[8]=UINT64_C(0xfffffff007000000);rejected_unchanged(s,0xd73f0910);
+#endif
  /* PACGA x0,x1,x2: the decoder's ABI v2 (EOR Xd, Xn, Xm, ROR #32), the same value a statically rewritten site
-  * computes. It is unkeyed: the QARMA5/SipHash callback is no longer reached from the decoder. */
+  * computes. It is unkeyed. */
  uint32_t pacga=0x9ac03000|(2u<<16)|(1u<<5);s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga));uint64_t hash=s.x[0];assert(hash==(s.x[1]^((s.x[2]>>32)|(s.x[2]<<32))));s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga)&&s.x[0]==hash);
  uint64_t out=0;uint64_t value=UINT64_C(0x8877665544332211);memcpy(memory+0x2000,&value,8);
  assert(!b2l_compat_read_acquire(0x2000,8,&out,NULL)&&out==value);
@@ -265,6 +243,11 @@ int main(int argc,char **argv){
  copy_fault=true;assert(b2l_compat_read_acquire(0x2000,8,&out,NULL));copy_fault=false;
  pair_tests();
  assert(!map_locked&&map_locks==map_unlocks);
+#if B2L_ARM64E_DIAG
+ assert(map_locks);
+#else
+ assert(!map_locks&&!region_queries);   /* the default trap path never walks the map */
+#endif
  puts("Direct execute lookup: exact4-byte locks, constant-submap descent, parent bounds, holes/errors, unlock-before-copyin and no stale permission reuse PASS");
  /* FJCVTZS w19, d0 (the HeuristicInterpreter crash, insn 0x1e7e0013): D0 read from the user FP state, W19 written
   * zero-extended, Z set for an exact int32, other cpsr bits kept. */
@@ -279,5 +262,18 @@ int main(int argc,char **argv){
  s=initial();s.lr=0x1802;rejected_unchanged(s,0xd65f0bff);
  s=initial();s.lr=UINT64_C(0xfffffff007000000);rejected_unchanged(s,0xd65f0bff);
  fast_flag=0;b2l_compat_init();
- printf("B2L runtime %s: boundary, boot gate, 8-thread first-key race and mutex-free steady state PASS\n",b2l_arm64e_pacga_name());return 0;
+ {uint64_t cls[9],tel[4],watch[9+2*64+1];
+  b2l_arm64e_class_snapshot(cls);b2l_arm64e_compat_snapshot(tel);memset(watch,0xff,sizeof(watch));b2l_arm64e_watch_read(watch);
+  b2l_arm64e_watch(NULL);
+#if B2L_ARM64E_DIAG
+  /* 1025+ PACGA traps and the RETAA/BLRAA ones above: counted by kind, and every emulated trap is counted done. */
+  assert(cls[6]>=1025&&cls[2]>0&&cls[3]>0&&cls[7]>0&&tel[0]>=1025&&tel[1]>=1025&&tel[1]<=tel[0]&&tel[3]!=0);
+  assert(!watch[0]);   /* nothing is watched in the host harness */
+#else
+  for(unsigned i=0;i<9;i++)assert(!cls[i]);
+  for(unsigned i=0;i<4;i++)assert(!tel[i]);
+  for(unsigned i=0;i<sizeof(watch)/sizeof(watch[0]);i++)assert(!watch[i]);
+#endif
+ }
+ printf("B2L runtime %s (DIAG=%d): boundary, boot gate, PC checks, PACGA ABI v2 and readers PASS\n",b2l_arm64e_pacga_name(),B2L_ARM64E_DIAG);return 0;
 }

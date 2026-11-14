@@ -4,17 +4,12 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 xnu="${1:?Pass the prepared pinned XNU source directory}"
 source_dir="$repo/xnu-overlay/osfmk/arm64"
-# Mach-O syntax differs from ELF: native vectors catch dropped address adds.
-if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
-  python3 "$repo/tests/test-pacga-darwin.py"
-fi
 work="$(mktemp -d /private/tmp/b2l-arm64e-tests.XXXXXX)"
 trap 'rm -rf "$work"' EXIT INT TERM
 cc="${CLANG:-$(xcrun --find clang)}"
 llvm_bin="${LLVM_BIN:-$HOME/Developer/tools/mamba/envs/s10/bin}"
-lld="${LD_LLD:-$llvm_bin/ld.lld}"
 skipped=()
-mkdir "$work/core" "$work/pacga"
+mkdir "$work/core"
 cp "$repo/tests/arm64e/core/"* "$work/core/"
 cp "$source_dir/b2l_compat.c" "$source_dir/b2l_compat.h" "$work/core/"
 cp "$source_dir/b2l_compat_fast.s" "$work/core/b2l_compat_fast.S"
@@ -32,31 +27,8 @@ fi
 python3 "$repo/tests/test-pacga-runtime.py" "$xnu"
 python3 "$repo/tests/test_arm64e_grade.py" "$xnu"
 python3 "$repo/tests/arm64e/pager/run.py" "$xnu" --negative-shadow-regression
-cp "$repo/tests/arm64e/pacga/"* "$work/pacga/"
-cp "$source_dir/b2l_pacga_qarma5.c" "$source_dir/b2l_pacga_qarma5.h" "$work/pacga/"
-cp "$source_dir/b2l_pacga_qarma5_arm64.s" "$work/pacga/b2l_pacga_qarma5_arm64.S"
-"$cc" "${flags[@]}" "$work/pacga/test-pacga.c" -o "$work/pacga/host"
-"$work/pacga/host"
-"$cc" -target aarch64-none-elf -ffreestanding -mgeneral-regs-only -c "$work/pacga/b2l_pacga_qarma5_arm64.S" -o "$work/pacga/asm.o"
-"$cc" -target aarch64-none-elf -O2 -DB2L_TEST_ASM -ffreestanding -fno-builtin -fno-stack-protector -ffixed-x18 -mgeneral-regs-only -Wall -Wextra -Werror -c "$work/pacga/test-pacga.c" -o "$work/pacga/test.o"
-"$cc" -target aarch64-none-elf -c "$work/pacga/test-start.S" -o "$work/pacga/start.o"
-if command -v "$lld" >/dev/null 2>&1; then
-  "$lld" -e _start -Ttext=0x40080000 "$work/pacga/start.o" "$work/pacga/test.o" "$work/pacga/asm.o" -o "$work/pacga/test.elf"
-  qemu="$(command -v qemu-system-aarch64 2>/dev/null || true)"
-  if [[ -z "$qemu" && -x "$llvm_bin/qemu-system-aarch64" ]]; then
-    qemu="$llvm_bin/qemu-system-aarch64"
-  fi
-  if [[ -n "$qemu" ]]; then
-    "$qemu" -machine virt -cpu cortex-a53 -m 128M -nographic -semihosting-config enable=on,target=native -kernel "$work/pacga/test.elf"
-  else
-    skipped+=("QARMA5 bare-metal run")
-    echo 'SKIPPED: QARMA5 bare-metal test needs qemu-system-aarch64'
-  fi
-else
-  skipped+=("QARMA5 bare-metal link and run (ld.lld not found)")
-fi
 if (( ${#skipped[@]} == 0 )); then
-  echo 'ARM64e core, native assembly, QARMA5, wrapper, grade and mixed-page gates passed'
+  echo 'ARM64e core, native assembly, wrapper, grade and mixed-page gates passed'
 else
   echo "ARM64e core, wrapper, grade and mixed-page gates passed; SKIPPED: $(IFS=', '; echo "${skipped[*]}")"
 fi

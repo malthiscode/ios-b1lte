@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Eight-CPU A55/A75/M4, non-SPTM XNU ARM64 handoff for the existing beyond2lte UEFI.
- * No partition writes, persistent variables, synthetic entropy, or PAC emulation.
+ * No partition writes or synthetic entropy. UefiMain shows the boot menu (BootMenuEfi.c); B2lBootXnu loads and
+ * starts XNU and returns only when it fails before ExitBootServices, with everything it allocated freed.
  */
 #include <Uefi.h>
 #include <Protocol/LoadedImage.h>
@@ -20,6 +21,7 @@
 #include "BootPayload.h"
 #include "Progress.h"
 #include "Arena.h"
+#include "BootMenuEfi.h"
 #include "b2l_secondary.h"
 extern const UINT8 B2LSecondaryTemplate[], B2LSecondaryTemplateEnd[];
 #include "b2l_cache_core.h"
@@ -269,7 +271,7 @@ static EFI_STATUS ClaimExtraRam(VOID *Map,struct b2l_dt_config *Dt)
  return b2l_ram_validate(Dt->ram,Dt->ram_count,Dt->memory_base,Dt->memory_size)?EFI_COMPROMISED_DATA:EFI_SUCCESS;
 }
 
-EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
+STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle)
 {
     EFI_STATUS Status;
     EFI_FILE_PROTOCOL *Root = NULL;
@@ -285,7 +287,6 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     struct b2l_dt_config Dt;
     struct b2l_boot_args *Args;
     int ParseResult;
-    (VOID)SystemTable;
     ZeroMem(&Dt, sizeof(Dt));
     Print(L"beyond2lte XNU ARM64 loader (eight CPU, M4 trial)\r\n");
     if (ReadCurrentEl() != 1) {
@@ -406,14 +407,21 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
     B2lProgressPrepare(Dt.video.base,Dt.video.row_bytes,Dt.video.width,Dt.video.height,&Handoff);
     /* No console, allocation, protocol or other boot-service calls after the
-     * first ExitBootServices attempt. Firmware may invalidate the map key. */
+     * first ExitBootServices attempt. Firmware may invalidate the map key.
+     * Before that first attempt boot services are intact: a failure goes back to the menu.
+     * After it, only the progress bar can speak: square 0 red = memory map refused,
+     * square 1 red = ExitBootServices refused; the CPU then stops (hold Power to restart). */
     for (Attempt = 0; Attempt < 8; ++Attempt) {
         MapSize = B2L_MAP_SPACE;
         Status = gBS->GetMemoryMap(&MapSize, MemoryMap, &MapKey, &DescSize, &DescVersion);
-        if (EFI_ERROR(Status)) { B2lProgressSet(&Handoff,0,0x00ff0000); CpuDeadLoop(); }
+        if (EFI_ERROR(Status)) {
+            if (Attempt == 0) { Print(L"Cannot read the final memory map: %r\r\n", Status); goto Fail; }
+            B2lProgressSet(&Handoff,0,0x00ff0000); CpuDeadLoop();
+        }
         if(b2l_validate_owned_ram(MemoryMap,MapSize,DescSize,Dt.ram,Dt.ram_count) ||
             b2l_validate_arena(MemoryMap,MapSize,DescSize,Base,ArenaSize,2) ||
             b2l_validate_secondary(MemoryMap,MapSize,DescSize,SecondaryAllocation,EfiLoaderCode)) {
+            if (Attempt == 0) { Print(L"Firmware changed our memory before the handoff.\r\n"); Status = EFI_COMPROMISED_DATA; goto Fail; }
             B2lProgressSet(&Handoff,0,0x00ff0000); CpuDeadLoop();
         }
         B2lProgressSet(&Handoff,0,0x0000ff00);
@@ -438,4 +446,19 @@ Fail:
     if (Allocation) gBS->FreePages(Allocation, Pages);
     if (SecondaryAllocation) gBS->FreePages(SecondaryAllocation, 4);
     return Status;
+}
+
+EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
+{
+    CONST CHAR16 *Note = NULL;
+    BOOLEAN Failed = FALSE;
+    (VOID)SystemTable;
+    for (;;) {
+        (VOID)B2lBootMenu(Note, Failed);
+        EFI_STATUS Status = B2lBootXnu(ImageHandle);    /* returns only on a failure before ExitBootServices */
+        B2lBootFailed(Status);
+        if (gST->ConIn == NULL) return Status;          /* no keypad: hand back to the firmware as before */
+        Note = L"Le dernier demarrage a echoue (voir le message precedent).";
+        Failed = TRUE;
+    }
 }

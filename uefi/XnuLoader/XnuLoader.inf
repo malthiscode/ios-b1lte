@@ -1,5 +1,5 @@
 ## @file
-# Six-CPU plain ARM64 XNU loader for beyond2lte UEFI.
+# Eight-CPU plain ARM64 XNU loader with a boot menu, for the beyond UEFI.
 # SPDX-License-Identifier: BSD-2-Clause
 ##
 [Defines]
@@ -21,6 +21,10 @@
   BoardDisplay.h
   Progress.c
   Arena.c
+  BootMenu.c
+  BootMenu.h
+  BootMenuEfi.c
+  BootMenuEfi.h
   BootPayload.c
   BootDevicePath.h
   BootMetadata.h
@@ -40,6 +44,8 @@
   MemoryAllocationLib
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  IoLib
   UefiLib
   DevicePathLib
 
@@ -57,4 +63,4 @@
   gEfiFileInfoGuid
 
 [BuildOptions]
-  *_*_*_CC_FLAGS = -DB2L_UEFI_BUILD
+  *_*_*_CC_FLAGS = -DB2L_UEFI_BUILD -DB2L_MENU_TIMEOUT_S=5

@@ -45,11 +45,38 @@ is_identity_pauth(uint32_t i)
     }
 }
 
+uint32_t
+b2l_compat_fjcvtzs(uint64_t bits, int *z)
+{
+    unsigned sign = (unsigned)(bits >> 63), exponent = (unsigned)(bits >> 52) & 0x7ffu;
+    uint64_t mantissa = bits & ((UINT64_C(1) << 52) - 1u), magnitude;
+    uint32_t low;
+    int exact;
+    *z = 0;
+    if (exponent == 0x7ffu) return 0;                         /* NaN, infinities */
+    if (exponent == 0) { *z = mantissa == 0 && !sign; return 0; }  /* +0 exact; -0 and subnormals not */
+    mantissa |= UINT64_C(1) << 52;
+    if (exponent >= 1075u) {                                  /* integral value: mantissa << shift */
+        unsigned shift = exponent - 1075u;
+        low = shift >= 32u ? 0u : (uint32_t)(mantissa << shift);
+        if (shift > 10u) return sign ? 0u - low : low;        /* >= 2^63: out of int32 range */
+        magnitude = mantissa << shift;
+        exact = 1;
+    } else {
+        unsigned shift = 1075u - exponent;
+        magnitude = shift >= 64u ? 0 : mantissa >> shift;
+        exact = shift < 64u && (mantissa & ((UINT64_C(1) << shift) - 1u)) == 0;
+        low = (uint32_t)magnitude;
+    }
+    *z = exact && (magnitude < (UINT64_C(1) << 31) || (sign && magnitude == (UINT64_C(1) << 31)));
+    return sign ? 0u - low : low;
+}
+
 enum b2l_compat_result
 b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
                    const struct b2l_compat_ops *o)
 {
-    enum { IDENTITY, BRANCH, GENERIC, LOAD_AUTH, LOAD_ACQUIRE } kind;
+    enum { IDENTITY, BRANCH, GENERIC, LOAD_AUTH, LOAD_ACQUIRE, JSCVT } kind;
     unsigned rn = (i >> 5) & 31u, rd = i & 31u;
     unsigned rm = (i >> 16) & 31u, width = 8;
     int link = 0, wb = 0;
@@ -81,6 +108,8 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
     } else if ((i & UINT32_C(0x3ffffc00)) == UINT32_C(0x38bfc000)) {
         kind = LOAD_ACQUIRE;
         width = 1u << (i >> 30);
+    } else if ((i & UINT32_C(0xfffffc00)) == UINT32_C(0x1e7e0000)) {
+        kind = JSCVT;                /* FJCVTZS Wd, Dn: Rn names a SIMD/FP register */
     } else {
         return B2L_COMPAT_UNHANDLED;
     }
@@ -121,8 +150,18 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
             if (width != 8) value &= (UINT64_C(1) << (width * 8u)) - 1u;
         }
     }
+    int z = 0;
+    if (kind == JSCVT) {
+        uint64_t bits;
+        if (o->read_d == NULL || o->read_d(rn, &bits, o->opaque) != 0) return B2L_COMPAT_FAULT;
+        value = b2l_compat_fjcvtzs(bits, &z);          /* Wd write zero-extends */
+    }
     candidate = *c;
     candidate.pc = next;
+    if (kind == JSCVT) {
+        write_zr(&candidate, rd, value);
+        candidate.cpsr = (c->cpsr & UINT32_C(0x0fffffff)) | (z ? UINT32_C(0x40000000) : 0);
+    }
     if (kind == BRANCH && link) candidate.x[30] = c->pc + 4u;
     if (kind == GENERIC || kind == LOAD_AUTH || kind == LOAD_ACQUIRE)
         write_zr(&candidate, rd, value);

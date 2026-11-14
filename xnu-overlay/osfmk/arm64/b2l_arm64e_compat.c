@@ -361,6 +361,22 @@ b2l_compat_pacga(uint64_t a, uint64_t b, uint64_t *out, void *opaque)
     return 0;
 }
 
+/* FJCVTZS source: the user SIMD/FP registers, saved in the thread's PCB at exception entry from EL0 and restored on
+ * return (pcb.c: machine.uNeon = &contextData->ns). Only the low 64 bits (Dn) are read. */
+static int
+b2l_compat_read_d(unsigned n, uint64_t *out, void *opaque __unused)
+{
+    if (n > 31) return -1;
+#ifdef B2L_COMPAT_HOST_TEST
+    *out = b2l_host_fp[n];
+#else
+    arm_neon_saved_state_t *ns = current_thread()->machine.uNeon;
+    if (ns == NULL || !is_neon_saved_state64(ns)) return -1;
+    *out = (uint64_t)neon_state64(ns)->v.q[n];
+#endif
+    return 0;
+}
+
 static bool
 b2l_compat_is_pacga(uint32_t instruction)
 {
@@ -416,7 +432,8 @@ b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
         .read = b2l_compat_read, .read_acquire = b2l_compat_read_acquire,
         .validate_pc = b2l_compat_fastcheck ? b2l_compat_validate_pc_fast : b2l_compat_validate_pc,
         .pacga = b2l_compat_pacga,
-        .opaque = &measurement
+        .opaque = &measurement,
+        .read_d = b2l_compat_read_d
     };
     if (trace) b2l_early_trace("B2L COMPAT: decoder begin\n");
     enum b2l_compat_result result = b2l_compat_emulate(instruction, &context, &operations);
@@ -458,13 +475,17 @@ b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
     set_user_saved_state_lr(state, context.x[30]);
     set_saved_state_sp(state, context.sp);
     set_user_saved_state_pc(state, context.pc);
+    {   /* only FJCVTZS changes NZCV; mode, masks and SS stay as the processor left them */
+        uint32_t old = get_saved_state_cpsr(state), nzcv = context.cpsr & UINT32_C(0xf0000000);
+        if ((old & UINT32_C(0xf0000000)) != nzcv) mask_user_saved_state_cpsr(state, nzcv, UINT32_C(0xf0000000) & ~nzcv);
+    }
     if (measurement.sample) {
         __atomic_fetch_add(&b2l_compat_perf[0],1,__ATOMIC_RELAXED);
         __atomic_fetch_add(&b2l_compat_perf[1],mach_absolute_time()-began,__ATOMIC_RELAXED);
         __atomic_fetch_add(&b2l_compat_perf[2],measurement.vm_ticks,__ATOMIC_RELAXED);
         __atomic_fetch_add(&b2l_compat_perf[3],measurement.hash_ticks,__ATOMIC_RELAXED);
     }
-    /* Decoder preserves CPSR; never let emulation modify mode/masks/NZCV. */
+    /* Decoder preserves CPSR except NZCV after FJCVTZS; mode/masks are never modified. */
     return true;
 }
 

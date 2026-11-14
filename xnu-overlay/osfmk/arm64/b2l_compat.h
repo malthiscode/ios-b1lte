@@ -41,11 +41,18 @@ struct b2l_compat_ops {
     int (*validate_pc)(uint64_t address, void *opaque);
     int (*pacga)(uint64_t a, uint64_t b, uint64_t *out, void *opaque);
     void *opaque;
+    /* B2L: low 64 bits of the trapping thread's SIMD/FP register Vn (n < 32), for FJCVTZS. NULL: FJCVTZS faults. */
+    int (*read_d)(unsigned n, uint64_t *out, void *opaque);
 };
+
+/* FJCVTZS (ARMv8.3 JSCVT), integer-only: JavaScript ToInt32 of the double whose IEEE bits are given.
+ * *z is PSTATE.Z: 1 when the double was an exact, in-range int32 (and not -0.0). FPSR flags are not produced. */
+uint32_t b2l_compat_fjcvtzs(uint64_t bits, int *z);
 
 /* Does not fetch instructions. Caller must fetch insn from bounded executable
  * EL0 memory and enter only for an explicitly opted-in ARM64e task. On FAULT or
- * UNHANDLED ctx is unchanged. On OK pc is advanced/branched once, cpsr unchanged.
+ * UNHANDLED ctx is unchanged. On OK pc is advanced/branched once; cpsr is unchanged, except NZCV after FJCVTZS
+ * (N=C=V=0, Z as b2l_compat_fjcvtzs): the caller must copy cpsr bits 31:28 back.
  * Constrained-unpredictable LDRA writeback overlap is conservatively rejected.
  */
 enum b2l_compat_result b2l_compat_emulate(uint32_t insn,

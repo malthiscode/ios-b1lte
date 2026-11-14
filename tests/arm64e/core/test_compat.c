@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stddef.h>
+#include <math.h>
 #include "fixtures.h"
 
 struct memory { unsigned calls, acquire_calls, pc_calls, generic_calls, width;
@@ -26,7 +27,7 @@ static int pacga(uint64_t a,uint64_t b,uint64_t *out,void *v) {
     *out=UINT64_C(0x12345678ffffffff);return 0;
 }
 static struct b2l_compat_ops ops(struct memory *m) {
-    struct b2l_compat_ops o={B2L_COMPAT_MODE_STRIPPED,read_mem,acquire_mem,pc,pacga,m};return o;
+    struct b2l_compat_ops o={B2L_COMPAT_MODE_STRIPPED,read_mem,acquire_mem,pc,pacga,m,NULL};return o;
 }
 static struct b2l_compat_ctx ctx(void) {
     struct b2l_compat_ctx c;memset(&c,0,sizeof(c));
@@ -155,4 +156,41 @@ static void test_misc_and_random(void) {
         assert(ra==rb);same(&a,&b);assert(!memcmp(&ma,&mb,sizeof(ma)));
     }
 }
-int main(void) {test_identity();test_branches();test_loads();test_generic();test_misc_and_random();puts("compat core fixtures + 200000 C/assembly differential cases passed");return 0;}
+/* FJCVTZS: integer-only decoder checked against an independent floating-point ToInt32 on the host. */
+static uint64_t fp_reg[32];
+static int read_d(unsigned n,uint64_t *out,void *v){(void)v;if(n>31)return 1;*out=fp_reg[n];return 0;}
+static uint32_t oracle(double x,int *z){
+    if(!isfinite(x)){*z=0;return 0;}
+    double t=trunc(x),m=fmod(t,4294967296.0);if(m<0)m+=4294967296.0;
+    *z=x==t&&t>=-2147483648.0&&t<=2147483647.0&&!(x==0&&signbit(x));
+    return (uint32_t)m;
+}
+static void check_bits(uint64_t bits){
+    double x;memcpy(&x,&bits,8);int z1,z2;uint32_t a=b2l_compat_fjcvtzs(bits,&z1),b=oracle(x,&z2);
+    if(a!=b||z1!=z2){printf("fjcvtzs 0x%016llx: got %08x z%d want %08x z%d\n",(unsigned long long)bits,a,z1,b,z2);assert(0);}
+}
+static void test_fjcvtzs(void){
+    static const double edge[]={0.0,-0.0,0.5,-0.5,1.0,-1.0,1.5,-1.5,2147483647.0,2147483648.0,-2147483648.0,-2147483649.0,
+        4294967296.0,4294967297.5,-4294967297.0,9007199254740993.0,1e19,-1e19,1e300,-1e300,5e-324,-5e-324,2.2250738585072014e-308,
+        0x1p63,0x1p64,0x1p84,-0x1p84,0x1p85,INFINITY,-INFINITY,NAN,2147483647.5,-2147483648.5};
+    for(size_t i=0;i<sizeof(edge)/sizeof(*edge);i++){uint64_t b;memcpy(&b,&edge[i],8);check_bits(b);}
+    for(unsigned n=0;n<2000000;n++){
+        uint64_t r=random64();
+        /* half of the cases near the int32 range, the rest anywhere (NaN payloads, subnormals included) */
+        if(n&1)r=(r&UINT64_C(0x800fffffffffffff))|((uint64_t)(1023+(r>>53)%70)<<52);
+        check_bits(r);
+    }
+    struct memory m={0};struct b2l_compat_ops o=ops(&m);o.read_d=read_d;
+    double v=-3.75;memcpy(&fp_reg[1],&v,8);v=7.0;memcpy(&fp_reg[0],&v,8);
+    struct b2l_compat_ctx c=ctx(),e=c;c.x[0]=e.x[0]=UINT64_MAX;
+    assert(b2l_compat_emulate(word("fjcvtzs"),&c,&o)==B2L_COMPAT_OK);
+    e.x[0]=UINT32_C(0xfffffffd);e.pc+=4;e.cpsr=0;same(&c,&e);                 /* inexact: Z=0, NZCV cleared, W zero-extends */
+    c=ctx();e=c;c.cpsr=e.cpsr=UINT32_C(0x9000000f);
+    assert(b2l_compat_emulate(word("fjcvtzs_hi"),&c,&o)==B2L_COMPAT_OK);
+    e.x[30]=7;e.pc+=4;e.cpsr=UINT32_C(0x4000000f);same(&c,&e);                 /* exact: Z=1, other cpsr bits kept */
+    c=ctx();e=c;assert(b2l_compat_emulate(word("fjcvtzs_zr"),&c,&o)==B2L_COMPAT_OK);e.pc+=4;e.cpsr=(e.cpsr&0x0fffffff)|(fp_reg[31]==0?0x40000000:0);same(&c,&e);
+    o.read_d=NULL;fault(word("fjcvtzs"),ctx(),&o);                              /* no FP accessor: refused, ctx unchanged */
+    assert(b2l_compat_emulate(0x1e7e0400,&c,&o)==B2L_COMPAT_UNHANDLED);       /* neighbouring opcode not swallowed */
+    puts("FJCVTZS: edges + 2000000 random doubles vs host ToInt32, Z flag, WZR, missing accessor PASS");
+}
+int main(void) {test_fjcvtzs();test_identity();test_branches();test_loads();test_generic();test_misc_and_random();puts("compat core fixtures + 200000 C/assembly differential cases passed");return 0;}

@@ -57,6 +57,8 @@ static bool b2l_arm64e_current_task(void){return task_compat;}
 static bool is_saved_state64(arm_saved_state_t*s){return s->user64;}
 #define PSR64_IS_USER64(c) (((c)&15)==0)
 static uint32_t get_saved_state_cpsr(arm_saved_state_t*s){return s->cpsr;}
+static void mask_user_saved_state_cpsr(arm_saved_state_t*s,uint32_t set,uint32_t clear){assert(!((set|clear)&0x0fffffffu));s->cpsr=(s->cpsr|set)&~clear;}
+static uint64_t b2l_host_fp[32];
 static uint64_t get_saved_state_reg(arm_saved_state_t*s,unsigned i){assert(i<29);return s->x[i];}
 static uint64_t get_saved_state_fp(arm_saved_state_t*s){return s->fp;}
 static uint64_t get_saved_state_lr(arm_saved_state_t*s){return s->lr;}
@@ -264,6 +266,12 @@ int main(int argc,char **argv){
  pair_tests();
  assert(!map_locked&&map_locks==map_unlocks);
  puts("Direct execute lookup: exact4-byte locks, constant-submap descent, parent bounds, holes/errors, unlock-before-copyin and no stale permission reuse PASS");
+ /* FJCVTZS w19, d0 (the HeuristicInterpreter crash, insn 0x1e7e0013): D0 read from the user FP state, W19 written
+  * zero-extended, Z set for an exact int32, other cpsr bits kept. */
+ {double v=-42.0;memcpy(&b2l_host_fp[0],&v,8);s=initial();assert(b2l_arm64e_compat_emulate(&s,0x1e7e0013));
+  assert(s.x[19]==UINT32_C(0xffffffd6)&&s.pc==0x1004&&s.cpsr==0x40000000);
+  v=1e10;memcpy(&b2l_host_fp[0],&v,8);s=initial();assert(b2l_arm64e_compat_emulate(&s,0x1e7e0013));
+  assert(s.x[19]==UINT32_C(0x540be400)&&s.cpsr==0);}
  /* B1L-0100 fast check (the shipped default): execute permission is left to the processor, so a non-executable
   * target is accepted; alignment and the user range are still refused. */
  fast_flag=1;b2l_compat_init();s=initial();executable=false;

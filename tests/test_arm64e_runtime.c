@@ -51,7 +51,8 @@ static uint64_t child_shift;
 static uint64_t leaf_start=0x1000, leaf_size=0x3000;
 static uint8_t memory[0x4000];
 static int boot_flag, siphash_flag = -1, pair_flag = -1;
-static bool PE_parse_boot_argn(const char *n,void *p,size_t z){assert(z==sizeof(int));if(!strcmp(n,"b2l_arm64e_compat")){memcpy(p,&boot_flag,z);return true;}if(!strcmp(n,"b2l_pacga_siphash")){if(siphash_flag<0)return false;memcpy(p,&siphash_flag,z);return true;}assert(!strcmp(n,"b2l_pacga_pair"));if(pair_flag<0)return false;memcpy(p,&pair_flag,z);return true;}
+static int fast_flag; /* 0: the full execute-map check, as before B1L-0100 */
+static bool PE_parse_boot_argn(const char *n,void *p,size_t z){assert(z==sizeof(int));if(!strcmp(n,"b2l_arm64e_compat")){memcpy(p,&boot_flag,z);return true;}if(!strcmp(n,"b2l_pacga_siphash")){if(siphash_flag<0)return false;memcpy(p,&siphash_flag,z);return true;}if(!strcmp(n,"b2l_pac_fastcheck")){memcpy(p,&fast_flag,z);return true;}if(strcmp(n,"b2l_pacga_pair"))return false; /* b2l_pacprof: absent */ if(pair_flag<0)return false;memcpy(p,&pair_flag,z);return true;}
 static bool b2l_arm64e_current_task(void){return task_compat;}
 static bool is_saved_state64(arm_saved_state_t*s){return s->user64;}
 #define PSR64_IS_USER64(c) (((c)&15)==0)
@@ -139,7 +140,7 @@ static void expected_step(arm_saved_state_t *s,uint32_t op){
  unsigned rn=(op>>5)&31,rm=(op>>16)&31,rd=op&31;
  uint64_t a=rn==31?0:(rn==29?s->fp:(rn==30?s->lr:s->x[rn]));
  uint64_t b=rm==31?s->sp:(rm==29?s->fp:(rm==30?s->lr:s->x[rm]));
- uint64_t v=expected_hash(a,b);
+ uint64_t v=a^((b>>32)|(b<<32)); /* decoder ABI v2 */
  if(rd==29)s->fp=v;else if(rd==30)s->lr=v;else if(rd<29)s->x[rd]=v;
  s->pc+=4;
 }
@@ -190,7 +191,7 @@ static void pair_tests(void){
  uint64_t perf_before[6],perf_after[6];b2l_arm64e_perf_snapshot(perf_before);
  for(unsigned i=0;i<1025;i++){s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga_word(0,1,2)));}
  b2l_arm64e_perf_snapshot(perf_after);assert(perf_after[0]>perf_before[0]);
- assert(perf_after[1]>perf_before[1]&&perf_after[2]>perf_before[2]&&perf_after[3]>perf_before[3]);
+ assert(perf_after[1]>perf_before[1]&&perf_after[2]>perf_before[2]&&perf_after[3]==perf_before[3]); /* no hash is computed any more */
  assert(perf_after[1]>=perf_after[2]+perf_after[3]);
  puts("Bounded PACGA pair: CF chain, 2048 aliases, SP/XZR, FP/LR, two-instruction cap, faults, execute denial, disabled mode and sampled timing PASS");
 }
@@ -213,7 +214,7 @@ int main(int argc,char **argv){
  siphash_flag=2;b2l_compat_init();assert(!b2l_compat_siphash);
  siphash_flag=use_siphash?1:0;b2l_compat_init();
  assert(b2l_arm64e_compat_enabled()&&early_log_bytes&&b2l_compat_siphash==use_siphash);
- assert(!strcmp(b2l_arm64e_pacga_name(),use_siphash?"siphash24":"qarma5"));
+ assert(!strcmp(b2l_arm64e_pacga_name(),"abi-v2"));
  key_race_test();
 
  task_compat=false;rejected_unchanged(s,0xd65f0bff);task_compat=true;
@@ -249,8 +250,9 @@ int main(int argc,char **argv){
  leaf_size=3;rejected_unchanged(s,0xd73f0910);leaf_size=0x3000;
  s.x[8]=0x3000;leaf_size=0x2000;rejected_unchanged(s,0xd73f0910);leaf_size=0x3000;
  s.x[8]=UINT64_C(0xfffffff007000000);rejected_unchanged(s,0xd73f0910);
- /* PACGA x0,x1,x2: persistent random software key, exact full result. */
- uint32_t pacga=0x9ac03000|(2u<<16)|(1u<<5);s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga));uint64_t hash=s.x[0];assert(hash==expected_hash(s.x[1],s.x[2]));assert(!(hash&UINT32_MAX)&&entropy_calls==1);s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga)&&s.x[0]==hash&&entropy_calls==1);
+ /* PACGA x0,x1,x2: the decoder's ABI v2 (EOR Xd, Xn, Xm, ROR #32), the same value a statically rewritten site
+  * computes. It is unkeyed: the QARMA5/SipHash callback is no longer reached from the decoder. */
+ uint32_t pacga=0x9ac03000|(2u<<16)|(1u<<5);s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga));uint64_t hash=s.x[0];assert(hash==(s.x[1]^((s.x[2]>>32)|(s.x[2]<<32))));s=initial();assert(b2l_arm64e_compat_emulate(&s,pacga)&&s.x[0]==hash);
  uint64_t out=0;uint64_t value=UINT64_C(0x8877665544332211);memcpy(memory+0x2000,&value,8);
  assert(!b2l_compat_read_acquire(0x2000,8,&out,NULL)&&out==value);
  assert(!b2l_compat_read_acquire(0x2000,4,&out,NULL)&&out==0x44332211);
@@ -262,5 +264,12 @@ int main(int argc,char **argv){
  pair_tests();
  assert(!map_locked&&map_locks==map_unlocks);
  puts("Direct execute lookup: exact4-byte locks, constant-submap descent, parent bounds, holes/errors, unlock-before-copyin and no stale permission reuse PASS");
+ /* B1L-0100 fast check (the shipped default): execute permission is left to the processor, so a non-executable
+  * target is accepted; alignment and the user range are still refused. */
+ fast_flag=1;b2l_compat_init();s=initial();executable=false;
+ assert(b2l_arm64e_compat_emulate(&s,0xd65f0bff)&&s.pc==0x1800);executable=true;
+ s=initial();s.lr=0x1802;rejected_unchanged(s,0xd65f0bff);
+ s=initial();s.lr=UINT64_C(0xfffffff007000000);rejected_unchanged(s,0xd65f0bff);
+ fast_flag=0;b2l_compat_init();
  printf("B2L runtime %s: boundary, boot gate, 8-thread first-key race and mutex-free steady state PASS\n",b2l_arm64e_pacga_name());return 0;
 }

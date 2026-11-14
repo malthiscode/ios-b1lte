@@ -25,6 +25,10 @@
   BootMenu.h
   BootMenuEfi.c
   BootMenuEfi.h
+  BootMenuDraw.c
+  BootMenuDraw.h
+  FontSpleen16x32.h
+  FontSpleen32x64.h
   BootPayload.c
   BootDevicePath.h
   BootMetadata.h

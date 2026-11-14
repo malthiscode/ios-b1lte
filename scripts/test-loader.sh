@@ -21,6 +21,9 @@ mkdir -p "$build_dir"
 "$build_dir/progress_test"
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
   "$repo_root/tests/boot_menu_test.c" "$repo_root/uefi/XnuLoader/BootMenu.c" -o "$build_dir/boot_menu_test"
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  "$repo_root/tests/boot_menu_draw_test.c" "$repo_root/uefi/XnuLoader/BootMenuDraw.c" -o "$build_dir/boot_menu_draw_test"
+"$build_dir/boot_menu_draw_test"
 "$build_dir/boot_menu_test"
 
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -I"$repo_root/common/smp" -I"$repo_root/common/memory" -fsanitize=address,undefined \

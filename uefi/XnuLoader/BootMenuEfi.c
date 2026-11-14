@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Boot menu, UEFI side: keys from the firmware keypad (Silicium KeypadDxe on beyond1lte: volume up = SCAN_UP,
- * volume down = SCAN_DOWN, power = Enter on release, Bixby = Esc), text through the firmware console, actions
- * through the runtime services. The decisions themselves are in BootMenu.c (host tested).
+ * volume down = SCAN_DOWN, power = Enter on release, Bixby = Esc), the screen drawn by BootMenuDraw.c and blitted
+ * to the GOP (text console as a fallback), actions through the runtime services. The decisions themselves are in BootMenu.c (host tested).
  *
  * Nothing here writes a partition. The remembered choice is a UEFI variable: on this firmware the variable store
  * is emulated in RAM (SiliciumPkg PcdEmuVariableNvModeEnable=TRUE), so it is kept across a return to the menu, not
@@ -12,9 +12,12 @@
 #include <Library/IoLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/UefiLib.h>
+#include <Protocol/GraphicsOutput.h>
 #include "BootMenu.h"
 #include "BootMenuEfi.h"
+#include "BootMenuDraw.h"
 
 #ifndef B2L_MENU_TIMEOUT_S
 #define B2L_MENU_TIMEOUT_S 5        /* build option: -D B2L_MENU_TIMEOUT_S=n, 0 = no automatic boot */
@@ -33,11 +36,10 @@
 
 STATIC EFI_GUID mB2lMenuGuid = { 0x78da37fb, 0x7929, 0x467d, { 0xbc, 0xd8, 0xd3, 0x44, 0x2c, 0x84, 0x3d, 0x39 } };
 STATIC CONST CHAR16 *mItems[B2L_MENU_COUNT] = {
-    L"Demarrer iOS",
-    L"Ne pas demarrer (attendre ici)",
-    L"Redemarrer en recovery (non teste)",
-    L"Redemarrer",
+    L"Boot iOS", L"Stay here (don't boot)", L"Reboot to recovery (untested)", L"Reboot",
 };
+STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL *mGop;
+STATIC UINT32 *mPixels;     /* back buffer, one GOP mode in size, kept for the loader's lifetime */
 
 STATIC UINT64
 NowMs(VOID)
@@ -78,23 +80,36 @@ WaitKey(EFI_EVENT Timer, UINTN Ms)
     return ReadKey();
 }
 
+/* Graphics when the GOP is there and the back buffer fits in memory; otherwise the firmware text console. */
 STATIC VOID
-Draw(CONST struct b2l_menu *Menu, UINT64 Now, CONST CHAR16 *Note)
+Draw(CONST struct b2l_menu *Menu, UINT64 Now, CONST CHAR8 *Note, CONST CHAR8 *Status)
 {
+    unsigned Left = b2l_menu_seconds_left(Menu, Now);
+    if (mPixels == NULL && mGop == NULL &&
+        !EFI_ERROR(gBS->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&mGop)) &&
+        mGop->Mode && mGop->Mode->Info && mGop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor)
+        mPixels = AllocatePool((UINTN)mGop->Mode->Info->HorizontalResolution * mGop->Mode->Info->VerticalResolution * 4);
+    if (mPixels) {
+        UINT32 W = mGop->Mode->Info->HorizontalResolution, H = mGop->Mode->Info->VerticalResolution;
+        struct b2l_menu_view View = { Menu->selected, Left, B2L_MENU_TIMEOUT_S, Status, Note };
+        b2l_menu_render(mPixels, W, W, H, &View);
+        if (!EFI_ERROR(mGop->Blt(mGop, (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)mPixels, EfiBltBufferToVideo, 0, 0, 0, 0, W, H, 0)))
+            return;
+    }
     gST->ConOut->ClearScreen(gST->ConOut);
-    Print(L"beyond1lte - XNU / iOS 26\r\n\r\n");
+    Print(L"iOS 26 - Galaxy S10\r\n\r\n");
     for (UINTN I = 0; I < B2L_MENU_COUNT; I++)
         Print(L" %s %s\r\n", I == Menu->selected ? L">" : L" ", mItems[I]);
-    Print(L"\r\nVolume +/- : choisir    Power : valider    Bixby : arreter le compte a rebours\r\n");
-    unsigned Left = b2l_menu_seconds_left(Menu, Now);
-    if (Left) Print(L"Demarrage automatique dans %u s\r\n", Left);
-    if (Note) Print(L"\r\n%s\r\n", Note);
+    Print(L"\r\nVolume +/-: move    Power: select    Bixby: stop the timer\r\n");
+    if (Status) Print(L"%a\r\n", Status);
+    else if (Left) Print(L"Booting iOS in %u s\r\n", Left);
+    if (Note) Print(L"\r\n%a\r\n", Note);
 }
 
 STATIC VOID
 Remember(UINT8 Item)
 {
-    /* Best effort: a failure only means the cursor starts on "Demarrer" next time. */
+    /* Best effort: a failure only means the cursor starts on "Boot iOS" next time. */
     (VOID)gRT->SetVariable(L"B2LBootMenuItem", &mB2lMenuGuid,
                            EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS, sizeof(Item), &Item);
 }
@@ -118,7 +133,7 @@ Reset(BOOLEAN Recovery)
     }
     gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
     /* ResetSystem returned: the firmware's reset library has no PMU mapping. Say so instead of hanging silently. */
-    Print(L"\r\nLe redemarrage a echoue. Maintenez Power pour eteindre.\r\n");
+    Print(L"\r\nReboot failed. Hold Power to switch the phone off.\r\n");
 }
 
 /* Volume up held at start: menu with recovery preselected. Volume down held: menu without countdown. */
@@ -135,36 +150,36 @@ ProbeStart(EFI_EVENT Timer)
 }
 
 B2L_BOOT_CHOICE
-B2lBootMenu(CONST CHAR16 *Note, BOOLEAN NoCountdown)
+B2lBootMenu(CONST CHAR8 *Note, BOOLEAN NoCountdown)
 {
     EFI_EVENT Timer = NULL;
     struct b2l_menu Menu;
     B2L_BOOT_CHOICE Choice = B2L_CHOICE_BOOT;
 
     if (gST->ConIn == NULL || gST->ConOut == NULL) return B2L_CHOICE_BOOT;   /* no keypad: old behaviour */
-    /* BDS arms a 5-minute watchdog for applications; "attendre ici" must not end in a firmware reset. */
+    /* BDS arms a 5-minute watchdog for applications; "Stay here" must not end in a firmware reset. */
     (VOID)gBS->SetWatchdogTimer(0, 0, 0, NULL);
     if (EFI_ERROR(gBS->CreateEvent(EVT_TIMER, 0, NULL, NULL, &Timer))) Timer = NULL;
 
     enum b2l_menu_start Start = NoCountdown ? B2L_START_FORCE_MENU : ProbeStart(Timer);
     b2l_menu_init(&Menu, Remembered(), B2L_MENU_TIMEOUT_S * 1000u, Start, NowMs());
-    Draw(&Menu, NowMs(), Note);
+    Draw(&Menu, NowMs(), Note, NULL);
     for (;;) {
         enum b2l_menu_key Key = WaitKey(Timer, 100);
         UINT64 Now = NowMs();
         enum b2l_menu_action Action = b2l_menu_event(&Menu, Key, Now);
         if (Action == B2L_ACT_NONE) continue;
-        if (Action == B2L_ACT_REDRAW) { Draw(&Menu, Now, Note); continue; }
+        if (Action == B2L_ACT_REDRAW) { Draw(&Menu, Now, Note, NULL); continue; }
         Remember((UINT8)Menu.selected);
         if (Action == B2L_ACT_BOOT) { Choice = B2L_CHOICE_BOOT; break; }
         if (Action == B2L_ACT_HOLD) {
-            Draw(&Menu, Now, L"Demarrage suspendu. Appuyez sur une touche pour revenir au menu.");
+            Draw(&Menu, Now, Note, "Not booting. Press any key for the menu.");
             while (WaitKey(Timer, 1000) == B2L_KEY_NONE) {}
             b2l_menu_init(&Menu, Menu.selected, 0, B2L_START_FORCE_MENU, NowMs());
-            Draw(&Menu, NowMs(), Note);
+            Draw(&Menu, NowMs(), Note, NULL);
             continue;
         }
-        Draw(&Menu, Now, Action == B2L_ACT_RECOVERY ? L"Redemarrage en recovery..." : L"Redemarrage...");
+        Draw(&Menu, Now, Note, Action == B2L_ACT_RECOVERY ? "Rebooting to recovery..." : "Rebooting...");
         Reset(Action == B2L_ACT_RECOVERY);
         b2l_menu_init(&Menu, Menu.selected, 0, B2L_START_FORCE_MENU, NowMs());
     }
@@ -176,8 +191,8 @@ B2lBootMenu(CONST CHAR16 *Note, BOOLEAN NoCountdown)
 VOID
 B2lBootFailed(EFI_STATUS Status)
 {
-    Print(L"\r\nEchec du demarrage : %r. Les messages ci-dessus disent ou.\r\n", Status);
+    Print(L"\r\nBoot failed: %r. The messages above say where.\r\n", Status);
     if (gST->ConIn == NULL) return;
-    Print(L"Appuyez sur une touche pour revenir au menu.\r\n");
+    Print(L"Press any key to return to the menu.\r\n");
     while (WaitKey(NULL, 1000) == B2L_KEY_NONE) {}
 }

@@ -450,7 +450,7 @@ Fail:
 
 EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
-    CONST CHAR16 *Note = NULL;
+    CONST CHAR8 *Note = NULL;
     BOOLEAN Failed = FALSE;
     (VOID)SystemTable;
     for (;;) {
@@ -458,7 +458,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         EFI_STATUS Status = B2lBootXnu(ImageHandle);    /* returns only on a failure before ExitBootServices */
         B2lBootFailed(Status);
         if (gST->ConIn == NULL) return Status;          /* no keypad: hand back to the firmware as before */
-        Note = L"Le dernier demarrage a echoue (voir le message precedent).";
+        Note = "The last boot failed (see the message shown before this menu). Automatic boot is off.";
         Failed = TRUE;
     }
 }

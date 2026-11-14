@@ -20,7 +20,14 @@ rsync -a "$repo_root/uefi/" "$WORKSPACE/B2LXnuPkg/"
 rsync -a "$repo_root/common/cache/" "$WORKSPACE/B2LXnuPkg/XnuLoader/"
 rsync -a "$repo_root/common/smp/" "$WORKSPACE/B2LXnuPkg/XnuLoader/"
 rsync -a "$repo_root/common/memory/" "$WORKSPACE/B2LXnuPkg/XnuLoader/"
+# Optional board display profile for the loader, e.g. B2L_FB_LOGICAL=880x1912 B2L_DISPLAY_SCALE=2.
+display_options=()
+if [[ -n "${B2L_FB_LOGICAL:-}" ]]; then
+  [[ "$B2L_FB_LOGICAL" =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "B2L_FB_LOGICAL must be WxH" >&2; exit 1; }
+  display_options+=(-D "B2L_FB_LOGICAL_W=${BASH_REMATCH[1]}" -D "B2L_FB_LOGICAL_H=${BASH_REMATCH[2]}")
+fi
+if [[ -n "${B2L_DISPLAY_SCALE:-}" ]]; then display_options+=(-D "B2L_DISPLAY_SCALE=$B2L_DISPLAY_SCALE"); fi
 cd "$WORKSPACE"
 exec "$EDK_TOOLS_PATH/BinWrappers/PosixLike/build" \
   -a AARCH64 -t CLANGPDB -b RELEASE -n "${BUILD_JOBS:-4}" \
-  -p "${DSC_PATH:-B2LXnuPkg/B2LXnuPkg.dsc}" "$@"
+  -p "${DSC_PATH:-B2LXnuPkg/B2LXnuPkg.dsc}" ${display_options[@]+"${display_options[@]}"} "$@"

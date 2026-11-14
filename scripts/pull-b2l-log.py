@@ -3,6 +3,7 @@
 """Read the B2L SYSTEM log tail from recovery and decode it; never write a device."""
 import argparse,json,re,shlex,subprocess,sys
 from pathlib import Path
+import b2l_board
 REGION=16*1024*1024
 
 def main():
@@ -10,7 +11,8 @@ def main():
  adb=[a.adb,'-s',a.serial]
  def shell(command):return subprocess.check_output(adb+['shell','-T',command],text=True).strip()
  if subprocess.check_output(adb+['get-state'],text=True).strip()!='recovery':p.error('device must be in recovery')
- if shell('getprop ro.product.device')!='beyond2lte' or shell('id -u')!='0':p.error('expected rooted beyond2lte recovery')
+ board=b2l_board.board()
+ if not b2l_board.identity_ok(lambda name:shell('getprop '+name),board) or shell('id -u')!='0':p.error(f'expected rooted {board} recovery')
  dev=shell('readlink -f /dev/block/by-name/system')
  if not re.fullmatch(r'/dev/block/sd[a-z][0-9]+',dev):p.error('unexpected SYSTEM block path')
  size=int(shell('blockdev --getsize64 '+shlex.quote(dev)))

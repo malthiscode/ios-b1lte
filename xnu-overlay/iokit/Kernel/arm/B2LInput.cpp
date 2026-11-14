@@ -26,7 +26,7 @@ class B2LInput : public IOService {
     volatile uint8_t *gpio,*i2c;
     bool stable[4],candidate[4],touch;
     unsigned debounce[4],failures,keyLogs,transferLogs,timeoutUS;
-    unsigned initAttempts;
+    unsigned initAttempts,recoveries;
     bool initPending;
     uint64_t nextInitUS;
     uint64_t pollCount,eventCount,updateCount,bulkCount,transferFailures;
@@ -86,6 +86,12 @@ class B2LInput : public IOService {
             }
             /* Do not stall between bytes already available in the FIFO. */
             if(at==before || at==n)IODelay(1);
+        }
+        /* Preempted past the deadline (secondary-CPU bring-up holds this
+         * thread off for >20 ms): the bytes may all be through already.
+         * Check completion once more before calling it a failure. */
+        if(at==n && (r(0x24)&0x80) && (read||(r(0x30)&0x100))){
+            quiesce();noteTransfer(begin);return true;
         }
         noteTransfer(begin);
         transferFailure(read,n,at,budgetUS,uptimeUS()-begin);
@@ -214,9 +220,13 @@ void B2LInput::poll(OSObject *owner,IOTimerEventSource *sender){
         if(!ok)++s->transferFailures;
         if(ok)s->failures=0;
         else if(++s->failures>=3){
-            s->touch=false;s->quiesce();
+            /* Never off for the whole boot: release any held contact and run
+             * the full init sequence again (up to 4 attempts) in 1 s. */
+            s->touch=false;s->quiesce();s->failures=0;
             b2l_hid_touch(0,0,s->pointer.X,s->pointer.Y);
-            IOLog("B2L INPUT: sec_ts disabled after 3 transfer failures; GPIO remains active\n");
+            s->initAttempts=0;s->initPending=true;s->nextInitUS=begin+1000000;
+            if(s->recoveries++<8)
+                IOLog("B2L INPUT: sec_ts paused after 3 transfer failures; re-init in 1 s (recovery %u)\n",s->recoveries);
         }
     }
     uint64_t end=uptimeUS(),work=end-begin;

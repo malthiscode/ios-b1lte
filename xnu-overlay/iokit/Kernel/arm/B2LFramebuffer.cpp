@@ -16,6 +16,7 @@
  * panic drawing remain active. GPU acceleration is not provided.
  */
 #include "B2LSurface.h"
+#include "B2LPerf.h"
 #include "B2LBlit.h"
 
 #if defined(B2L)
@@ -32,6 +33,7 @@
 #include <kern/clock.h>
 #include <sys/proc.h>
 #include <arm64/b2l_early.h>
+extern "C" void b2l_prof_start(void);   /* B1L-0113: osfmk/arm64/b2l_prof.c */
 
 enum {
 	kB2LFBGetLayerDefaultSurface  = 3,
@@ -76,9 +78,14 @@ class AppleCLCD : public IOMobileFramebuffer {
 public:
 	uint64_t      fPhys;
 	uint32_t      fWidth, fHeight, fRowBytes;
+	/* Size reported to userland. b2l_fb_lw/b2l_fb_lh select a smaller CPU
+	 * canvas that swap() scales to the panel; otherwise it is the panel. */
+	uint32_t      fLogicalW, fLogicalH;
+	bool          fScaled;
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 	IOMemoryMap  *fMap;
 	B2LSurface *fSurface;         /* the panel memory as an IOSurface */
+	B2LSurface *fClientSurface;   /* B1L-0097: the default surface handed out: ordinary memory, never the panel's */
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
 	uint32_t      fSwapID;
@@ -115,6 +122,12 @@ public:
 
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
 
+/* B1L-0096: the zero-copy display, below */
+static void b2l_zc_init(uint64_t panel);
+static bool b2l_zc_show(uint64_t phys, uint32_t bytesPerRow);
+static bool b2l_zc_active(void);
+bool HakiosMaliDrawn(B2LSurface *surface, uint64_t milliseconds);
+
 bool
 AppleCLCD::start(IOService *provider)
 {
@@ -133,10 +146,39 @@ AppleCLCD::start(IOService *provider)
 		IOLog("B2L FB: no boot framebuffer\n");
 		return false;
 	}
+	fLogicalW = fWidth;
+	fLogicalH = fHeight;
+	fScaled = false;
+	uint32_t lw = 0, lh = 0;
+	if (PE_parse_boot_argn("b2l_fb_lw", &lw, sizeof(lw)) &&
+	    PE_parse_boot_argn("b2l_fb_lh", &lh, sizeof(lh))) {
+		/* At most 2x downscaling, and never larger than the panel. */
+		if (lw >= fWidth / 2 && lw <= fWidth && lh >= fHeight / 2 && lh <= fHeight) {
+			fLogicalW = lw;
+			fLogicalH = lh;
+			fScaled = lw != fWidth || lh != fHeight;
+		} else {
+			IOLog("B2L FB: ignoring logical size %ux%u for %ux%u panel\n", lw, lh, fWidth, fHeight);
+		}
+	}
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
-	fSurface = b2l_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, B2L_FB_FORMAT_BGRA);
+	/* The default surface must have the presented size: a mismatch leaves
+	 * every swap layer empty. Scaled, it is the panel's top-left part. */
+	fSurface = b2l_surface_create_physical(fPhys, fLogicalW, fLogicalH, fRowBytes, B2L_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+	if (fSurface != NULL && !fScaled) {   /* B1L-0096 */
+		b2l_zc_init(fPhys);
+		b2l_surface_set_scanout_shape(fWidth, fHeight, fRowBytes, b2l_zc_active());
+	}
+	/* B1L-0097: backboardd drew into the panel memory itself when given it as the default surface -- every element seen
+	 * appearing one after the other. It gets ordinary memory of the same shape, shown like any other surface. */
+	fClientSurface = fSurface != NULL ? b2l_surface_create_memory(fLogicalW, fLogicalH, fRowBytes, B2L_FB_FORMAT_BGRA,
+	    b2l_zc_active()) : NULL;
+	IOLog("B2L FB: default surface for clients: %s (id %u, scan-out %#llx)\n",
+	    fClientSurface != NULL ? "its own memory" : "the panel memory",
+	    fClientSurface != NULL ? fClientSurface->id : (fSurface != NULL ? fSurface->id : 0),
+	    fClientSurface != NULL ? (unsigned long long)fClientSurface->scanoutPhys : 0ULL);
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 		IOLog("B2L FB: setup failed\n");
@@ -155,8 +197,10 @@ AppleCLCD::start(IOService *provider)
 	setProperty("external", false);
 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
 	registerService();
-	IOLog("B2L FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
-	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
+	b2l_prof_start();   /* B1L-0113: backboardd sampler */
+	IOLog("B2L FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, logical %ux%u%s\n",
+	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH,
+	    fScaled ? " (scaled)" : "");
 	return true;
 }
 
@@ -211,7 +255,8 @@ get32(const uint8_t *p, uint32_t off)
 
 static uint32_t b2l_fb_swaps_logged;
 
-/* Copy each enabled layer's surface into the panel memory (no scaling). */
+/* Copy each enabled layer's surface into the panel memory, scaling the
+ * logical canvas to the panel when a smaller logical size is selected. */
 void
 AppleCLCD::swap(const uint8_t *rec)
 {
@@ -246,26 +291,328 @@ AppleCLCD::swap(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		if (s == NULL || s == fSurface) {
+		if (s == NULL) {
+			continue;
+		}
+		/* B1L-0096: what the GPU draws into it, finished before it is shown (nothing waited for it until now:
+		 * frames were shown half drawn) */
+		(void)HakiosMaliDrawn(s, 100);
+		{
+			uint64_t phys = s == fSurface ? fPhys : s->scanoutPhys;
+			bool whole = mask == (1u << layer) && sx == 0 && sy == 0 && dx == 0 && dy == 0 &&
+			    (w <= 0 || (uint32_t)w == fWidth) && (h <= 0 || (uint32_t)h == fHeight) &&
+			    s->width == fWidth && s->height == fHeight && s->bytesPerRow >= fRowBytes &&
+			    (s->bytesPerRow & 3) == 0;
+			if (phys != 0 && whole && !fScaled && b2l_zc_show(phys, s->bytesPerRow)) {
+				if (!fConsolePaused) {
+					b2l_early_gui_present();
+					fConsolePaused = true;
+					IOLog("B2L FB: first frame shown by the display itself (zero-copy)\n");
+				}
+				s->release();
+				continue;
+			}
+		}
+		if (s == fSurface) {
 			OSSafeReleaseNULL(s);
 			continue;
 		}
+		(void)b2l_zc_show(fPhys, fRowBytes);   /* a copy goes to the panel memory: the display reads that again */
 		uintptr_t src = s->kernelAddress();
         if(src && s->memory && s->bytesPerElement==4 && s->elementWidth==1 && s->elementHeight==1 &&
             s->pixelFormat==B2L_FB_FORMAT_BGRA) {
             if(w<=0||h<=0){w=(int32_t)s->width;h=(int32_t)s->height;}
             IOLockLock(fLock);
-            int shown=b2l_blit((void*)fPixels,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,
+            uint64_t b2l_t0 = mach_absolute_time();   /* B1L-0095: what the copy to the panel costs */
+            int shown=fScaled?
+                b2l_blit_scaled((void*)fPixels,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,
+                (const void*)src,s->memory->getLength(),s->width,s->height,s->bytesPerRow,s->offset,
+                fLogicalW,fLogicalH,sx,sy,dx,dy,w,h):
+                b2l_blit((void*)fPixels,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,
                 (const void*)src,s->memory->getLength(),s->width,s->height,s->bytesPerRow,s->offset,
                 sx,sy,dx,dy,w,h);
             if(shown&&!fConsolePaused){b2l_early_gui_present();fConsolePaused=true;IOLog("B2L FB: first IOSurface frame copied to physical scanout\n");}
             __asm__ volatile("dsb sy":::"memory");
+            b2l_perf_note(B2L_PERF_BLIT, mach_absolute_time() - b2l_t0, (uint64_t)fRowBytes * (uint64_t)fHeight);
             IOLockUnlock(fLock);
         }
 
 		s->release();
 	}
 }
+
+/* B1L-0095: B2LPerf.h */
+static struct { uint64_t count, abs, bytes; } b2l_perf[B2L_PERF_KINDS];
+static struct { uint64_t count, abs; } b2l_calls[B2L_CALL_KINDS][128];   /* B1L-0102 */
+
+extern "C" void
+b2l_perf_call(int kind, uint32_t selector, uint64_t absolute_time)
+{
+	if (kind < 0 || kind >= B2L_CALL_KINDS) {
+		return;
+	}
+	selector &= 127;
+	__atomic_fetch_add(&b2l_calls[kind][selector].count, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&b2l_calls[kind][selector].abs, absolute_time, __ATOMIC_RELAXED);
+}
+
+static void
+b2l_perf_calls_say(void)
+{
+	static const char *const name[B2L_CALL_KINDS] = { "mali", "surf", "fb" };
+	struct { int k; unsigned s; uint64_t n, ms; } top[8];
+	memset(top, 0, sizeof(top));
+	for (int k = 0; k < B2L_CALL_KINDS; k++) {
+		for (unsigned sel = 0; sel < 128; sel++) {
+			uint64_t n = __atomic_exchange_n(&b2l_calls[k][sel].count, 0, __ATOMIC_RELAXED);
+			uint64_t abs = __atomic_exchange_n(&b2l_calls[k][sel].abs, 0, __ATOMIC_RELAXED), ns;
+			if (n == 0) {
+				continue;
+			}
+			absolutetime_to_nanoseconds(abs, &ns);
+			unsigned at = 8;
+			while (at > 0 && top[at - 1].ms < ns / 1000000) at--;
+			if (at >= 8) continue;
+			memmove(&top[at + 1], &top[at], (7 - at) * sizeof(top[0]));
+			top[at].k = k; top[at].s = sel; top[at].n = n; top[at].ms = ns / 1000000;
+		}
+	}
+	char line[400];
+	int at = snprintf(line, sizeof(line), "B2L PERF CALLS:");
+	for (int i = 0; i < 8 && top[i].n && at < (int)sizeof(line) - 48; i++) {
+		at += snprintf(line + at, sizeof(line) - at, "%s %s %u: %llu x %llu ms", i ? " |" : "", name[top[i].k],
+		    top[i].s, top[i].n, top[i].ms);
+	}
+	IOLog("%s\n", line);
+}
+static uint64_t b2l_perf_since;
+static IOSimpleLock *b2l_perf_lock;
+
+extern "C" void
+b2l_perf_note(int kind, uint64_t absolute_time, uint64_t bytes)
+{
+	if (kind < 0 || kind >= B2L_PERF_KINDS) {
+		return;
+	}
+	if (b2l_perf_lock == NULL) {
+		IOSimpleLock *l = IOSimpleLockAlloc();
+		if (!OSCompareAndSwapPtr(NULL, l, (void * volatile *)&b2l_perf_lock)) {
+			IOSimpleLockFree(l);
+		}
+	}
+	uint64_t now = mach_absolute_time(), ns, o[B2L_PERF_KINDS][3];
+	bool say = false;
+	IOSimpleLockLock(b2l_perf_lock);
+	b2l_perf[kind].count++;
+	b2l_perf[kind].abs += absolute_time;
+	b2l_perf[kind].bytes += bytes;
+	if (b2l_perf_since == 0) {
+		b2l_perf_since = now;
+	}
+	absolutetime_to_nanoseconds(now - b2l_perf_since, &ns);
+	static int b2l_perf_on = -1;   /* B1L-0110: said only with boot-arg b2l_perf=1 */
+	if (b2l_perf_on < 0) {
+		uint32_t v = 0;
+		b2l_perf_on = PE_parse_boot_argn("b2l_perf", &v, sizeof(v)) && v == 1;
+	}
+	if (ns >= 10ull * NSEC_PER_SEC && b2l_perf_on) {
+		for (int k = 0; k < B2L_PERF_KINDS; k++) {
+			absolutetime_to_nanoseconds(b2l_perf[k].abs, &o[k][1]);
+			o[k][0] = b2l_perf[k].count;
+			o[k][2] = b2l_perf[k].bytes;
+		}
+		bzero(b2l_perf, sizeof(b2l_perf));
+		b2l_perf_since = now;
+		say = true;
+	}
+	IOSimpleLockUnlock(b2l_perf_lock);
+	if (say) {
+		IOLog("B2L PERF: %llu s: blit %llu x, %llu ms, %llu MB | flush %llu x, %llu ms, %llu MB | submit %llu x, %llu ms"
+		    " | flip %llu x, %llu ms\n",
+		    ns / NSEC_PER_SEC, o[0][0], o[0][1] / 1000000, o[0][2] >> 20, o[1][0], o[1][1] / 1000000, o[1][2] >> 20,
+		    o[2][0], o[2][1] / 1000000, o[3][0], o[3][1] / 1000000);
+		b2l_perf_calls_say();   /* B1L-0102 */
+	}
+}
+
+/*
+ * B1L-0096: THE DISPLAY SHOWS THE GPU'S SURFACE ITSELF -- no copy by the processor. The Exynos 9820's display (DECON-F
+ * at 0x19030000, command mode with the panel's TE as hardware trigger, left running by the bootloader) reads its
+ * picture through one of six DMA channels (IDMA blocks at 0x19071000 + 0x1000 * n), whose IDMA_IN_BASE_ADDR_Y (+0x40)
+ * holds the picture's physical address: 0xCA000000, the panel memory, at boot. A swap of a surface the display can
+ * read (the panel memory itself, or one of backboardd's contiguous surfaces, B2LSurface.cpp) writes that address and
+ * asks DECON to take it at the next frame (SHADOW_REG_UPDATE_REQ +0x60: global and window bits, which clear once
+ * taken), and waits for that -- double buffering, at the panel's pace. Register layout from Samsung's dpu20/cal_9820
+ * (LineageOS android_kernel_samsung_exynos9820, regs-dpp.h and regs-decon.h). Nothing is assumed about which channel:
+ * the one holding the panel memory's address is found, and every register is said in the log once. A request DECON
+ * does not take within 50 ms turns this off for good and the copy is used again. Boot-arg b2l_fb_zc=0: off.
+ */
+static volatile uint32_t *b2l_zc_decon, *b2l_zc_dma;
+static IOMemoryMap *b2l_zc_decon_map, *b2l_zc_dma_map;
+static volatile uint32_t *b2l_zc_base;   /* B1L-0097: the base register found holding the panel memory */
+static uint64_t b2l_zc_base_pa;
+static bool b2l_zc_on;
+static uint64_t b2l_zc_panel, b2l_zc_shown;
+static uint32_t b2l_zc_src_size, b2l_zc_shown_bpr, b2l_zc_panel_bpr;   /* B1L-0098: IDMA_SRC_SIZE (width = row length in pixels) */
+static unsigned b2l_zc_flips;
+/* B1L-0113: read by the backboardd sampler (osfmk/arm64/b2l_prof.c) */
+static unsigned b2l_fb_swaps;
+extern "C" unsigned b2l_fb_swap_count(void) { return __atomic_load_n(&b2l_fb_swaps, __ATOMIC_RELAXED); }
+extern "C" unsigned b2l_fb_zc_flip_count(void) { return __atomic_load_n(&b2l_zc_flips, __ATOMIC_RELAXED); }
+
+#define B2L_DECON_PA            0x19030000ULL
+#define B2L_DMA_PA              0x19070000ULL
+#define B2L_DECON_UPDATE_REQ    (0x0060 / 4)
+#define B2L_DECON_UPDATE_BITS   ((1u << 31) | 0x3fu)
+#define B2L_IDMA(ch, off)       (b2l_zc_dma[(0x1000 * ((ch) + 1) + (off)) / 4])
+
+static volatile uint32_t *
+b2l_zc_map(uint64_t pa, uint32_t size, IOMemoryMap **out)
+{
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
+	if (md == NULL) {
+		return NULL;
+	}
+	*out = md->map(kIOMapInhibitCache);
+	md->release();
+	return *out != NULL ? (volatile uint32_t *)(*out)->getVirtualAddress() : NULL;
+}
+
+static void
+b2l_zc_init(uint64_t panel)
+{
+	uint32_t want = 1;
+	PE_parse_boot_argn("b2l_fb_zc", &want, sizeof(want));
+	b2l_zc_panel = panel;
+	b2l_zc_decon = b2l_zc_map(B2L_DECON_PA, 0x10000, &b2l_zc_decon_map);
+	b2l_zc_dma = b2l_zc_map(B2L_DMA_PA, 0x8000, &b2l_zc_dma_map);
+	if (b2l_zc_decon == NULL || b2l_zc_dma == NULL) {
+		IOLog("B2L ZC: the display's registers could not be mapped: copy\n");
+		return;
+	}
+	IOLog("B2L ZC: DECON 0x00 %08x %08x %08x %08x | 0x60 %08x | 0x70 %08x | 0x214 %08x 0x218 %08x 0x230 %08x\n",
+	    b2l_zc_decon[0], b2l_zc_decon[1], b2l_zc_decon[2], b2l_zc_decon[3], b2l_zc_decon[0x60 / 4],
+	    b2l_zc_decon[0x70 / 4], b2l_zc_decon[0x214 / 4], b2l_zc_decon[0x218 / 4], b2l_zc_decon[0x230 / 4]);
+	for (int w = 0; w < 6; w++) {
+		IOLog("B2L ZC: window %d control %08x %08x start %08x end %08x\n", w,
+		    b2l_zc_decon[(0x1000 + 0x30 * w) / 4], b2l_zc_decon[(0x1004 + 0x30 * w) / 4],
+		    b2l_zc_decon[(0x1008 + 0x30 * w) / 4], b2l_zc_decon[(0x100c + 0x30 * w) / 4]);
+	}
+	/* B1L-0097: the IDMA blocks at 0x19071000.. read 0 at B1L-0096 -- they are not the ones scanning out here. The
+	 * panel memory's address is looked for in the whole of the display's register space instead: DPP 0x19020000,
+	 * DECON 0x19030000, DMA 0x19070000 (each 32 KiB), and every place holding it is said. */
+	{
+		static const struct { uint64_t pa; const char *name; } area[] = {
+			{ 0x19020000ULL, "DPP" }, { 0x19030000ULL, "DECON" }, { 0x19070000ULL, "DMA" },
+		};
+		int hits = 0;
+		for (unsigned a = 0; a < sizeof(area) / sizeof(area[0]); a++) {
+			IOMemoryMap *m = NULL;
+			volatile uint32_t *r = b2l_zc_map(area[a].pa, 0x8000, &m);
+			if (r == NULL) {
+				continue;
+			}
+			unsigned live = 0;
+			for (uint32_t off = 0; off < 0x8000; off += 4) {
+				uint32_t v = r[off / 4];
+				live += v != 0;
+				if (v == (uint32_t)panel && hits < 16) {
+					hits++;
+					IOLog("B2L ZC: the panel memory's address %#x is at %s+%#x (%#llx)\n", v, area[a].name, off,
+					    (unsigned long long)(area[a].pa + off));
+					if (b2l_zc_base == NULL && (off & 0xfff) == 0x40 && area[a].pa != 0x19030000ULL) {
+						b2l_zc_base = &r[off / 4];
+						b2l_zc_base_pa = area[a].pa + off;
+						m->retain();
+					}
+				}
+			}
+			IOLog("B2L ZC: %s %#llx: %u of 8192 words not zero\n", area[a].name, (unsigned long long)area[a].pa, live);
+			m->release();
+		}
+		if (b2l_zc_base == NULL) {
+			IOLog("B2L ZC: no IDMA base register holds the panel memory %#llx (%d places hold it): copy\n",
+			    (unsigned long long)panel, hits);
+			return;
+		}
+	}
+	b2l_zc_shown = panel;
+	b2l_zc_src_size = b2l_zc_base[(0x10 - 0x40) / 4];   /* IDMA_SRC_SIZE: height << 16 | width */
+	b2l_zc_panel_bpr = (b2l_zc_src_size & 0xffff) * 4;
+	b2l_zc_shown_bpr = b2l_zc_panel_bpr;
+	IOLog("B2L ZC: IDMA src size %08x offset %08x img %08x in_con %08x enable %08x\n", b2l_zc_src_size,
+	    b2l_zc_base[(0x14 - 0x40) / 4], b2l_zc_base[(0x18 - 0x40) / 4], b2l_zc_base[(0x08 - 0x40) / 4],
+	    b2l_zc_base[(0x00 - 0x40) / 4]);
+	b2l_zc_on = want != 0 && (b2l_zc_src_size & 0xffff) != 0;
+	IOLog("B2L ZC: the panel memory is read through the base register at %#llx; zero-copy display %s\n",
+	    (unsigned long long)b2l_zc_base_pa, b2l_zc_on ? "ON" : "off (b2l_fb_zc=0)");
+}
+
+static bool
+b2l_zc_active(void)
+{
+	return b2l_zc_on;
+}
+
+/* the display reads `phys` from the next frame on; false (and zero-copy off for good) when DECON did not take it */
+static bool
+b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
+{
+	if (!b2l_zc_on || phys == 0 || phys >= 0x100000000ULL) {
+		return false;
+	}
+	if (phys == b2l_zc_shown && bytesPerRow == b2l_zc_shown_bpr) {
+		return true;
+	}
+	uint64_t t0 = mach_absolute_time();
+	uint32_t req;
+	/* B1L-0110: ONE FRAME AHEAD, as Android's and Metal's swap chains are. A flip no longer waits for the panel to
+	 * take it: the address is written, the update asked for, and the caller goes on drawing the next frame. What is
+	 * waited for is the PREVIOUS flip, if the panel has not taken it yet, before writing over its registers -- so at
+	 * most one flip is in flight. The first eight are still waited for and checked (the B1L-0096 safety). */
+	for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 && i < 50; i++) {
+		IOSleep(1);
+	}
+	if ((req & B2L_DECON_UPDATE_BITS) == 0) {
+		/* B1L-0098: the row length, in pixels, is the source width of IDMA_SRC_SIZE (backboardd's rows are 5888
+		 * bytes where the panel's are 5760); the image (IDMA_IMG_SIZE) stays the panel's */
+		b2l_zc_base[(0x10 - 0x40) / 4] = (b2l_zc_src_size & 0xffff0000u) | (bytesPerRow / 4);
+		*b2l_zc_base = (uint32_t)phys;
+		__asm__ volatile("dsb sy" ::: "memory");
+		b2l_zc_decon[B2L_DECON_UPDATE_REQ] = b2l_zc_decon[B2L_DECON_UPDATE_REQ] | B2L_DECON_UPDATE_BITS;
+		__asm__ volatile("dsb sy" ::: "memory");
+		if (b2l_zc_flips < 8) {
+			for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 && i < 50; i++) {
+				IOSleep(1);
+			}
+		} else {
+			req = 0;   /* taken or not, it is the next flip that will wait for it */
+		}
+	}
+	if (b2l_zc_flips < 8 || (req & B2L_DECON_UPDATE_BITS) != 0) {
+		IOLog("B2L ZC: flip %u to %#llx (%u bytes a row): update request now %08x, base %08x, shadow base %08x, "
+		    "shadow src size %08x\n", b2l_zc_flips, (unsigned long long)phys, bytesPerRow, req, *b2l_zc_base,
+		    b2l_zc_base[0x800 / 4], b2l_zc_base[(0x800 + 0x10 - 0x40) / 4]);
+	}
+	if ((req & B2L_DECON_UPDATE_BITS) != 0) {
+		/* not taken: back to the panel memory, and the copy from now on */
+		*b2l_zc_base = (uint32_t)b2l_zc_panel;
+		b2l_zc_base[(0x10 - 0x40) / 4] = b2l_zc_src_size;
+		b2l_zc_decon[B2L_DECON_UPDATE_REQ] = b2l_zc_decon[B2L_DECON_UPDATE_REQ] | B2L_DECON_UPDATE_BITS;
+		b2l_zc_on = false;
+		b2l_zc_shown = b2l_zc_panel;
+		IOLog("B2L ZC: DECON did not take the new address within 50 ms: zero-copy OFF, copy from now on\n");
+		return false;
+	}
+	b2l_zc_flips++;
+	b2l_zc_shown = phys;
+	b2l_zc_shown_bpr = bytesPerRow;
+	b2l_perf_note(B2L_PERF_FLIP, mach_absolute_time() - t0, 0);
+	return true;
+}
+
+/* B1L-0096: the GPU's job drawing a surface waited for before the display shows it (B2LMaliService.cpp) */
+bool HakiosMaliDrawn(B2LSurface *surface, uint64_t milliseconds);
 
 bool
 IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
@@ -344,6 +691,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
     __unused void *reference)
 {
+	B2LCallTimer b2l_timer(B2L_CALL_FB, selector);   /* B1L-0102 */
     if (args == NULL) return kIOReturnBadArgument;
     static unsigned samples;
     if(__atomic_fetch_add(&samples,1,__ATOMIC_RELAXED)<64)
@@ -418,7 +766,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (args->scalarInput[0] != 0) ret = kIOReturnUnsupported;
 		break;
 	case kB2LFBGetLayerDefaultSurface:
-		out[0] = b2l_surface_port_in_task(fFB->fSurface, fTask);
+		out[0] = b2l_surface_port_in_task(fFB->fClientSurface != NULL ? fFB->fClientSurface : fFB->fSurface, fTask);
 		outCount = 1;
 		break;
 	case kB2LFBSwapBegin:
@@ -435,6 +783,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			break;
 		}
 		memcpy(rec, args->structureInput, sizeof(rec));
+		__atomic_add_fetch(&b2l_fb_swaps, 1, __ATOMIC_RELAXED);   /* B1L-0113 */
 		fFB->swap(rec);
 		break;
 	}
@@ -443,8 +792,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		outCount = 1;
 		break;
 	case kB2LFBGetDisplaySize:
-		out[0] = fFB->fWidth;
-		out[1] = fFB->fHeight;
+		out[0] = fFB->fLogicalW;
+		out[1] = fFB->fLogicalH;
 		outCount = 2;
 		break;
 	case kB2LFBIsMainDisplay:

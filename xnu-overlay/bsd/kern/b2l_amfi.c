@@ -201,7 +201,7 @@ static int label_exec(kauth_cred_t old __unused,kauth_cred_t new,
             /* Original metadata only: TCC runtime results are observed in
              * b2l_diag.c, with no additional authorization or entitlement. */
             int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));
-            if(requested==1&&(!strcmp(id,"com.apple.assetsd")||!strcmp(id,"com.apple.tccd"))){
+            if(requested==2&&(!strcmp(id,"com.apple.assetsd")||!strcmp(id,"com.apple.tccd"))){
                 static unsigned tcc_exec_samples;
                 if(__atomic_fetch_add(&tcc_exec_samples,1,__ATOMIC_RELAXED)<16){
                     void *der=NULL;size_t der_len=0;uint8_t hash[20],type=0;

@@ -425,6 +425,28 @@ static void b2l_start_system_log(void)
 static struct b2l_ufs_reader b2l_cache_reader;
 static struct b2l_hfs b2l_cache_hfs;
 static struct b2l_cache_fork b2l_cache_fork;
+static int b2l_system_hfs_ok;
+/* B1L-0031 (GPU G6): stream a regular, uncompressed file of the SYSTEM volume (path relative to its root,
+ * e.g. "b2l-gl-v1/libOSMesa.8.dylib") to sink(ctx, offset, bytes, n). Read only; called before launchd,
+ * single-threaded (b2l_hfs_find uses the volume's node buffer). Returns 0 and the size, or an error. */
+int b2l_system_file_copy(const char *path, int (*sink)(void *, uint64_t, const void *, size_t), void *ctx, uint64_t *size);
+int
+b2l_system_file_copy(const char *path, int (*sink)(void *, uint64_t, const void *, size_t), void *ctx, uint64_t *size)
+{
+ static uint8_t chunk[65536];
+ struct b2l_hfs_file f;
+ if(!b2l_system_hfs_ok)return ENXIO;
+ if(b2l_hfs_find(&b2l_cache_hfs,path,&f))return ENOENT;
+ if(f.data.size==0||f.data.size>(64ull<<20))return EFBIG;
+ for(uint64_t off=0;off<f.data.size;){
+  size_t n=(size_t)MIN((uint64_t)sizeof(chunk),f.data.size-off);
+  if(b2l_hfs_read(&b2l_cache_hfs,&f,off,chunk,n))return EIO;
+  int e=sink(ctx,off,chunk,n);if(e)return e;
+  off+=n;
+ }
+ if(size)*size=f.data.size;
+ return 0;
+}
 static void b2l_start_native_cache(void)
 {
  int enabled=0;if(!PE_parse_boot_argn("b2l_native_cache",&enabled,sizeof(enabled))||enabled!=1)return;
@@ -436,6 +458,7 @@ static void b2l_start_native_cache(void)
  struct b2l_hfs_file file;
  error=b2l_hfs_open(&b2l_cache_hfs,&disk);
  if(!error&&b2l_cache_hfs.bytes!=layout.hfs_size)error=EINVAL;
+ if(!error)b2l_system_hfs_ok=1;     /* B1L-0031: files of SYSTEM for b2l_system_file_copy() */
  if(!error)error=b2l_hfs_find(&b2l_cache_hfs,"b2l-cache.bin",&file);
  if(!error)error=b2l_hfs_cache_view(&b2l_cache_hfs,&file,&b2l_cache_fork,&sink);
  uint8_t vh[512],id[12];size_t done=0;

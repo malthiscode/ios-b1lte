@@ -17,6 +17,8 @@ import sys
 import tarfile
 import uuid
 
+import b2l_board
+
 FD_BASE = 0xC9000000
 FD_SIZE = 0x400000
 PAGE = 2048
@@ -188,10 +190,11 @@ def main():
         p.error("--loader must be the built ARM64 EFI application")
     if not firmware_contains_loader(fd, a.loader.read_bytes()):
         p.error("the supplied EFI loader is not embedded in this FD's compressed firmware volume; rebuild the XNU firmware profile first")
-    dtb_path = a.mu / "Resources/DTBs/beyond2lte.dtb"
+    board = b2l_board.board()
+    dtb_path = a.mu / f"Resources/DTBs/{board}.dtb"
     dtb = dtb_path.read_bytes()
     if len(dtb) < 40 or struct.unpack_from(">I", dtb)[0] != 0xd00dfeed:
-        p.error("reference beyond2lte DTB is invalid")
+        p.error(f"reference {board} DTB is invalid")
     a.output_dir.mkdir(parents=True, exist_ok=True)
     intermediates = a.output_dir / "components"
     intermediates.mkdir(exist_ok=True)
@@ -211,7 +214,7 @@ def main():
     image = a.output_dir / "boot.img"
     subprocess.run([sys.executable, str(a.mu / "Resources/Scripts/mkbootimg.py"),
                     "--kernel", str(android_kernel), "--ramdisk", str(empty_ramdisk),
-                    "--header_version", "1", "--pagesize", str(PAGE), "--board", "beyond2lte",
+                    "--header_version", "1", "--pagesize", str(PAGE), "--board", board,
                     "--output", str(image)], check=True)
     boot = image.read_bytes()
     expected_trailer = PAGE + align(len(shim) + len(fd) + len(dtb))
@@ -229,7 +232,7 @@ def main():
         out.write(kernel)
     layout = check_boot(image)
     manifest = {
-        "format": "beyond2lte-xnu-boot-v2", "device": "beyond2lte", "model": "SM-G975F",
+        "format": "beyond2lte-xnu-boot-v2", "device": board, "model": b2l_board.model(board),
         "status": "offline-built; not device-boot-verified", "layout": layout,
         "firmware_base": hex(FD_BASE), "firmware_bytes": FD_SIZE,
         "confirmed_target_boot_partition_bytes": a.boot_partition_bytes,
@@ -244,7 +247,7 @@ def main():
                   "The host seed changes per packaged image, not per reboot; firmware RNG is preferred.",
                   "Verify actual device identity and BOOT capacity, and obtain approval before writing."]}
     (a.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    archive = a.output_dir / "beyond2lte-xnu-boot.tar"
+    archive = a.output_dir / f"{board}-xnu-boot.tar"
     with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT) as tar:
         for name in ("boot.img", "manifest.json"):
             tar.add(a.output_dir / name, arcname=name)

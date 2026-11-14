@@ -54,6 +54,12 @@ struct request {vm_map_t map;uint64_t pc;uint32_t instruction;};
 static struct request queue[QSIZE];static unsigned head,tail;
 static uint64_t hints[HINTS];
 static uint64_t queued,dropped,learned,applied,already,skipped,failures;
+/* B1L-0050: why a record or an observation was skipped, one counter per site (printed with the report):
+ * learn: 0 no native form/unresolved map, 1 file identity, 2 bytes on disk differ from the trapped word, 3 integrity
+ * metadata, 4 measured text, 5 slot holds another file, 6 recorded original disagrees
+ * apply: 8 inode gone, 9 file/page mismatch */
+static uint64_t skip_why[12];
+#define SKIP(n) do{__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);__atomic_fetch_add(&skip_why[n],1,__ATOMIC_RELAXED);}while(0)
 /* Pre-init buffers have no concurrent users. Each runtime worker owns its I/O
  * scratch; only the slot index, hot cells and generation commit are shared. */
 static uint8_t verify[B2L_NC_COPY],page[4096];
@@ -72,6 +78,8 @@ static vnode_t undo_vp;
 static uint8_t undo_record[B2L_NC_COPY],reclaim_zero[B2L_NC_COPY];
 static uint64_t reclaimed,undo_restored;
 static int reclaim_disabled;
+/* B1L-0166: records whose file or page no longer matches are freed (nothing was applied from them). */
+static int apply_stale;static uint64_t purged,purge_kept;
 
 
 static int enabled(void){int v=0;return b2l_arm64e_compat_enabled()&&PE_parse_boot_argn("b2l_native_cache",&v,sizeof(v))&&v==1;}
@@ -159,10 +167,15 @@ static void undo_close(void){
 }
 /* Return 1 only for a matching file and fully synced/read-back target. */
 static int apply_record(const uint8_t*r,int restore,const uint8_t**target_out){
- vnode_t vp=NULL;*target_out=NULL;
- if(VFS_VGET(vnode_mount(rootvnode),(ino64_t)b2l_nc_u64(r+16),&vp,vfs_context_current())||!vp){skipped++;return 0;}
+ vnode_t vp=NULL;*target_out=NULL;apply_stale=0;
+ if(VFS_VGET(vnode_mount(rootvnode),(ino64_t)b2l_nc_u64(r+16),&vp,vfs_context_current())||!vp){SKIP(8);apply_stale=1;return 0;}
  unsigned len=b2l_nc_u32(r+60);uint64_t off=b2l_nc_u64(r+32);
- if(same_file(vp,r)||rd(vp,off,page,len)||b2l_nc_page_state(r,page,len)<0){skipped++;vnode_put(vp);return 0;}
+ if(same_file(vp,r)||rd(vp,off,page,len)||b2l_nc_page_state(r,page,len)<0){
+  SKIP(9);
+  static unsigned shown;if(shown<4){shown++;const char*name=vnode_getname(vp);
+   printf("B2L NCACHE EXAMPLE: apply mismatch %s off=0x%llx same_file=%d\n",name?name:"?",(unsigned long long)off,same_file(vp,r));
+   if(name)vnode_putname(name);}
+  vnode_put(vp);apply_stale=1;return 0;}
  const uint8_t*target=r+B2L_NC_DATA+(restore==1?0:4096);
  if(restore!=1&&b2l_nc_u32(r+56)==2){
   struct integrity_file*f=integrity_file(vp,b2l_nc_u64(r+24),r+40);
@@ -202,21 +215,28 @@ static int persist(unsigned index,uint8_t*r,const uint8_t*old,uint8_t*verify){
 static void learn(struct request*q,struct cache_worker*w){
  vnode_t vp=NULL;uint64_t off=0,ino=0,size=0;uint8_t uuid[16];unsigned kind=0;uint32_t native;
  uint8_t*record=w->record,*page=w->page;
- if(!b2l_nc_native(q->instruction,&native)||b2l_cache_resolve(q->map,q->pc,&vp,&off)||!vp){__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);return;}
+ if(!b2l_nc_native(q->instruction,&native)||b2l_cache_resolve(q->map,q->pc,&vp,&off)||!vp){SKIP(0);return;}
  /* VM lookup, identity and source reads run concurrently without the commit
   * mutex. Original files are changed only before userspace, never by workers. */
- if(identity(vp,&ino,&size,uuid,&kind,w->verify)||off>size||size-off<4||(off&3)){__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);goto out;}
+ if(identity(vp,&ino,&size,uuid,&kind,w->verify)||off>size||size-off<4||(off&3)){SKIP(1);goto out;}
  uint64_t po=off&~4095ULL;unsigned len=size-po>=4096?4096:(unsigned)(size-po);
  memset(page,0,4096);
- if(rd(vp,po,page,len)||b2l_nc_u32(page+(off-po))!=q->instruction){__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);goto out;}
+ if(rd(vp,po,page,len)||b2l_nc_u32(page+(off-po))!=q->instruction){SKIP(2);goto out;}
  lck_mtx_lock(&commit_lock);
  /* A previous failed write disables every in-flight request, not just the
   * worker that saw it. Re-read the latest generation under this same mutex. */
  if(!__atomic_load_n(&ready,__ATOMIC_ACQUIRE))goto unlock;
  if(kind==2){
   struct integrity_file*f=integrity_file(vp,size,uuid);
-  if(!f||f->result<0){__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);goto unlock;}
-  if(f->result==1&&off<f->range.offset+f->range.bytes&&f->range.offset<off+4){__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);goto unlock;}
+  if(!f||f->result<0){SKIP(3);goto unlock;}
+  if(f->result==1&&off<f->range.offset+f->range.bytes&&f->range.offset<off+4){
+   SKIP(4);
+   /* B1L-0052: a few examples, to check against the host's translated copy (static-work/out) */
+   static unsigned shown;if(shown<6){shown++;const char*name=vnode_getname(vp);
+    printf("B2L NCACHE EXAMPLE: measured-text skip %s off=0x%llx insn=0x%08x range=0x%llx+0x%llx\n",name?name:"?",
+     (unsigned long long)off,q->instruction,(unsigned long long)f->range.offset,(unsigned long long)f->range.bytes);
+    if(name)vnode_putname(name);}
+   goto unlock;}
  }
  unsigned index=b2l_ncs_find(&store,ino,po);
  if(index==SLOT_COUNT)index=store.next_free;
@@ -226,7 +246,7 @@ static void learn(struct request*q,struct cache_worker*w){
   __atomic_fetch_add(&failures,1,__ATOMIC_RELAXED);__atomic_store_n(&ready,0,__ATOMIC_RELEASE);goto unlock;
  }
  if(old){
-  if(b2l_nc_u64(old+16)!=ino||b2l_nc_u64(old+24)!=size||memcmp(old+40,uuid,16)||b2l_nc_u32(old+56)!=kind||b2l_nc_page_state(old,page,len)<0){__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);goto unlock;}
+  if(b2l_nc_u64(old+16)!=ino||b2l_nc_u64(old+24)!=size||memcmp(old+40,uuid,16)||b2l_nc_u32(old+56)!=kind||b2l_nc_page_state(old,page,len)<0){SKIP(5);goto unlock;}
   memcpy(record,old,B2L_NC_COPY);
  }else{
   memset(record,0,B2L_NC_COPY);memcpy(record,"B2LNCREC",8);b2l_nc_p64(record+16,ino);b2l_nc_p64(record+24,size);b2l_nc_p64(record+32,po);
@@ -234,7 +254,7 @@ static void learn(struct request*q,struct cache_worker*w){
   memcpy(record+B2L_NC_DATA,page,4096);memcpy(record+B2L_NC_DATA+4096,page,4096);
  }
  unsigned at=(unsigned)(off-po);uint32_t original=b2l_nc_u32(record+B2L_NC_DATA+at),expected;
- if(!b2l_nc_native(original,&expected)||expected!=native){__atomic_fetch_add(&skipped,1,__ATOMIC_RELAXED);goto unlock;}
+ if(!b2l_nc_native(original,&expected)||expected!=native){SKIP(6);goto unlock;}
  if(b2l_nc_u32(record+B2L_NC_DATA+4096+at)==native)goto unlock;
  b2l_nc_p32(record+B2L_NC_DATA+4096+at,native);
  /* A/B write + flush + readback stays serialized through RAM publication;
@@ -286,6 +306,8 @@ static void worker(void*arg,wait_result_t why __unused){
     __atomic_load_n(&worker_count,__ATOMIC_ACQUIRE),cpus,
     __atomic_load_n(&workers[0].processed,__ATOMIC_RELAXED),__atomic_load_n(&workers[1].processed,__ATOMIC_RELAXED),
     __atomic_load_n(&workers[2].processed,__ATOMIC_RELAXED),__atomic_load_n(&workers[3].processed,__ATOMIC_RELAXED));
+   b2l_early_trace("B2L NCACHE WHY: learn unresolved=%llu identity=%llu disk-differs=%llu integrity=%llu measured=%llu other-file=%llu original=%llu; apply inode-gone=%llu mismatch=%llu\n",
+    skip_why[0],skip_why[1],skip_why[2],skip_why[3],skip_why[4],skip_why[5],skip_why[6],skip_why[8],skip_why[9]);
    nanoseconds_to_deadline(30*NSEC_PER_SEC,&report_at);
   }
   /* Register the wait before rechecking published queue depth: an enqueue
@@ -337,11 +359,20 @@ void b2l_native_cache_before_init(void){
   if(restore!=1)printf("B2L NCACHE: undo archive unavailable (%d); retaining SYSTEM records\n",archive_error);
  }
  if(b2l_nc_u32(store.headers+store.header_copy*4096+8)!=2)reclaim_disabled=1;
+ /* B1L-0166: a stale record (inode gone, or file/page neither original nor translated) was never applied, so
+  * freeing it needs no undo copy; it only stops the next boots from re-reading it. Bounded to 60 s per boot. */
+ int purge=1;(void)PE_parse_boot_argn("b2l_cache_purge",&purge,sizeof(purge));
+ uint64_t purge_end;nanoseconds_to_absolutetime(60ull*NSEC_PER_SEC,&purge_end);purge_end+=mach_absolute_time();
  for(unsigned i=0;i<store.used;i++){
   if(!store.keys[i].inode)continue;const uint8_t*r=NULL,*target=NULL;
   if(b2l_ncs_read(&store,i,&r)||!r)panic("B2L native cache: durable record read failed before apply");
-  if(apply_record(r,restore,&target)&&restore!=1&&recycle==1&&!reclaim_disabled)
-   reclaim_record(i,r,target);
+  if(apply_record(r,restore,&target)){
+   if(restore!=1&&recycle==1&&!reclaim_disabled)reclaim_record(i,r,target);
+  }else if(apply_stale&&restore!=1&&purge==1){
+   if(mach_absolute_time()>=purge_end)purge_kept++;
+   else if(!b2l_ncs_reclaim(&store,i,reclaim_zero,verify))purged++;
+   else{purge_kept++;purge=0;printf("B2L NCACHE PURGE: slot %u I/O failed; purge stopped this boot\n",i);}
+  }
  }
  if(restore==1&&undo_vp){
   /* Later records can start from an already translated page. Reverse append
@@ -352,13 +383,15 @@ void b2l_native_cache_before_init(void){
    if(apply_record(undo_record,1,&target))undo_restored++;
   }
  }
- if(restore!=1&&reclaimed&&!reclaim_disabled&&b2l_ncs_trim(&store,undo.next,verify)){
+ if(restore!=1&&(reclaimed||purged)&&b2l_nc_u32(store.headers+store.header_copy*4096+8)==2&&b2l_ncs_trim(&store,undo.next,verify)){
   failures++;reclaim_disabled=1;printf("B2L NCACHE: scan-range trim failed; learning disabled this boot\n");
  }
  printf("B2L NCACHE: reclaimed=%llu live=%u free=%u scan=%u undo=%llu undo_restored=%llu reclaim_disabled=%d\n",
   reclaimed,store.live,store.slots-store.live,store.used,undo.count,undo_restored,reclaim_disabled);
  undo_close();
  printf("B2L NCACHE: pre-init %s applied=%llu already=%llu skipped=%llu; journal replay completed by HFS\n",restore==1?"restore":"apply",applied,already,skipped);
+ printf("B2L NCACHE WHY: apply inode-gone=%llu mismatch=%llu\n",skip_why[8],skip_why[9]);
+ printf("B2L NCACHE PURGE: stale records freed=%llu kept=%llu (60 s budget) used=%u live=%u\n",purged,purge_kept,store.used,store.live);
  printf("B2L NCACHE: corecrypto measured text original; excluded=%llu restored=%llu words; other translations retained\n",integrity_excluded,integrity_restored);
  if(restore==1||failures)return;
  int count=CACHE_WORKERS;(void)PE_parse_boot_argn("b2l_cache_workers",&count,sizeof(count));

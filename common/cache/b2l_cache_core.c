@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Observed-instruction cache for the opt-in stripped-pointer development ABI.
- * This converter deliberately excludes PACGA, LDRA and unknown instructions.
+ * This converter excludes LDRA, PACGA with Rm=SP and unknown instructions.
  */
 #include "b2l_cache_core.h"
 uint32_t b2l_nc_u32(const uint8_t*p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -24,6 +24,10 @@ int b2l_nc_native(uint32_t i,uint32_t*out){
   *out=((i&0x200000u)?0xd63f0000u:0xd61f0000u)|(rn<<5);return 1;
  }
  if((i&0x3ffffc00u)==0x38bfc000u){*out=(i&0xc00003ffu)|0x08dffc00u;return 1;}
+ /* B2L PACGA ABI v2: PACGA Xd,Xn,Xm == EOR Xd,Xn,Xm,ROR #32 (Rn31/Rd31 are XZR in
+  * both). Rm31 is SP for PACGA but XZR for EOR: that form stays emulated. */
+ if((i&0xffe0fc00u)==0x9ac03000u){unsigned rm=(i>>16)&31u;if(rm==31)return 0;
+  *out=0xcac08000u|(rm<<16)|(i&0x3ffu);return 1;}
  return 0;
 }
 uint64_t b2l_nc_header_bytes(const uint8_t*h){return b2l_nc_u32(h+8)==1?b2l_nc_u32(h+12):b2l_nc_u64(h+36);}

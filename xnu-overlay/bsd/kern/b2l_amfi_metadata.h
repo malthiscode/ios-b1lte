@@ -3,8 +3,8 @@
 #define B2L_AMFI_METADATA_H
 #include <stddef.h>
 #include <stdint.h>
-#define B2L_AMFI_XML_MAX 65536u
-#define B2L_AMFI_DER_MAX 65536u
+#define B2L_AMFI_XML_MAX 262144u /* Preferences: 75435-byte XML (largest in 23G90) */
+#define B2L_AMFI_DER_MAX 262144u
 #define B2L_AMFI_IDENTITY_MAX 1024u
 #define B2L_AMFI_SIGNATURE_MAX (2u * 1024u * 1024u)
 struct b2l_amfi_reader {

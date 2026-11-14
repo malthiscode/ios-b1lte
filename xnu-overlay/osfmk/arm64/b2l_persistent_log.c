@@ -7,32 +7,52 @@
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
 static struct b2l_log_ring console_ring;
 static struct b2l_log_writer disk_writer;
 static uint32_t start_state;
 static uint64_t flush_failures;
 static int last_error;
+uint64_t volatile b2l_log_beat;
+/* B1L-0201: write now (a caller about to do something that may freeze) */
+void b2l_log_kick(void){thread_wakeup((event_t)&disk_writer);}
 void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);}
 void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);}
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
     unsigned reports=0;
+    /* B1L-0195: seconds between writes, 1 (was 5); boot-arg b2l_log_sec=1..5 overrides it (the boot-args live
+     * in XnuLoader, embedded in the UEFI FD). The progress lines stay ~30 s apart. */
+    uint32_t sec=1;
+    if(!PE_parse_boot_argn("b2l_log_sec",&sec,sizeof(sec))||sec<1||sec>5)sec=1;
+    unsigned every=30/sec;
     for(;;){
         int err=b2l_log_writer_drain(&disk_writer,&console_ring,128);
+        __atomic_store_n(&b2l_log_beat,mach_absolute_time(),__ATOMIC_RELEASE);   /* B1L-0200: b2l_prof.c hang detector */
         if(err){__atomic_fetch_add(&flush_failures,1,__ATOMIC_RELAXED);__atomic_store_n(&last_error,err,__ATOMIC_RELAXED);}
         /* Outside every storage lock/callback. One bounded progress line per
          * ~30s distinguishes an awake scheduler from silent EL0 execution. */
-        if(++reports==6){
+        if(++reports>=every){
             uint64_t v[4];b2l_arm64e_compat_snapshot(v);reports=0;
             uint64_t perf[6];b2l_arm64e_perf_snapshot(perf);
             b2l_early_trace("B2L EMU PERF: samples=%llu wrapper_ns=%llu vm_ns=%llu hash_ns=%llu paired=%llu pair_fallback=%llu\n",
                 perf[0],perf[1],perf[2],perf[3],perf[4],perf[5]);
             b2l_diag_progress();
+            {   /* B1L-0050: the traps by kind (b2l_arm64e_compat.c) */
+                extern void b2l_arm64e_class_snapshot(uint64_t[9]);
+                uint64_t k[9]; b2l_arm64e_class_snapshot(k);
+                b2l_early_trace("B2L EMU CLASS: pacaut=%llu hint=%llu ret=%llu br=%llu ldra=%llu ldapr=%llu pacga=%llu other=%llu in-shared-cache=%llu\n",
+                    k[0],k[1],k[2],k[3],k[4],k[5],k[6],k[7],k[8]);
+            }
+            {   /* B1L-0101: the most frequent trap places of the last 30 s */
+                extern void b2l_arm64e_prof_report(void);
+                b2l_arm64e_prof_report();
+            }
             uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
             b2l_early_trace("B2L LIVE: traps=%llu done=%llu pid=%llu pc=0x%llx flush_errors=%llu last_error=%d sec=%llu pacga=%s\n",
                 v[0],v[1],v[2],v[3],__atomic_load_n(&flush_failures,__ATOMIC_RELAXED),__atomic_load_n(&last_error,__ATOMIC_RELAXED),ns/1000000000,b2l_arm64e_pacga_name());
         }
-        assert_wait_timeout((event_t)&disk_writer,THREAD_UNINT,5,NSEC_PER_SEC);
+        assert_wait_timeout((event_t)&disk_writer,THREAD_UNINT,sec,NSEC_PER_SEC);
         thread_block(THREAD_CONTINUE_NULL);
     }
 }

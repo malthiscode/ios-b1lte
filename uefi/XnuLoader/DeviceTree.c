@@ -2,6 +2,7 @@
 #include "DeviceTree.h"
 #include "b2l_secondary.h"
 #include "b2l_cpu_topology.h"
+#include "BoardDisplay.h"
 struct writer { unsigned char *buf; b2l_size size, pos; int error; };
 struct node { b2l_size offset; b2l_u32 properties, children; };
 static void bytes(struct writer *w, const void *data, b2l_size length)
@@ -48,9 +49,16 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
 {
     struct writer w = { buffer, capacity, 0, 0 };
     struct node root, chosen, memory_map, manifest, product, buttons, defaults, memory, cpus, cpu, arm_io, gic, aliases;
-    b2l_u32 two = 2, one = 1, zero = 0, cpu_reg;
+    struct node peri0, gpg0_pin, cfg_wlanen, alive, gpa0_pin, wlan_wake, wlan;
+    b2l_u32 two = 2, one = 1, zero = 0, three = 3, fifteen = 15, cpu_reg;
     b2l_u64 ranges[] = { 0, 0x10000000ULL, 0x20000000ULL };
     b2l_u64 gic_regs[] = { 0x101000, 0x1000, 0x102000, 0x1000 };
+    b2l_u64 peri0_regs[] = { 0x10430000ULL, 0x1000 };
+    b2l_u64 alive_regs[] = { 0x15850000ULL, 0x1000 };
+    b2l_u32 gpg0_phandle = 0x8e, cfg_wlanen_phandle = 0x17c;
+    b2l_u32 gpa0_phandle = 0x134, wlan_wake_phandle = 0x13a;
+    b2l_u32 wlan_gpios[] = { 0x8e, 5, 1, 0x134, 7, 1 };
+    b2l_u32 wlan_pinctrl[] = { 0x17c, 0x13a };
     b2l_u64 mem_regs[2];
     unsigned cpu_id;
     static const char *const cpu_names[] = {"cpu0","cpu1","cpu2","cpu3","cpu4","cpu5","cpu6","cpu7"};
@@ -84,7 +92,7 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     if(c->ram_count)prop(&w,&chosen,"b2l,owned-ram-v1",c->ram,c->ram_count*sizeof(c->ram[0]));
     prop(&w, &chosen, "debug-enabled", &one, 4);
     text_prop(&w, &chosen, "crypto-hash-method", "sha2-384");
-    b2l_u32 display_scale = 3;
+    b2l_u32 display_scale = B2L_DISPLAY_SCALE;
     prop(&w, &chosen, "display-scale", &display_scale, 4);
     /* Development-board tuple consumed by mobileactivationd's native local
      * Hactivation path. No activation record or device identity is supplied.
@@ -129,7 +137,7 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
      * Our BGRA CPU path is sRGB and has no Apple Metal device. Select only
      * the source profile's oldest artwork fallback, not APPLE9 assets.
      * Artwork tags do not register a GPU or advertise API availability. */
-    b2l_u32 artwork_subtype = 2868, artwork_scale = 3;
+    b2l_u32 artwork_subtype = 2868, artwork_scale = B2L_DISPLAY_SCALE;
     text_prop(&w, &product, "product-description", "iPhone 16 Pro Max");
     text_prop(&w, &product, "artwork-device-idiom", "phone");
     prop(&w, &product, "artwork-device-subtype", &artwork_subtype, sizeof(artwork_subtype));
@@ -211,6 +219,56 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
         text_prop(&w, &fb, "format", "x8r8g8b8");
         end(&w, &fb);
     }
+    /* XNU only sees this synthetic tree, not the Samsung DTB appended to the
+     * BOOT image.  Expose the WiFi pin graph with the beyond1lte phandles so
+     * B2LWifi can verify /wlan and its gpios instead of relying only on the
+     * hard-coded PERIC0/ALIVE addresses. */
+    peri0 = begin(&w, &root, "pinctrl@10430000");
+    text_prop(&w, &peri0, "compatible", "samsung,exynos9820-pinctrl");
+    prop(&w, &peri0, "reg", peri0_regs, sizeof(peri0_regs));
+    prop(&w, &peri0, "#address-cells", &one, 4);
+    prop(&w, &peri0, "#size-cells", &zero, 4);
+    gpg0_pin = begin(&w, &peri0, "gpg0");
+    prop(&w, &gpg0_pin, "gpio-controller", 0, 0);
+    prop(&w, &gpg0_pin, "#gpio-cells", &two, 4);
+    prop(&w, &gpg0_pin, "phandle", &gpg0_phandle, 4);
+    prop(&w, &gpg0_pin, "linux,phandle", &gpg0_phandle, 4);
+    end(&w, &gpg0_pin);
+    cfg_wlanen = begin(&w, &peri0, "cfg_wlanen");
+    text_prop(&w, &cfg_wlanen, "samsung,pins", "gpg0-5");
+    prop(&w, &cfg_wlanen, "samsung,pin-function", &one, 4);
+    prop(&w, &cfg_wlanen, "samsung,pin-pud", &zero, 4);
+    prop(&w, &cfg_wlanen, "samsung,pin-drv", &three, 4);
+    prop(&w, &cfg_wlanen, "phandle", &cfg_wlanen_phandle, 4);
+    prop(&w, &cfg_wlanen, "linux,phandle", &cfg_wlanen_phandle, 4);
+    end(&w, &cfg_wlanen);
+    end(&w, &peri0);
+    alive = begin(&w, &root, "pinctrl@15850000");
+    text_prop(&w, &alive, "compatible", "samsung,exynos9820-pinctrl");
+    prop(&w, &alive, "reg", alive_regs, sizeof(alive_regs));
+    prop(&w, &alive, "#address-cells", &one, 4);
+    prop(&w, &alive, "#size-cells", &zero, 4);
+    gpa0_pin = begin(&w, &alive, "gpa0");
+    prop(&w, &gpa0_pin, "gpio-controller", 0, 0);
+    prop(&w, &gpa0_pin, "#gpio-cells", &two, 4);
+    prop(&w, &gpa0_pin, "phandle", &gpa0_phandle, 4);
+    prop(&w, &gpa0_pin, "linux,phandle", &gpa0_phandle, 4);
+    end(&w, &gpa0_pin);
+    wlan_wake = begin(&w, &alive, "wlan_host_wake");
+    text_prop(&w, &wlan_wake, "samsung,pins", "gpa0-7");
+    prop(&w, &wlan_wake, "samsung,pin-function", &fifteen, 4);
+    prop(&w, &wlan_wake, "samsung,pin-pud", &one, 4);
+    prop(&w, &wlan_wake, "phandle", &wlan_wake_phandle, 4);
+    prop(&w, &wlan_wake, "linux,phandle", &wlan_wake_phandle, 4);
+    end(&w, &wlan_wake);
+    end(&w, &alive);
+    wlan = begin(&w, &root, "wlan");
+    text_prop(&w, &wlan, "compatible", "samsung,brcm-wlan");
+    text_prop(&w, &wlan, "status", "okay");
+    prop(&w, &wlan, "gpios", wlan_gpios, sizeof(wlan_gpios));
+    text_prop(&w, &wlan, "pinctrl-names", "default");
+    prop(&w, &wlan, "pinctrl-0", wlan_pinctrl, sizeof(wlan_pinctrl));
+    end(&w, &wlan);
     aliases = begin(&w, &root, "aliases");
     text_prop(&w, &aliases, "display0", "/framebuffer");
     end(&w, &aliases); end(&w, &root);

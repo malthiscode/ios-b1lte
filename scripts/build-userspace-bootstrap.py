@@ -8,7 +8,7 @@ r=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
 sdk=subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
 with tempfile.TemporaryDirectory(prefix='b2l-app-bootstrap-') as td:
- binary=Path(td)/'b2l-system-app-bootstrap-v2'
+ binary=Path(td)/'b2l-system-app-bootstrap-v4'
  subprocess.run(['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios26.0','-isysroot',sdk,'-Os','-fobjc-arc','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations','-framework','Foundation',str(r/'userspace/system-app-bootstrap.m'),'-o',str(binary)],check=True)
  subprocess.run(['/usr/bin/codesign','--force','--sign','-','--identifier','dev.b2l.system-app-bootstrap','--entitlements',str(r/'userspace/system-app-bootstrap.entitlements.plist'),'--generate-entitlement-der',str(binary)],check=True)
  subprocess.run(['/usr/bin/codesign','--verify',str(binary)],check=True)
@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='b2l-app-bootstrap-') as td:
  if cputype!=0x100000c or subtype&0xffffff!=2 or not subtype&0x80000000:
   raise SystemExit('Bootstrap must carry the arm64e pointer-auth ABI subtype')
  if len(data)>512*1024:raise SystemExit('Bootstrap exceeds bounded payload size')
- job=plistlib.dumps({'Label':'dev.b2l.system-app-bootstrap-v2','ProgramArguments':['/usr/local/libexec/b2l-system-app-bootstrap-v2'],'RunAtLoad':True,'UserName':'root','ProcessType':'Background','LowPriorityIO':True,'StandardOutPath':'/private/var/log/b2l-system-app-bootstrap-v2.log','StandardErrorPath':'/private/var/log/b2l-system-app-bootstrap-v2.log'},fmt=plistlib.FMT_XML)
+ job=plistlib.dumps({'Label':'dev.b2l.system-app-bootstrap-v4','ProgramArguments':['/usr/local/libexec/b2l-system-app-bootstrap-v4'],'RunAtLoad':True,'UserName':'root','ProcessType':'Background','LowPriorityIO':True,'StandardOutPath':'/private/var/log/b2l-system-app-bootstrap-v4.log','StandardErrorPath':'/private/var/log/b2l-system-app-bootstrap-v4.log'},fmt=plistlib.FMT_XML)
  # Read the exact source launch cache from the local prepared IPSW image.
  # Only the private generated header contains Apple cache data.
  spec=importlib.util.spec_from_file_location('hfsreader',r/'scripts/pull-b2l-unified-logs.py')
@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='b2l-app-bootstrap-') as td:
  if source is None or not volume.unchanged():raise SystemExit('Missing/changed original launch cache')
  reader.close()
  original=plistlib.loads(source);derived=plistlib.loads(source)
- job_path='/System/Library/LaunchDaemons/dev.b2l.system-app-bootstrap-v2.plist'
+ job_path='/System/Library/LaunchDaemons/dev.b2l.system-app-bootstrap-v4.plist'
  if job_path in derived['LaunchDaemons']:raise SystemExit('Owned job already in source launch cache')
  derived['LaunchDaemons'][job_path]=plistlib.loads(job)
  check=plistlib.loads(plistlib.dumps(derived,fmt=plistlib.FMT_BINARY));del check['LaunchDaemons'][job_path]

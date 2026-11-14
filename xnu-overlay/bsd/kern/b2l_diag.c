@@ -27,8 +27,19 @@ void b2l_diag_record(const char *fmt,...)
     if((size_t)n>=sizeof(text))text[used-1]='\n';
     b2l_log_append_bytes(text,used);
 }
+/* B1L-0117: the boot-arg read once. progress_role() runs on every system call of SpringBoard and backboardd (twice
+ * from b2l_diag_syscall), and PE_parse_boot_argn scans the whole command line each time: B1L-0115's sampler found
+ * ~2000 of backboardd's kernel samples in 10 s inside PE_parse_boot_argn_internal, for traces that are off. */
+static int b2l_diag_level(void)
+{
+    static int level=-1;
+    int v=__atomic_load_n(&level,__ATOMIC_RELAXED);
+    if(v<0){v=0;PE_parse_boot_argn("b2l_diag",&v,sizeof(v));__atomic_store_n(&level,v,__ATOMIC_RELAXED);}
+    return v;
+}
 static int progress_role(void)
 {
+    if(b2l_diag_level()!=2)return -1;   /* B1L-0117: off before any name is compared */
     proc_t p=current_proc();if(!p||!proc_is64bit(p))return -1;
     int r=-1;
     if(!strcmp(p->p_comm,"SpringBoard"))r=0;
@@ -38,8 +49,8 @@ static int progress_role(void)
     else if(!strcmp(p->p_comm,"assetsd"))r=4;
     else if(!strcmp(p->p_comm,"tccd"))r=5;
     if(r<0)return -1;
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));
-    return requested==1?r:-1;
+    int requested=b2l_diag_level();
+    return requested==2?r:-1;   /* B1L-0110: traces only with b2l_diag=2 */
 }
 static int role(void)
 {
@@ -115,7 +126,7 @@ static void progress_note(int r,unsigned event,uint64_t a,uint64_t b,uint64_t c,
 }
 void b2l_diag_progress(void)
 {
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));if(requested!=1)return;
+    int requested=b2l_diag_level();if(requested!=2)return;
     static const char *const names[]={"SpringBoard","backboardd","container","lsd","assetsd","tccd"};
     uint64_t now=progress_seconds();unsigned records=0,busy=0;
     for(unsigned r=0;r<B2L_PROGRESS_ROLES;r++)for(unsigned i=0;i<B2L_PROGRESS_SLOTS;i++){
@@ -229,8 +240,8 @@ static void tcc_ipc(int rx,uint64_t addr,uint32_t n,uint32_t bits,int32_t id,
     proc_t p=current_proc();if(!p||!proc_is64bit(p))return;
     int slot=!strcmp(p->p_comm,"assetsd")?0:!strcmp(p->p_comm,"tccd")?1:-1;
     if(slot<0)return;
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));
-    if(requested!=1)return;
+    int requested=b2l_diag_level();
+    if(requested!=2)return;
     uint32_t h[7]={0};
     if(rx){
         if(copyin(addr,h,24)||h[1]<24||h[1]>n)return;
@@ -465,8 +476,8 @@ static void tcc_result(unsigned code,int error,const uint64_t *args)
     proc_t p=current_proc();if(!p||!proc_is64bit(p))return;
     int slot=!strcmp(p->p_comm,"assetsd")?0:!strcmp(p->p_comm,"tccd")?1:-1;
     if(slot<0)return;
-    int requested=0;PE_parse_boot_argn("b2l_diag",&requested,sizeof(requested));
-    if(requested!=1)return;
+    int requested=b2l_diag_level();
+    if(requested!=2)return;
     if(code==SYS___mac_syscall){
         char policy[8];size_t n=0;
         if(copyinstr(args[0],policy,sizeof(policy),&n)||n!=5||strcmp(policy,"AMFI"))return;

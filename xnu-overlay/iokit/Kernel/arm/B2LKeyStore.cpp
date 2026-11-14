@@ -22,6 +22,11 @@ static bool b2l_aks_enabled(void)
 static void b2l_aks_log(uint32_t selector,IOReturn result)
 {
     static uint32_t count;uint32_t n=os_atomic_load(&count,relaxed);
+    static uint32_t fails;
+    /* B1L-0206: failures keep a budget of their own, to see which selectors iOS still needs */
+    if(result!=kIOReturnSuccess&&os_atomic_inc_orig(&fails,relaxed)<64){
+        IOLog("B2L AKS: selector=%u result=0x%x\n",selector,(unsigned)result);return;
+    }
     while(n<24){
         if(os_atomic_cmpxchgv(&count,n,n+1,&n,relaxed)){
             IOLog("B2L AKS: selector=%u result=0x%x\n",selector,(unsigned)result);break;

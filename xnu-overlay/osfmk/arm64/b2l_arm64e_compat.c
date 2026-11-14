@@ -38,6 +38,8 @@ static bool b2l_compat_requested;
 /* Written only at TUNABLES, before any userspace object can be signed. */
 static bool b2l_compat_siphash;
 static bool b2l_compat_pair;
+static bool b2l_compat_fastcheck = true;   /* B1L-0100: boot-arg b2l_pac_fastcheck (b2l_compat_validate_pc_fast) */
+static bool b2l_prof_on;   /* B1L-0110: the PAC trap profile (B1L-0101), boot-arg b2l_pacprof=1 */
 /* Samples cover successful wrapper work only, not exception entry/return. */
 static uint64_t b2l_compat_perf[6];
 struct b2l_compat_measurement { bool sample; uint64_t vm_ticks, hash_ticks; };
@@ -45,6 +47,115 @@ static uint64_t b2l_compat_telemetry[4];
 #ifndef B2L_COMPAT_HOST_TEST
 extern int proc_selfpid(void);
 #endif
+/* B1L-0050: traps by kind -- 0 PAC/AUT register forms, 1 hint forms, 2 RETAA/RETAB, 3 BRAA/BLRAA(Z), 4 LDRAA/LDRAB,
+ * 5 LDAPR, 6 PACGA, 7 other -- and 8: of all, those whose PC is in the shared cache (0x180000000-0x280000000 + slide
+ * range, taken as 0x180000000-0x300000000) */
+static uint64_t b2l_compat_class[9];
+/* B1L-0077: one watched thread (sysctl kern.hakios.pac_watch): its traps by kind and the 64 first distinct PCs that
+ * trapped, with a count each -- what one Metal draw costs, read by the test that asked */
+#define B2L_WATCH_PCS 64
+static void *volatile b2l_watch_thread;
+static uint64_t b2l_watch_class[9], b2l_watch_pc[B2L_WATCH_PCS], b2l_watch_pc_n[B2L_WATCH_PCS], b2l_watch_lost;
+void
+b2l_arm64e_watch(void *thread)
+{
+    b2l_watch_thread = NULL;
+    memset(b2l_watch_class, 0, sizeof(b2l_watch_class));
+    memset(b2l_watch_pc, 0, sizeof(b2l_watch_pc));
+    memset(b2l_watch_pc_n, 0, sizeof(b2l_watch_pc_n));
+    b2l_watch_lost = 0;
+    b2l_watch_thread = thread;
+}
+/* 9 kinds, then 64 PCs and 64 counts, then the traps whose PC found no slot: 138 words */
+void
+b2l_arm64e_watch_read(uint64_t *out)
+{
+    memcpy(out, b2l_watch_class, sizeof(b2l_watch_class));
+    memcpy(out + 9, b2l_watch_pc, sizeof(b2l_watch_pc));
+    memcpy(out + 9 + B2L_WATCH_PCS, b2l_watch_pc_n, sizeof(b2l_watch_pc_n));
+    out[9 + 2 * B2L_WATCH_PCS] = b2l_watch_lost;
+}
+#ifndef B2L_COMPAT_HOST_TEST
+/*
+ * B1L-0101: WHERE THE TRAPS COME FROM. backboardd's render thread spends ~88 s of 90 in the kernel, and the traps are
+ * 20 000-80 000 a second -- yet the cache translated on the Mac has almost no PAC left but corecrypto's measured text
+ * (5 187 words kept original). Every trap is counted by (PC, LR, process) in a lossy table; every 30 s the 24 most
+ * frequent are said (b2l_persistent_log.c) and the table starts again:
+ *   B2L PACPROF: <count> <process>[pid] pc=0x.. lr=0x.. insn=0x..
+ * The PC and LR are runtime (slid) addresses: the slide is found on the Mac by matching the instructions.
+ */
+#define B2L_PROF_SLOTS 1024u
+struct b2l_prof_entry { uint64_t pc, lr, n; uint32_t insn, pid; };
+static struct b2l_prof_entry b2l_prof_tab[B2L_PROF_SLOTS];
+static uint64_t b2l_prof_lost;
+static void
+b2l_prof_note(uint64_t pc, uint64_t lr, uint32_t insn, uint32_t pid)
+{
+    unsigned h = (unsigned)(((pc >> 2) * 0x9e3779b1u) ^ ((lr >> 2) * 0x85ebca6bu) ^ pid) & (B2L_PROF_SLOTS - 1);
+    for (unsigned k = 0; k < 16; k++) {
+        struct b2l_prof_entry *e = &b2l_prof_tab[(h + k) & (B2L_PROF_SLOTS - 1)];
+        uint64_t cur = __atomic_load_n(&e->pc, __ATOMIC_ACQUIRE);
+        if (cur == pc && e->lr == lr && e->pid == pid) {
+            __atomic_fetch_add(&e->n, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        if (cur == 0) {
+            uint64_t zero = 0;
+            if (__atomic_compare_exchange_n(&e->pc, &zero, UINT64_MAX, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                e->lr = lr; e->insn = insn; e->pid = pid; e->n = 1;
+                __atomic_store_n(&e->pc, pc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+    }
+    __atomic_fetch_add(&b2l_prof_lost, 1, __ATOMIC_RELAXED);
+}
+extern void proc_name(int pid, char *buf, int size);
+void
+b2l_arm64e_prof_report(void)
+{
+    if (!b2l_prof_on) return;
+    struct b2l_prof_entry top[24];
+    unsigned used = 0;
+    memset(top, 0, sizeof(top));
+    for (unsigned i = 0; i < B2L_PROF_SLOTS; i++) {
+        struct b2l_prof_entry e = b2l_prof_tab[i];
+        if (e.pc == 0 || e.pc == UINT64_MAX) continue;
+        used++;
+        unsigned at = 24;
+        while (at > 0 && top[at - 1].n < e.n) at--;
+        if (at >= 24) continue;
+        memmove(&top[at + 1], &top[at], (23 - at) * sizeof(top[0]));
+        top[at] = e;
+    }
+    uint64_t lost = __atomic_exchange_n(&b2l_prof_lost, 0, __ATOMIC_RELAXED);
+    memset(b2l_prof_tab, 0, sizeof(b2l_prof_tab));
+    b2l_early_trace("B2L PACPROF: %u places, %llu not counted (table full)\n", used, lost);
+    for (unsigned i = 0; i < 24 && top[i].n; i++) {
+        char name[32] = "?";
+        proc_name((int)top[i].pid, name, sizeof(name));
+        b2l_early_trace("B2L PACPROF: %llu %s[%u] pc=0x%llx lr=0x%llx insn=0x%08x\n", top[i].n, name, top[i].pid,
+            top[i].pc, top[i].lr, top[i].insn);
+    }
+}
+#endif
+
+static unsigned
+b2l_compat_class_of(uint32_t i)
+{
+    if ((i & UINT32_C(0xffffc000)) == UINT32_C(0xdac10000)) return 0;
+    if ((i & UINT32_C(0xfffff01f)) == UINT32_C(0xd503201f)) return 1;
+    if (i == UINT32_C(0xd65f0bff) || i == UINT32_C(0xd65f0fff)) return 2;
+    if ((i & UINT32_C(0xfedff800)) == UINT32_C(0xd61f0800) || (i & UINT32_C(0xfedff800)) == UINT32_C(0xd71f0800)) return 3;
+    if ((i & UINT32_C(0xff200400)) == UINT32_C(0xf8200400)) return 4;
+    if ((i & UINT32_C(0x3ffffc00)) == UINT32_C(0x38bfc000)) return 5;
+    if ((i & UINT32_C(0xffe0fc00)) == UINT32_C(0x9ac03000)) return 6;
+    return 7;
+}
+void b2l_arm64e_class_snapshot(uint64_t values[9])
+{
+    for (unsigned i = 0; i < 9; i++) values[i] = __atomic_load_n(&b2l_compat_class[i], __ATOMIC_RELAXED);
+}
 void b2l_arm64e_compat_snapshot(uint64_t values[4])
 {
     for(unsigned i=0;i<4;i++)values[i]=__atomic_load_n(&b2l_compat_telemetry[i],__ATOMIC_RELAXED);
@@ -70,6 +181,16 @@ b2l_compat_init(void)
     int siphash = 0;
     b2l_compat_siphash = b2l_compat_requested &&
         PE_parse_boot_argn("b2l_pacga_siphash", &siphash, sizeof(siphash)) && siphash == 1;
+    {   /* B1L-0110 */
+        int prof = 0;
+        (void)PE_parse_boot_argn("b2l_pacprof", &prof, sizeof(prof));
+        b2l_prof_on = prof == 1;
+    }
+    {   /* B1L-0100 */
+        int fast = 1;
+        (void)PE_parse_boot_argn("b2l_pac_fastcheck", &fast, sizeof(fast));
+        b2l_compat_fastcheck = fast != 0;
+    }
     int pair = 0;
     b2l_compat_pair = b2l_compat_requested &&
         PE_parse_boot_argn("b2l_pacga_pair", &pair, sizeof(pair)) && pair == 1;
@@ -194,6 +315,21 @@ b2l_compat_validate_pc(uint64_t address, void *opaque)
     return error ? -1 : 0;
 }
 
+/*
+ * B1L-0100: the cheap check. The emulator only ever sets a user PC: whatever lies there is then fetched by the
+ * processor at EL0, which enforces execute permission itself (a non-executable or unmapped target is an instruction
+ * abort of that program, as it would be on a phone with PAC). So alignment and the user range are what keep the kernel
+ * safe; the map walk (vm_map_range_sh_lock, ~3.5 us of the ~11 us each trap cost at B1L-0098) and the copyin only
+ * restated what the hardware enforces. Two of them a trap, 20 000 to 80 000 traps a second in backboardd alone.
+ * Boot-arg b2l_pac_fastcheck=0: the full check again.
+ */
+static int
+b2l_compat_validate_pc_fast(uint64_t address, void *opaque)
+{
+    (void)opaque;
+    return ((address & 3u) || !b2l_user_range(address, sizeof(uint32_t))) ? -1 : 0;
+}
+
 static int
 b2l_compat_pacga(uint64_t a, uint64_t b, uint64_t *out, void *opaque)
 {
@@ -241,6 +377,24 @@ b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
         !b2l_arm64e_current_task()) return false;
     if (trace) b2l_early_trace("B2L COMPAT: process and EL0 gates passed\n");
     uint64_t ticket=__atomic_fetch_add(&b2l_compat_telemetry[0],1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&b2l_compat_class[b2l_compat_class_of(instruction)],1,__ATOMIC_RELAXED);
+    {
+        uint64_t trap_pc = get_saved_state_pc(state);
+        if (trap_pc >= UINT64_C(0x180000000) && trap_pc < UINT64_C(0x300000000))
+            __atomic_fetch_add(&b2l_compat_class[8],1,__ATOMIC_RELAXED);
+#ifndef B2L_COMPAT_HOST_TEST
+        if (b2l_prof_on) {   /* B1L-0110: boot-arg b2l_pacprof=1 */
+            b2l_prof_note(trap_pc, get_saved_state_lr(state), instruction, (uint32_t)proc_selfpid());   /* B1L-0101 */
+        }
+        if (b2l_watch_thread != NULL && (void *)current_thread() == b2l_watch_thread) {   /* B1L-0077 */
+            b2l_watch_class[b2l_compat_class_of(instruction)]++;
+            if (trap_pc >= UINT64_C(0x180000000) && trap_pc < UINT64_C(0x300000000)) b2l_watch_class[8]++;
+            unsigned k;
+            for (k = 0; k < B2L_WATCH_PCS && b2l_watch_pc[k] != 0 && b2l_watch_pc[k] != trap_pc; k++) {}
+            if (k < B2L_WATCH_PCS) { b2l_watch_pc[k] = trap_pc; b2l_watch_pc_n[k]++; } else b2l_watch_lost++;
+        }
+#endif
+    }
     struct b2l_compat_measurement measurement={.sample=(ticket & 1023u)==0};
     uint64_t began=measurement.sample ? mach_absolute_time() : 0;
 #ifndef B2L_COMPAT_HOST_TEST
@@ -254,11 +408,13 @@ b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
     context.sp = get_saved_state_sp(state);
     context.pc = get_saved_state_pc(state);
     context.cpsr = get_saved_state_cpsr(state);
-    if (b2l_compat_validate_pc(context.pc, &measurement)) return false;
+    if (!b2l_compat_fastcheck && b2l_compat_validate_pc(context.pc, &measurement)) return false;
+    if (b2l_compat_fastcheck && b2l_compat_validate_pc_fast(context.pc, NULL)) return false;   /* B1L-0100 */
     const struct b2l_compat_ops operations = {
         .mode = B2L_COMPAT_MODE_STRIPPED,
         .read = b2l_compat_read, .read_acquire = b2l_compat_read_acquire,
-        .validate_pc = b2l_compat_validate_pc, .pacga = b2l_compat_pacga,
+        .validate_pc = b2l_compat_fastcheck ? b2l_compat_validate_pc_fast : b2l_compat_validate_pc,
+        .pacga = b2l_compat_pacga,
         .opaque = &measurement
     };
     if (trace) b2l_early_trace("B2L COMPAT: decoder begin\n");

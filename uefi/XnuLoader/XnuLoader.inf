@@ -18,6 +18,7 @@
   DeviceTree.c
   TouchHandoff.c
   TouchDiagnostic.h
+  BoardDisplay.h
   Progress.c
   Arena.c
   BootPayload.c

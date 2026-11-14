@@ -167,6 +167,21 @@ b2l_early_panic(const char *fmt, va_list *args)
     b2l_row = b2l_col = 0;
     for (unsigned row = 0; row < b2l_rows; ++row) b2l_clear_row(row);
     b2l_early_trace("B2L FIRST PANIC: MPIDR=0x%x\n", owner - 1);
+    {
+        /* B1L-0038: the panicking CPU's own frames (frame-pointer chain), unslid, so that a photo can be symbolized */
+        extern vm_offset_t vm_kernel_slide;
+        uint64_t fp = (uint64_t)__builtin_frame_address(0), slide = (uint64_t)vm_kernel_slide;
+        b2l_string("B2L BT:");
+        for (unsigned depth = 0; depth < 14; depth++) {
+            if (fp < 0xffffff8000000000ull || (fp & 0xf) != 0) break;
+            uint64_t next = ((volatile uint64_t *)fp)[0], lr = ((volatile uint64_t *)fp)[1];
+            lr &= 0x0000007fffffffffull; lr |= 0xffffff8000000000ull;   /* (no PAC bits on this core; harmless) */
+            b2l_early_trace(" %llx", lr - slide);
+            if (next <= fp) break;
+            fp = next;
+        }
+        b2l_early_putc('\n');
+    }
     /* Record and render typed fault fields, without replaying foreign varargs.
      * Native panic handling still prints its complete message below the band. */
     if (__atomic_load_n(&b2l_first_fault.ready, __ATOMIC_ACQUIRE)) {

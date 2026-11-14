@@ -97,9 +97,9 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
     if (kind == GENERIC) {
         a = reg_zr(c, rn);           /* Rn31 is XZR, unlike Rm31. */
         b = reg_sp(c, rm);
-        if (o->pacga == NULL || o->pacga(a, b, &value, o->opaque) != 0)
-            return B2L_COMPAT_FAULT;
-        value &= UINT64_C(0xffffffff00000000);
+        /* B2L PACGA ABI v2: identical to the static/native rewrite
+         * EOR Xd, Xn, Xm, ROR #32, so trapped and rewritten sites agree. */
+        value = a ^ ((b >> 32) | (b << 32));
     } else if (kind == LOAD_AUTH || kind == LOAD_ACQUIRE) {
         address = reg_sp(c, rn);
         if (rn == 31 && (address & 15u) != 0) return B2L_COMPAT_FAULT;

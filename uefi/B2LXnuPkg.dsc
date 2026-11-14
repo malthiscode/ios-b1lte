@@ -8,6 +8,11 @@
   SUPPORTED_ARCHITECTURES         = AARCH64
   BUILD_TARGETS                  = DEBUG|RELEASE
   SKUID_IDENTIFIER               = DEFAULT
+  # Board display profile (uefi/XnuLoader/BoardDisplay.h); the defaults keep
+  # the S10+ 1:1 panel at scale 3. scripts/build-efi.sh overrides them.
+  DEFINE B2L_DISPLAY_SCALE       = 3
+  DEFINE B2L_FB_LOGICAL_W        = 0
+  DEFINE B2L_FB_LOGICAL_H        = 0
 
 [LibraryClasses]
   ArmLib|ArmPkg/Library/ArmLib/ArmBaseLib.inf
@@ -28,3 +33,6 @@
 [Components]
   B2LXnuPkg/BootSurvey/BootSurvey.inf
   B2LXnuPkg/XnuLoader/XnuLoader.inf
+
+[BuildOptions]
+  *_*_*_CC_FLAGS = -DB2L_DISPLAY_SCALE=$(B2L_DISPLAY_SCALE) -DB2L_FB_LOGICAL_W=$(B2L_FB_LOGICAL_W) -DB2L_FB_LOGICAL_H=$(B2L_FB_LOGICAL_H)

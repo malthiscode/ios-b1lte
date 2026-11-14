@@ -17,8 +17,11 @@ import subprocess
 import sys
 import time
 
-SERIAL = 'R58M33609TR'
-DEVICE = '/dev/block/sda31'
+import b2l_board
+
+# The S10+ reference serial stays the default; other boards pass --serial.
+SERIAL = os.environ.get('B2L_SERIAL', 'R58M33609TR')
+DEVICE = b2l_board.userdata()
 CHUNK = 8 * 1024 * 1024
 MAX_METADATA = 512 * 1024 * 1024
 
@@ -63,7 +66,8 @@ class AdbReader:
     def __init__(self, adb):
         self.adb = [adb, '-s', SERIAL]
         require(self.call('get-state').strip() == b'recovery', 'target must be in recovery')
-        require(self.shell('getprop ro.product.device').strip() == b'beyond2lte', 'wrong product')
+        board = b2l_board.board()
+        require(b2l_board.identity_ok(lambda name: self.shell('getprop ' + name).decode().strip(), board), 'wrong product')
         require(self.shell('id -u').strip() == b'0', 'recovery must provide root')
         resolved = self.shell('readlink -f ' + DEVICE).decode().strip()
         require(resolved == DEVICE, 'unexpected USERDATA block device')
@@ -78,7 +82,7 @@ class AdbReader:
         self.size = int(self.shell('blockdev --getsize64 ' + DEVICE).strip())
         require(1024 * 1024 <= self.size <= 2**50 and self.size % 4096 == 0, 'invalid block device size')
         self.identity = {'transport': 'ADB read only', 'serial': SERIAL,
-                         'product': 'beyond2lte', 'state': 'recovery', 'device': DEVICE}
+                         'product': board, 'state': 'recovery', 'device': DEVICE}
     def call(self, *args):
         return subprocess.check_output(self.adb + list(args), timeout=180)
     def shell(self, command):

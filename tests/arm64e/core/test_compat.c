@@ -126,11 +126,11 @@ static void test_generic(void) {
         struct b2l_compat_ctx c=ctx(),e=c;uint32_t w=word(names[n]);
         unsigned rn=(w>>5)&31,rm=(w>>16)&31,rd=w&31;
         uint64_t a=rn==31?0:c.x[rn],b=rm==31?c.sp:c.x[rm];
-        if(rd!=31)e.x[rd]=UINT64_C(0x1234567800000000);e.pc+=4;
+        /* B2L PACGA ABI v2: EOR Xd, Xn, Xm|SP, ROR #32; no callback. */
+        if(rd!=31)e.x[rd]=a^((b>>32)|(b<<32));e.pc+=4;
         assert(b2l_compat_emulate(w,&c,&o)==B2L_COMPAT_OK);same(&c,&e);
-        assert(m.arg_a==a && m.arg_b==b);
     }
-    m.fail_generic=1;fault(word("pacga_alias_n"),ctx(),&o);m.fail_generic=0;o.pacga=NULL;fault(word("pacga_zr_d"),ctx(),&o);
+    assert(m.generic_calls==0);
 }
 static void test_misc_and_random(void) {
     struct memory m={0};struct b2l_compat_ops o=ops(&m);struct b2l_compat_ctx c=ctx(),before=c;

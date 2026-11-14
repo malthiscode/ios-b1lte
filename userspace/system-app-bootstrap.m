@@ -52,21 +52,27 @@ int main(void) {
         NSLog(@"B2L APPS: unsupported owner/model/build; native migration not invoked");return 64;
     }
     // Serialize accidental duplicate launches without blocking another startup.
-    int lock=open("/private/var/run/b2l-system-app-bootstrap-v1.lock",O_RDWR|O_CREAT|O_NOFOLLOW,0600);
+    int lock=open("/private/var/run/b2l-system-app-bootstrap-v3.lock",O_RDWR|O_CREAT|O_NOFOLLOW,0600);
     if(lock<0 || flock(lock,LOCK_EX|LOCK_NB))return 65;
-    NSString *marker=@"/private/var/db/b2l-system-app-bootstrap-v1.plist";
+    NSString *marker=@"/private/var/db/b2l-system-app-bootstrap-v3.plist";
+    setvbuf(stderr,NULL,_IONBF,0);
     NSDictionary *previous=[NSDictionary dictionaryWithContentsOfFile:marker];
     NSUInteger before=installedCount();
     if([previous[@"build"] isEqual:@"23G90"] && [previous[@"complete"] boolValue] && before>0) {
         NSLog(@"B2L APPS: existing completed native migration preserved; installed=%lu",(unsigned long)before);return 0;
     }
-    // A failed trial remains explicit. Do not retry migration on every reboot.
-    if([previous[@"attempted"] boolValue]) {
-        NSLog(@"B2L APPS: previous attempt incomplete; preserving receipt for inspection");return 66;
+    // Bounded retries: an incomplete attempt is retried at most three times
+    // (platform fixes such as the installer APFS/arm64e reporting can land in
+    // between), then the receipt is preserved for inspection.
+    NSUInteger attempts=[previous[@"attempts"] unsignedIntegerValue];
+    if([previous[@"attempted"] boolValue] && attempts>=3) {
+        NSLog(@"B2L APPS: %lu incomplete attempts; preserving receipt for inspection",(unsigned long)attempts);return 66;
     }
+    NSLog(@"B2L APPS: attempt %lu of 3",(unsigned long)attempts+1);
     // Native client setup can wait for its Mach services. Bound the entire
     // one-shot process as well; launchd does not respawn it on failure.
     alarm(600);
+    NSLog(@"B2L APPS: loading DataMigration and SystemAppMigrator");
     if(!dlopen("/System/Library/PrivateFrameworks/DataMigration.framework/DataMigration",RTLD_NOW|RTLD_GLOBAL)) {
         NSLog(@"B2L APPS: DataMigration unavailable: %s",dlerror());return 67;
     }
@@ -85,7 +91,7 @@ int main(void) {
     if(![items isKindOfClass:NSDictionary.class] || [items count]==0) {
         NSLog(@"B2L APPS: plugin found no staged apps; installed=%lu",(unsigned long)before);return 71;
     }
-    NSDictionary *attempt=@{@"build":@"23G90",@"attempted":@YES,@"complete":@NO,@"installedBefore":@(before),@"stagedCandidates":@([items count])};
+    NSDictionary *attempt=@{@"build":@"23G90",@"attempted":@YES,@"attempts":@(attempts+1),@"complete":@NO,@"installedBefore":@(before),@"stagedCandidates":@([items count])};
     if(![attempt writeToFile:marker atomically:YES]) {NSLog(@"B2L APPS: cannot persist attempt receipt");return 72;}
     NSLog(@"B2L APPS: invoking shipped SystemAppMigrator; staged=%lu installedBefore=%lu",(unsigned long)[items count],(unsigned long)before);
     BOOL result=NO;

@@ -28,6 +28,7 @@
  * shared-event selectors return kIOReturnUnsupported (logged once).
  */
 #include "B2LSurface.h"
+#include "B2LPerf.h"
 
 #if defined(B2L)
 #include <IOKit/IOService.h>
@@ -85,6 +86,21 @@ static uint32_t      b2l_surface_next_id = 1;
 static uint32_t      b2l_surface_creates_logged;
 static uint64_t      b2l_surface_wired;       /* bytes of buffer surfaces */
 #define B2L_SURFACE_WIRED_MAX         (512ull << 20)
+extern "C" uint64_t b2l_surface_wired_bytes(void) { return __atomic_load_n(&b2l_surface_wired, __ATOMIC_RELAXED); }   /* B1L-0119 */
+
+/* B1L-0096: the panel's shape (b2l_surface_set_scanout_shape) and how many scan-out surfaces exist */
+static uint32_t b2l_scanout_w, b2l_scanout_h, b2l_scanout_bpr;
+static bool b2l_scanout_contig;   /* B1L-0097: contiguous memory only when the display can flip */
+static volatile SInt32 b2l_scanout_count;
+
+void
+b2l_surface_set_scanout_shape(uint32_t width, uint32_t height, uint32_t bytesPerRow, bool contiguous)
+{
+	b2l_scanout_contig = contiguous;
+	b2l_scanout_h = height;
+	b2l_scanout_bpr = bytesPerRow;
+	b2l_scanout_w = width;
+}
 
 OSDefineMetaClassAndStructors(B2LSurface, OSObject);
 
@@ -93,6 +109,9 @@ B2LSurface::free()
 {
 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&b2l_surface_wired);
+	}
+	if (scanoutPhys != 0 && OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+		OSDecrementAtomic(&b2l_scanout_count);   /* B1L-0096 */
 	}
 	OSSafeReleaseNULL(properties);
 	OSSafeReleaseNULL(serializedProperties);
@@ -254,7 +273,56 @@ b2l_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
 	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
 	s->mapCache = kIOMapWriteCombineCache;
+	s->scanoutPhys = phys;   /* B1L-0096: the panel's own memory */
 	if (s->memory == NULL || !b2l_surface_publish(s)) {
+		s->release();
+		return NULL;
+	}
+	return s;
+}
+
+B2LSurface *
+b2l_surface_create_memory(uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat, bool contiguous)
+{
+	B2LSurface *s = b2l_surface_alloc();
+	if (s == NULL) {
+		return NULL;
+	}
+	s->width = width;
+	s->height = height;
+	s->bytesPerRow = bytesPerRow;
+	s->bytesPerElement = 4;
+	s->elementWidth = s->elementHeight = 1;
+	s->pixelFormat = pixelFormat;
+	s->allocSize = (uint32_t)round_page((uint64_t)bytesPerRow * height);
+	/* B1L-0098: contiguous and write-combined when the display can flip to it */
+	IOBufferMemoryDescriptor *mem = NULL;
+	if (contiguous) {
+		mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+		    s->allocSize, 0x00000000FFFFF000ULL);
+		addr64_t phys = mem != NULL ? mem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+		if (mem != NULL && (phys == 0 || phys + s->allocSize > 0x100000000ULL)) {
+			mem->release();
+			mem = NULL;
+		} else if (mem != NULL) {
+			s->scanoutPhys = phys;
+		}
+	}
+	if (mem == NULL) {
+		mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+	}
+	if (mem == NULL) {
+		s->release();
+		return NULL;
+	}
+	OSAddAtomic64(s->allocSize, (volatile SInt64 *)&b2l_surface_wired);
+	bzero(mem->getBytesNoCopy(), s->allocSize);
+	s->memory = mem;
+	s->mapCache = s->scanoutPhys != 0 ? kIOMapWriteCombineCache : kIOMapDefaultCache;
+	s->flushOnce = s->scanoutPhys == 0;
+	if (!b2l_surface_publish(s)) {
 		s->release();
 		return NULL;
 	}
@@ -311,6 +379,17 @@ b2l_surface_layout(B2LSurface *s, OSDictionary *props)
 	    b2l_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
 	if (s->bytesPerRow < (uint64_t)b2l_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
 		return kIOReturnBadArgument;
+	}
+	/* B1L-0099: the Mali takes a linear surface's rows only at a multiple of 64 bytes (the driver refuses the import
+	 * otherwise). backboardd asked for 352-byte rows for the RG8 source of compute_average_luma, the luminance the
+	 * Liquid Glass tint follows: its single-plane surfaces get rows rounded up to 64, which the caller reads back. */
+	if ((s->bytesPerRow & (B2L_SURFACE_ROW_ALIGN - 1)) != 0 && props->getObject("IOSurfacePlaneInfo") == NULL) {
+		char who[32];
+		proc_selfname(who, sizeof(who));
+		/* B1L-0103: SpringBoard too -- it makes the 168x124 'LA08' surface backboardd's compute_average_luma reads */
+		if (strcmp(who, "backboardd") == 0 || strcmp(who, "SpringBoard") == 0) {
+			s->bytesPerRow = (s->bytesPerRow + B2L_SURFACE_ROW_ALIGN - 1) & ~(uint32_t)(B2L_SURFACE_ROW_ALIGN - 1);
+		}
 	}
 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * b2l_div_up(s->height, s->elementHeight);
 
@@ -444,6 +523,9 @@ OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
 
 static uint64_t b2l_surf_logged;      /* selectors / traps already logged (< 64) */
 
+/* B1L-0137: ensemble tag, verified by b1l-build.sh before packaging the BOOT image. */
+static const char b2l_kernel_set[] __attribute__((used)) = "b2l-metal-v88";
+
 static void
 b2l_surf_log_once(const char *what, uint32_t n)
 {
@@ -455,6 +537,17 @@ b2l_surf_log_once(const char *what, uint32_t n)
 	char name[32];
 	proc_selfname(name, sizeof(name));
 	IOLog("B2L SURF: %s %s %u\n", name, what, n);
+}
+
+/* B1L-0137: log one IOSurface operation with the surface id and the calling
+ * process, so we can see who touches the 240x240 LA08 icon-snapshot surfaces
+ * and why backboardd never imports them. No "once" limit: each call is logged. */
+static void
+b2l_surf_log_op(const char *what, uint32_t id, const char *result)
+{
+	char name[32];
+	proc_selfname(name, sizeof(name));
+	IOLog("B2L SURF: %s %s id=%u %s\n", name, what, id, result);
 }
 
 bool
@@ -590,7 +683,17 @@ b2l_surface_fill_result(B2LSurface *s, B2LSurfaceRef *ref, uint8_t *out)
     put64(out,0x20,s->allocSize);put64(out,0x28,s->width);
     put64(out,0x30,s->height);put64(out,0x38,s->bytesPerRow);
     put64(out,0x40,s->offset);put32(out,0x48,s->pixelFormat);
-    put64(out,0x50,s->allocSize);put32(out,0x58,0); /* single-plane only */
+    put64(out,0x50,s->allocSize);put32(out,0x58,s->planeCount);
+    /* Per-plane records (iOS 26 IOSurfaceClient +0xf8 + 0x98*n, i.e. result +0x88 + 0x98*n),
+     * from IOSurfaceClientGet{Width,Height,BaseAddress,BytesPerRow,Size,BytesPerElement,
+     * ElementWidth,ElementHeight,CompressionType}OfPlane. Compression (+0x6c) stays 0. */
+    for(unsigned i=0;i<s->planeCount && i<B2L_SURFACE_MAX_PLANES;i++){
+        const struct b2l_surface_plane *p=&s->planes[i];uint32_t r=0x88+0x98*i;
+        if(r+0x98>B2L_SURFACE_RESULT_SIZE)break;
+        put64(out,r+0x00,p->width);put64(out,r+0x08,p->height);
+        put64(out,r+0x18,p->offset);put64(out,r+0x20,p->bytesPerRow);put64(out,r+0x28,p->size);
+        memcpy(out+r+0x30,&p->bytesPerElement,2);out[r+0x32]=p->elementWidth;out[r+0x33]=p->elementHeight;
+    }
     memcpy(out+0x60,&s->bytesPerElement,2);out[0x62]=s->elementWidth;out[0x63]=s->elementHeight;
     put32(out,0x64,s->cacheMode);put32(out,0x70,s->parentID);
 
@@ -684,13 +787,48 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	}
 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
 	ret = b2l_surface_layout(s, props);
-    if(ret==kIOReturnSuccess && s->planeCount) ret=kIOReturnUnsupported;
+    /* Multi-plane (YUV) surfaces are described per plane in the lock result. */
 	if (ret == kIOReturnSuccess) {
 		IOBufferMemoryDescriptor *mem = NULL;
+		bool scanout = false;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&b2l_surface_wired) +
 		    s->allocSize <= B2L_SURFACE_WIRED_MAX) {
-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+			/* B1L-0096: backboardd's panel-sized BGRA surfaces, physically contiguous below 4 GiB (the display's
+			 * DMA takes a 32-bit address) and write-combined, so the display can show them without a copy and the
+			 * GPU's use of them needs no cache maintenance */
+			char who[32];
+			proc_selfname(who, sizeof(who));
+			if (b2l_scanout_contig && b2l_scanout_w != 0 && s->width == b2l_scanout_w && s->height == b2l_scanout_h &&
+			    s->bytesPerRow >= b2l_scanout_bpr && s->bytesPerRow <= b2l_scanout_bpr + 1024 && (s->bytesPerRow & 63) == 0 &&
+			    s->planeCount == 0 && s->pixelFormat == 0x42475241 &&
+			    s->bytesPerElement == 4 && strcmp(who, "backboardd") == 0 && b2l_scanout_count < 4) {
+				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous |
+				    kIOMapWriteCombineCache, s->allocSize, 0x00000000FFFFF000ULL);
+				if (mem != NULL) {
+					addr64_t phys = mem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+					if (phys != 0 && phys + s->allocSize <= 0x100000000ULL) {
+						scanout = true;
+						s->scanoutPhys = phys;
+						OSIncrementAtomic(&b2l_scanout_count);
+						IOLog("B2L SURF: scan-out surface for backboardd at %#llx (%u bytes)\n",
+						    (unsigned long long)phys, s->allocSize);
+					} else {
+						mem->release();
+						mem = NULL;
+					}
+				}
+			}
+			if (mem == NULL) {
+				/* B1L-0098: backboardd's panel-sized BGRA surfaces are write-combined even when not contiguous:
+				 * the GPU draws them, nothing of theirs is ever in a processor cache, no cleaning is needed */
+				bool wc = b2l_scanout_w != 0 && s->width == b2l_scanout_w && s->height == b2l_scanout_h &&
+				    s->planeCount == 0 && s->pixelFormat == 0x42475241 && strcmp(who, "backboardd") == 0;
+				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+				    kIODirectionInOut | kIOMemoryKernelUserShared | (wc ? kIOMapWriteCombineCache : 0),
+				    s->allocSize, page_size);
+				scanout = wc && mem != NULL;   /* (write-combined; scanoutPhys stays 0) */
+			}
 		}
 		if (mem == NULL) {
 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&b2l_surface_wired);
@@ -698,13 +836,21 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		} else {
 			bzero(mem->getBytesNoCopy(), s->allocSize);
 			s->memory = mem;
-			s->mapCache = kIOMapDefaultCache;
+			s->mapCache = scanout ? kIOMapWriteCombineCache : kIOMapDefaultCache;
+			if (b2l_scanout_w != 0 && s->width == b2l_scanout_w && s->height == b2l_scanout_h &&
+			    s->planeCount == 0 && s->pixelFormat == 0x42475241) {
+				char who2[32];
+				proc_selfname(who2, sizeof(who2));
+				s->flushOnce = strcmp(who2, "backboardd") == 0;   /* B1L-0097 */
+			}
 			if (!b2l_surface_publish(s)) {
 				ret = kIOReturnNoResources;
 			}
 		}
 	}
-	if (ret != kIOReturnSuccess || b2l_surface_creates_logged < 64) {
+	/* B1L-0133: every surface that is not plain 'BGRA' too (masks, glyphs, YCbCr), up to 600 a boot */
+	if (ret != kIOReturnSuccess || b2l_surface_creates_logged < 64 ||
+	    (s->pixelFormat != 0x42475241 && b2l_surface_creates_logged < 600)) {
 		char name[32];
 		proc_selfname(name, sizeof(name));
 		b2l_surface_creates_logged++;
@@ -727,6 +873,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
     __unused void *reference)
 {
+    B2LCallTimer b2l_timer(B2L_CALL_SURF, selector);   /* B1L-0102 */
     static unsigned samples;
     if(__atomic_fetch_add(&samples,1,__ATOMIC_RELAXED)<64)
         b2l_diag_record("B2L SURF CALL: pid=%d selector=%u scalar_in=%u struct_in=%llu struct_out=%llu\n",
@@ -773,11 +920,13 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kB2LSurfaceLookup: {
 		B2LSurface *s = b2l_surface_copy((uint32_t)arg0);
 		IOReturn ret = kIOReturnNotFound;
+		const char *result = "notfound";
 		if (s != NULL) {
 			ret = b2l_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
+			result = (ret == kIOReturnSuccess) ? "found" : "refused";
 			s->release();
 		}
-		b2l_surf_log_once("sel", selector);
+		b2l_surf_log_op("lookup", (uint32_t)arg0, result);
 		return ret;
 	}
 	case kB2LSurfaceLookupFromPort: {
@@ -793,6 +942,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 	case kB2LSurfaceCreatePort: {
 		B2LSurface *s = b2l_surface_copy((uint32_t)arg0);
+		b2l_surf_log_op("createport", (uint32_t)arg0, s != NULL ? "ok" : "notfound");
 		if (s == NULL || args->scalarOutputCount < 1) {
 			OSSafeReleaseNULL(s);
 			return kIOReturnNotFound;
@@ -800,9 +950,20 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutput[0] = b2l_surface_port_in_task(s, fTask);
 		args->scalarOutputCount = 1;
 		s->release();
-		b2l_surf_log_once("sel", selector);
 		return kIOReturnSuccess;
 	}
+	/* B1L-0134: calls chronod (widgets, Control Center controls) makes on its CoreVideo YCbCr surfaces, answered
+	 * as done with nothing to report: 11 (a transaction/wiring query), 20 SetPurgeable, 21 SetOwnership,
+	 * 54 SetCoreVideoBridgedKeys. "Unsupported" made it drop the surface and start again, 15 times a boot. */
+	case 11: case 17: case 20: case 21: case 54:
+		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+			args->scalarOutput[i] = 0;
+		}
+		if (args->structureOutput != NULL && args->structureOutputSize != 0) {
+			bzero(args->structureOutput, args->structureOutputSize);
+		}
+		b2l_surf_log_once("accepted", selector);
+		return kIOReturnSuccess;
     default:
         b2l_surf_log_once("unsupported",selector);
         return kIOReturnUnsupported;
@@ -1046,6 +1207,8 @@ IOSurfaceRootUserClient::metadata(uint32_t selector, IOExternalMethodArguments *
 	}
 	B2LSurface *s = b2l_surface_held(fLock, fRefs, id);
 	if (s == NULL) { if (input) IOFreeData(input, size); return kIOReturnNotFound; }
+	if (selector == kB2LSurfaceSetValue || selector == kB2LSurfaceCopyValues)
+		b2l_surf_log_op("metadata", id, selector == kB2LSurfaceSetValue ? "setvalue" : "copyvalues");
 	OSObject *object = NULL;
 	OSArray *array = NULL;
 	if (selector == kB2LSurfaceSetValue) {

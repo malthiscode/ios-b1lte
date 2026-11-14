@@ -362,8 +362,34 @@ private:
 	bool fDown[B2L_TOUCH_FINGERS];
 	IOFixed fX[B2L_TOUCH_FINGERS];
 	IOFixed fY[B2L_TOUCH_FINGERS];
+	UInt32 fEdge[B2L_TOUCH_FINGERS];	/* B1L-0165: edge flags fixed at touch-down */
 };
 OSDefineMetaClassAndStructors(B2LHIDTouch, IOHIDEventService);
+
+/*
+ * B1L-0165: Apple's touch firmware marks a touch that starts at a screen edge in the digitizer event mask
+ * (FromEdgeTip, plus the swipe direction in bits 24-27); UIKit reads it into UITouch._edgeType/_edgeAim
+ * (_UIEventHIDTouchEdgeTypeForHIDEvent) and SpringBoard's home/app-switcher gesture needs it.
+ * Band: 3 % of the 0..4095 range (~90 px on the 3040 px panel).
+ */
+#define B2L_EDGE_BAND 123
+static UInt32
+b2l_touch_edge(int x, int y)
+{
+	if (y >= 4095 - B2L_EDGE_BAND) {
+		return kIOHIDDigitizerEventFromEdgeTip | kIOHIDDigitizerEventSwipeUp;
+	}
+	if (y <= B2L_EDGE_BAND) {
+		return kIOHIDDigitizerEventFromEdgeTip | kIOHIDDigitizerEventSwipeDown;
+	}
+	if (x <= B2L_EDGE_BAND) {
+		return kIOHIDDigitizerEventFromEdgeTip | kIOHIDDigitizerEventSwipeRight;
+	}
+	if (x >= 4095 - B2L_EDGE_BAND) {
+		return kIOHIDDigitizerEventFromEdgeTip | kIOHIDDigitizerEventSwipeLeft;
+	}
+	return 0;
+}
 
 static B2LHIDButtons *gB2LButtons;
 static B2LHIDTouch *gB2LTouch;
@@ -449,6 +475,9 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		IOLockUnlock(fLock);
 		return;
 	}
+	if (!was && down) {
+		fEdge[finger] = b2l_touch_edge(x, y);
+	}
 
 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
 	if (!collection) {
@@ -485,6 +514,7 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, i);
 		child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity, i + 2);
 		child->setIntegerValue(kIOHIDEventFieldDigitizerTouch, d);
+		mask |= fEdge[i];	/* B1L-0165 */
 		child->setIntegerValue(kIOHIDEventFieldDigitizerEventMask, mask);
 		collection->appendChild(child);
 		child->release();
@@ -492,6 +522,9 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		any |= d;
 	}
 	fDown[finger] = down;
+	if (!down) {
+		fEdge[finger] = 0;
+	}
 	if (down) {
 		fX[finger] = nx;
 		fY[finger] = ny;
@@ -506,7 +539,8 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 
 	if (was != down) {
 		uint64_t ns=0;absolutetime_to_nanoseconds(now,&ns);
-		IOLog("B2L HID: touch %d %s at %d,%d t_us=%llu\n", finger, down ? "down" : "up", x, y, ns/1000);
+		IOLog("B2L HID: touch %d %s at %d,%d edge=0x%x t_us=%llu\n", finger, down ? "down" : "up", x, y,
+		    (unsigned)(cmask & 0x0f003800), ns/1000);
 	}
 	dispatchEvent(collection);
 	uint64_t dispatchNS=0;

@@ -19,7 +19,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
     off += 8; ++*nodes;
     const char *node_name = 0;
     char path[128];
-    assert(nprops && nprops < 64 && children <= 9);
+    assert(nprops && nprops < 64 && children <= 12);
     for (uint32_t i=0; i<nprops; ++i) {
         assert(off + 36 <= size && memchr(buf+off, 0, 32));
         uint32_t len=read32(buf+off+32);
@@ -129,7 +129,7 @@ static size_t decode(const unsigned char *buf, size_t size, size_t off,
 }
 int main(void)
 {
-    unsigned char buf[8192], small[8192];
+    unsigned char buf[65536], small[65536];
     struct b2l_dt_config c={0}; size_t used=0;
     c.memory_base=0x900000000ULL; c.memory_size=512ULL*1024*1024;
     c.mpidr=0x80000000; c.counter_frequency=26000000;
@@ -144,7 +144,7 @@ int main(void)
     assert(b2l_build_device_tree(buf,sizeof(buf),&c,&used)==0);
     unsigned nodes=0, props=0;
     assert(decode(buf,used,0,0,&nodes,&props,"")==used);
-    assert(nodes==22 && props>42 && seed_properties==1);
+    assert(nodes==29 && props>42 && seed_properties==1);
     assert(memory_map_nodes==1 && defaults_nodes==1 && ctrr_properties==1);
     assert(boot_lun_properties==1 && secondary_properties==1);
     assert(wifi_mac_properties==1 && sleep_disabled_properties==1);

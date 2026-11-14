@@ -302,6 +302,24 @@ b2l_compat_read_acquire(uint64_t address, unsigned width, uint64_t *out, void *o
     return error;
 }
 
+/* STLUR* (LRCPC2): release barrier, then the store. 4 and 8 bytes are single-copy atomic (copyout_atomic*).
+ * shortcut: 1- and 2-byte stores go through copyout, which XNU does not promise to make one access; the 23G90 cache
+ * has 3 STLURH and no STLURB in code (tools/scan-isa.py). Add an atomic halfword copyout if one ever matters. */
+static int
+b2l_compat_write_release(uint64_t address, unsigned width, uint64_t value, void *opaque __unused)
+{
+    if ((width != 1 && width != 2 && width != 4 && width != 8) ||
+        !b2l_user_range(address, width) || (address & (width - 1u))) return -1;
+#ifndef B2L_COMPAT_HOST_TEST
+    __asm__ volatile("dmb ish" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+    if (width == 8) return copyout_atomic64(value, address) ? -1 : 0;
+    if (width == 4) return copyout_atomic32((uint32_t)value, address) ? -1 : 0;
+    return copyout(&value, address, width) ? -1 : 0;   /* little endian: the low bytes */
+}
+
 #if B2L_ARM64E_DIAG
 /* The full check of B1L-0099 and before (boot-arg b2l_pac_fastcheck=0), kept for measurements. */
 static int
@@ -382,7 +400,8 @@ b2l_arm64e_compat_emulate(arm_saved_state_t *state, uint32_t instruction)
         .mode = B2L_COMPAT_MODE_STRIPPED,
         .read = b2l_compat_read, .read_acquire = b2l_compat_read_acquire,
         .validate_pc = b2l_compat_validate_pc_fast,
-        .read_d = b2l_compat_read_d
+        .read_d = b2l_compat_read_d,
+        .write_release = b2l_compat_write_release
     };
 #if B2L_ARM64E_DIAG
     b2l_diag_trap(state, instruction);

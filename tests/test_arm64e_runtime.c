@@ -91,6 +91,9 @@ static void vm_map_range_sh_unlock(vm_map_lock_ctx_t ctx,vm_map_t *map){
 static int copyin(uint64_t a,void*out,unsigned n){assert(!map_locked);if(copy_fault||a<0x1000||a>0x4000||n>0x4000-a)return -1;memcpy(out,memory+a,n);return 0;}
 static int copyin_atomic32(uint64_t a,uint32_t*out){assert(!(a&3));++atomic32_calls;if(atomic32_calls==atomic32_fail_at)return -1;return copyin(a,out,4);}
 static int copyin_atomic64(uint64_t a,uint64_t*out){assert(!(a&7));return copyin(a,out,8);}
+static int copyout(const void*in,uint64_t a,unsigned n){if(copy_fault||a<0x1000||a>0x4000||n>0x4000-a)return -1;memcpy(memory+a,in,n);return 0;}
+static int copyout_atomic32(uint32_t v,uint64_t a){assert(!(a&3));return copyout(&v,a,4);}
+static int copyout_atomic64(uint64_t v,uint64_t a){assert(!(a&7));return copyout(&v,a,8);}
 static unsigned early_log_bytes;
 static void b2l_early_trace(const char *fmt, ...){assert(fmt);}
 static void b2l_early_putc(char c){assert(c);++early_log_bytes;}

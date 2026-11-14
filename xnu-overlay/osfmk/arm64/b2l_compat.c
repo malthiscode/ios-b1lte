@@ -76,9 +76,9 @@ enum b2l_compat_result
 b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
                    const struct b2l_compat_ops *o)
 {
-    enum { IDENTITY, BRANCH, GENERIC, LOAD_AUTH, LOAD_ACQUIRE, JSCVT } kind;
+    enum { IDENTITY, BRANCH, GENERIC, LOAD_AUTH, LOAD_ACQUIRE, JSCVT, NOP, READ_ZERO, RCPC2 } kind;
     unsigned rn = (i >> 5) & 31u, rd = i & 31u;
-    unsigned rm = (i >> 16) & 31u, width = 8;
+    unsigned rm = (i >> 16) & 31u, width = 8, opc = 0;
     int link = 0, wb = 0;
     uint64_t next, value = 0, address = 0, a = 0, b = 0;
     struct b2l_compat_ctx candidate;
@@ -110,6 +110,22 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
         width = 1u << (i >> 30);
     } else if ((i & UINT32_C(0xfffffc00)) == UINT32_C(0x1e7e0000)) {
         kind = JSCVT;                /* FJCVTZS Wd, Dn: Rn names a SIMD/FP register */
+    } else if (i == UINT32_C(0xd50330ff) ||                          /* SB (v8.5): a speculation barrier only */
+               (i & UINT32_C(0xfffff0ff)) == UINT32_C(0xd503405f) || /* MSR DIT, #imm (v8.4) */
+               (i & UINT32_C(0xfffff0ff)) == UINT32_C(0xd503403f) || /* MSR SSBS, #imm (v8.5) */
+               (i & UINT32_C(0xffffffe0)) == UINT32_C(0xd51b42a0) || /* MSR DIT|SSBS, Xt (S3_3_C4_C2_5/6) */
+               (i & UINT32_C(0xffffffe0)) == UINT32_C(0xd51b42c0)) {
+        /* Timing and speculation controls with no architectural effect on data: none of them exists here. */
+        kind = NOP;
+    } else if ((i & UINT32_C(0xffffffe0)) == UINT32_C(0xd53b42a0) || /* MRS Xt, DIT|SSBS: reads as clear */
+               (i & UINT32_C(0xffffffe0)) == UINT32_C(0xd53b42c0)) {
+        kind = READ_ZERO;
+    } else if ((i & UINT32_C(0x3f200c00)) == UINT32_C(0x19000000)) {
+        /* LDAPUR* and STLUR* (v8.4 LRCPC2): size 011001 opc 0 imm9 00 Rn Rt */
+        width = 1u << (i >> 30);
+        opc = (i >> 22) & 3u;
+        if ((width == 8 && opc >= 2u) || (width == 4 && opc == 3u)) return B2L_COMPAT_UNHANDLED;   /* unallocated */
+        kind = RCPC2;
     } else {
         return B2L_COMPAT_UNHANDLED;
     }
@@ -150,6 +166,24 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
             if (width != 8) value &= (UINT64_C(1) << (width * 8u)) - 1u;
         }
     }
+    if (kind == RCPC2) {
+        unsigned imm9 = (i >> 12) & 511u;
+        address = reg_sp(c, rn) + (uint64_t)(int64_t)(imm9 >= 256u ? (int)imm9 - 512 : (int)imm9);
+        if (rn == 31 && (c->sp & 15u) != 0) return B2L_COMPAT_FAULT;
+        /* No FEAT_LSE2 here: an unaligned acquire/release access is an alignment fault, as on this processor. */
+        if ((address & (width - 1u)) != 0 || address > UINT64_MAX - (width - 1u)) return B2L_COMPAT_FAULT;
+        if (opc == 0) {
+            if (o->write_release == NULL || o->write_release(address, width, reg_zr(c, rd), o->opaque) != 0)
+                return B2L_COMPAT_FAULT;
+        } else {
+            if (o->read_acquire == NULL || o->read_acquire(address, width, &value, o->opaque) != 0)
+                return B2L_COMPAT_FAULT;
+            unsigned bits = width * 8u;
+            if (width != 8) value &= (UINT64_C(1) << bits) - 1u;
+            if (opc >= 2u && width != 8 && (value >> (bits - 1u)) & 1u) value |= ~UINT64_C(0) << bits;   /* sign */
+            if (opc == 3u) value &= UINT32_MAX;                                  /* Wt destination */
+        }
+    }
     int z = 0;
     if (kind == JSCVT) {
         uint64_t bits;
@@ -163,7 +197,8 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
         candidate.cpsr = (c->cpsr & UINT32_C(0x0fffffff)) | (z ? UINT32_C(0x40000000) : 0);
     }
     if (kind == BRANCH && link) candidate.x[30] = c->pc + 4u;
-    if (kind == GENERIC || kind == LOAD_AUTH || kind == LOAD_ACQUIRE)
+    if (kind == GENERIC || kind == LOAD_AUTH || kind == LOAD_ACQUIRE || kind == READ_ZERO ||
+        (kind == RCPC2 && opc != 0))
         write_zr(&candidate, rd, value);
     if (kind == LOAD_AUTH && wb) {
         if (rn == 31) candidate.sp = address;

@@ -42,6 +42,9 @@ struct b2l_compat_ops {
     void *opaque;
     /* B2L: low 64 bits of the trapping thread's SIMD/FP register Vn (n < 32), for FJCVTZS. NULL: FJCVTZS faults. */
     int (*read_d)(unsigned n, uint64_t *out, void *opaque);
+    /* B2L: store-release for STLUR* (v8.4 LRCPC2): at least a full barrier before an aligned store of width bytes
+     * (value's low bytes). NULL: STLUR faults. */
+    int (*write_release)(uint64_t address, unsigned width, uint64_t value, void *opaque);
 };
 
 /* FJCVTZS (ARMv8.3 JSCVT), integer-only: JavaScript ToInt32 of the double whose IEEE bits are given.

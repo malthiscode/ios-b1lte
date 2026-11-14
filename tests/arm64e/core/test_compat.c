@@ -20,8 +20,12 @@ static int read_mem(uint64_t a,unsigned w,uint64_t *out,void *v) {
 static int acquire_mem(uint64_t a,unsigned w,uint64_t *out,void *v) {
     struct memory *m=v;m->acquire_calls++;return read_mem(a,w,out,v);
 }
+static uint64_t stored_at,stored_value;static unsigned stored_width;
+static int write_rel(uint64_t a,unsigned w,uint64_t v,void *p) {
+    struct memory *m=p;if(m->fail||a<0x1000||a>UINT64_C(0xffffffff)-w+1)return 1;stored_at=a;stored_width=w;stored_value=v;return 0;
+}
 static struct b2l_compat_ops ops(struct memory *m) {
-    struct b2l_compat_ops o={B2L_COMPAT_MODE_STRIPPED,read_mem,acquire_mem,pc,m,NULL};return o;
+    struct b2l_compat_ops o={B2L_COMPAT_MODE_STRIPPED,read_mem,acquire_mem,pc,m,NULL,write_rel};return o;
 }
 static struct b2l_compat_ctx ctx(void) {
     struct b2l_compat_ctx c;memset(&c,0,sizeof(c));
@@ -187,4 +191,45 @@ static void test_fjcvtzs(void){
     assert(b2l_compat_emulate(0x1e7e0400,&c,&o)==B2L_COMPAT_UNHANDLED);       /* neighbouring opcode not swallowed */
     puts("FJCVTZS: edges + 2000000 random doubles vs host ToInt32, Z flag, WZR, missing accessor PASS");
 }
-int main(void) {test_fjcvtzs();test_identity();test_branches();test_loads();test_generic();test_misc_and_random();puts("compat core fixtures + 200000 C/assembly differential cases passed");return 0;}
+/* LDAPUR* and STLUR* (encodings checked with llvm-mc +rcpc-immo), SB, DIT and SSBS controls */
+static void test_v84(void) {
+    struct memory m={0};struct b2l_compat_ops o=ops(&m);struct b2l_compat_ctx c,e;
+    /* ldapur w0,[x1] */
+    m.value=UINT64_C(0xfedcba9887654321);c=ctx();e=c;
+    assert(b2l_compat_emulate(0x99400020,&c,&o)==B2L_COMPAT_OK);assert(m.address==c.x[1]&&m.width==4&&m.acquire_calls==1);
+    e.x[0]=0x87654321;e.pc+=4;same(&c,&e);
+    /* ldapursh w0,[x1]: sign to 32 bits, upper half zero */
+    m.value=0x8001;c=ctx();e=c;assert(b2l_compat_emulate(0x59c00020,&c,&o)==B2L_COMPAT_OK);e.x[0]=0xffff8001;e.pc+=4;same(&c,&e);
+    /* ldapursh x0,[x1] (opc 10): sign to 64 bits */
+    c=ctx();e=c;assert(b2l_compat_emulate(0x59800020,&c,&o)==B2L_COMPAT_OK);e.x[0]=UINT64_C(0xffffffffffff8001);e.pc+=4;same(&c,&e);
+    /* ldapursw x2,[x3,#-4] (size 10 opc 10, imm9 = -4) */
+    m.value=0x80000000;c=ctx();e=c;uint32_t w=0x99800000u|(0x1fcu<<12)|(3u<<5)|2u;
+    assert(b2l_compat_emulate(w,&c,&o)==B2L_COMPAT_OK);assert(m.address==c.x[3]-4);e.x[2]=UINT64_C(0xffffffff80000000);e.pc+=4;same(&c,&e);
+    /* ldapur x4,[sp,#16] */
+    m.value=UINT64_C(0x1122334455667788);c=ctx();e=c;w=0xd9400000u|(16u<<12)|(31u<<5)|4u;
+    assert(b2l_compat_emulate(w,&c,&o)==B2L_COMPAT_OK);assert(m.address==c.sp+16);e.x[4]=m.value;e.pc+=4;same(&c,&e);
+    /* stlur w5,[x6,#8] and stlurh wzr,[x6] */
+    c=ctx();e=c;w=0x99000000u|(8u<<12)|(6u<<5)|5u;assert(b2l_compat_emulate(w,&c,&o)==B2L_COMPAT_OK);
+    assert(stored_at==c.x[6]+8&&stored_width==4&&stored_value==c.x[5]);e.pc+=4;same(&c,&e);
+    c=ctx();w=0x59000000u|(6u<<5)|31u;assert(b2l_compat_emulate(w,&c,&o)==B2L_COMPAT_OK);assert(stored_width==2&&stored_value==0);
+    /* misaligned, SP misaligned, failing store, missing store op, unallocated encodings */
+    c=ctx();c.x[1]+=2;fault(0x99400020,c,&o);
+    c=ctx();c.sp+=8;fault(0xd9400000u|(31u<<5),c,&o);
+    m.fail=1;fault(0x99000020,ctx(),&o);m.fail=0;
+    o.write_release=NULL;fault(0x99000020,ctx(),&o);o=ops(&m);
+    c=ctx();assert(b2l_compat_emulate(0xd9800020,&c,&o)==B2L_COMPAT_UNHANDLED);   /* size 11 opc 10 */
+    assert(b2l_compat_emulate(0x99c00020,&c,&o)==B2L_COMPAT_UNHANDLED);           /* size 10 opc 11 */
+    assert(b2l_compat_emulate(0x99400420,&c,&o)==B2L_COMPAT_UNHANDLED);           /* bits 11:10 != 00 */
+    /* sb, msr dit/ssbs #imm and Xt: no effect but the PC */
+    const uint32_t nops[]={0xd50330ff,0xd503415f,0xd503405f,0xd503403f,0xd503413f,0xd51b42a0,0xd51b42c3};
+    for(unsigned k=0;k<sizeof(nops)/sizeof(*nops);k++){c=ctx();e=c;assert(b2l_compat_emulate(nops[k],&c,&o)==B2L_COMPAT_OK);e.pc+=4;same(&c,&e);}
+    /* mrs x5,dit / mrs x7,ssbs read 0; mrs xzr leaves registers */
+    c=ctx();e=c;assert(b2l_compat_emulate(0xd53b42a5,&c,&o)==B2L_COMPAT_OK);e.x[5]=0;e.pc+=4;same(&c,&e);
+    c=ctx();e=c;assert(b2l_compat_emulate(0xd53b42c7,&c,&o)==B2L_COMPAT_OK);e.x[7]=0;e.pc+=4;same(&c,&e);
+    c=ctx();e=c;assert(b2l_compat_emulate(0xd53b42df,&c,&o)==B2L_COMPAT_OK);e.pc+=4;same(&c,&e);
+    /* neighbours are not swallowed: S3_3_C4_C2_4 and _7, SB's neighbour (dsb #0 form) */
+    assert(b2l_compat_emulate(0xd51b4280,&c,&o)==B2L_COMPAT_UNHANDLED&&b2l_compat_emulate(0xd53b42e0,&c,&o)==B2L_COMPAT_UNHANDLED);
+    assert(b2l_compat_emulate(0xd50330df,&c,&o)==B2L_COMPAT_UNHANDLED);
+    puts("v8.4/8.5: LDAPUR/LDAPURS/STLUR (sign, offset, SP, faults, unallocated), SB, DIT, SSBS PASS");
+}
+int main(void) {test_v84();test_fjcvtzs();test_identity();test_branches();test_loads();test_generic();test_misc_and_random();puts("compat core fixtures + 200000 C/assembly differential cases passed");return 0;}

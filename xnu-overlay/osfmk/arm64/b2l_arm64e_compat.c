@@ -143,10 +143,12 @@ b2l_arm64e_prof_report(void)
 static unsigned
 b2l_compat_class_of(uint32_t i)
 {
-    if ((i & UINT32_C(0xffffc000)) == UINT32_C(0xdac10000)) return 0;
+    if ((i & UINT32_C(0xffffc000)) == UINT32_C(0xdac10000) ||
+        (i & UINT32_C(0xfffffbe0)) == UINT32_C(0xdac143e0)) return 0;   /* PAC/AUT, and XPACI/XPACD */
     if ((i & UINT32_C(0xfffff01f)) == UINT32_C(0xd503201f)) return 1;
     if (i == UINT32_C(0xd65f0bff) || i == UINT32_C(0xd65f0fff)) return 2;
-    if ((i & UINT32_C(0xfedff800)) == UINT32_C(0xd61f0800) || (i & UINT32_C(0xfedff800)) == UINT32_C(0xd71f0800)) return 3;
+    /* same masks as the decoder (b2l_compat.c): BRAA/BLRAA, then the Z forms whose Rm field must be 31 */
+    if ((i & UINT32_C(0xffdff800)) == UINT32_C(0xd71f0800) || (i & UINT32_C(0xffdff81f)) == UINT32_C(0xd61f081f)) return 3;
     if ((i & UINT32_C(0xff200400)) == UINT32_C(0xf8200400)) return 4;
     if ((i & UINT32_C(0x3ffffc00)) == UINT32_C(0x38bfc000)) return 5;
     if ((i & UINT32_C(0xffe0fc00)) == UINT32_C(0x9ac03000)) return 6;
@@ -199,9 +201,8 @@ b2l_compat_init(void)
          * already mapped, lock-free early framebuffer sink here. */
         const char *message = "B2L ARM64e: development stripped-pointer runtime enabled; hardware PAC unchanged\n";
         while (*message) b2l_early_putc(*message++);
-        message = b2l_compat_siphash ?
-            "B2L PACGA: SipHash-2-4 experimental boot ABI; immutable boot key\n" :
-            "B2L PACGA: QARMA5; immutable boot key\n";
+        /* The decoder computes PACGA itself (b2l_compat.c, ABI v2); b2l_pacga_siphash selects nothing any more. */
+        message = "B2L PACGA: ABI v2 (EOR Xn, Xm ROR #32), unkeyed; QARMA5/SipHash not used\n";
         while (*message) b2l_early_putc(*message++);
         if (b2l_compat_pair) {
             message="B2L PACGA: bounded adjacent pair enabled; execute checks retained\n";
@@ -221,7 +222,7 @@ const char *
 b2l_arm64e_pacga_name(void)
 {
     if (!b2l_compat_requested) return "disabled";
-    return b2l_compat_siphash ? "siphash24" : "qarma5";
+    return "abi-v2";   /* what the decoder computes, whatever b2l_pacga_siphash says */
 }
 
 LCK_GRP_DECLARE(b2l_compat_lck_grp, "b2l_arm64e_compat");

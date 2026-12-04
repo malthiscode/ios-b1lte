@@ -66,9 +66,9 @@ Copy `boot/xnuloader/` into the EDK II workspace as `B2LXnuPkg/`, set `WORKSPACE
 build -a AARCH64 -t CLANGPDB -b RELEASE -p B2LXnuPkg/B2LXnuPkg.dsc
 ```
 
-Both `BootSurvey.efi` and `XnuLoader.efi` build. The former only reports the
-boot boundary; the latter reads the packaged kernel and enters XNU after
-exiting boot services. See [EFI loader details](efi-xnu-loader.md).
+`XnuLoader.efi` builds; it reads the packaged kernel and enters XNU after
+exiting boot services. `scripts/build-efi.sh` does all of this (it also creates
+`Conf/` from the BaseTools templates in a fresh workspace). See [EFI loader details](efi-xnu-loader.md).
 
 For a BOOT image, use a disposable external firmware work tree containing the
 reference beyond2lte platform overlay, then run:

@@ -32,7 +32,6 @@
   UefiLib|MdePkg/Library/UefiLib/UefiLib.inf
 
 [Components]
-  B2LXnuPkg/BootSurvey/BootSurvey.inf
   B2LXnuPkg/XnuLoader/XnuLoader.inf
 
 [BuildOptions]

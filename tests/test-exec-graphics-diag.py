@@ -27,9 +27,19 @@ using boolean_t=bool;
 #endif
 #define CAST_DOWN(t,p) ((t)(p))
 #define EXECUTABLE_KEY "executable_path="
-struct image_params{char*ip_strings,*ip_strendp,*ip_endargv;int ip_strspace,ip_argspace,ip_envc;};
+struct image_params{char*ip_strings,*ip_strendp,*ip_endargv;int ip_strspace,ip_argspace,ip_envc;void*ip_vfs_context=nullptr;};
 static bool has_arg;static int mode,logs,force_error;
-static bool PE_parse_boot_argn(const char*n,void*p,int size){assert(!strcmp(n,"b2l_diag")&&size==sizeof(int));memcpy(p,&mode,size);return has_arg;}
+// The other exec helpers sharing b2l_exec_graphics_diag() are switched off by their own boot-args here.
+static bool PE_parse_boot_argn(const char*n,void*p,int size){assert(size==sizeof(int));if(strcmp(n,"b2l_diag")){memset(p,0,size);return true;}memcpy(p,&mode,size);return has_arg;}
+using vnode_t=void*;
+#define NULLVP nullptr
+static int vnode_lookup(const char*,int,vnode_t*,void*){assert(false);return ENOENT;}
+static void vnode_put(vnode_t){}
+static void*vfs_context_kernel(){return nullptr;}
+static void*vfs_context_proc(void*){return nullptr;}
+static int proc_getpid(void*){return 1;}
+int redwood_usb_ulog_mode(void){return 0;}
+void b2l_metal_ui_fallback(void){}
 static void b2l_early_trace(const char*,...){++logs;}
 static int copystr(const char*s,char*d,int cap,size_t*n){if(force_error){*n=0;return EFAULT;}*n=std::min(strlen(s)+1,(size_t)cap);memcpy(d,s,*n);return *n==strlen(s)+1?0:ENAMETOOLONG;}
 static int copyinstr(user_addr_t,char*,int,size_t*){assert(false);return EFAULT;}
@@ -42,9 +52,10 @@ int main(){
   char*args=mem+saved.size()+1;const char original[]="arg0\0one\0";memcpy(args,original,sizeof(original));
   char*env=args+sizeof(original);const char before[]="FIRST=keep\0SECOND=keep\0";memcpy(env,before,sizeof(before)-1);
   image_params p{mem,env+sizeof(before)-1,env,400,400,2};auto old=p;
-  has_arg=false;mode=1;assert(b2l_exec_graphics_diag(&p,ptr)==0&&p.ip_strendp==old.ip_strendp);
-  has_arg=true;for(int off:{0,2,-1}){mode=off;assert(!b2l_exec_graphics_diag(&p,ptr)&&p.ip_envc==2);}
-  mode=1;assert(!b2l_exec_graphics_diag(&p,ptr));
+  // B1L-0110: only the verbose level b2l_diag=2 adds the backtrace setting.
+  has_arg=false;mode=2;assert(b2l_exec_graphics_diag(&p,ptr)==0&&p.ip_strendp==old.ip_strendp);
+  has_arg=true;for(int off:{0,1,-1}){mode=off;assert(!b2l_exec_graphics_diag(&p,ptr)&&p.ip_envc==2);}
+  mode=2;assert(!b2l_exec_graphics_diag(&p,ptr));
   constexpr char expected[]="CG_CONTEXT_SHOW_BACKTRACE=1";size_t n=sizeof(expected);
   assert(p.ip_envc==3&&p.ip_strendp==old.ip_strendp+n);
   assert(p.ip_argspace==old.ip_argspace-(int)n-ptr&&p.ip_strspace==old.ip_strspace-(int)n);
@@ -68,5 +79,5 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-cg-env-') as d:
  p=Path(d);(p/'test.cpp').write_text(code)
- subprocess.run(['clang++','-std=c++17','-g','-O1','-Wall','-Wextra','-Werror','-Wno-sign-compare','-fsanitize=address,undefined',str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang++','-std=c++17','-g','-O1','-Wall','-Wextra','-Werror','-Wno-sign-compare','-fsanitize=address,undefined','-I'+str(r/'kernel/overlay/bsd/kern'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

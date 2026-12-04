@@ -38,7 +38,7 @@ public:
  uint64_t pollCount=0,eventCount=0,updateCount=0,bulkCount=0,transferFailures=0;
  uint64_t lastPollStart=0,lastDiagnostic=0,maxPollGapUS=0,maxPollWorkUS=0;
  unsigned maxPending=0,quiesced=0;
- unsigned initAttempts=0,initCalls=0;bool initPending=false;uint64_t nextInitUS=0;
+ unsigned initAttempts=0,initCalls=0,recoveries=0;bool initPending=false;uint64_t nextInitUS=0;
  uint64_t transferTimeUS=0,maxTransferUS=0;
  std::vector<Read> script;size_t next=0;
  B2LInput(){memset(backing,0xff,sizeof(backing));}
@@ -89,6 +89,7 @@ int main(){
  {B2LInput s;delivered.clear();s.add(0x60,{event(1,10,20,0)});B2LInput::poll(&s,&timer);
   for(unsigned i=0;i<3;i++){s.add(0x60,{Event{}},false);B2LInput::poll(&s,&timer);}
   assert(!s.touch&&s.transferFailures==3&&s.quiesced==1&&delivered.size()==2&&std::get<1>(delivered.back())==0);
+  assert(s.recoveries==1&&s.initPending&&s.nextInitUS>tick);  // re-init scheduled in 1 s, not off for the boot
   B2LInput::poll(&s,&timer);assert(s.next==4&&timer.ms==20);
  }
  // Diagnostics expose scheduling gaps without changing GPIO debounce cadence.

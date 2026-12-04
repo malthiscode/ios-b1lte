@@ -4,10 +4,16 @@ Only physical dereferences and cache-maintenance assembly are replaced for host
 execution. Real assembly bytes and real EFI map selection/validation are used.
 """
 from pathlib import Path
-import subprocess, sys, tempfile
+import struct, subprocess, sys, tempfile
 r=Path(__file__).resolve().parents[1]
 s=(r/'boot/xnuloader/XnuLoader/XnuLoader.c').read_text()
-s=s[s.index('static EFI_STATUS AllocateSecondary('):s.index('\nEFI_STATUS EFIAPI UefiMain(')]
+a=s.index('static EFI_STATUS AllocateSecondary(');s=s[a:s.index('\n}\n',a)+3]
+def elf_text(obj):
+ # .text of a little-endian ELF64 relocatable (Apple clang assembles bare AArch64 ELF; no objcopy needed).
+ e=obj.read_bytes();shoff,=struct.unpack_from('<Q',e,0x28);shentsize,shnum,shstrndx=struct.unpack_from('<HHH',e,0x3a)
+ sh=[struct.unpack_from('<IIQQQQ',e,shoff+i*shentsize) for i in range(shnum)];names=sh[shstrndx][4]
+ for name,_,_,_,off,size in sh:
+  if e[names+name:e.index(0,names+name)]==b'.text':return e[off:off+size]
 a=s.index('        /* No global set/way cache operations or EL2 writes. */')
 b=s.index('        *Page=Actual;return EFI_SUCCESS;',a)
 s=s[:a]+s[b:]
@@ -71,5 +77,9 @@ int main(int argc,char **argv){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-loader-secondary-') as td:
  p=Path(td);(p/'test.c').write_text(h+s+t)
+ template=Path(sys.argv[1]) if len(sys.argv)>1 and Path(sys.argv[1]).is_file() else None
+ if template is None:  # run on its own (tests/run.py): assemble the real SecondaryEntry.S template here
+  subprocess.run(['clang','--target=aarch64-none-elf','-c',str(r/'boot/xnuloader/XnuLoader/SecondaryEntry.S'),'-o',str(p/'entry.o')],check=True)
+  template=p/'elf.bin';template.write_bytes(elf_text(p/'entry.o'))
  subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'boot/xnuloader/XnuLoader'),'-I'+str(r/'platform/s10/smp'),'-I'+str(r/'platform/s10/memory'),str(p/'test.c'),str(r/'boot/xnuloader/XnuLoader/Arena.c'),'-o',str(p/'test')],check=True)
- subprocess.run([str(p/'test'),sys.argv[1]],check=True)
+ subprocess.run([str(p/'test'),str(template)],check=True)

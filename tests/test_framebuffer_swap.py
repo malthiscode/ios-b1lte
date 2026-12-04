@@ -4,7 +4,11 @@ from pathlib import Path
 import subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'gpu/kernel/B2LFramebuffer.cpp').read_text()
-get=s[s.index('static uint32_t\nget32('):s.index('\nbool\nIOMobileFramebufferUserClient::initWithTask')]
+def until_close(start):
+ a=s.index(start);return s[a:s.index('\n}\n',a)+3]
+# Only the CPU presentation path: the format test, row pitch, wire reader and swap itself (zero-copy/perf are mocked).
+get=s[s.index('#if XNU_TARGET_OS_OSX\n#define B2L_FB_IS_BGRA'):]
+get=get[:get.index('#endif\n')+7]+until_close('static inline uint32_t\nb2l_fb_bpr(')+until_close('static uint32_t\nget32(')+until_close('void\nAppleCLCD::swap(')
 code=r'''
 #include <cassert>
 #include <cstdint>
@@ -12,16 +16,25 @@ code=r'''
 #include <cstdarg>
 #include <climits>
 #include "B2LBlit.h"
+#define XNU_TARGET_OS_OSX 0
 #define B2L_FB_LAYERS 4
 #define B2L_FB_FORMAT_BGRA 0x42475241
+#define B2L_PERF_BLIT 0
 struct Memory {uint64_t length;uint64_t getLength(){return length;}};
 struct B2LSurface {
  uint32_t width=4,height=3,bytesPerRow=24,offset=8,pixelFormat=B2L_FB_FORMAT_BGRA;
- uint32_t bytesPerElement=4,elementWidth=1,elementHeight=1;
+ uint32_t bytesPerElement=4,elementWidth=1,elementHeight=1;uint64_t scanoutPhys=0;
  uint8_t data[80]{};Memory backing{80};Memory *memory=&backing;int refs=0;
  uintptr_t kernelAddress(){return (uintptr_t)data;}
  void release(){--refs;}
+ void cpuUsed(){}
 };
+// Host: no display registers, so zero-copy never takes a frame and every frame is copied (the path under test).
+static bool b2l_zc_show(uint64_t,uint32_t){return false;}
+static bool HakiosMaliDrawn(B2LSurface*,uint64_t){return true;}
+static uint64_t mach_absolute_time(){return 0;}
+static void b2l_perf_note(int,uint64_t,uint64_t){}
+static uint32_t b2l_fb_shown_id,b2l_fb_swaps_logged;
 static B2LSurface surfaces[5];
 static B2LSurface *b2l_surface_copy(uint32_t id){
  if(id<1||id>4)return nullptr;++surfaces[id].refs;return &surfaces[id];
@@ -35,8 +48,8 @@ static void IOLog(const char*,...){}
 static void b2l_diag_record(const char*,...){}
 class AppleCLCD {
  public:
- uintptr_t fPixels;uint32_t fWidth=4,fHeight=3,fRowBytes=20;
- B2LSurface *fSurface=nullptr;void *fLock=nullptr;bool fConsolePaused=false;
+ uintptr_t fPixels;uint32_t fWidth=4,fHeight=3,fRowBytes=20,fLogicalW=4,fLogicalH=3;uint64_t fPhys=0;
+ B2LSurface *fSurface=nullptr;void *fLock=nullptr;bool fConsolePaused=false,fScaled=false;
  void swap(const uint8_t*);
 };
 ''' + get.replace('__asm__ volatile("dsb sy":::"memory");','/* host: no ARM barrier */') + r'''
@@ -85,14 +98,14 @@ int main(){
   fb.swap(client+0x18);for(auto v:panel)assert(v==0xa5);
   surfaces[1].pixelFormat=B2L_FB_FORMAT_BGRA;surfaces[1].backing.length=80;
  }
- // All four enabled layers are read, copied in order and released.
+ // All four enabled layers are read and released; the top one covers the panel (B1L-0348), so it is what is shown.
  memset(client,0,sizeof(client));for(unsigned i=0;i<4;++i)layer(client,i,i+1);
- put(client,0x164,15);fb.swap(client+0x18);check(4);
- assert(b2l_fb_received==11&&b2l_fb_copied==8);
- assert(b2l_fb_disabled==1&&b2l_fb_missing==1&&b2l_fb_unsupported==1&&b2l_fb_bounds==2);
- assert(b2l_fb_last_mask==15&&b2l_fb_last_disabled==0&&b2l_fb_last_id==4);
- b2l_fb_progress(600); // diagnostics leave scanout, masks and references unchanged
- check(4);
+ put(client,0x164,15);fb.swap(client+0x18);check(4);assert(b2l_fb_shown_id==4);
+ // A top layer that does not cover the panel lets the layers below be copied first, in order.
+ memset(panel,0xa5,sizeof(panel));put(client,0x128+3*16,1);put(client,0x130+3*16,2);fb.swap(client+0x18);
+ for(unsigned x=0;x<16;++x)assert(panel[4+x]==surfaces[3].data[8+x]);
+ assert(!memcmp(panel+4+20,surfaces[4].data+8,16)&&!memcmp(panel+4+40,surfaces[4].data+8+24,16));
+ for(unsigned i=1;i<=4;++i)assert(surfaces[i].refs==0);assert(locks==0);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-fb-swap-') as tmp:

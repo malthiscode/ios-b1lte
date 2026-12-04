@@ -40,6 +40,8 @@ static uint64_t host_log_count;static unsigned char host_log_last;
 void b2l_log_append(char c){++host_log_count;host_log_last=(unsigned char)c;}
 unsigned char iso_font[256*16];
 static volatile uint32_t *host_framebuffer;
+typedef uintptr_t vm_offset_t;
+vm_offset_t vm_kernel_slide;  /* B1L-0038 panic backtrace unslides with it */
 void b2l_early_putc(char c);
 static void _doprnt(const char *fmt,va_list *args,void (*putc_fn)(char),int radix) {
  char text[512]; (void)radix; vsnprintf(text,sizeof(text),fmt,*args);

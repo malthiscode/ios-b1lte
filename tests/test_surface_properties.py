@@ -48,6 +48,7 @@ static OSObject*parse_fixture=nullptr;
  * it executes adapter byte validation, mutation, seed and I/O code verbatim.
  * It does not claim to retest Apple's OSUnserialize/OSSerialize implementation. */
 static OSObject*OSUnserializeXML(const char*,size_t){if(!parse_fixture)return nullptr;parse_fixture->retain();return parse_fixture;}
+static void b2l_surf_log_op(const char*,uint32_t,const char*){}  /* B1L-0137 operation log */
 '''
 TESTS = r'''static uint32_t word(B2LSurface*s,unsigned offset){uint32_t n;memcpy(&n,(uint8_t*)s->state->getBytesNoCopy()+offset,4);return n;}
 static std::vector<uint8_t> packet(uint32_t id,const std::vector<uint32_t>&tokens){std::vector<uint8_t>b(12+tokens.size()*4);memcpy(b.data(),&id,4);memcpy(b.data()+12,tokens.data(),tokens.size()*4);return b;}

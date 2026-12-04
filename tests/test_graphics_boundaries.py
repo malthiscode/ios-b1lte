@@ -38,10 +38,13 @@ using IOReturn=int;
 enum{kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnNoSpace=2,kIOReturnVMError=3};
 struct Map { uint64_t a; uint64_t getAddress() { return a; } };
 struct B2LSurfaceRef { Map *data, *state; };
+#define B2L_SURFACE_MAX_PLANES 20
+struct b2l_surface_plane {uint32_t width,height,bytesPerRow,offset,size;uint16_t bytesPerElement;uint8_t elementWidth,elementHeight;};
 struct B2LSurface {
  uint32_t id,width,height,bytesPerRow,offset,pixelFormat,allocSize;
  uint16_t bytesPerElement; uint8_t elementWidth,elementHeight;
- uint32_t cacheMode,parentID;
+ uint32_t cacheMode,planeCount,parentID;
+ struct b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES];
 };
 ''' + reply + r'''
 struct Descriptor { int prepare(int){return 0;} int complete(int){return 0;}
@@ -108,6 +111,13 @@ int main() {
  assert(u64(out,0x20)==surf.allocSize&&u64(out,0x28)==1080&&u64(out,0x30)==2400);
  assert(u64(out,0x38)==4352&&u64(out,0x40)==64&&out[0x58]==0);
  for(unsigned i=0x74;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
+ // Per-plane records at result+0x88+0x98*n; the count at +0x58 bounds them.
+ surf.planeCount=2;surf.planes[1]={540,1200,2176,0x200000,2611200,2,1,1};memset(out,0xa5,B2L_SURFACE_RESULT_SIZE);
+ b2l_surface_fill_result(&surf,&ref,out);
+ assert(out[0x58]==2&&u64(out,0x88+0x98)==540&&u64(out,0x88+0x98+8)==1200&&u64(out,0x88+0x98+0x18)==0x200000);
+ assert(u64(out,0x88+0x98+0x20)==2176&&u64(out,0x88+0x98+0x28)==2611200&&out[0x88+0x98+0x30]==2&&out[0x88+0x98+0x32]==1);
+ for(unsigned i=0x88+2*0x98;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
+ surf.planeCount=B2L_SURFACE_MAX_PLANES;b2l_surface_fill_result(&surf,&ref,out);  // capped by the reply size (ASan)
  free(out);
  uint8_t guarded[42];memset(guarded,0xa5,sizeof(guarded));
  IOExternalMethodArguments q;q.structureOutput=guarded+1;q.structureOutputSize=40;

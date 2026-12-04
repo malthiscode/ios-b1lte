@@ -102,6 +102,9 @@ int main(void){
  fixture_id="com.apple.assetsd";c=cred_new(NULL);next_ent=b2l_ent_create(true);flags=0;
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&!tcc_logs);cred_drop(c);
  diag_requested=1;c=cred_new(NULL);next_ent=b2l_ent_create(true);flags=0;
+ assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&!tcc_logs);cred_drop(c);
+ /* TCC metadata traces need the verbose level b2l_diag=2. */
+ diag_requested=2;c=cred_new(NULL);next_ent=b2l_ent_create(true);flags=0;
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==1&&flags==CS_PLATFORM_BINARY&&disjoint==1);cred_drop(c);
  fixture_id="com.apple.tccd";c=cred_new(NULL);next_ent=b2l_ent_create(true);
  assert(!label_exec(p.cred,c,&p,&v,0,NULL,NULL,NULL,NULL,&flags,NULL,0,&disjoint)&&tcc_logs==2);cred_drop(c);

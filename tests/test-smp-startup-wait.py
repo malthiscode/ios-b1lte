@@ -2,7 +2,7 @@
 """Exercise the actual per-core startup wait before the next CPU_ON."""
 from pathlib import Path
 import subprocess,tempfile
-r=Path(__file__).resolve().parents[1];s=(r/'platform/s10/kernel/B2LCPU.cpp').read_text();a=s.index('void B2LCPU::waitForStartup(');b=s.index('void B2LCPU::finishStartup(',a)
+r=Path(__file__).resolve().parents[1];s=(r/'platform/s10/kernel/B2LCPU.cpp').read_text();a=s.index('void B2LCPU::waitForStartup(');b=s.index('\n}\n',a)+3
 pre=r'''
 #include <cassert>
 #include <cstdint>

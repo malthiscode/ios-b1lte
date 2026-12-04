@@ -16,6 +16,7 @@ def section(start, end):
 bodies = section('static int identity(', 'static int same_file(')
 bodies += section('static int persist(', '\nvoid b2l_native_cache_observe')
 worker_struct = section('struct cache_worker {', '\nstatic struct cache_worker workers')
+skip_macro = section('static uint64_t skip_why', '\n/*')  # skip counters now carry a reason index
 pre = r'''
 #include "b2l_nc_store.h"
 #include <assert.h>
@@ -41,6 +42,8 @@ static void *vnode_mount(vnode_t v){(void)v;return &files;}
 static void *vfs_context_current(void){return NULL;}
 static int vnode_getattr(vnode_t v,struct vnode_attr *a,void *ctx){(void)ctx;a->va_fileid=v->ino;a->va_data_size=sizeof(v->bytes);return 0;}
 static void vnode_put(vnode_t v){assert(v);}
+static const char *vnode_getname(vnode_t v){(void)v;return "fixture";}
+static void vnode_putname(const char *n){assert(n);}
 static pthread_mutex_t commit_lock=PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int held;
 static void lck_mtx_lock(pthread_mutex_t *m){assert(!held);assert(!pthread_mutex_lock(m));held=1;}
@@ -135,13 +138,13 @@ int main(void){
  reset();for(unsigned i=0;i<B2L_NC_SLOTS;i++)keys[i].inode=1000+i;store.next_free=B2L_NC_SLOTS;
  batch(0,0);assert(dropped==4&&!writes);
  reset();memcpy(files[0].bytes,"dyld_v1",7);memset(files[0].bytes+88,7,16);
- batch(0,0);assert(skipped==4&&!writes); // corecrypto exclusion still enforced
+ batch(0,0);assert(skipped==4&&skip_why[4]==4&&!writes); // corecrypto exclusion still enforced
  free(disk);free(snapshot);puts("Actual cache worker bodies: concurrent same-page merge, distinct allocation, duplicate, full cache, exclusion and write/flush/readback failure stop passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-workers-',dir='/private/tmp') as tmp:
     c=Path(tmp)/'workers.c';exe=Path(tmp)/'workers'
-    c.write_text(pre+worker_struct+'\n'+bodies+post)
+    c.write_text(pre+skip_macro+'\n'+worker_struct+'\n'+bodies+post)
     subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-pthread',
                     '-I'+str(root/'kernel/cache'),str(c),str(root/'kernel/cache/b2l_cache_core.c'),
                     str(root/'kernel/cache/CacheSha.c'),'-o',str(exe)],check=True)

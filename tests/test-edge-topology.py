@@ -101,16 +101,17 @@ post=r'''
 }
 static void reset(){memset(cpus,0,sizeof(cpus));memset(clusters,0,sizeof(clusters));topology_info={};topology_info.cpus=cpus;topology_info.clusters=clusters;}
 int main(){
- uint8_t data[8192];b2l_dt_config c={};c.memory_base=0x900000000ULL;c.memory_size=512*1024*1024;c.counter_frequency=26000000;c.video.base=0xca000000;c.video.row_bytes=5760;c.video.width=1440;c.video.height=3040;
+ static uint8_t data[65536];b2l_dt_config c={};c.memory_base=0x900000000ULL;c.memory_size=512*1024*1024;c.counter_frequency=26000000;c.video.base=0xca000000;c.video.row_bytes=5760;c.video.width=1440;c.video.height=3040;
  size_t used=0;assert(!b2l_build_device_tree(data,sizeof(data),&c,&used));assert(decode(data,0)==used);
  reset();ml_parse_cpu_topology();assert(topology_info.num_clusters==3&&topology_info.num_cpus==8);
  assert(clusters[0].cpu_mask==15&&clusters[1].cpu_mask==48&&clusters[2].cpu_mask==192);
  assert(clusters[0].cluster_type==CLUSTER_TYPE_E&&clusters[1].cluster_type==CLUSTER_TYPE_M&&clusters[2].cluster_type==CLUSTER_TYPE_P);
  for(unsigned i=0;i<8;++i){assert(cpus[i].phys_id==(i<6?i:0x100+i-6));assert(cpus[i].cluster_id==(i<4?0:i<6?1:2));assert(cpus[i].cluster_core_id==(i<4?i:i<6?i-4:i-6));}
  for(unsigned i=0;i<3;++i){psets[i]={i==0?PSET_AMP_E:i==1?PSET_AMP_M:PSET_AMP_P,i,i};pset_array[i]=&psets[i];}sched_boot_pset=&psets[0];sched_num_psets=3;
+ // B1L-0319: default QoS joins utility on the A75s; M4 keeps UI, user-initiated and fixed priority.
  for(unsigned id: {0u,1u,4u,99u}) {thread_group tg{id};sched_clutch clutch{};sched_clutch_init_with_thread_group(&clutch,&tg);
-  assert(clutch.sc_tg==&tg);for(unsigned b=0;b<6;++b)assert(clutch.sc_clutch_groups[b].scbg_preferred_pset==(b==TH_BUCKET_SHARE_BG?0:(id==4||b==TH_BUCKET_SHARE_UT)?1:2));}
- for(unsigned b=0;b<TH_BUCKET_SCHED_MAX;++b){assert(b2l_sched_initial_preferred_pset(b,false)==(b==TH_BUCKET_SHARE_BG?0:b==TH_BUCKET_SHARE_UT?1:2));assert(b2l_sched_initial_preferred_pset(b,true)==(b==TH_BUCKET_SHARE_BG?0:1));}
+  assert(clutch.sc_tg==&tg);for(unsigned b=0;b<6;++b)assert(clutch.sc_clutch_groups[b].scbg_preferred_pset==(b==TH_BUCKET_SHARE_BG?0:(id==4||b==TH_BUCKET_SHARE_UT||b==TH_BUCKET_SHARE_DF)?1:2));}
+ for(unsigned b=0;b<TH_BUCKET_SCHED_MAX;++b){assert(b2l_sched_initial_preferred_pset(b,false)==(b==TH_BUCKET_SHARE_BG?0:(b==TH_BUCKET_SHARE_UT||b==TH_BUCKET_SHARE_DF)?1:2));assert(b2l_sched_initial_preferred_pset(b,true)==(b==TH_BUCKET_SHARE_BG?0:1));}
  for(unsigned b=0;b<6;++b){auto pm=get_edge(2,1,b),pe=get_edge(2,0,b),me=get_edge(1,0,b);assert(pm.sce_migration_allowed&&pe.sce_migration_allowed&&me.sce_migration_allowed);assert(pm.sce_migration_weight<pe.sce_migration_weight);assert(!get_edge(0,2,b).sce_migration_allowed&&!get_edge(0,1,b).sce_migration_allowed);}
  // Partial-CPU safe fallback never returns a missing pset.
  limit=4;reset();ml_parse_cpu_topology();assert(topology_info.num_cpus==4&&topology_info.num_clusters==1&&clusters[0].cpu_mask==15);sched_num_psets=1;

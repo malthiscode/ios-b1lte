@@ -14,6 +14,14 @@ MANAGER = "Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c"
 INF = "Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf"
 BINDINGS = "Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc"
 GIC = "Mu_Basecore/ArmPkg/Drivers/ArmGicDxe/GicV2/ArmGicV2Dxe.c"
+RAM = "Silicon/Samsung/SamsungPkg/Library/RamManagerLib/RamManager.c"
+# Minimal shape of the external RAM manager that xnu_ram_manager_profile rewrites (four live-hole queries).
+RAM_SOURCE = ("STATIC EFI_PHYSICAL_ADDRESS MemoryStart;\n"
+              "EFI_STATUS\nEFIAPI\nGetUsableMemoryRanges (OUT EFI_MEMORY_RANGE **Range, OUT UINT8 *RangeCount)\n{\n  Original ();\n}\n"
+              "EFI_STATUS\nEFIAPI\nGetMemoryHoles ()\n{\n" +
+              "".join("  Status = Query%d ();\n  if (!EFI_ERROR (Status)) {\n    HoleRange[%d].Length  = HoleLength;\n  }\n" % (i, i) for i in range(4)) +
+              "  return EFI_SUCCESS;\n}\n"
+              "EFI_STATUS\nEFIAPI\nGetMemoryData (VOID)\n{\n  GetMemoryHoles ();\n  return EFI_SUCCESS;\n}\n")
 
 
 class PreparationTests(unittest.TestCase):
@@ -33,7 +41,8 @@ VOID PlatformBootManagerAfterConsole () {
             INF: "[LibraryClasses]\n  PcdLib\n[Pcd]\n  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut\n",
             GIC: "VOID ArmGicV2DisableInterruptInterface (UINTN GicInterruptInterfaceBase) { OriginalDisable (); }\n"
                  "VOID GicV2ExitBootServicesEvent (EFI_EVENT Event, VOID *Context) { OriginalDrain (); }\n",
-            "Platforms/Samsung/beyond2ltePkg/Library/MemoryMapLib/MemoryMapLib.c": '  {"Upper bank guard", 0x980000000ULL, 0x080000000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},',
+            "Platforms/Samsung/beyond2ltePkg/Library/MemoryMapLib/MemoryMapLib.c": '  // DDR Regions\n  {"Upper bank guard", 0x980000000ULL, 0x080000000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},\n',
+            RAM: RAM_SOURCE,
             "Loader.efi": "MZ-test-loader",
         }
         for name, text in files.items():
@@ -83,6 +92,7 @@ VOID PlatformBootManagerAfterConsole () {
             self.assertEqual(self.prepare(root).returncode, 0)
             self.assertEqual(first, (root / MANAGER).read_text())
             self.assertEqual((root / INF).read_text().count("  DxeServicesLib\n"), 1)
+            self.assertEqual((root / RAM).read_text().count("// B2L RAM hole normalization v1"), 1)
 
     def test_gic_shutdown_preserves_raw_token_and_is_bounded(self):
         with tempfile.TemporaryDirectory(prefix="b2l-firmware-test-") as directory:

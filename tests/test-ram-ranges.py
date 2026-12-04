@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as d:
 spec=importlib.util.spec_from_file_location('prep',R/'scripts/prepare-boot-firmware.py');prep=importlib.util.module_from_spec(spec);spec.loader.exec_module(prep)
 # The Mu tree assembled from boot/firmware/mu (python3 tools/srctree.py boot/firmware/mu assemble).
 ref=(R/'out/mu/Platforms/Samsung/beyond2ltePkg/Library/MemoryMapLib/MemoryMapLib.c').read_text()
-profile=prep.xnu_memory_profile(ref);assert prep.xnu_memory_profile(profile)==profile
+profile=prep.xnu_memory_profile(ref,'beyond2lte');assert prep.xnu_memory_profile(profile,'beyond2lte')==profile
 assert not re.search(r'^\s*\{"(?:Lower dynamic guard|Upper bank guard)"',profile,re.M)
 spans=[(int(a,16),int(b,16)) for a,b in re.findall(r'^\s*\{"[^"]+",\s*(0x[0-9a-fA-F]+)(?:ULL)?,\s*(0x[0-9a-fA-F]+)(?:ULL)?,.*?Reserv,',profile,re.M)]
 nodes=json.loads((R/'platform/s10/memory/beyond2lte-8g-dt.json').read_text());fixed=0

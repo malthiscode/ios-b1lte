@@ -28,10 +28,14 @@
   documentés, logcheck, tests hôtes), pas ses pilotes.
 - Plan : `docs/analysis/REFACTOR_PLAN.md`, 14 chantiers et 7 décisions (D1..D7) à faire trancher.
 
-## 2026-12-04 — Phase 2 (en cours)
+## 2026-12-04 — Phase 2
 
 - `tools/srctree.py` remplace `prepare-xnu.sh` : noyau, Mesa (`gpu/mesa`), Mu et Mu_Basecore se reconstruisent depuis le dépôt (verify identique).
 - Mesa : build à froid 7 min 24 s ; `MESA_GIT_SHA1_OVERRIDE=` garde la chaîne « Mesa 25.0.7 » ; libOSMesa et libhakiosair identiques
   octet par octet à `build-mesa` (`fb7dfef`).
 - D3 : photo dans `config/local/`, payload SpringBoard régénéré au build (`6d78e70`). Séries et chemins machine retirés.
-- Reste : licences, restructuration, build iOS, tests périmés.
+- Licences (D5) : `LICENSES/` + `NOTICE.md` ; l'en-tête SPDX d'un fichier prime (205 fichiers sont déjà en BSD-2-Clause).
+- Build iOS réparé : `XNU_TARGET_OS_OSX` n'est défini que pour macOS ; `B2L_TARGET_MACOS` (0/1) dans `mach_loader.c`.
+  Build incrémental 2 min 45 s.
+- `tests/run.py` : la vraie baseline est 27/83 (et non 45). `build-bicomp.sh` sait maintenant créer `build-host-pan`.
+- Restructuration : 244 `git mv` purs, puis chemins ; arbres xnu et Mesa identiques, mêmes 27 tests verts.

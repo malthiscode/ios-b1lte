@@ -2,9 +2,40 @@
 
 Ce fichier est mis à jour à chaque déplacement. Le plan d'ensemble est dans `analysis/REFACTOR_PLAN.md` §3.
 
+## Arborescence par thème (commits 4cbff28 « git mv » pur, puis 311bab3 chemins)
+
+Le noyau assemblé (`xnu/`) n'a pas changé : `srctree.py kernel verify` donne le même arbre avant et après.
+`kernel/places` dit où chaque dossier de thème, ou fichier isolé, arrive dans xnu.
+
+| Ancien | Nouveau |
+|---|---|
+| `xnu-overlay/` (cœur du noyau : AMFI, sandbox, exec, HFS, pthread, crypto, arm64e, diag…) | `kernel/overlay/` (même disposition que xnu) |
+| `xnu-overlay/iokit/Kernel/arm/B2L{CPU,PlatformExpert,ACPM,Thermal,Watchdog,Perf,MemoryIO}*`, `b2l_rtc.h`, `pexpert/…/B2L.h`, `b2l_ram.h`, `b2l_gic_target.h`, `b2l_cpu_affinity.h` | `platform/s10/kernel/` |
+| `xnu-overlay/bsd/dev/b2l_ufs_*` | `drivers/ufs/` |
+| `xnu-overlay/bsd/dev/{b2l_exynos9820_usb,b2l_usb_*,redwood_dwc3,redwood_usb_*}`, `B2LUsb.h` | `drivers/usb/` |
+| `xnu-overlay/bsd/dev/b2l_hakios_*`, `b2l_wpa.c`, `bsd/sys/{b2l_wpa,hakios.net,hakios.sta}.h`, `B2LWifi.cpp`, `B2LHakiosWLAN.cpp` | `drivers/wifi/` |
+| `B2LBluetooth.cpp`, `B2LAudio.h`, `B2LBattery.h`, `B2LHaptic.h`, `B2LPanel.h` | `drivers/{bluetooth,audio,battery,haptic,display}/` |
+| `B2LInput.cpp`, `B2LSecTsParser.*`, `bsd/sys/redwood_input.h`, `iokit/Kernel/arm/hid/` | `drivers/input/` (et `drivers/input/hid/`) |
+| `B2LMedia.cpp`, `B2LM2Scaler.cpp`, `bsd/dev/b2l_scaler.c` | `drivers/media/` |
+| `B2LKeyStore.cpp`, `b2l_aks_core.*` | `drivers/keystore/` |
+| `B2LMali*`, `B2LMetalAccel.cpp`, `B2LSurface.*`, `B2LFramebuffer.cpp`, `B2LBlit.h`, `bsd/dev/b2l_mali_core.c`, `hakios.mali_va.h` | `gpu/kernel/` |
+| `uefi/` (`B2LXnuPkg.dsc`, `XnuLoader/`, `BootSurvey/`) | `boot/xnuloader/` |
+| `common/cache` | `kernel/cache/` |
+| `common/smp`, `common/memory` | `platform/s10/smp/`, `platform/s10/memory/` |
+| `xnu-overlay/pexpert/pexpert/arm64/b2l_ram_ranges.h` (copie identique) | supprimé : `platform/s10/memory/b2l_ram_ranges.h` est placé dans xnu |
+| `userspace/metal/` | `gpu/metal/` |
+| `userspace/mesa/hakios-drm/`, `b2l-bicomp.c` | `gpu/mesa/hakios-drm/`, `gpu/mesa/b2l-bicomp.c` |
+| `userspace/{b2l_eagl_app.m,b2l_accel_gles.c,graphics-compat.m}` | `gpu/gles/` |
+| autres fichiers de `userspace/` | `userland/` |
+| `userspace/mesa/air-b2l/apply.py` | supprimé : `gpu/mesa` (UPSTREAM + places + patches) |
+| `userspace/wallpaper/` | `config/local/wallpaper.jpg` (ignoré, D3) |
+
+Les tests qui prenaient un dossier entier de l'ancien overlay (`-I`, `arm=…`) lisent maintenant l'arbre assemblé `xnu/`.
+Les anciennes notes de build (`docs/build-*.md`) gardent les anciens chemins : ce sont des archives.
+
 ## Noyau : `patches/NNNN-*.patch` et `scripts/prepare-xnu.sh` → `kernel/` (commit ec41e72)
 
-- `scripts/prepare-xnu.sh` et `scripts/apply-board-patches.py` sont remplacés par `kernel/kernel.py assemble`.
+- `scripts/prepare-xnu.sh` et `scripts/apply-board-patches.py` sont remplacés par `tools/srctree.py kernel assemble`.
 - Les 73 patches numérotés sont remplacés par une série de patches par thème (`kernel/patches/series`). Chaque patch
   par thème est le diff réel, contre Apple, des fichiers de son thème. Pour un ancien patch, le tableau donne les
   patches qui portent aujourd'hui ses changements de fichiers Apple. Les fichiers neufs qu'il créait sont dans

@@ -1,6 +1,6 @@
 # État du refactor (branche `refactor/clean-architecture`)
 
-Mis à jour : 2026-12-04, phase 2 en cours (D1..D7 validées).
+Mis à jour : 2026-12-04, fin de la phase 2.
 
 ## Ce qui marche
 - Le point de départ est le commit `a4909ec` (branche `snapshot/pre-refactor-2026-12-04`, tag `backup/pre-refactor-2026-12-04`).
@@ -24,11 +24,16 @@ Mis à jour : 2026-12-04, phase 2 en cours (D1..D7 validées).
   Mu (`mu-work-b1l-touch`, 34 modifs → `backups/mu-work-b1l-touch-*-2026-12-04.*`).
 
 ## En cours
-- Phase 2 faite : srctree (noyau, Mesa, Mu, Mu_Basecore vérifiés identiques), outils hôtes importés, D3 (photo et payload hors Git),
-  séries et chemins `/Users/` retirés. Mesa reconstruit depuis le dépôt : dylibs identiques octet par octet.
-- Phase 2 reste : LICENSES/NOTICE (D5), restructuration `git mv`, build iOS (`mach_loader.c`), tests périmés, `build-gl.sh` (ref-scion).
-- Phases 0 et 1 terminées. Livrables : `docs/analysis/` (PORT_AUDIT + 2 parties, REF_KERNEL_STUDY, REF_METAL_STUDY, GAP_ANALYSIS, REFACTOR_PLAN).
-- **Point de validation** : le propriétaire doit trancher D1..D7 (`docs/analysis/REFACTOR_PLAN.md` §1) avant la phase 2.
+- Phase 2 terminée (chantiers 1 à 5, plus le build iOS du chantier 4) :
+  - `tools/srctree.py` reconstruit et vérifie les arbres noyau, Mesa, Mu et Mu_Basecore depuis le dépôt ;
+  - Mesa 25.0.7 se construit depuis le dépôt, dylibs identiques octet par octet à celles de `build-mesa` ;
+  - le noyau iOS se construit de nouveau (`mach_loader.c`, 6e86beb) ;
+  - arborescence par thème (`kernel/`, `platform/s10/`, `drivers/`, `gpu/`, `boot/`, `userland/`), même arbre xnu ;
+  - D3 et D5 appliquées (photo et séries hors de l'arbre, `LICENSES/` + `NOTICE.md`) ;
+  - `tests/run.py` : 27 tests sur 83 passent, comme la baseline ; `scripts/test-*.sh` passent.
+- Pas encore fait : build macOS de vérification (le changement de `mach_loader.c` garde sa logique), build à froid complet,
+  recette dans un Makefile (chantier 8), 56 tests périmés (chantier 9).
 
 ## Prochaines étapes
-- Phase 2 = chantiers 1 à 3 puis 5 du plan (rapatrier la source, hygiène, méthode noyau, restructuration).
+- Phase 3 du brief. Côté plan : chantiers 6 (configuration unique : `tools/host` pointe encore vers
+  `~/Developer/s10-port/…`, `build-gl.sh` vers ref-scion), 7 (constantes matérielles), 8 (Makefile), 9 (tests).

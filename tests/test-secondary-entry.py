@@ -6,8 +6,13 @@ import struct
 import subprocess
 import tempfile
 r=Path(__file__).resolve().parents[1]
-clang='/opt/homebrew/opt/llvm/bin/clang'
-objcopy='/opt/homebrew/opt/llvm/bin/llvm-objcopy'
+import os,shutil,sys
+# LLVM (clang, ld.lld, llvm-objcopy for bare AArch64) from $LLVM_BIN or PATH, and QEMU; exit 77 (skipped) without them
+LLVM=os.environ.get('LLVM_BIN') or os.path.dirname(shutil.which('ld.lld') or '')
+if not LLVM or not shutil.which('qemu-system-aarch64'):
+ print('SKIP: needs LLVM_BIN (clang, ld.lld, llvm-objcopy) and qemu-system-aarch64');sys.exit(77)
+clang=os.path.join(LLVM,'clang')
+objcopy=os.path.join(LLVM,'llvm-objcopy')
 with tempfile.TemporaryDirectory(prefix='b2l-secondary-') as td:
  p=Path(td);images=[]
  for kind,target in [('elf','aarch64-none-elf'),('coff','aarch64-unknown-windows-msvc')]:
@@ -74,6 +79,6 @@ exit_block: .quad 0x20026,0
 """
  (p/'harness.S').write_text(harness)
  subprocess.run([clang,'--target=aarch64-none-elf','-c',str(p/'harness.S'),'-o',str(p/'harness.o')],check=True)
- subprocess.run(['/opt/homebrew/bin/ld.lld','-e','_start','-Ttext=0x40080000',str(p/'harness.o'),str(p/'elf.o'),'-o',str(p/'run.elf')],check=True)
+ subprocess.run([os.path.join(LLVM,'ld.lld'),'-e','_start','-Ttext=0x40080000',str(p/'harness.o'),str(p/'elf.o'),'-o',str(p/'run.elf')],check=True)
  subprocess.run(['qemu-system-aarch64','-machine','virt','-cpu','cortex-a53','-m','128M','-nographic','-semihosting-config','enable=on,target=native','-kernel',str(p/'run.elf')],check=True,timeout=20)
 print('ELF/UEFI COFF identity, offsets, full64-bit branch, register capture and preserved x0 in QEMU PASS')

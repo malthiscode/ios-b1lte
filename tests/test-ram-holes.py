@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess,tempfile
 R=Path(__file__).resolve().parents[1]
-s=(R/'out/build-firmware-env/mu/Silicon/Samsung/SamsungPkg/Library/RamManagerLib/RamManager.c').read_text()
+s=(R/'out/mu/Silicon/Samsung/SamsungPkg/Library/RamManagerLib/RamManager.c').read_text()
 def function(name):
  a=s.index(name+' (');b=s.index('{',a);depth=1;e=b+1
  while depth:depth+=(s[e]=='{')-(s[e]=='}');e+=1

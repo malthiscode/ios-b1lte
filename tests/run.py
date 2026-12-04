@@ -6,17 +6,25 @@
 
 --compare lists the tests whose result changed against an earlier --out file (pass->fail is a regression).
 Each test runs from the repository root with a 600 s limit; its output goes to out/tests/NAME.log.
+A test that takes the kernel tree as its argument (sys.argv[1], or argparse 'xnu'/'overlay') gets the assembled tree
+$XNU_PATH (default xnu/, built by: python3 tools/srctree.py kernel assemble); our files are there at their xnu paths.
+scripts/ is on PYTHONPATH (b2l_board and the other script modules). Exit code 77 means skipped (a tool or data is missing).
 """
-import argparse, concurrent.futures, fnmatch, pathlib, subprocess, sys
+import argparse, concurrent.futures, fnmatch, os, pathlib, subprocess, sys
 
 R = pathlib.Path(__file__).resolve().parents[1]
+XNU = os.environ.get('XNU_PATH', str(R / 'xnu'))
 
 
 def run(t, logs):
     cmd = [sys.executable, str(t)] if t.suffix == '.py' else ['bash', str(t)]
+    src = t.read_text(errors='replace')
+    if 'sys.argv[1]' in src or "add_argument('xnu'" in src:
+        cmd += [XNU] * (2 if "add_argument('overlay'" in src else 1)
     with open(logs / f'{t.name}.log', 'wb') as log:
         try:
-            return subprocess.run(cmd, cwd=R, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(R / 'scripts'), os.environ.get('PYTHONPATH')])))
+            return subprocess.run(cmd, cwd=R, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                   timeout=600).returncode
         except subprocess.TimeoutExpired:
             return 'timeout'
@@ -40,13 +48,14 @@ def main():
     print('\n'.join(lines))
     if o.out:
         pathlib.Path(o.out).write_text('\n'.join(lines) + '\n')
-    bad = [n for n, c in res.items() if c != 0]
-    print(f'{len(res) - len(bad)} passed, {len(bad)} failed', file=sys.stderr)
+    bad = [n for n, c in res.items() if c not in (0, 77)]
+    skipped = [n for n, c in res.items() if c == 77]
+    print(f'{len(res) - len(bad) - len(skipped)} passed, {len(skipped)} skipped, {len(bad)} failed', file=sys.stderr)
     if o.compare:
         old = dict(l.split('\t') for l in pathlib.Path(o.compare).read_text().splitlines() if l)
         for n, c in res.items():
             was = old.get(n)
-            if was is not None and (was == '0') != (c == 0):
+            if was is not None and (was in ('0', '77')) != (c in (0, 77)):
                 print(f'CHANGED {n}: {was} -> {c}', file=sys.stderr)
     return 1 if bad else 0
 

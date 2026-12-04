@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
-xnu=Path(os.environ.get('XNU_PATH',root/'out/build-env-0063/src/xnu'))
+xnu=Path(os.environ.get('XNU_PATH',root/'xnu'))
 module=ast.parse((root/'tests/test-mach-filter.py').read_text())
 prefix=next(ast.literal_eval(n.value) for n in module.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='prefix' for t in n.targets))
 with tempfile.TemporaryDirectory(prefix='b2l-anon-native-') as td:

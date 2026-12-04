@@ -3,6 +3,10 @@
 from pathlib import Path
 import subprocess,tempfile,struct
 r=Path(__file__).resolve().parents[1]
+import sys
+# Apple's device-extensions.plist and its signature (B1L-0073 research data): never in Git; exit 77 (skipped) without them
+if not (r/'out/research-0073/device-extensions.plist.sig').exists():
+ print('SKIP: needs out/research-0073/device-extensions.plist{,.sig} (Apple data, kept out of Git)');sys.exit(77)
 sig=(r/'out/research-0073/device-extensions.plist.sig').read_bytes()
 cd=[]
 for i in range(struct.unpack_from('>I',sig,8)[0]):

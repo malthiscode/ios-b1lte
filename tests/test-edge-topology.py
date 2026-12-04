@@ -2,7 +2,7 @@
 """Feed the real EFI tree through the real XNU topology parser and Edge seed policy."""
 from pathlib import Path
 import subprocess,tempfile
-root=Path(__file__).resolve().parents[1];src=root/'out/build-env-0063/src/xnu'
+root=Path(__file__).resolve().parents[1];src=root/'xnu'
 s=(src/'osfmk/arm64/machine_routines.c').read_text();parser=s[s.index('void\nml_parse_cpu_topology(void)'):s.index('\nconst ml_topology_info_t *\nml_get_topology_info(void)')]
 parser=parser.replace('__builtin_arm_wsr64(', 'write_register(')
 s=(src/'osfmk/arm/cpu_topology.h').read_text();structs=s[s.index('typedef struct ml_topology_cpu {'):s.index('} ml_topology_info_t;')+len('} ml_topology_info_t;')]
@@ -119,7 +119,7 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-edge-topology-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+structs+mid.split('static sched_clutch_edge get_edge')[0]+parser+policy+'\n'+group_init+'\nstatic sched_clutch_edge get_edge(unsigned src,unsigned dst,unsigned bucket){\n processor_set_t src_pset=pset_array[src],dst_pset=pset_array[dst];\n'+defaults+edges+post)
- flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'boot/xnuloader/XnuLoader'),'-I'+str(root/'platform/s10/smp')]
+ flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'boot/xnuloader/XnuLoader'),'-I'+str(root/'platform/s10/smp'),'-I'+str(root/'platform/s10/memory')]
  subprocess.run(['clang','-std=c11',*flags,'-c',str(root/'boot/xnuloader/XnuLoader/DeviceTree.c'),'-o',str(p/'dt.o')],check=True)
  subprocess.run(['clang++','-std=c++17',*flags,str(p/'test.cpp'),str(p/'dt.o'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

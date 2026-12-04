@@ -2,7 +2,7 @@
 """Exercise actual Edge registry fallback and state methods under contention."""
 from pathlib import Path
 import subprocess,tempfile
-root=Path(__file__).resolve().parents[1];s=(root/'out/build-env-0063/src/xnu/osfmk/kern/sched_clutch.c').read_text()
+root=Path(__file__).resolve().parents[1];s=(root/'xnu/osfmk/kern/sched_clutch.c').read_text()
 a=s.index('#if defined(B2L)\n/* 8 CPUs need only16 bits;');b=s.index('#if defined(B2L) && OS_ATOMIC_USE_LLSC',a);registry=s[a:b]
 a=s.index('#define SCHED_STP_RMW_LOOP(p, ov, nv, m, ...)');b=s.index('\n#else\n#if OS_ATOMIC_USE_LLSC',a);macro=s[a:b]
 a=s.index('void\nsched_edge_stir_the_pot_clear_registry_entry(void)');b=s.index('/* Stir-the-pot is designed',a);methods=s[a:b]

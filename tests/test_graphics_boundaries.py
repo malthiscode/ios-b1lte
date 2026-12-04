@@ -21,9 +21,10 @@ struct_out = '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'platform/s1
 limit_defines = "\n".join(re.findall(r"^#define B2L_SURFACE_(?:MAX_DIM|MAX_ALLOC).*", s, re.M))
 # Execute the exact case body too, catching an old limits ABI reply.
 limits = s.split("case kB2LSurfaceLimits: {", 1)[1].split("\n\t}", 1)[0]
-patch = (ROOT / "patches/0037-b2l-hfs-regular-file-swap.patch").read_text()
-added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-hfs = added[added.index("            if (_err == ENOTSUP"):added.rindex("#endif")]
+# B1L-0037's HFS regular-file swap, as it is in the assembled kernel tree (it was patches/0037-*.patch)
+kpi = (ROOT / "xnu/bsd/vfs/kpi_vfs.c").read_text()
+start = kpi.index("            if (_err == ENOTSUP")
+hfs = kpi[start:kpi.index("#endif", start)]
 code = r'''#include <cassert>
 #include <cstdint>
 #include <cstring>

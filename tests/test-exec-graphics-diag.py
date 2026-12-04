@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
-s=(r/'out/build-env-0063/src/xnu/bsd/kern/kern_exec.c').read_text()
+s=(r/'xnu/bsd/kern/kern_exec.c').read_text()
 a=s.index('__attribute__((noinline))\nstatic int\nexec_add_user_string(');b=s.index('\n/*',a)
 copy=s[a:b]
 code=r'''

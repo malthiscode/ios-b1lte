@@ -71,5 +71,5 @@ int main(int argc,char **argv){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-loader-secondary-') as td:
  p=Path(td);(p/'test.c').write_text(h+s+t)
- subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'boot/xnuloader/XnuLoader'),'-I'+str(r/'platform/s10/smp'),str(p/'test.c'),str(r/'boot/xnuloader/XnuLoader/Arena.c'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'boot/xnuloader/XnuLoader'),'-I'+str(r/'platform/s10/smp'),'-I'+str(r/'platform/s10/memory'),str(p/'test.c'),str(r/'boot/xnuloader/XnuLoader/Arena.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test'),sys.argv[1]],check=True)

@@ -3,7 +3,7 @@
 from pathlib import Path
 import os,subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
-source=Path(os.environ.get('XNU_PATH',root/'out/build-env-0063/src/xnu'))/'osfmk/kern/debug.c'
+source=Path(os.environ.get('XNU_PATH',root/'xnu'))/'osfmk/kern/debug.c'
 s=source.read_text();start=s.index('\tif (!PE_arm_debug_and_trace_initialized()) {',s.index('DebuggerTrapWithState(debugger_op'))
 end=s.index('\n#endif',start)
 block=s[start:end]

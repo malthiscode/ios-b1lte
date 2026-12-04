@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
-xnu=Path(os.environ.get('XNU_PATH',root/'out/build-env-0063/src/xnu'))
+xnu=Path(os.environ.get('XNU_PATH',root/'xnu'))
 source=xnu/'osfmk/ipc/mach_port.c'
 with tempfile.TemporaryDirectory(prefix='b2l-mach-diag-') as td:
  d=Path(td);target=d/'osfmk/ipc/mach_port.c';target.parent.mkdir(parents=True);shutil.copyfile(source,target)

@@ -16,3 +16,14 @@
 - Références clonées dans `~/Developer/s10-port/references/` (voir `docs/REFERENCES.md`).
 - Baseline : voir `docs/perf/BASELINE.md`. Le build complet iOS de la source actuelle échoue (`XNU_TARGET_OS_OSX` dans
   `mach_loader.c`, travail macOS du 29 novembre).
+
+## 2026-12-04 — Phase 1 (analyse)
+
+- Quatre sous-agents en parallèle : audit boot/noyau/pilotes, audit GPU/outillage, étude REF_KERNEL, étude REF_METAL.
+  Plusieurs affirmations vérifiées à la main (patches 0104 et 0107 à hunks vides, `compatible = samsung,beyond2lte`,
+  fichiers présents seulement dans `xnu/`, `build-mesa.sh` qui efface `src/compiler/air`).
+- Trouvé en plus : des modifs Mesa et Mu vivent seulement dans des arbres de build. Elles sont sauvegardées dans `backups/`
+  (le diff Mesa contre l'archive 25.0.7 fait 68 fichiers et contient bien B1L-0422/0459/0463).
+- La référence ne vise aucun Exynos. On reprend sa méthode (overlay + patchs thématiques + aller-retour vérifié, boot-args
+  documentés, logcheck, tests hôtes), pas ses pilotes.
+- Plan : `docs/analysis/REFACTOR_PLAN.md`, 14 chantiers et 7 décisions (D1..D7) à faire trancher.

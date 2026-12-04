@@ -1,6 +1,6 @@
 # B1L-0181 — les premiers appels sur en0 après la montée du lien
 
-Fichier : `xnu-overlay/bsd/dev/b2l_hakios_net.c` (copié dans `xnu/`).
+Fichier : `drivers/wifi/b2l_hakios_net.c` (copié dans `xnu/`).
 
 Après l'événement KEV_DL_LINK_ON de la première montée du lien, les 8 premiers appels à `net_ioctl` et `net_output` sont encadrés :
 - avant : `net: watch N: ioctl|output <commande|taille> by <processus>, next`, puis 6 s ;

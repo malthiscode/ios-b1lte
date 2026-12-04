@@ -21,7 +21,7 @@ enum { THREAD_UNINT = 0 };
 static kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *) { return 1; }
 static void thread_deallocate(thread_t) {}
 static uint32_t regs[0x400];
-#include "../xnu-overlay/iokit/Kernel/arm/B2LPanel.h"
+#include "../drivers/display/B2LPanel.h"
 int main() {
     b2l_dsi = (volatile uint8_t *)regs;
     regs[B2L_DSIM_FIFOCTRL / 4] = (1u << 12) | (1u << 10) | (1u << 8);

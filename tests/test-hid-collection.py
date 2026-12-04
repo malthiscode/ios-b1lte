@@ -2,7 +2,7 @@
 """Production collection writer/reader vs independent iOS26 nested-header walk."""
 from pathlib import Path
 import subprocess,tempfile
-r=Path(__file__).resolve().parents[1];d=r/'xnu-overlay/iokit/Kernel/arm/hid';src=(d/'IOHIDEvent.cpp').read_text()
+r=Path(__file__).resolve().parents[1];d=r/'xnu/iokit/Kernel/arm/hid';src=(d/'IOHIDEvent.cpp').read_text()
 def method(marker):
  a=src.index(marker);b=src.index('{',a);i=b+1;depth=1
  while depth:depth+=(src[i]=='{')-(src[i]=='}');i+=1

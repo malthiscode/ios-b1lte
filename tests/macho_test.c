@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../uefi/XnuLoader/MachO.h"
+#include "../boot/xnuloader/XnuLoader/MachO.h"
 static unsigned char image[8192];
 static void w32(size_t p, uint32_t n) { for (unsigned i=0;i<4;i++) image[p+i]=(unsigned char)(n>>(8*i)); }
 static void w64(size_t p, uint64_t n) { for (unsigned i=0;i<8;i++) image[p+i]=(unsigned char)(n>>(8*i)); }

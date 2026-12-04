@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Stage an unpacked .app for the kernel installer (B1L-0339, xnu-overlay/bsd/kern/b2l_app_install.h).
+"""Stage an unpacked .app for the kernel installer (B1L-0339, kernel/overlay/bsd/kern/b2l_app_install.h).
 
 system-add-fast.sh copies only the top-level files of a directory onto SYSTEM, and the kernel reads files of
 1 byte to 64 MB. So every file of the bundle becomes OUT/fNNNNN, and OUT/manifest.txt lists, one per line:

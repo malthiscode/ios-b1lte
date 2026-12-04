@@ -1,6 +1,6 @@
 # B1L-0183 — surveillance de en0 sans les requêtes apple80211
 
-Fichier : `xnu-overlay/bsd/dev/b2l_hakios_net.c` (copié dans `xnu/`).
+Fichier : `drivers/wifi/b2l_hakios_net.c` (copié dans `xnu/`).
 
 `net_watch` ignore SIOCGA80211/SIOCSA80211 (0xc02869c9 et 0x802869c8, toutes répondues sans souci au 181) et suit 16 appels au lieu de 8 : les autres ioctl (configd, IPConfiguration, IPv6, BPF) et les envois `net_output`. Chacun est entouré d'une ligne et de 6 s de pause avant et après.
 

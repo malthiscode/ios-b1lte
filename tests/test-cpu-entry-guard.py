@@ -64,6 +64,6 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-guard-') as td:
  p=Path(td);(p/'guard.S').write_text(asm);(p/'test.c').write_text(c)
- subprocess.run(['/opt/homebrew/opt/llvm/bin/clang','--target=aarch64-none-elf','--ld-path=/opt/homebrew/bin/ld.lld','-O2','-ffreestanding','-fno-stack-protector','-mgeneral-regs-only','-nostdlib','-I'+str(r/'xnu-overlay/osfmk/arm64'),'-Wl,-Ttext=0x40080000','-Wl,-e,_start',str(p/'guard.S'),str(p/'test.c'),'-o',str(p/'test.elf')],check=True)
+ subprocess.run(['/opt/homebrew/opt/llvm/bin/clang','--target=aarch64-none-elf','--ld-path=/opt/homebrew/bin/ld.lld','-O2','-ffreestanding','-fno-stack-protector','-mgeneral-regs-only','-nostdlib','-I'+str(r/'xnu/osfmk/arm64'),'-Wl,-Ttext=0x40080000','-Wl,-e,_start',str(p/'guard.S'),str(p/'test.c'),'-o',str(p/'test.elf')],check=True)
  subprocess.run(['qemu-system-aarch64','-machine','virt','-cpu','cortex-a53','-m','128M','-nographic','-semihosting-config','enable=on,target=native','-kernel',str(p/'test.elf')],check=True,timeout=45)
 print('Actual identity macro, kernel entry and reset CPU-data key: 1310720 inputs x3 QEMU paths match C PASS')

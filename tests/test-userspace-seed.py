@@ -4,7 +4,7 @@
 from pathlib import Path
 import subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
-s=(r/'xnu-overlay/bsd/kern/b2l_userspace_seed.h').read_text()
+s=(r/'kernel/overlay/bsd/kern/b2l_userspace_seed.h').read_text()
 a=s.index('static int b2l_apps_sync_payload');b=s.index('static int b2l_apps_publish',a)
 actual=s[a:b]
 pre=r'''
@@ -70,7 +70,7 @@ int main(void){
 }
 '''
 # The runtime gate is actual user-space C, tested against token lookalikes.
-u=(r/'userspace/system-app-bootstrap.m').read_text();a=u.index('static BOOL bootOption');b=u.index('static id call0',a)
+u=(r/'userland/system-app-bootstrap.m').read_text();a=u.index('static BOOL bootOption');b=u.index('static id call0',a)
 gate='#include <string.h>\n#include <stddef.h>\n#include <assert.h>\ntypedef int BOOL;\n#define YES 1\n#define NO 0\n'+u[a:b]+r'''
 int main(void){assert(bootOption("a=0 b2l_userspace_bootstrap=1 c=2","b2l_userspace_bootstrap=1"));
 assert(!bootOption("xxb2l_userspace_bootstrap=1","b2l_userspace_bootstrap=1"));

@@ -20,9 +20,9 @@ ARM64e SoC or Tightbeam libraries into the generic ARM64 B2L image.
 
 ## XNU source changes
 
-Fetch the pinned XNU source and run `scripts/prepare-xnu.sh`. It applies
-`patches/0001-b2l-machine-and-local-dependencies.patch` and the new source
-files under `xnu-overlay/` without resetting a checkout. Use a separate
+Run `python3 tools/srctree.py kernel assemble`. It fetches the pinned XNU source
+(`kernel/UPSTREAM`) into `xnu/`, copies our files there as `kernel/places` says
+and applies the topic patches of `kernel/patches/series`. Use a separate
 object directory for B2L and iPhoneOS. Export lists from a previous macOS
 configuration are not interchangeable with iPhoneOS export lists.
 
@@ -51,7 +51,7 @@ warning-clean build against the newer SDK. Current device evidence and remaining
 
 ## EFI applications
 
-`uefi/B2LXnuPkg.dsc` is a standalone EDK II package. It does not include the
+`boot/xnuloader/B2LXnuPkg.dsc` is a standalone EDK II package. It does not include the
 Samsung firmware platform, ACPI tables or Windows components.
 
 The local build uses Mu Basecore commit
@@ -59,7 +59,7 @@ The local build uses Mu Basecore commit
 LLVM's `clang`, `llvm-lib`, `llvm-rc` and `lld-link`. The CLANGPDB toolchain
 requires `lld-link`; a Clang installation alone may not provide it.
 
-Copy `uefi/` into the EDK II workspace as `B2LXnuPkg/`, set `WORKSPACE`,
+Copy `boot/xnuloader/` into the EDK II workspace as `B2LXnuPkg/`, set `WORKSPACE`,
 `EDK_TOOLS_PATH`, `EDK_TOOLS_BIN`, `PACKAGES_PATH` and `CLANG_BIN`, then run:
 
 ```sh

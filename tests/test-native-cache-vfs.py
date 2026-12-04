@@ -7,7 +7,7 @@ xnu=pathlib.Path(sys.argv[1])
 native=(xnu/'bsd/vfs/vfs_vnops.c').read_text()
 check=re.search(r'\tif \(\(fmode & O_NOFOLLOW_ANY\) && \(fmode & O_NOFOLLOW\)\) \{\n\t\terror = EINVAL;\n\t\tgoto out;\n\t\}',native)
 assert check,'native VFS flag contract changed'
-source=(repo/'xnu-overlay/bsd/kern/b2l_native_cache.c').read_text()
+source=(repo/'kernel/overlay/bsd/kern/b2l_native_cache.c').read_text()
 body=source[source.index('static int undo_open(int create){'):source.index('static void undo_close(void)')]
 pre=r'''
 #include "b2l_nc_undo.h"
@@ -85,5 +85,5 @@ int main(void){
 src=(pre+validation+stubs+body+tests).replace('puts','parent_puts')
 with tempfile.TemporaryDirectory(prefix='b2l-vfs-') as temp:
  p=pathlib.Path(temp);(p/'test.c').write_text(src)
- subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(repo/'common/cache'),str(p/'test.c'),str(repo/'common/cache/b2l_cache_core.c'),str(repo/'common/cache/CacheSha.c'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(repo/'kernel/cache'),str(p/'test.c'),str(repo/'kernel/cache/b2l_cache_core.c'),str(repo/'kernel/cache/CacheSha.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

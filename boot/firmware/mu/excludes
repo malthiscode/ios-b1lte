@@ -1,6 +1,6 @@
 # Made by the build or copies, never sources (tools/srctree.py).
 Build/
 Conf/
-B2LXnuPkg/                       # scripts/build-efi.sh copies uefi/ and common/ here
+B2LXnuPkg/                       # scripts/build-efi.sh copies boot/xnuloader/, kernel/cache and platform/s10/{smp,memory} here
 Platforms/Samsung/beyond1ltePkg/B2LXnuEmbedded/XnuLoader.efi   # the built loader the FD embeds
 Silicon/Silicium/SiliciumPkg/Include/Resources/hakios-originals/   # copies of Silicium's own pictures

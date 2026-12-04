@@ -8,7 +8,7 @@ Build 154 : `wifid` trouve `AppleWLANDriver` mais ne demande toujours ni l'alime
 
 **Diagnostic en lecture seule, hors fichiers Wi-Fi (accord du propriétaire du 11/11/2026)** :
 
-- `xnu-overlay/bsd/kern/b2l_exec_graphics_diag.h` : à l'exec de `/usr/sbin/wifid`, ajout de `OS_ACTIVITY_DT_MODE=YES` à son environnement (même table que les réglages de `backboardd`) : ses messages `os_log` sont recopiés sur sa sortie d'erreur.
+- `kernel/overlay/bsd/kern/b2l_exec_graphics_diag.h` : à l'exec de `/usr/sbin/wifid`, ajout de `OS_ACTIVITY_DT_MODE=YES` à son environnement (même table que les réglages de `backboardd`) : ses messages `os_log` sont recopiés sur sa sortie d'erreur.
 - `xnu-overlay/bsd/kern/sys_generic.c` (copié dans `xnu/`), sous `#if defined(B2L)` : dans `write_nocancel` et `writev_nocancel`, ce que le processus `wifid` écrit sur le descripteur 2 est recopié ligne par ligne dans le journal persistant (`B2L WIFID| …`), 480 octets par appel, 1 500 lignes au plus par démarrage. Coupure : `b2l_wifid_log=0`. L'écriture elle-même n'est pas modifiée.
 
 Le reste est inchangé (trace IOKit du 153, `AppleWLANDriver` du 154). Compilation OK.

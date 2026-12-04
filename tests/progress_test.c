@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include "../uefi/XnuLoader/Progress.h"
+#include "../boot/xnuloader/XnuLoader/Progress.h"
 int main(void) {
     const size_t width=1440,height=3040,stride=width*4,size=height*stride;
     unsigned char *p=malloc(size+8192); assert(p); memset(p,0x5a,size+8192);

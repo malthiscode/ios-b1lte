@@ -11,7 +11,7 @@ La requête `ASSOCIATE` d'iOS 26 fait **908 octets** (IO80211 0x25d48006c : type
 **Scan** : `escan` passe en version 2 (`wl_escan_params_v2_t`, 84 octets). Le firmware répondait `BCME_VERSION` (-37) au format v1 (build 162). La lecture de `wl_bss_info_v109` a été revérifiée contre `wlioctl.h`.
 
 
-`xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (fichier Wi-Fi), d'après bcmdhd_101_16 (`dhd_msgbuf.c`, `wl_cfg80211.c` ; LineageOS exynos9820, lecture seule) :
+`drivers/wifi/B2LWifi.cpp` (fichier Wi-Fi), d'après bcmdhd_101_16 (`dhd_msgbuf.c`, `wl_cfg80211.c` ; LineageOS exynos9820, lecture seule) :
 - **Bloc DMA de données** (0x24000, < 4 Gio, en cache avec maintenance explicite) : une flowring TX de 64 × 48 octets, 32 tampons RX de 2 Kio postés sur l'anneau RXPOST, 32 tampons TX.
 - **Réception** : complétions `RX_CMPLT` (0x12) et `TX_STATUS` (0x10), avec le même contrôle epoch/XOR que l'anneau de contrôle. Les trames EAPOL (0x888e) vont à la poignée de main, les autres à `hakios_net_input` une fois connecté. L'interrogation se fait par le `poll` de l'interface (2–10 ms) et par le fil du pilote (50 ms).
 - **Émission** : `TX_POST` (0x0F) sur la flowring 2 (en-tête Ethernet dans le message, charge utile par adresse DMA).

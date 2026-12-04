@@ -1,5 +1,5 @@
 #!/bin/bash
-# B1L-0224: rebuild b2l-bicomp (userspace/mesa/b2l-bicomp.c) against $B/build-host-pan (debug Mesa, assertions on)
+# B1L-0224: rebuild b2l-bicomp (gpu/mesa/b2l-bicomp.c) against $B/build-host-pan (debug Mesa, assertions on)
 # with whatever src/compiler/air currently holds. Usage: bash scripts/build-bicomp.sh
 set -euo pipefail
 B=${MESA_BUILD:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa}
@@ -30,7 +30,7 @@ for x in shlex.split(e):
 print(shlex.join(out))
 PY
 )
-eval "$CMD -Wno-missing-prototypes -I../mesa-25.0.7/src/panfrost -Isrc/panfrost -I../mesa-25.0.7/src/compiler/air -Isrc/compiler/air -c '$R/userspace/mesa/b2l-bicomp.c' -o b2l-bicomp.o"
+eval "$CMD -Wno-missing-prototypes -I../mesa-25.0.7/src/panfrost -Isrc/panfrost -I../mesa-25.0.7/src/compiler/air -Isrc/compiler/air -c '$R/gpu/mesa/b2l-bicomp.c' -o b2l-bicomp.o"
 out=$(clang -g b2l-bicomp.o $L $L -lz -lc++ -o b2l-bicomp 2>&1) || { echo "$out" >&2; echo 'build-bicomp.sh: link failed' >&2; exit 1; }
 echo "$out" | grep -v warning || true
 echo "$B/build-host-pan/b2l-bicomp"

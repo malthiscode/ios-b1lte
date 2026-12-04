@@ -8,7 +8,7 @@ Le bloc de données (196 Kio, plusieurs pages de 16 Kio) était adressé « base
 
 ## Changement
 
-`xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` :
+`drivers/wifi/B2LWifi.cpp` :
 - `b2l_data_pa` : l'adresse de chaque tampon RX et TX, et de la flowring, vient de `getPhysicalSegment` à son propre décalage ;
 - `B2L WIFI DMA: ... pages out of place` : contrôle page par page des deux blocs DMA au démarrage ;
 - `B2L WIFI PCIERR[boot|join]` : état PCIe du dongle (status, device status, AER), relevé au démarrage et chaque seconde de la poignée de main.

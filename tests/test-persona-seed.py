@@ -4,7 +4,7 @@
 from pathlib import Path
 import subprocess,tempfile,re,ast,plistlib
 root=Path(__file__).resolve().parents[1]
-s=(root/'xnu-overlay/bsd/kern/b2l_persona_seed.c').read_text()
+s=(root/'kernel/overlay/bsd/kern/b2l_persona_seed.c').read_text()
 constants=s[s.index('static const char manifest_path'):s.index('static bool root_type')]
 xml=''.join(ast.literal_eval(x)for x in re.findall(r'"(?:[^"\\]|\\.)*"',constants[constants.index('static const char initial_manifest'):]))
 assert plistlib.loads(xml.encode())==dict(UsePersonaManifestVersion=1,UsePersonaGenerationID=1,UserPersonaDictionary={})

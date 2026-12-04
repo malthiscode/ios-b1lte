@@ -28,7 +28,7 @@ Sources: the pinned prepared XNU tree and this repository.
 
 | Operation | Current unsigned result / requirements | Classification | Native source |
 |---|---|---|---|
-| `CS_OPS_STATUS` **0** | Copies native flags, adding platform/path through their getters. Rootfs development metadata supplies platform classification; no signature-validity flags invented. | Implemented; signature verification is not claimed. | `bsd/kern/kern_proc.c:3784`; `bsd/kern/kern_cs.c:933`; `xnu-overlay/bsd/kern/b2l_amfi.c:66` |
+| `CS_OPS_STATUS` **0** | Copies native flags, adding platform/path through their getters. Rootfs development metadata supplies platform classification; no signature-validity flags invented. | Implemented; signature verification is not claimed. | `bsd/kern/kern_proc.c:3784`; `bsd/kern/kern_cs.c:933`; `kernel/overlay/bsd/kern/b2l_amfi.c:66` |
 | `CS_OPS_PIDOFFSET` **6** | Copies `p_textoff`; no valid-signature requirement. | Implemented native metadata query. | `kern_proc.c:3861` |
 | `CS_OPS_ENTITLEMENTS_BLOB` **7** | Active B2L bridge copies owned original XML blob from credential metadata through `csops_copy_token`; missing XML returns `ENOENT`, short buffer `ERANGE`, bad pointers propagate faults. | Implemented XML-only development metadata. | `kern_proc.c:3907-3926`; `b2l_amfi.c:74` |
 | `CS_OPS_IDENTITY` **11** | Current native branch rejects absence of `CS_VALID|CS_DEBUGGED` with **`EINVAL`** before calling `cs_identity_get`. That getter also requires `CS_SIGNED` and a real cs_blob. | **Known failing** in the 0028b launchd/boot-task observation; subsequently addressed in build 0029. | `kern_proc.c:4118-4148`; `kern_cs.c:1917` |

@@ -1,6 +1,6 @@
 # B1L-0174 — première trame envoyée pas à pas
 
-Fichier : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`).
+Fichier : `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`).
 
 Le 173 gèle à l'envoi du message 2 WPA. Le format de la TXP est le même que dans bcmdhd (`dhd_prot_txdata`).
 

@@ -3,7 +3,7 @@
 """Compile complete production C++ class implementation with a kernel API mock."""
 from pathlib import Path
 import tempfile,subprocess
-r=Path(__file__).resolve().parents[1];arm=r/'xnu-overlay/iokit/Kernel/arm'
+r=Path(__file__).resolve().parents[1];arm=r/'xnu/iokit/Kernel/arm'
 pre=r'''
 #include <cassert>
 #include <cstdint>

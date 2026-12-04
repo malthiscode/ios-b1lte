@@ -1,6 +1,6 @@
 # B1L-0180 — montée du lien découpée
 
-Fichiers : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` et `xnu-overlay/bsd/dev/b2l_hakios_net.c` (copiés dans `xnu/`).
+Fichiers : `drivers/wifi/B2LWifi.cpp` et `drivers/wifi/b2l_hakios_net.c` (copiés dans `xnu/`).
 
 - B2LWifi : `hakios_net_link_state(true)` est appelé avant `joinedUp = true`, avec une étape de 6 s entre les deux. Les trames ne montent vers la pile qu'après.
 - hakios net : à la première montée du lien, une ligne `net: link step` et 6 s de pause avant puis après `net_link_event` (`ifnet_event` KEV_DL_LINK_ON).

@@ -6,7 +6,7 @@ La trace IOKit du build 153 montre que `wifid` d'iOS 26 cherche un service nomm�
 
 ## Changement
 
-Un seul changement, dans `xnu-overlay/iokit/Kernel/arm/B2LHakiosWLAN.cpp` (copié dans `xnu/`) : le contrôleur `IO80211Controller` est publié sous le nom `AppleWLANDriver` (au lieu de `HakiosWLANController`) et porte `WiFiHardwareHealthy = true`. La trace IOKit du 153 reste active.
+Un seul changement, dans `drivers/wifi/B2LHakiosWLAN.cpp` (copié dans `xnu/`) : le contrôleur `IO80211Controller` est publié sous le nom `AppleWLANDriver` (au lieu de `HakiosWLANController`) et porte `WiFiHardwareHealthy = true`. La trace IOKit du 153 reste active.
 
 Compilation OK.
 

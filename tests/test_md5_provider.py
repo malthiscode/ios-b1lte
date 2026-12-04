@@ -13,7 +13,7 @@ import tempfile
 def main():
     xnu = Path(sys.argv[1]).resolve()
     stage = Path(__file__).resolve().parent.parent
-    provider = (stage / 'xnu-overlay/libkern/crypto/b2l_md5.c').read_text()
+    provider = (stage / 'kernel/overlay/libkern/crypto/b2l_md5.c').read_text()
     provider = provider.replace('#include <libkern/libkern.h>', '')
     dispatch = '\n'.join(line for line in (xnu / 'libkern/crypto/corecrypto_md5.c').read_text().splitlines()
                          if not line.startswith('#include'))
@@ -84,7 +84,7 @@ int main(void){
         subprocess.run(compiler + ['-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                        '-Wno-unused-function', '-fsanitize=address,undefined',
                        '-fno-omit-frame-pointer', '-I' + str(xnu / 'libkern'),
-                       '-I' + str(stage / 'xnu-overlay/libkern/crypto'),
+                       '-I' + str(stage / 'xnu/libkern/crypto'),
                        '-I' + str(xnu / 'libkern/crypto'),
                        '-I' + str(xnu / 'libkern/crypto/b2l_bearssl/src'),
                        '-I' + str(xnu / 'libkern/crypto/b2l_bearssl/inc'),

@@ -6,7 +6,7 @@ Build 156 : `en0` est nommée Wi-Fi par l'InterfaceNamer, mais `wifid` ne la tro
 
 ## Changement
 
-**Diagnostic seul** : `xnu-overlay/bsd/dev/b2l_hakios_net.c` (copié dans `xnu/`) trace aussi les ioctls de `configd` sur `en0`, 40 au plus (compteur séparé ; les 80 des autres processus sont inchangés). Si configd n'envoie aucun `SIOCGIFMEDIA` (0xc02c6938 / 0xc0286938) à `en0`, il n'a jamais traité son arrivée.
+**Diagnostic seul** : `drivers/wifi/b2l_hakios_net.c` (copié dans `xnu/`) trace aussi les ioctls de `configd` sur `en0`, 40 au plus (compteur séparé ; les 80 des autres processus sont inchangés). Si configd n'envoie aucun `SIOCGIFMEDIA` (0xc02c6938 / 0xc0286938) à `en0`, il n'a jamais traité son arrivée.
 
 Lecture : journal noyau seul (pas de relecture de USERDATA).
 

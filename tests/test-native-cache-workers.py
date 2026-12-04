@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-source = (root/'xnu-overlay/bsd/kern/b2l_native_cache.c').read_text()
+source = (root/'kernel/overlay/bsd/kern/b2l_native_cache.c').read_text()
 def section(start, end):
     a = source.index(start)
     return source[a:source.index(end, a)]
@@ -143,6 +143,6 @@ with tempfile.TemporaryDirectory(prefix='b2l-workers-',dir='/private/tmp') as tm
     c=Path(tmp)/'workers.c';exe=Path(tmp)/'workers'
     c.write_text(pre+worker_struct+'\n'+bodies+post)
     subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-pthread',
-                    '-I'+str(root/'common/cache'),str(c),str(root/'common/cache/b2l_cache_core.c'),
-                    str(root/'common/cache/CacheSha.c'),'-o',str(exe)],check=True)
+                    '-I'+str(root/'kernel/cache'),str(c),str(root/'kernel/cache/b2l_cache_core.c'),
+                    str(root/'kernel/cache/CacheSha.c'),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

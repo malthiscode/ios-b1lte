@@ -6,7 +6,7 @@ Tout ce qui précède est écarté : format des postes RX, taille (1670), adress
 
 ## Changement
 
-`xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` :
+`drivers/wifi/B2LWifi.cpp` :
 - le bloc des anneaux passe à 128 Kio ; RXPOST (512 × 32) à 0x10000 et RXCPL (512 × 40) à 0x14000 ;
 - le bloc de données passe à 0x91000 : 256 tampons RX de 2 Kio, puis 32 tampons TX ;
 - le nombre posté vient de `max_host_rxbufs` (au plus 256). Trace : `B2L WIFI DATA: total_lfrag_pkt_cnt=.. max_host_rxbufs=.., posting ..`.

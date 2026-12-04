@@ -1,6 +1,6 @@
 # B1L-0184 — connexion terminée sans annoncer le lien à iOS
 
-Fichier : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`).
+Fichier : `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`).
 
 - `g_steps = 12` : toutes les étapes de 6 s et le battement sont coupés.
 - `g_link_to_ios = false` : à la fin de la connexion, pas de `hakios_net_link_state(true)` (pas de KEV_DL_LINK_ON) et aucune trame remise à la pile (`hakios_net_input`). La connexion se termine quand même pour wifid (JOIN_DONE, « the link, 1 »).

@@ -7,7 +7,7 @@ input hardware. Reply offsets are from the local iOS 26.6.2 client ABI.
 from pathlib import Path
 import re, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
-SURFACE = ROOT / "xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp"
+SURFACE = ROOT / "gpu/kernel/B2LSurface.cpp"
 
 def function(source, name):
     start = source.index(name + "(")
@@ -17,7 +17,7 @@ def function(source, name):
 
 s = SURFACE.read_text()
 reply = "\n".join(function(s, n) for n in ("put32", "put64", "b2l_surface_fill_result"))
-struct_out = '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'+s[s.index("static IOReturn\nb2l_struct_out("):s.index("/* Map s for this client")]
+struct_out = '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'+s[s.index("static IOReturn\nb2l_struct_out("):s.index("/* Map s for this client")]
 limit_defines = "\n".join(re.findall(r"^#define B2L_SURFACE_(?:MAX_DIM|MAX_ALLOC).*", s, re.M))
 # Execute the exact case body too, catching an old limits ABI reply.
 limits = s.split("case kB2LSurfaceLimits: {", 1)[1].split("\n\t}", 1)[0]
@@ -162,6 +162,6 @@ int main() {
 with tempfile.TemporaryDirectory(prefix="b2l-boundaries-") as td:
     td=Path(td); src=td/"checks.cpp";src.write_text(code);binary=td/"checks"
     subprocess.run(["clang++","-std=c++17","-g","-O1","-fsanitize=address,undefined",
-        "-fno-omit-frame-pointer","-I",str(ROOT/"xnu-overlay/iokit/Kernel/arm"),str(src),"-o",str(binary)],check=True)
+        "-fno-omit-frame-pointer","-I",str(ROOT/"xnu/iokit/Kernel/arm"),str(src),"-o",str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
 print("PASS: actual blitter bounds, iOS 26 reply/limits ABI and HFS swap gates (ASan/UBSan)")

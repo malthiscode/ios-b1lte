@@ -8,7 +8,7 @@
   SUPPORTED_ARCHITECTURES         = AARCH64
   BUILD_TARGETS                  = DEBUG|RELEASE
   SKUID_IDENTIFIER               = DEFAULT
-  # Board display profile (uefi/XnuLoader/BoardDisplay.h); the defaults keep
+  # Board display profile (boot/xnuloader/XnuLoader/BoardDisplay.h); the defaults keep
   # the S10+ 1:1 panel at scale 3. scripts/build-efi.sh overrides them.
   DEFINE B2L_DISPLAY_SCALE       = 3
   DEFINE B2L_FB_LOGICAL_W        = 0

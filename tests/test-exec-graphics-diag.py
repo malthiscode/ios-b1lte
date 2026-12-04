@@ -33,7 +33,7 @@ static bool PE_parse_boot_argn(const char*n,void*p,int size){assert(!strcmp(n,"b
 static void b2l_early_trace(const char*,...){++logs;}
 static int copystr(const char*s,char*d,int cap,size_t*n){if(force_error){*n=0;return EFAULT;}*n=std::min(strlen(s)+1,(size_t)cap);memcpy(d,s,*n);return *n==strlen(s)+1?0:ENAMETOOLONG;}
 static int copyinstr(user_addr_t,char*,int,size_t*){assert(false);return EFAULT;}
-''' + copy + '\n' + (r/'xnu-overlay/bsd/kern/b2l_exec_graphics_diag.h').read_text() + r'''
+''' + copy + '\n' + (r/'kernel/overlay/bsd/kern/b2l_exec_graphics_diag.h').read_text() + r'''
 int main(){
  const char*targets[]={"/System/Library/CoreServices/SpringBoard.app/SpringBoard","/usr/libexec/backboardd","/Applications/Preferences.app/Preferences"};
  for(int ptr:{4,8})for(auto path:targets){

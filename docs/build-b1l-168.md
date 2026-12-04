@@ -8,7 +8,7 @@ Un réseau ouvert a gelé le téléphone. Le journal s'arrête avant la requête
 
 ## Changement
 
-`xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp`, traces seulement :
+`drivers/wifi/B2LWifi.cpp`, traces seulement :
 - `B2L WIFI TXC` / `B2L WIFI RXC` : les 60 premières complétions des anneaux TX et RX, en mots bruts, avec le résultat du contrôle de synchro ;
 - `B2L WIFI RINGS` : chaque seconde de la poignée de main, les index écriture/lecture de RXPOST, de la flowring, de TXCPL, de RXCPL et de CTRLCPL, pour savoir si le dongle consomme nos tampons RX et s'il répond.
 

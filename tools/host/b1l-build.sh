@@ -51,7 +51,7 @@ run_stage() {   # name log command...
 cd "$R"
 if [ $MESA = 1 ]; then run_stage mesa "$R/out/build-mesa-$N.log" bash scripts/build-mesa.sh; fi
 if [ $LIBS = 1 ]; then run_stage libs "$R/out/build-$N-userspace.log" env V=$SET bash scripts/build-metal-scion.sh; fi
-cp xnu-overlay/bsd/kern/b2l_userspace_seed.h xnu-overlay/bsd/kern/b2l_exec_graphics_diag.h xnu/bsd/kern/
+cp kernel/overlay/bsd/kern/b2l_userspace_seed.h kernel/overlay/bsd/kern/b2l_exec_graphics_diag.h xnu/bsd/kern/
 # B1L-0207: the kernel never boots earlier than its build time (B2LPlatformExpert::getGMTTimeOfDay)
 echo "#define B2L_BUILD_EPOCH $(date +%s)" > xnu/iokit/Kernel/arm/b2l_build_epoch.h
 touch xnu/iokit/Kernel/arm/B2LPlatformExpert.cpp

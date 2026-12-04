@@ -1,5 +1,5 @@
-/* Host test of the boot menu logic (uefi/XnuLoader/BootMenu.c). */
-#include "../uefi/XnuLoader/BootMenu.h"
+/* Host test of the boot menu logic (boot/xnuloader/XnuLoader/BootMenu.c). */
+#include "../boot/xnuloader/XnuLoader/BootMenu.h"
 #include <assert.h>
 #include <stdio.h>
 

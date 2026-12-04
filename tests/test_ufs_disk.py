@@ -30,7 +30,7 @@ def function(text, name):
 
 def main():
     xnu = Path(sys.argv[1]).resolve()
-    dev_root = (Path(__file__).resolve().parent.parent / "xnu-overlay/bsd/dev"
+    dev_root = (Path(__file__).resolve().parent.parent / "xnu/bsd/dev"
                 if "--overlay" in sys.argv[2:] else xnu / "bsd/dev")
     source = (dev_root / "b2l_ufs_disk.c").read_text()
     pre = r'''

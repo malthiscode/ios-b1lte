@@ -14,7 +14,7 @@ SDK=$(xcrun --sdk macosx --show-sdk-path)
 CC="xcrun --sdk macosx clang -target arm64e-apple-macos26.0 -isysroot $SDK -O2 -fno-ptrauth-returns -fno-ptrauth-calls -Wno-deprecated-declarations -Wno-unused"
 M=${MESA_BUILD:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa}/build-softpipe-panfrost/src/gallium/targets/hakiosair/libhakiosair.dylib
 rm -rf "$O" "$T"; mkdir -p "$O" "$T"
-cp "$R"/userspace/metal/scion/*.m "$R"/userspace/metal/scion/*.h "$T/"
+cp "$R"/gpu/metal/scion/*.m "$R"/gpu/metal/scion/*.h "$T/"
 /usr/bin/vtool -set-build-version macos 26.0 26.5 -replace -output "$O/libhakiosair.dylib" "$M"
 /usr/bin/install_name_tool -id /redwood/lib/libhakiosair.dylib "$O/libhakiosair.dylib" 2>/dev/null || true
 $CC -dynamiclib -install_name /redwood/lib/libhakiosmetal.dylib -I"$T" \
@@ -22,7 +22,7 @@ $CC -dynamiclib -install_name /redwood/lib/libhakiosmetal.dylib -I"$T" \
 	-o "$O/libhakiosmetal.dylib" "$T/hakiosmetal_air.m" "$T/hakiosdrawable.m"
 P=B2LMetal${V#b2l-metal-}
 mkdir -p "$O/$P.bundle/Contents/MacOS"
-$CC -bundle -o "$O/$P.bundle/Contents/MacOS/$P" "$R/userspace/metal/b2l_metal_plugin.m" \
+$CC -bundle -o "$O/$P.bundle/Contents/MacOS/$P" "$R/gpu/metal/b2l_metal_plugin.m" \
 	-framework Foundation -framework IOKit -lobjc "$O/libhakiosmetal.dylib"
 cat > "$O/$P.bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

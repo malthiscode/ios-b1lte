@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
-s=(root/'xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp').read_text()
+s=(root/'gpu/kernel/B2LFramebuffer.cpp').read_text()
 enums=s[s.index('enum {'):s.index('};',s.index('enum {'))+2]
 cases=s[s.index('\tcase kB2LFBFrameInfoDescriptor: {'):s.index('\tcase kB2LFBGetLayerDefaultSurface:',s.index('\tcase kB2LFBFrameInfoDescriptor: {'))]
 tail=s[s.index('    if(outCount &&'):s.index('\tif (selector >= 64')]

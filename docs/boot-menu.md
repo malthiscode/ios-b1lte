@@ -1,6 +1,6 @@
 # Menu de démarrage du chargeur XNU
 
-Le chargeur UEFI (`uefi/XnuLoader`) affiche un menu avant de lancer XNU.
+Le chargeur UEFI (`boot/xnuloader/XnuLoader`) affiche un menu avant de lancer XNU.
 
 L'écran est dessiné en grand, en anglais, par `BootMenuDraw.c` dans un tampon puis copié sur l'écran par le GOP
 (`Blt`). Sans GOP ou sans mémoire pour le tampon, le menu retombe sur la console texte du firmware.

@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory(prefix='b2l-runtime-test-') as td:
  p=Path(td)
  for name,code,frameworks in [('graphics',graphics,['Foundation','CoreGraphics']),('hfs',hfs,['Foundation'])]:
   (p/(name+'.m')).write_text(code)
-  cmd=['clang','-fobjc-arc','-g','-O1','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations','-fsanitize=address,undefined','-I',str(r/'userspace')]
+  cmd=['clang','-fobjc-arc','-g','-O1','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations','-fsanitize=address,undefined','-I',str(r/'gpu/gles'),'-I',str(r/'userland')]
   for framework in frameworks:cmd+=['-framework',framework]
   subprocess.run(cmd+[str(p/(name+'.m')),'-o',str(p/name)],check=True)
   subprocess.run([str(p/name)],check=True)

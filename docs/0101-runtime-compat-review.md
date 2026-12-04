@@ -41,8 +41,8 @@ addition the owned libraries and versioned migration trial are not selected.
 - CoreGraphics `verify_image_parameters` emits its NULL-colorspace message for
   both NULL and some rejected non-NULL spaces. This fix intentionally addresses
   only NULL, known RGBA8 layouts; it does not label every rendering error solved.
-- Source: `userspace/hfs-install-compat.m`, `userspace/graphics-compat.m`,
-  `userspace/b2l-runtime-mode.h`.
+- Source: `userland/hfs-install-compat.m`, `gpu/gles/graphics-compat.m`,
+  `userland/b2l-runtime-mode.h`.
 - `tests/test-runtime-compat.py` executes the actual adapters under ASan/UBSan.
   Quartz pixel contents, grayscale/alpha-mask preservation, callback lifetime,
   overflow rejection, HFS volume dispatch, APFS/foreign-volume delegation and

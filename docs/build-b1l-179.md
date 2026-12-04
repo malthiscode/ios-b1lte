@@ -1,6 +1,6 @@
 # B1L-0179 — battement de cœur pendant le flux de trames
 
-Fichier : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`).
+Fichier : `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`).
 
 Le silence du 178 est retiré. Compteurs ajoutés : `g_rxn` (complétions RX lues), `g_rxbad` (synchronisation XOR ratée) et `g_repost` (tampons RX remis). Après la clé de groupe, 10 battements de 6 s (`B2L WIFI BEAT`) donnent :
 - les compteurs ;

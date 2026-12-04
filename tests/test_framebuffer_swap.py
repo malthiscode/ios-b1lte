@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
-s=(root/'xnu-overlay/iokit/Kernel/arm/B2LFramebuffer.cpp').read_text()
+s=(root/'gpu/kernel/B2LFramebuffer.cpp').read_text()
 get=s[s.index('static uint32_t\nget32('):s.index('\nbool\nIOMobileFramebufferUserClient::initWithTask')]
 code=r'''
 #include <cassert>
@@ -97,6 +97,6 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-fb-swap-') as tmp:
  tmp=Path(tmp);src=tmp/'check.cpp';src.write_text(code);binary=tmp/'check'
- subprocess.run(['clang++','-std=c++17','-g','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(root/'xnu-overlay/iokit/Kernel/arm'),str(src),'-o',str(binary)],check=True)
+ subprocess.run(['clang++','-std=c++17','-g','-O1','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(root/'xnu/iokit/Kernel/arm'),str(src),'-o',str(binary)],check=True)
  subprocess.run([str(binary)],check=True)
 print('PASS: native client-relative swap fixture reaches actual CPU blit; disable masks, padded rows, bounds and surface releases (ASan/UBSan)')

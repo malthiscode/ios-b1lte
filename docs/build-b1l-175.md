@@ -1,6 +1,6 @@
 # B1L-0175 — ce qui suit la première trame, pas à pas
 
-Fichier : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`).
+Fichier : `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`).
 
 Les étapes TX1–TX5 du 174 sont retirées : l'envoi redevient normal. Après le message 2 (première fois seulement), dans la boucle de poignée de main, avec 6 s entre chaque étape :
 - TXW1 : état des anneaux txcpl et rxcpl, drapeaux partagés ;

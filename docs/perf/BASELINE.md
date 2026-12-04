@@ -77,7 +77,7 @@ Les lignes excluent les copies et les payloads générés (`*_payload.h`, `MenuI
 
 - Fichiers suivis : 949, dont **244 copies de sauvegarde** (`*.before-NNNN`, `*bak`).
 - TODO/FIXME/HACK/XXX : 0.
-- Doublons exacts : `b2l_ram_ranges.h` (dans `common/memory` et `xnu-overlay/pexpert`), `beyond1lte-8g-dt.json` =
+- Doublons exacts : `b2l_ram_ranges.h` (dans `platform/s10/memory` et `xnu-overlay/pexpert`), `beyond1lte-8g-dt.json` =
   `beyond2lte-8g-dt.json`, et les deux licences hakios-metal.
 - Hors dépôt : `b1l-tools/` (≈ 60 scripts, non versionné), 374 docs dans `~/Port iOS 26 to S10/docs/`, et
   11 fichiers noyau modifiés seulement dans `xnu/`.

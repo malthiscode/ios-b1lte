@@ -6,7 +6,7 @@ Journaux de logd du 155 (voir `build-b1l-155.md`) : `wifid` veut allumer le Wi-F
 
 ## Changement
 
-`xnu-overlay/iokit/Kernel/arm/B2LHakiosWLAN.cpp` (copié dans `xnu/`) : classes `IONetworkStack` et `IONetworkStackUserClient`, reprises de HakiOS `MiniIONetworkStack.cpp` (APSL 2.0). Le service est publié sous `IOResources` à la fin de `HakiosWLANStart`, après les services d'`en0`. Le client s'ouvre (trace `HakiosWLAN: IONetworkStack opened`) et refuse les demandes de nommage (les interfaces naissent nommées). Aucun nouveau fichier de build.
+`drivers/wifi/B2LHakiosWLAN.cpp` (copié dans `xnu/`) : classes `IONetworkStack` et `IONetworkStackUserClient`, reprises de HakiOS `MiniIONetworkStack.cpp` (APSL 2.0). Le service est publié sous `IOResources` à la fin de `HakiosWLANStart`, après les services d'`en0`. Le client s'ouvre (trace `HakiosWLAN: IONetworkStack opened`) et refuse les demandes de nommage (les interfaces naissent nommées). Aucun nouveau fichier de build.
 
 ## Installé avec hash BOOT
 

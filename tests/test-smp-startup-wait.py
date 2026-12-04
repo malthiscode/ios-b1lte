@@ -2,7 +2,7 @@
 """Exercise the actual per-core startup wait before the next CPU_ON."""
 from pathlib import Path
 import subprocess,tempfile
-r=Path(__file__).resolve().parents[1];s=(r/'xnu-overlay/iokit/Kernel/arm/B2LCPU.cpp').read_text();a=s.index('void B2LCPU::waitForStartup(');b=s.index('void B2LCPU::finishStartup(',a)
+r=Path(__file__).resolve().parents[1];s=(r/'platform/s10/kernel/B2LCPU.cpp').read_text();a=s.index('void B2LCPU::waitForStartup(');b=s.index('void B2LCPU::finishStartup(',a)
 pre=r'''
 #include <cassert>
 #include <cstdint>
@@ -47,6 +47,6 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-startup-wait-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+s[a:b]+post)
- subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'common/smp'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'platform/s10/smp'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
 print('actual startup wait: ready/late CPU, affinity rejection, idle CPU without timer, missing C/SGI and finite deadline PASS')

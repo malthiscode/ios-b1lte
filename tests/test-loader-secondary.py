@@ -6,7 +6,7 @@ execution. Real assembly bytes and real EFI map selection/validation are used.
 from pathlib import Path
 import subprocess, sys, tempfile
 r=Path(__file__).resolve().parents[1]
-s=(r/'uefi/XnuLoader/XnuLoader.c').read_text()
+s=(r/'boot/xnuloader/XnuLoader/XnuLoader.c').read_text()
 s=s[s.index('static EFI_STATUS AllocateSecondary('):s.index('\nEFI_STATUS EFIAPI UefiMain(')]
 a=s.index('        /* No global set/way cache operations or EL2 writes. */')
 b=s.index('        *Page=Actual;return EFI_SUCCESS;',a)
@@ -71,5 +71,5 @@ int main(int argc,char **argv){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-loader-secondary-') as td:
  p=Path(td);(p/'test.c').write_text(h+s+t)
- subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'uefi/XnuLoader'),'-I'+str(r/'common/smp'),str(p/'test.c'),str(r/'uefi/XnuLoader/Arena.c'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'boot/xnuloader/XnuLoader'),'-I'+str(r/'platform/s10/smp'),str(p/'test.c'),str(r/'boot/xnuloader/XnuLoader/Arena.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test'),sys.argv[1]],check=True)

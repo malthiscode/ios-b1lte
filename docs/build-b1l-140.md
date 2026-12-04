@@ -22,7 +22,7 @@ Le contrôleur PCIe Exynos n'a **aucun pilote** dans l'arbre XNU (pas de driver 
 
 ## Changement
 
-Nouveau pilote `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/iokit/Kernel/arm/B2LWifi.cpp`), enregistré comme service IOKit `B2LWifi` sur `IOResources` dans `xnu/iokit/KernelConfigTables.cpp`, et ajouté à `xnu/iokit/conf/files`.
+Nouveau pilote `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/iokit/Kernel/arm/B2LWifi.cpp`), enregistré comme service IOKit `B2LWifi` sur `IOResources` dans `xnu/iokit/KernelConfigTables.cpp`, et ajouté à `xnu/iokit/conf/files`.
 
 Au démarrage, le pilote :
 
@@ -59,7 +59,7 @@ B2L WIFI: WL_EN asserted con=0x100000 dat=0x21 host_wake=0
 Lecture :
 
 - le pilote `B2LWifi` a bien été instancié sur `IOResources` et a exécuté son `start()` ;
-- `/wlan` est **absent** du device tree vu par XNU (`dt=0`). XNU ne reçoit pas le DTB Samsung complet, mais l'arbre synthétique construit par `uefi/XnuLoader/DeviceTree.c` (`chosen`, `product`, `cpus`, `arm-io`, `framebuffer`). Les adresses codées en dur étaient donc nécessaires ; le pilote n'a pas dépendu du DT ;
+- `/wlan` est **absent** du device tree vu par XNU (`dt=0`). XNU ne reçoit pas le DTB Samsung complet, mais l'arbre synthétique construit par `boot/xnuloader/XnuLoader/DeviceTree.c` (`chosen`, `product`, `cpus`, `arm-io`, `framebuffer`). Les adresses codées en dur étaient donc nécessaires ; le pilote n'a pas dépendu du DT ;
 - `gpg0` avant écriture : `con=0` (toutes les pins en fonction 0, entrée), `dat=0x1` (gpg0-0 haut), `pud=0x11131113`. Les 16 bits bas se décodent pin par pin : gpg0-0 = pull-up (3), gpg0-2 et gpg0-4 = pull-down (1), gpg0-5 = flottant (0). Ces valeurs correspondent à celles du noyau TWRP (`pin 143` PUD 3, `pin 148` PUD 0), ce qui valide l'offset `gpg0 = 0x080` et la disposition CON/DAT/PUD/DRV ;
 - après écriture : `con=0x100000` (champ de fonction de gpg0-5 = 1, sortie), `dat=0x21` (bit 5 haut ; le bit 0 était déjà haut), `host_wake=0`. `WL_EN` est bien asserté côté SoC, sans blocage du démarrage ;
 - `wlan_host_wake` (gpa0-7) reste à 0. C'est cohérent : la puce Broadcom n'est ni alimentée ni horlogée (aucun pilote PCIe, aucune horloge, aucun domaine de puissance, pas de firmware).
@@ -87,4 +87,4 @@ Le WiFi ne peut pas aller au-delà de l'assertion de `WL_EN` dans l'état actuel
 
 ## Prochaine étape
 
-Build 141 : exposer `/wlan` et les nœuds pinctrl dans le device tree synthétique de `uefi/XnuLoader/DeviceTree.c`, puisque le `dt=0` du build 140 prouve que XNU ne voit que cet arbre. Le changement ne touche aucun registre matériel et fournit la base DT dont les pilotes suivants (audio, haptique, Bluetooth) auront besoin.
+Build 141 : exposer `/wlan` et les nœuds pinctrl dans le device tree synthétique de `boot/xnuloader/XnuLoader/DeviceTree.c`, puisque le `dt=0` du build 140 prouve que XNU ne voit que cet arbre. Le changement ne touche aucun registre matériel et fournit la base DT dont les pilotes suivants (audio, haptique, Bluetooth) auront besoin.

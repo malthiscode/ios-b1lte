@@ -1,6 +1,6 @@
 # B1L-0182 — la première trame reçue donnée à iOS, découpée
 
-Fichier : `xnu-overlay/bsd/dev/b2l_hakios_net.c` (copié dans `xnu/`).
+Fichier : `drivers/wifi/b2l_hakios_net.c` (copié dans `xnu/`).
 
 Dans `hakios_net_input_unit`, à la première trame seulement, une ligne `net: in step` puis 6 s de pause à chaque étape :
 - avant le mbuf ;

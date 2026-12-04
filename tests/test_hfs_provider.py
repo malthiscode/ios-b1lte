@@ -22,8 +22,8 @@ def function(text, name):
 
 def main():
     stage = Path(__file__).resolve().parent.parent
-    hfs = stage / 'xnu-overlay/bsd/b2l_hfs/b2l_hfs_iokit.c'
-    policy = stage / 'xnu-overlay/bsd/kern/b2l_root_policy.c'
+    hfs = stage / 'kernel/overlay/bsd/b2l_hfs/b2l_hfs_iokit.c'
+    policy = stage / 'kernel/overlay/bsd/kern/b2l_root_policy.c'
     pre = r'''
 #include <assert.h>
 #include <stdint.h>

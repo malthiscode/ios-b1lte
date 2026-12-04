@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause
 # B1L-0342: libb2l-gl-app.dylib, OpenGL ES for apps: the EAGL bridge as build-gl.sh prepared it ($O/src: eagl.c,
-# gl_osmesa.c, eagl_gen.h) + userspace/b2l_eagl_app.m (CAEAGLLayer, setCurrentContext), linked to the Mesa already
+# gl_osmesa.c, eagl_gen.h) + gpu/gles/b2l_eagl_app.m (CAEAGLLayer, setCurrentContext), linked to the Mesa already
 # published by build-gl.sh's v9 (/usr/local/lib/b2l-gl-v9/libOSMesa.8.dylib). Without b2l_accel_gles.c: that one
 # patches QuartzCore for the window server. Output $O/$V/libb2l-gl-app.dylib.
 #   V=b2l-gl-v14 bash scripts/build-gl-app.sh
@@ -18,7 +18,7 @@ xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot "$SDK" -O2 -dy
 	-framework CoreFoundation -framework Foundation -framework QuartzCore -framework UIKit -framework IOKit -framework IOSurface \
 	-framework OpenGLES -lobjc \
 	-o "$O/$V/libb2l-gl-app.dylib" \
-	"$O/src/eagl.c" "$O/src/gl_osmesa.c" "$R/userspace/b2l_eagl_app.m"
+	"$O/src/eagl.c" "$O/src/gl_osmesa.c" "$R/gpu/gles/b2l_eagl_app.m"
 /usr/bin/codesign --force --sign - --identifier dev.b2l.gl.app "$O/$V/libb2l-gl-app.dylib"
 /usr/bin/codesign -v "$O/$V/libb2l-gl-app.dylib"
 if xcrun dyld_info -imports "$O/$V/libb2l-gl-app.dylib" | grep -E '_gl[A-Z][A-Za-z0-9]*  \(from OpenGLES\)' >/dev/null; then

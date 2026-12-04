@@ -26,10 +26,10 @@ userspace versions require adaptation, rather than copying callbacks blindly.
 
 | Boundary | Source evidence | Assessment at 0027 |
 | --- | --- | --- |
-| Firmware handoff | `uefi/XnuLoader/XnuLoader.c`, `XnuHandoff.S`, `MachO.c`, `BootPayload.c` | EL1, bounded load/map checks, bounded ExitBootServices retry, cache clean and native ARM64 handoff; actual kernel startup demonstrated. |
-| RAM | `uefi/XnuLoader/Arena.h:6`, `Arena.c:18-20` | Largest single conventional-memory span, 32 MiB headroom, **2 GiB cap**. Reserved holes are not merged or reused. This does not allocate 6-8 GiB. |
-| CPU/timer | `xnu-overlay/iokit/Kernel/arm/B2LCPU.cpp:39-46,75,142-145` | One CPU only; real timer/self-IPI delivery demonstrated. Secondary startup and suspend are unsupported. |
-| ARM64e instructions | `xnu-overlay/osfmk/arm64/b2l_compat.c`, `b2l_compat_fast.s`, `b2l_arm64e_compat.c:101-187` | Candidate state, EL0/process opt-in, faultable memory reads and executable-leaf validation. Native kernel remains ARM64. |
+| Firmware handoff | `boot/xnuloader/XnuLoader/XnuLoader.c`, `XnuHandoff.S`, `MachO.c`, `BootPayload.c` | EL1, bounded load/map checks, bounded ExitBootServices retry, cache clean and native ARM64 handoff; actual kernel startup demonstrated. |
+| RAM | `boot/xnuloader/XnuLoader/Arena.h:6`, `Arena.c:18-20` | Largest single conventional-memory span, 32 MiB headroom, **2 GiB cap**. Reserved holes are not merged or reused. This does not allocate 6-8 GiB. |
+| CPU/timer | `platform/s10/kernel/B2LCPU.cpp:39-46,75,142-145` | One CPU only; real timer/self-IPI delivery demonstrated. Secondary startup and suspend are unsupported. |
+| ARM64e instructions | `kernel/overlay/osfmk/arm64/b2l_compat.c`, `b2l_compat_fast.s`, `b2l_arm64e_compat.c:101-187` | Candidate state, EL0/process opt-in, faultable memory reads and executable-leaf validation. Native kernel remains ARM64. |
 | Pointer ABI | `patches/0006-b2l-arm64e-compat.patch`, `0014-b2l-arm64e-dyld-page-fixups.patch` | Raw development pointers in shared-cache v3/v5 and per-image formats 1/9/12/13; no authentication security claim. |
 | VM geometry | Actual prepared `vm_shared_region_pager.c`; `vm_dyld_pager.c:649-650,786-787` | Shared-cache logical 16 KiB slides on 4 KiB VM covered. Separate per-image pager requires native page geometry. |
 | Signing/cache admission | `patches/0007`, `0012`, `0013` | Explicit unsigned execution/cache admission and boot identity; does not create verified cs_blobs, entitlements or platform status. |
@@ -38,7 +38,7 @@ userspace versions require adaptation, rather than copying callbacks blindly.
 | Privileges | B2L prepared `bsd/kern/kern_priv.c:78-125`; A5 `sweet_amfi.c:343-364` | B2L lacks A5's non-root `PRIV_WORK_INTERVAL` grant. UID 0 does not bypass every entitlement/platform check. |
 | pthread/crypto | `xnu-overlay/bsd/pthread`, `scripts/stage-libpthread.py`, random/AES/MD5 adapters | Actual public provider and native adapters; host tests pass. Not evidence that all userspace pthread calls run. |
 | Storage/root | `xnu-overlay/bsd/dev/b2l_ufs_{transport,disk,core}.c`, root policy | Native read/write/flush, validated GPT, writes restricted to selected HFS root extent. Journaled root mount demonstrated. |
-| Console | `xnu-overlay/osfmk/arm64/b2l_early.c:61` and global cursor state | Allocation-free early/panic output works; preempting writers can interleave even on one CPU. Latest screen shows this. |
+| Console | `kernel/overlay/osfmk/arm64/b2l_early.c:61` and global cursor state | Allocation-free early/panic output works; preempting writers can interleave even on one CPU. Latest screen shows this. |
 | Graphics/input | `B2LPlatformExpert.cpp`, generated device tree, overlay source lists | GOP text output is present; full IOFramebuffer, HID, GPU/Metal and IOSurface providers are not supplied by this shim. |
 
 ## Latest launchd assertion

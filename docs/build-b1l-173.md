@@ -6,7 +6,7 @@ Build 172 : avec 256 tampons RX, la connexion WPA2 gèle le téléphone comme le
 
 ## Changement
 
-`xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp`, traces seulement :
+`drivers/wifi/B2LWifi.cpp`, traces seulement :
 - `B2L WIFI TXP` : les 4 premiers éléments TX_POST, en mots bruts, avec l'index d'écriture de la flowring ;
 - avant la toute première trame émise, `B2L WIFI TX: first frame (N bytes) waits 6 s for the log` puis 6 s d'attente, pour que le journal soit sur le disque avant que le dongle voie la trame.
 

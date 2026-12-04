@@ -8,7 +8,7 @@ Le build 142 a prouvé que le CMU FSYS1 (`0x13c00000`) est lisible depuis XNU et
 
 ## Changement
 
-Un seul changement, dans `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (reporté dans `xnu/iokit/Kernel/arm/B2LWifi.cpp`) :
+Un seul changement, dans `drivers/wifi/B2LWifi.cpp` (reporté dans `xnu/iokit/Kernel/arm/B2LWifi.cpp`) :
 
 - Nouvelle fonction `enableCmuQch()` qui écrit **ENABLE = bit 0 = 1** sur les 5 registres QCH PCIe GEN2 (APB, DBI, MSTR, PCS, PHY), en préservant les autres bits.
 - Chaque registre est re-lu après l'écriture pour confirmer la prise en compte.
@@ -16,7 +16,7 @@ Un seul changement, dans `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (reporté da
 - Traces `IOLog` + `b2l_diag_record` avec les valeurs avant/après et l'état de bit 0 sur chaque registre.
 - Aucun accès au contrôleur PCIe (`0x13ED0000`), ni ELBI, ni DBI, ni PHY. Rien d'autre n'est écrit.
 
-Le fichier `uefi/XnuLoader/DeviceTree.c` n'est pas modifié.
+Le fichier `boot/xnuloader/XnuLoader/DeviceTree.c` n'est pas modifié.
 
 ## Installé avec hash BOOT
 

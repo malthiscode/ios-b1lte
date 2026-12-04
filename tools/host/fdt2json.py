@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Flatten a binary FDT into {"/path": {"prop": "hex"}} JSON, like
-beyond2lte-ios/common/memory/beyond2lte-8g-dt.json. Usage: fdt2json.py IN.dtb OUT.json"""
+beyond2lte-ios/platform/s10/memory/beyond2lte-8g-dt.json. Usage: fdt2json.py IN.dtb OUT.json"""
 import json, struct, sys
 
 data = open(sys.argv[1], 'rb').read()

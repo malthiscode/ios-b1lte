@@ -20,7 +20,7 @@ ios-pipa n'aide pas sur ce point : son code attend aussi 5456 octets, car son in
 
 ## Changement
 
-`xnu-overlay/bsd/dev/b2l_hakios_apple80211.c` (fichier Wi-Fi, copié dans `xnu/`) :
+`drivers/wifi/b2l_hakios_apple80211.c` (fichier Wi-Fi, copié dans `xnu/`) :
 - `SCAN_REQ` accepte une requête d'au moins 5456 octets et lit la partie 16.5 ;
 - `RSSI_BOUNDS` (106) répond {-90, -40, -80} dBm, comme ios-pipa 0132 (refusé, wifid n'a pas d'échelle pour la force du signal).
 

@@ -61,7 +61,7 @@ static int mac_policy_register(struct mac_policy_conf*c,mac_policy_handle_t*h,vo
  (void)p;registration_calls++;if(registration_error)return registration_error;
  if(existing)return EEXIST;assert(!strcmp(c->mpc_name,"AMFI"));existing=c;*h=1;return 0;
 }
-'''+arrays+'\n#include "'+str(root/'xnu-overlay/bsd/kern/b2l_amfi_constraint.h')+'"\n'+r'''
+'''+arrays+'\n#include "'+str(root/'kernel/overlay/bsd/kern/b2l_amfi_constraint.h')+'"\n'+r'''
 static struct b2l_amfi_constraint_args args;
 static void reset(const uint8_t *bytes,size_t n){
  assert(!references&&!objects&&!allocations);memset(memory,0xa5,sizeof(memory));memset(&args,0,sizeof(args));

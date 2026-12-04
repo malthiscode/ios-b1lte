@@ -28,7 +28,7 @@ class Tests(unittest.TestCase):
         self.assertIn('B2L discontiguous RAM profile v1',result)
         self.assertNotRegex(result,r'^\s*\{"(?:Lower dynamic guard|Upper bank guard)"')
     def test_bootstrap_worst_case(self):
-        board=(ROOT/'xnu-overlay/pexpert/pexpert/arm64/B2L.h').read_text()
+        board=(ROOT/'platform/s10/kernel/B2L.h').read_text()
         pages=int(re.search(r'B2L_BOOTSTRAP_TABLE_PAGES\s+(\d+)',board)[1])
         # start.s allocates2 roots, oneL2 per1GiB crossing in each mapping.
         # Its GOP mapping is20MiB and lies insideone1GiB slot (0xCA000000).

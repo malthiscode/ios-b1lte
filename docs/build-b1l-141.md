@@ -2,7 +2,7 @@
 
 ## Diagnostic
 
-Le build 140 a montré que `B2LWifi` s'instancie et que `WL_EN` est bien asserté, mais que `SecureDTLookupEntry("/wlan")` échoue (`dt=0`). La cause est établie : XNU ne reçoit pas le DTB Samsung complet. `uefi/XnuLoader/DeviceTree.c` construit un arbre synthétique minimal (`/chosen`, `/product`, `/cpus`, `/arm-io` avec GIC et écran, `/framebuffer`, `/aliases`) et c'est cet arbre qui est passé au noyau. Le DTB beyond1lte présent dans l'image BOOT n'est donc pas visible depuis XNU.
+Le build 140 a montré que `B2LWifi` s'instancie et que `WL_EN` est bien asserté, mais que `SecureDTLookupEntry("/wlan")` échoue (`dt=0`). La cause est établie : XNU ne reçoit pas le DTB Samsung complet. `boot/xnuloader/XnuLoader/DeviceTree.c` construit un arbre synthétique minimal (`/chosen`, `/product`, `/cpus`, `/arm-io` avec GIC et écran, `/framebuffer`, `/aliases`) et c'est cet arbre qui est passé au noyau. Le DTB beyond1lte présent dans l'image BOOT n'est donc pas visible depuis XNU.
 
 Le nœud `/wlan` réel de `beyond1lte.dtb` (révision 26) contient :
 
@@ -14,7 +14,7 @@ Les phandles viennent du DTB beyond1lte : `gpg0 = 0x8e`, `gpa0 = 0x134`, `cfg_wl
 
 ## Changement
 
-Un seul changement, dans `uefi/XnuLoader/DeviceTree.c` : ajout au device tree synthétique de
+Un seul changement, dans `boot/xnuloader/XnuLoader/DeviceTree.c` : ajout au device tree synthétique de
 
 - `/pinctrl@10430000` (`compatible = "samsung,exynos9820-pinctrl"`, `reg = <0x10430000 0x1000>`) avec `gpg0` (`gpio-controller`, `#gpio-cells = <2>`, phandle `0x8e`) et `cfg_wlanen` (`samsung,pins = "gpg0-5"`, fonction 1, pull 0, drive 3, phandle `0x17c`) ;
 - `/pinctrl@15850000` (`reg = <0x15850000 0x1000>`) avec `gpa0` (phandle `0x134`) et `wlan_host_wake` (`samsung,pins = "gpa0-7"`, fonction 15, pull-up, phandle `0x13a`) ;

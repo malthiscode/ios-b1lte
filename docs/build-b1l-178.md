@@ -1,6 +1,6 @@
 # B1L-0178 — silence sur le bus après les clés
 
-Fichier : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`).
+Fichier : `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`).
 
 Quand `g_hush` est vrai, personne ne touche la puce : `b2l_wifi_poll` et `b2l_data_poll` sortent tout de suite, la console n'est pas lue et `b2l_wifi_ioctl` rend -997. Après la clé de groupe, à la première connexion :
 - `HUSH: 0/6/12/18 s` : 24 s de silence ;

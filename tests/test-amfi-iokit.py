@@ -3,7 +3,7 @@
 """Compile the complete AMFI IOService/client and check gates, ABI and hash pins."""
 from pathlib import Path
 import argparse,hashlib,plistlib,re,struct,subprocess,tempfile
-root=Path(__file__).resolve().parents[1];arm=root/'xnu-overlay/iokit/Kernel/arm'
+root=Path(__file__).resolve().parents[1];arm=root/'xnu/iokit/Kernel/arm'
 pre=r'''
 #include <cassert>
 #include <cstdint>

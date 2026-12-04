@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // B1L-0044 (Metal M1): a Metal test inside backboardd, the one process our kernel injects a library into and whose sandbox
 // reaches the GPU's IOKit services. What it checks: Metal finds our IOAcceleratorES service, loads B2LMetalV1.bundle
-// (HakiOS's plug-in, userspace/metal/B2LMetal.m) and hands out its device; then a queue, a command buffer, commit and wait.
+// (HakiOS's plug-in, gpu/metal/B2LMetal.m) and hands out its device; then a queue, a command buffer, commit and wait.
 // Every step is a line in the kernel's log ("b2l-mtest: ...").
 //
 // CoreAnimation in the same process must not take the device (it cannot draw yet): Metal's device list is made once per
@@ -443,7 +443,7 @@ m5_surface_test(void)
 }
 
 /*
- * B1L-0051, M3: Scion's metal_drv_test (userspace/metal/scion, MIT) as a library: libhakiosmetal's device made by hand,
+ * B1L-0051, M3: Scion's metal_drv_test (gpu/metal/scion, MIT) as a library: libhakiosmetal's device made by hand,
  * one of the system's compute kernels compiled from Apple's AIR by Mesa (AIR front end, NIR, panfrost's Bifrost compiler)
  * and dispatched on the Mali; "status 4" is completed. Its stdout and stderr go to the kernel's log, a line at a time.
  */

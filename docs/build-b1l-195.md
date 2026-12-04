@@ -4,7 +4,7 @@ Base : `b2l-metal-v95`, `--no-libs`. Code Wi-Fi identique au 0194 (étapes 0/20/
 
 - `osfmk/arm64/b2l_persistent_log.c` (accord du propriétaire, 2026-11-12) : le thread du journal écrit toutes les
   **1 s** au lieu de 5 ; les lignes de progression (EMU PERF, LIVE, ...) restent espacées d'environ 30 s.
-  Le boot-arg `b2l_log_sec=1..5` remplace la valeur. Les boot-args sont en dur dans `uefi/XnuLoader/XnuLoader.c`,
+  Le boot-arg `b2l_log_sec=1..5` remplace la valeur. Les boot-args sont en dur dans `boot/xnuloader/XnuLoader/XnuLoader.c`,
   et ce chargeur est **intégré au FD UEFI** (`package-boot.py` refuse un chargeur qui n'y est pas) : changer un
   boot-arg demande de reconstruire le FD. Essai fait puis annulé, chargeur et source remis à l'identique.
 

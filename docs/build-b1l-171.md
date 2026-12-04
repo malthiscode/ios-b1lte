@@ -8,7 +8,7 @@ Dans bcmdhd_101_16, `dhd_prot_init` appelle `dhd_alloc_host_scbs` : si `flags2` 
 
 ## Changement
 
-`xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp`, juste après host_cap : lecture de `flags2` et de `host_scb_size`. Si le firmware demande HSCB, allocation d'un bloc contigu de cette taille, mis à zéro, puis adresse et `HOSTCAP_HSCB` donnés au firmware. Trace : `B2L WIFI SHARED2: flags2=.. host_scb_size=.. hscb=given|FAILED|not asked`.
+`drivers/wifi/B2LWifi.cpp`, juste après host_cap : lecture de `flags2` et de `host_scb_size`. Si le firmware demande HSCB, allocation d'un bloc contigu de cette taille, mis à zéro, puis adresse et `HOSTCAP_HSCB` donnés au firmware. Trace : `B2L WIFI SHARED2: flags2=.. host_scb_size=.. hscb=given|FAILED|not asked`.
 
 ## Attendu
 

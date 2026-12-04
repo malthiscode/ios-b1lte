@@ -62,7 +62,7 @@ voltage programming is added in XNU. The existing firmware driver initializes
 its documented rails and quiesces at ExitBootServices.
 
 HID source provenance and retained notices are in
-`xnu-overlay/iokit/Kernel/arm/hid/README.b2l.md`.
+`drivers/input/hid/README.b2l.md`.
 
 ## Verification performed
 

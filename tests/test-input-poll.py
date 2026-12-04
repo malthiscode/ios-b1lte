@@ -2,7 +2,7 @@
 """Run the actual B2LInput::poll body with a scripted sec_ts bus and real parser."""
 from pathlib import Path
 import subprocess,tempfile
-root=Path(__file__).resolve().parents[1];arm=root/'xnu-overlay/iokit/Kernel/arm'
+root=Path(__file__).resolve().parents[1];arm=root/'xnu/iokit/Kernel/arm'
 s=(arm/'B2LInput.cpp').read_text();body=s[s.index('void B2LInput::poll('):s.index('void B2LInput::stop(')]
 pre=r'''
 #include <cassert>

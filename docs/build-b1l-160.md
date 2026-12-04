@@ -6,7 +6,7 @@ Build 159 : configd n'attend aucun service IOKit, mais le `prime` de son KernelE
 
 ## Changement
 
-**Diagnostic seul, hors fichiers Wi-Fi (accord du propriétaire du 11/11/2026)** : `xnu-overlay/osfmk/arm64/b2l_prof.c` (profileur du 113, copié dans `xnu/`) vise `configd` au lieu de `backboardd` (`B2L_PROF_TARGET`), et écrit à chaque rapport l'adresse de l'image principale (`task->mach_header_vm_address`) pour symboliser les adresses de `configd`. Comportement de backboardd inchangé ; sa mesure est suspendue pour ce build. Les traces 157-159 restent.
+**Diagnostic seul, hors fichiers Wi-Fi (accord du propriétaire du 11/11/2026)** : `kernel/overlay/osfmk/arm64/b2l_prof.c` (profileur du 113, copié dans `xnu/`) vise `configd` au lieu de `backboardd` (`B2L_PROF_TARGET`), et écrit à chaque rapport l'adresse de l'image principale (`task->mach_header_vm_address`) pour symboliser les adresses de `configd`. Comportement de backboardd inchangé ; sa mesure est suspendue pour ce build. Les traces 157-159 restent.
 
 Lecture : `B2L PROF WAIT` (pc, lr, 8 adresses de retour), symbolisées avec `b1l-tools/dsc/dscsym.py` (cache) et le désassemblage de `configd`.
 

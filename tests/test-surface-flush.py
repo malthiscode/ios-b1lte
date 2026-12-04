@@ -4,7 +4,7 @@
 # a cleaning after every use by a processor, none otherwise, and an invalidation for a reader when one was skipped.
 import pathlib, subprocess, tempfile
 
-root = pathlib.Path(__file__).resolve().parent.parent / 'xnu-overlay/iokit/Kernel/arm'
+root = pathlib.Path(__file__).resolve().parent.parent / 'xnu/iokit/Kernel/arm'
 h = (root / 'B2LSurface.h').read_text()
 fields = h[h.index('\tbool                      flushOnce;'):h.index('\tbool init()', h.index('flushOnce;'))]
 c = (root / 'B2LMaliService.cpp').read_text()

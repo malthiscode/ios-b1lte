@@ -8,7 +8,7 @@ Le contrôleur pcie0 (ELBI `0x13ED0000`) n'a encore jamais été lu. Les horloge
 
 ## Changement
 
-Un seul changement, dans `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`) : `releasePhyIsolation()` met le bit 0 du mot PMU `0x71C` à 1 (si besoin), relit et journalise `PCIE[pmu]`. Appelée juste après `configurePciePins()`.
+Un seul changement, dans `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`) : `releasePhyIsolation()` met le bit 0 du mot PMU `0x71C` à 1 (si besoin), relit et journalise `PCIE[pmu]`. Appelée juste après `configurePciePins()`.
 
 Diagnostic en lecture seule (`auditElbi()`) : une trace `ELBI: reading 0x13ed0000` est écrite avant l'accès, puis lecture de `APP_LTSSM_ENABLE` (`0x02c`), `RDLH_LINKUP` (`0x074`), `PM_DSTATE` (`0x088`), `APP_REQ_EXIT_L1_MODE` (`0x0f4`), `SOFT_CORE_RESET` (`0x1d0`), `QCH_SEL` (`0x2c8`). Aucune écriture ELBI, DBI, PHY ou PCS.
 

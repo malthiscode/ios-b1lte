@@ -76,7 +76,7 @@ Tous les pilotes existent mais **ciblent le POCO X5 Pro (Qualcomm SM7325/SC7280)
 - Livrable : `docs/build-b1l-140.md`.
 
 ### Build 141 — Device tree synthétique : `/wlan` et pinctrl (fait)
-- Ajouter `/wlan` (`samsung,brcm-wlan`, `gpios`, `pinctrl-0`) et les nœuds `pinctrl@10430000` (`gpg0`, `cfg_wlanen`) et `pinctrl@15850000` (`gpa0`, `wlan_host_wake`) dans `uefi/XnuLoader/DeviceTree.c`.
+- Ajouter `/wlan` (`samsung,brcm-wlan`, `gpios`, `pinctrl-0`) et les nœuds `pinctrl@10430000` (`gpg0`, `cfg_wlanen`) et `pinctrl@15850000` (`gpa0`, `wlan_host_wake`) dans `boot/xnuloader/XnuLoader/DeviceTree.c`.
 - Aucun accès matériel : le changement rend le DT cohérent avec le matériel et fournit la base dont les pilotes suivants auront besoin.
 - Résultat : `dt=1`, `gpios = <0x8e 5 0x1 0x134 7 0x1>`, boot iOS sans régression.
 - Livrable : `docs/build-b1l-141.md`.

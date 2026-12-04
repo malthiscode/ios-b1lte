@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 #include <assert.h>
 #include <stdio.h>
-#include "../xnu-overlay/pexpert/arm/b2l_gic_target.h"
+#include "../platform/s10/kernel/b2l_gic_target.h"
 int main(void)
 {
     for (unsigned a=0;a<1024;++a) {

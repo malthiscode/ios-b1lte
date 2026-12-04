@@ -9674,7 +9674,7 @@ b2l_answer(const char *class_name, const char *selector, IMP imp)
  * the 1440x3040 display surface, which Apple's GPU rotates and this driver refuses: the panel then alternated two stale
  * frames. The branch at 0x183efdf1c (tbnz w8,#2 to the rotation test at 0x183efe10c) becomes a nop: w26 stays 0, the path
  * QuartzCore takes with framebuffer compression, and update_projection_matrix() then composes in portrait coordinates.
- * The word is compared first; the mechanism is userspace/b2l_accel_gles.c's.
+ * The word is compared first; the mechanism is gpu/gles/b2l_accel_gles.c's.
  * shortcut: 23G90 and backboardd only, implement the descriptor's rotation when a CAMetalLayer app needs it.
  */
 extern const void *_dyld_get_shared_cache_range(size_t *length);

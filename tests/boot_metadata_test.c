@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>
-#include "../uefi/XnuLoader/BootMetadata.h"
+#include "../boot/xnuloader/XnuLoader/BootMetadata.h"
 int main(void){
  unsigned char field[32]={0},mac[6];memset(mac,255,6);
  assert(b2l_boot_wifi_decode(field,mac)==0 && !memcmp(mac,(unsigned char[6]){0},6));

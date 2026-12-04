@@ -60,6 +60,6 @@ int main(int argc,char**argv){
 a=argparse.ArgumentParser();a.add_argument('--original');a.add_argument('--current');args=a.parse_args()
 with tempfile.TemporaryDirectory(prefix='b2l-payload-compare-') as td:
  p=Path(td);(p/'test.c').write_text(pre)
- subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'xnu-overlay/bsd/kern'),'-I'+str(r/'common/cache'),str(p/'test.c'),str(r/'common/cache/b2l_cache_core.c'),str(r/'common/cache/CacheSha.c'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'xnu/bsd/kern'),'-I'+str(r/'kernel/cache'),str(p/'test.c'),str(r/'kernel/cache/b2l_cache_core.c'),str(r/'kernel/cache/CacheSha.c'),'-o',str(p/'test')],check=True)
  assert bool(args.original)==bool(args.current)
  subprocess.run([str(p/'test')]+([args.original,args.current] if args.original else []),check=True)

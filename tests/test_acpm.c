@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../xnu-overlay/iokit/Kernel/arm/B2LACPM.h"
+#include "../platform/s10/kernel/B2LACPM.h"
 static uint8_t sram[B2L_ACPM_SRAM_SIZE];
 static void w32(uint32_t o, uint32_t v) { memcpy(sram + o, &v, 4); }
 static int fails;

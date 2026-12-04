@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "../uefi/XnuLoader/DeviceTree.h"
+#include "../boot/xnuloader/XnuLoader/DeviceTree.h"
 static unsigned seed_properties, memory_map_nodes, defaults_nodes, ctrr_properties;
 static unsigned boot_lun_properties, secondary_properties;
 static unsigned development_security_properties, wifi_mac_properties, sleep_disabled_properties;

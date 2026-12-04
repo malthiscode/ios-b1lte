@@ -18,7 +18,7 @@ Aucun de ces registres n'a encore été lu depuis XNU. Le build 142 ne fera qu'e
 
 ## Changement
 
-Un seul changement, dans `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (reporté dans `xnu/iokit/Kernel/arm/B2LWifi.cpp`) :
+Un seul changement, dans `drivers/wifi/B2LWifi.cpp` (reporté dans `xnu/iokit/Kernel/arm/B2LWifi.cpp`) :
 
 - Ajout d'un mappage lecture seule de `CMU_FSYS1` (`0x13c00000`, `0x4000` octets) avec `kIODirectionIn` / `kIOMapInhibitCache`.
 - Nouvelle fonction `auditCmu(const char *when)` qui lit (sans écrire) :
@@ -28,7 +28,7 @@ Un seul changement, dans `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (reporté da
 - Le pinctrl (PERI0 `gpg0` et ALIVE `gpa0`) et l'assertion de `WL_EN` restent inchangés (étage 1 du build 140).
 - Aucun accès au contrôleur PCIe (`0x13ED0000`), aucun registre n'est écrit.
 
-Le fichier `uefi/XnuLoader/DeviceTree.c` n'est pas modifié (le DT synthétique du build 141 est conservé).
+Le fichier `boot/xnuloader/XnuLoader/DeviceTree.c` n'est pas modifié (le DT synthétique du build 141 est conservé).
 
 ## Installé avec hash BOOT
 

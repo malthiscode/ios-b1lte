@@ -9,8 +9,8 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Pa
 sdk=subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
 with tempfile.TemporaryDirectory(prefix='b2l-app-bootstrap-') as td:
  binary=Path(td)/'b2l-system-app-bootstrap-v4'
- subprocess.run(['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios26.0','-isysroot',sdk,'-Os','-fobjc-arc','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations','-framework','Foundation',str(r/'userspace/system-app-bootstrap.m'),'-o',str(binary)],check=True)
- subprocess.run(['/usr/bin/codesign','--force','--sign','-','--identifier','dev.b2l.system-app-bootstrap','--entitlements',str(r/'userspace/system-app-bootstrap.entitlements.plist'),'--generate-entitlement-der',str(binary)],check=True)
+ subprocess.run(['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios26.0','-isysroot',sdk,'-Os','-fobjc-arc','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations','-framework','Foundation',str(r/'userland/system-app-bootstrap.m'),'-o',str(binary)],check=True)
+ subprocess.run(['/usr/bin/codesign','--force','--sign','-','--identifier','dev.b2l.system-app-bootstrap','--entitlements',str(r/'userland/system-app-bootstrap.entitlements.plist'),'--generate-entitlement-der',str(binary)],check=True)
  subprocess.run(['/usr/bin/codesign','--verify',str(binary)],check=True)
  data=binary.read_bytes()
  cputype,subtype=struct.unpack_from('<II',data,4)

@@ -13,7 +13,7 @@ Note : le dernier commit de hakios-metal indique que le pilote est désormais d�
 
 ## Compatibilité
 - Notre code noyau modifie xnu : il est sous APSL-2.0, comme REF_KERNEL. On peut reprendre leur code APSL en gardant les en-têtes.
-- Le code MIT (hakios-metal, outils) se reprend avec sa notice (`userspace/metal/LICENSE.hakios-metal` existe déjà).
+- Le code MIT (hakios-metal, outils) se reprend avec sa notice (`gpu/metal/LICENSE.hakios-metal` existe déjà).
 - Le dépôt du port n'a pas de fichier LICENSE à la racine (voir `OPEN_QUESTIONS.md`).
 
 ## Ce qui a été repris

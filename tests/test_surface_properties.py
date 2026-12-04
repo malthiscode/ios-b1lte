@@ -136,8 +136,8 @@ def extract(text, start, end):
     return text.split(start, 1)[1].split(end, 1)[0]
 
 def test_metadata():
-    source = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp").read_text()
-    code = PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
+    source = (ROOT / "gpu/kernel/B2LSurface.cpp").read_text()
+    code = PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'
     code += "static void\nput32(" + extract(source, "static void\nput32(", "static void\nput64(")
     code += "static IOReturn\nb2l_struct_out(" + extract(source, "static IOReturn\nb2l_struct_out(", "/* Map s for this client")
     code += "static B2LSurface *\nb2l_surface_held(" + extract(source, "static B2LSurface *\nb2l_surface_held(", "/* BEGIN B2L SURFACE METADATA")
@@ -234,8 +234,8 @@ int main(){int baseline=live;
 '''
 
 def test_lookup_lifetime():
-    source = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp").read_text()
-    code = LIFETIME_PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
+    source = (ROOT / "gpu/kernel/B2LSurface.cpp").read_text()
+    code = LIFETIME_PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'
     code += "B2LSurfaceRef *\nIOSurfaceRootUserClient::findRef(" + extract(source, "B2LSurfaceRef *\nIOSurfaceRootUserClient::findRef(", "IOReturn\nIOSurfaceRootUserClient::create(")
     code += "IOReturn\nIOSurfaceRootUserClient::trapRelease(" + extract(source, "IOReturn\nIOSurfaceRootUserClient::trapRelease(", "static IOExternalTrap b2l_surface_traps[]")
     code += LIFETIME_TESTS

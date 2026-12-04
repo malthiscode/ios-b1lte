@@ -11,7 +11,7 @@ La revue du 144 a aussi montré que PUD et DRV font 4 bits par broche (`exynos98
 
 ## Changement
 
-Un seul changement (broches WiFi/PCIe selon le DT), dans `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`) :
+Un seul changement (broches WiFi/PCIe selon le DT), dans `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`) :
 
 - nouvelle `configurePciePins()`, appelée **avant** l'assertion de `WL_EN` : DAT gpf2-2 = 0, puis PUD gpf2-0 = 3, DRV gpf2-0/2 = 3, CON gpf2-0 = 2 et gpf2-2 = 1. Relu et journalisé (`PCIE[pins]`). La carte du pinctrl FSYS1 est gardée pour la suite ;
 - `WL_EN` : champ PUD de 4 bits mis à 0, DRV à 3 ; décodage des PUD en 4 bits dans les traces.

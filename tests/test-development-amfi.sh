@@ -9,8 +9,8 @@ clang_path="$(xcrun --find clang)"
 clangxx_path="$(xcrun --find clang++)"
 for fixture in metadata identity der-metadata cdhash; do
  "$clang_path" -isysroot "$sdk_path" -std=c11 -Wall -Wextra -Werror \
-  -fsanitize=address,undefined -I"$repo_root/xnu-overlay/bsd/kern" -I"$repo_root/common/cache" \
-  "$repo_root/tests/test-$fixture.c" "$repo_root/xnu-overlay/bsd/kern/b2l_amfi_metadata.c" "$repo_root/common/cache/CacheSha.c" \
+  -fsanitize=address,undefined -I"$repo_root/xnu/bsd/kern" -I"$repo_root/kernel/cache" \
+  "$repo_root/tests/test-$fixture.c" "$repo_root/kernel/overlay/bsd/kern/b2l_amfi_metadata.c" "$repo_root/kernel/cache/CacheSha.c" \
   -o "$task_test_dir/$fixture"
  "$task_test_dir/$fixture"
 done

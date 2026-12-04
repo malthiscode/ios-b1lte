@@ -11,7 +11,7 @@ s=(src/'osfmk/kern/sched_clutch.c').read_text();a=s.index('static pset_id_t\nb2l
 # may select the storage override; regressions in the wiring must fail too.
 assert 'b2l_sched_initial_preferred_pset(i, thread_group_id(tg) == THREAD_GROUP_IO_STORAGE)' in s
 assert 'thread_group_id(tg) == THREAD_GROUP_SYSTEM' not in s
-assert 'thread_group_join_io_storage();' in (root/'xnu-overlay/bsd/kern/b2l_native_cache.c').read_text()
+assert 'thread_group_join_io_storage();' in (root/'kernel/overlay/bsd/kern/b2l_native_cache.c').read_text()
 a=s.index('void\nsched_clutch_init_with_thread_group(');b=s.index('\n/*\n * sched_clutch_destroy()',a);group_init=s[a:b]
 a=s.index('\tsched_clutch_edge edge_config_defaults[MAX_PSET_TYPES][MAX_PSET_TYPES];',s.index('sched_edge_cpu_init_completed(void)'));defaults=s[a:s.index('\n\tspl_t s = splsched();',a)]
 a=s.index('\t\t\t\tsched_clutch_edge edge_config = edge_config_defaults',s.index('sched_edge_cpu_init_completed(void)'));edges=s[a:s.index('\n\t\t\t\tsched_edge_config_set',a)]
@@ -119,8 +119,8 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-edge-topology-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+structs+mid.split('static sched_clutch_edge get_edge')[0]+parser+policy+'\n'+group_init+'\nstatic sched_clutch_edge get_edge(unsigned src,unsigned dst,unsigned bucket){\n processor_set_t src_pset=pset_array[src],dst_pset=pset_array[dst];\n'+defaults+edges+post)
- flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'uefi/XnuLoader'),'-I'+str(root/'common/smp')]
- subprocess.run(['clang','-std=c11',*flags,'-c',str(root/'uefi/XnuLoader/DeviceTree.c'),'-o',str(p/'dt.o')],check=True)
+ flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'boot/xnuloader/XnuLoader'),'-I'+str(root/'platform/s10/smp')]
+ subprocess.run(['clang','-std=c11',*flags,'-c',str(root/'boot/xnuloader/XnuLoader/DeviceTree.c'),'-o',str(p/'dt.o')],check=True)
  subprocess.run(['clang++','-std=c++17',*flags,str(p/'test.cpp'),str(p/'dt.o'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
 print('Real EFI -> real XNU topology:3 clusters/0f,30,c0 masks/unchanged firmware IDs; Edge QoS defaults and M4->A75->A55 spill/fallback PASS')

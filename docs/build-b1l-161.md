@@ -7,8 +7,8 @@ Build 160 : le `start()` d'IPConfiguration dans configd attend indéfiniment dan
 ## Changement
 
 **Hors fichiers Wi-Fi (accord du propriétaire du 11/11/2026)** :
-- `xnu-overlay/iokit/Kernel/arm/B2LPlatformExpert.cpp` (copié dans `xnu/`) : après `IODTPlatformExpert::start`, si le fournisseur n'a pas d'`IOPlatformUUID`, il pose un UUID synthétique fixe (`02423240-4c10-5000-8000-0000000000b2`, pas celui du téléphone) et publie la ressource. Journal : « B2L: synthetic IOPlatformUUID published ». `unique-chip-id` n'est volontairement pas ajouté, pour ne pas changer l'identité vue par MobileGestalt.
-- `xnu-overlay/osfmk/arm64/b2l_prof.c` : le profileur vise de nouveau `backboardd`.
+- `platform/s10/kernel/B2LPlatformExpert.cpp` (copié dans `xnu/`) : après `IODTPlatformExpert::start`, si le fournisseur n'a pas d'`IOPlatformUUID`, il pose un UUID synthétique fixe (`02423240-4c10-5000-8000-0000000000b2`, pas celui du téléphone) et publie la ressource. Journal : « B2L: synthetic IOPlatformUUID published ». `unique-chip-id` n'est volontairement pas ajouté, pour ne pas changer l'identité vue par MobileGestalt.
+- `kernel/overlay/osfmk/arm64/b2l_prof.c` : le profileur vise de nouveau `backboardd`.
 
 Les traces 157-159 restent pour vérifier que configd lit IFLIST et interroge en0.
 

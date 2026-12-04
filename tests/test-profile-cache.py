@@ -58,6 +58,6 @@ int main(void){
 }
 """
 with tempfile.TemporaryDirectory(prefix='b2l-profile-test-') as td:
- p=Path(td);(p/'test.c').write_text(pre+(r/'xnu-overlay/bsd/kern/b2l_profile_cache.h').read_text()+post)
+ p=Path(td);(p/'test.c').write_text(pre+(r/'kernel/overlay/bsd/kern/b2l_profile_cache.h').read_text()+post)
  subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(p/'test.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

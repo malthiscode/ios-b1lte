@@ -1,8 +1,8 @@
 #!/bin/bash
-# B1L-0051 (Metal M3): Scion-Project/hackios-xnu-kernel's Metal driver for the Mali (MIT, userspace/metal/scion, commit in
+# B1L-0051 (Metal M3): Scion-Project/hackios-xnu-kernel's Metal driver for the Mali (MIT, gpu/metal/scion, commit in
 # SCION-COMMIT): libhakiosair (Mesa: the AIR front end into NIR, panfrost's Bifrost compiler, Gallium on HakiosMali; built by
 # scripts/build-mesa.sh), libhakiosmetal (the device object, hakiosmetal_air.m + hakiosdrawable.m) and their test program
-# metal_drv_test as a library (main renamed), run by our test in tzinit (libb2l-metal-test, userspace/metal/b2l_metal_test.m).
+# metal_drv_test as a library (main renamed), run by our test in tzinit (libb2l-metal-test, gpu/metal/b2l_metal_test.m).
 # /redwood/lib/ becomes /usr/local/lib/$V/. Output: ~/Developer/s10-port/build-metal/$V.
 set -euo pipefail
 V=${V:-b2l-metal-v7}
@@ -13,7 +13,7 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CC="xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot $SDK -O2 -fno-ptrauth-returns -fno-ptrauth-calls -Wno-deprecated-declarations -Wno-unused"   # B1L-0075/0076: no signed returns or calls (no PAC on the Exynos; the kernel accepts unsigned pointers)
 M=${MESA_BUILD:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa}/build-softpipe-panfrost/src/gallium/targets/hakiosair/libhakiosair.dylib
 rm -rf "$O" "$T"; mkdir -p "$O" "$T"
-for f in "$R"/userspace/metal/scion/*.m "$R"/userspace/metal/scion/*.h; do
+for f in "$R"/gpu/metal/scion/*.m "$R"/gpu/metal/scion/*.h; do
 	sed "s#/redwood/lib/#/usr/local/lib/$V/#g" "$f" > "$T/$(basename "$f")"
 done
 cp "$M" "$O/libhakiosair.dylib"
@@ -25,15 +25,15 @@ $CC -dynamiclib -Dmain=b2l_drv_main -install_name /usr/local/lib/$V/libb2l-metal
 	-framework Foundation -framework IOKit -framework Metal -framework IOSurface -lobjc \
 	-o "$O/libb2l-metal-drvtest.dylib" "$T/metal_drv_test.m"
 $CC -dynamiclib -install_name /usr/local/lib/$V/libb2l-metal-test.dylib -DB2L_METAL_DRVTEST="\"/usr/local/lib/$V/libb2l-metal-drvtest.dylib\"" \
-	-framework Foundation -framework Metal -framework IOSurface -framework QuartzCore -lobjc -o "$O/libb2l-metal-test.dylib" "$R/userspace/metal/b2l_metal_test.m"
-# B1L-0079 (M6a): the library the kernel inserts into the Clock app (userspace/metal/b2l_metal_app.m)
+	-framework Foundation -framework Metal -framework IOSurface -framework QuartzCore -lobjc -o "$O/libb2l-metal-test.dylib" "$R/gpu/metal/b2l_metal_test.m"
+# B1L-0079 (M6a): the library the kernel inserts into the Clock app (gpu/metal/b2l_metal_app.m)
 $CC -dynamiclib -install_name /usr/local/lib/$V/libb2l-metal-app.dylib -DB2L_METAL_SET="\"/usr/local/lib/$V\"" \
 	-framework Foundation -framework UIKit -framework Metal -framework QuartzCore -framework IOSurface -framework IOKit -lobjc \
-	-o "$O/libb2l-metal-app.dylib" "$R/userspace/metal/b2l_metal_suite.m"   # B1L-0241: the Metal test app (was b2l_metal_app.m)
+	-o "$O/libb2l-metal-app.dylib" "$R/gpu/metal/b2l_metal_suite.m"   # B1L-0241: the Metal test app (was b2l_metal_app.m)
 # B1L-0080 (M6b): the plug-in bundle's executable and Info.plist, published by the kernel as
 # /System/Library/Extensions/B2LMetal<set>.bundle (B2LMetalAccel.cpp chooses it when b2l_metal_ui is on)
 P=B2LMetal${V#b2l-metal-}   # B1L-0081: one plug-in bundle per set (B2LMetalv37...), linked to that set's driver
-$CC -bundle -o "$O/$P" "$R/userspace/metal/b2l_metal_plugin.m" \
+$CC -bundle -o "$O/$P" "$R/gpu/metal/b2l_metal_plugin.m" \
 	-framework Foundation -framework IOKit -lobjc "$O/libhakiosmetal.dylib"
 cat > "$O/$P-Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

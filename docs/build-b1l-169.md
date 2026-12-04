@@ -6,7 +6,7 @@ Build 168 : le dongle prend nos 32 tampons RX mais ne rend aucune complétion. �
 
 ## Changement
 
-`xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` :
+`drivers/wifi/B2LWifi.cpp` :
 - lecture de `rxbufpost_sz` avant de poster les tampons RX (`B2L WIFI DATA: rxbufpost_sz status=.. value=..`) ; la valeur est utilisée si elle est entre 1024 et 4096, sinon 2048 ;
 - emplacements RX de 4 Kio (bloc de données 0x31000 : flowring, RX 0x1000–0x21000, TX 0x21000–0x31000) ;
 - la console du firmware est relevée chaque seconde pendant la poignée de main.

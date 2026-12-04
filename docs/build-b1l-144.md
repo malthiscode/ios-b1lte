@@ -11,7 +11,7 @@ Revue du 11/11/2026 des builds 140 à 143, contre le DTB beyond1lte et les sourc
 
 ## Changement
 
-Un seul changement, dans `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`) : `enableCmuQch()` devient `restoreCmuQch()`, qui remet `ENABLE` (bit 0) à 0 sur les 5 QCH si besoin, relit, et journalise `CMU[restore]`. L'appel est déplacé juste après `auditCmu("start")`, avant les sorties anticipées de `start()`.
+Un seul changement, dans `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`) : `enableCmuQch()` devient `restoreCmuQch()`, qui remet `ENABLE` (bit 0) à 0 sur les 5 QCH si besoin, relit, et journalise `CMU[restore]`. L'appel est déplacé juste après `auditCmu("start")`, avant les sorties anticipées de `start()`.
 
 Diagnostic en lecture seule ajouté (`auditPcieSide()`, mappé, lu puis démappé) : `gpf2` CON/DAT/PUD/DRV, PMU `0x71C`/`0x720`, sysreg `0x13C11044`, `0x13C11050`, `0x13C10700`. Aucun accès ELBI, DBI, PHY ou PCS.
 

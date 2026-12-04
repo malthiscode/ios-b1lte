@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import subprocess,tempfile
-root=Path(__file__).resolve().parents[1];s=(root/'xnu-overlay/bsd/kern/b2l_amfi.c').read_text()
+root=Path(__file__).resolve().parents[1];s=(root/'kernel/overlay/bsd/kern/b2l_amfi.c').read_text()
 def function(name):
  p=s.index(name+'(');start=s.rfind('\n',0,p)+1;a=s.index('{',p);level=1;q=a+1
  while level:

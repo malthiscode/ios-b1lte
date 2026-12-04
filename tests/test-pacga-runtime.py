@@ -6,7 +6,7 @@ r=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('xnu',type=Path,nargs='?',help='unused; kept for the test-arm64e.sh interface')
 p.add_argument('--tsan',action='store_true')
-a=p.parse_args();s=r/'xnu-overlay/osfmk/arm64'
+a=p.parse_args();s=r/'xnu/osfmk/arm64'
 with tempfile.TemporaryDirectory(prefix='b2l-pacga-runtime-') as td:
  d=Path(td)
  cc=subprocess.check_output(['xcrun','--find','clang'],text=True).strip()

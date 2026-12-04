@@ -1,7 +1,7 @@
 /* Standalone artifact validator. It uses the same bounds checks as EFI. */
 #include <stdio.h>
 #include <stdlib.h>
-#include "../uefi/XnuLoader/MachO.h"
+#include "../boot/xnuloader/XnuLoader/MachO.h"
 int main(int argc, char **argv) {
     FILE *file;
     long length;

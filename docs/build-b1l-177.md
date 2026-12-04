@@ -1,6 +1,6 @@
 # B1L-0177 — montée du lien et premières trames, pas à pas
 
-Fichier : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`).
+Fichier : `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`).
 
 `b2l_step` fonctionne sur un budget de 12 étapes, au lieu de s'arrêter à la première connexion. Nouvelles étapes :
 - avant et après la première remise d'une trame à la pile (`hakios_net_input`), avec sa taille et son ethertype ;

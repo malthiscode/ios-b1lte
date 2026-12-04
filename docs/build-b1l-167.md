@@ -18,7 +18,7 @@ Le « name of 8 » était auth_upper = 8 (WPA2-PSK), le « key of 1 » était ke
 
 ## Changement
 
-`xnu-overlay/bsd/dev/b2l_hakios_apple80211.c` : `struct apple80211_assoc` prend la disposition iOS 26 (908 octets ; `_Static_assert` sur les décalages). `set_join` est inchangé.
+`drivers/wifi/b2l_hakios_apple80211.c` : `struct apple80211_assoc` prend la disposition iOS 26 (908 octets ; `_Static_assert` sur les décalages). `set_join` est inchangé.
 
 ## Attendu
 

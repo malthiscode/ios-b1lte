@@ -1,6 +1,6 @@
 # B1L-0176 — ce qui suit le message 4, pas à pas
 
-Fichier : `xnu-overlay/iokit/Kernel/arm/B2LWifi.cpp` (copié dans `xnu/`).
+Fichier : `drivers/wifi/B2LWifi.cpp` (copié dans `xnu/`).
 
 Les étapes TXW du 175 sont retirées (elles cassaient la poignée de main). `b2l_step` écrit une ligne `B2L WIFI STEP` puis attend 6 s, à la première connexion seulement :
 - message 4 envoyé (résultat, tampon encore occupé), clé pairwise ensuite ;

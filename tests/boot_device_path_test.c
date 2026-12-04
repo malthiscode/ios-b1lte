@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "../uefi/XnuLoader/BootDevicePath.h"
+#include "../boot/xnuloader/XnuLoader/BootDevicePath.h"
 int main(void)
 {
     unsigned char path[67]={1,4,21,0,0x91,0x8e,0x2c,0x5f,0x3d,0x7a,0x6e,0x4b,

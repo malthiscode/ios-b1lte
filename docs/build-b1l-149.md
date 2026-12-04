@@ -11,7 +11,7 @@ Séquence de référence : `dhdpcie_bus_download_state` (chemin CR4), `dhdpcie_d
 ## Changement
 
 - `b1l-tools/system-add-fast.sh` : copie `~/Developer/s10-port/device-s10/wifi-bt-fw/system/` (hors git : `fw.bin` = `bcmdhd_sta.bin_b1`, `nvram.txt` = `nvram.txt_CS01_semco_b1`) dans `/b2l-wifi/` sur SYSTEM.
-- `xnu-overlay/bsd/kern/b2l_userspace_seed.h` : `b2l_wifi_fetch()`, appelée après `b2l_metal_publish()`, copie les deux fichiers en mémoire noyau (`b2l_wifi_fw_state` = 1 si OK).
+- `kernel/overlay/bsd/kern/b2l_userspace_seed.h` : `b2l_wifi_fetch()`, appelée après `b2l_metal_publish()`, copie les deux fichiers en mémoire noyau (`b2l_wifi_fw_state` = 1 si OK).
 - `B2LWifi.cpp` : un thread attend les fichiers (120 s max), puis :
   1. arrête le CR4 (`_ai_core_reset(CPUHALT)` sur le wrapper `0x18102000`), lit la taille de la TCM par ses bancs ; arrêt si elle sort de la fenêtre EROM `0x190000` ;
   2. BAR2 → backplane 0 (`PCI_BAR1_WIN`), dernier mot à 0, copie du firmware à `0x170000`, relecture complète ;

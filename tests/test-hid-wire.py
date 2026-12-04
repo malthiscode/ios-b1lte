@@ -2,7 +2,7 @@
 # iOS26 wire ABI regression against actual legacy struct and portable codec.
 from pathlib import Path
 import subprocess,tempfile
-r=Path(__file__).resolve().parents[1];d=r/'xnu-overlay/iokit/Kernel/arm/hid'
+r=Path(__file__).resolve().parents[1];d=r/'xnu/iokit/Kernel/arm/hid'
 s=(d/'IOHIDEventStructDefs.h').read_text();at=s.index('uint32_t transducerIndex;');a=s.rindex('typedef struct {',0,at);b=s.index('} IOHIDDigitizerEventData;',at)+len('} IOHIDDigitizerEventData;');digitizer=s[a:b]
 code=r'''
 #include <cstdint>

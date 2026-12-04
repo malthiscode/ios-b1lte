@@ -6,7 +6,7 @@ Read-only recovery inspection on the SM-G975F 8GiB target reports MemTotal
 7,604,384 KiB, while the 0086 XNU log advertises a 4,024MiB arena. The runtime
 DT contains six memory nodes, 25 fixed reserved-memory ranges and the final
 40MiB EL2 early-memory reservation. A memory-only copy of these properties is
-included under common/memory; the full private DT remains ignored in out/.
+included under platform/s10/memory; the full private DT remains ignored in out/.
 
 Subtracting those reservations, actual low-bank gaps, UEFI FD/stack, framebuffer
 and the B2L EL2/runtime-log area leaves a whitelist totaling 7,044.890625MiB.

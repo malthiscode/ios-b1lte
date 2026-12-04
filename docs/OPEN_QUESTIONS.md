@@ -1,6 +1,6 @@
 # Questions ouvertes
 
-- **Licence du port** : tranchée (D5, `NOTICE.md`). Restent : la licence de `userspace/mesa/hakios-drm/` (aucun en-tête) et
+- **Licence du port** : tranchée (D5, `NOTICE.md`). Restent : la licence de `gpu/mesa/hakios-drm/` (aucun en-tête) et
   celle des images BMP (logo HakiOS) de `boot/firmware/`.
 - **Numéro de série du téléphone** dans l'historique de `b1l` (`docs/build-0053.md`, 0064, 0065, 0068, 0069…) : à retirer de
   la doc de la branche refactor. L'historique local le garde ; ne jamais pousser ces commits.

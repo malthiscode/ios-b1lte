@@ -27,3 +27,11 @@
 - La référence ne vise aucun Exynos. On reprend sa méthode (overlay + patchs thématiques + aller-retour vérifié, boot-args
   documentés, logcheck, tests hôtes), pas ses pilotes.
 - Plan : `docs/analysis/REFACTOR_PLAN.md`, 14 chantiers et 7 décisions (D1..D7) à faire trancher.
+
+## 2026-12-04 — Phase 2 (en cours)
+
+- `tools/srctree.py` remplace `prepare-xnu.sh` : noyau, Mesa (`gpu/mesa`), Mu et Mu_Basecore se reconstruisent depuis le dépôt (verify identique).
+- Mesa : build à froid 7 min 24 s ; `MESA_GIT_SHA1_OVERRIDE=` garde la chaîne « Mesa 25.0.7 » ; libOSMesa et libhakiosair identiques
+  octet par octet à `build-mesa` (`fb7dfef`).
+- D3 : photo dans `config/local/`, payload SpringBoard régénéré au build (`6d78e70`). Séries et chemins machine retirés.
+- Reste : licences, restructuration, build iOS, tests périmés.

@@ -1,6 +1,6 @@
 # État du refactor (branche `refactor/clean-architecture`)
 
-Mis à jour : 2026-12-04, fin de la phase 1 (en attente du feu vert du propriétaire).
+Mis à jour : 2026-12-04, phase 2 en cours (D1..D7 validées).
 
 ## Ce qui marche
 - Le point de départ est le commit `a4909ec` (branche `snapshot/pre-refactor-2026-12-04`, tag `backup/pre-refactor-2026-12-04`).
@@ -24,6 +24,9 @@ Mis à jour : 2026-12-04, fin de la phase 1 (en attente du feu vert du propriét
   Mu (`mu-work-b1l-touch`, 34 modifs → `backups/mu-work-b1l-touch-*-2026-12-04.*`).
 
 ## En cours
+- Phase 2 faite : srctree (noyau, Mesa, Mu, Mu_Basecore vérifiés identiques), outils hôtes importés, D3 (photo et payload hors Git),
+  séries et chemins `/Users/` retirés. Mesa reconstruit depuis le dépôt : dylibs identiques octet par octet.
+- Phase 2 reste : LICENSES/NOTICE (D5), restructuration `git mv`, build iOS (`mach_loader.c`), tests périmés, `build-gl.sh` (ref-scion).
 - Phases 0 et 1 terminées. Livrables : `docs/analysis/` (PORT_AUDIT + 2 parties, REF_KERNEL_STUDY, REF_METAL_STUDY, GAP_ANALYSIS, REFACTOR_PLAN).
 - **Point de validation** : le propriétaire doit trancher D1..D7 (`docs/analysis/REFACTOR_PLAN.md` §1) avant la phase 2.
 

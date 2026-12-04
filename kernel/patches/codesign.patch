@@ -969,20 +969,26 @@ index 1c104b3..bf8ce67 100644
  __startup_func
  void
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
-index 2c16ff7..7fd4768 100644
+index 2c16ff7..12bb51e 100644
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
-@@ -38,6 +38,9 @@
+@@ -38,6 +38,15 @@
   */
  
  #include <sys/param.h>
 +#if defined(ARM64_BOARD_CONFIG_B2L)
 +#include <arm64/b2l_early.h>
 +#endif
++/* XNU_TARGET_OS_OSX is only defined (-D) for macOS builds: a 0/1 value usable in C expressions on both targets */
++#if defined(XNU_TARGET_OS_OSX)
++#define B2L_TARGET_MACOS 1
++#else
++#define B2L_TARGET_MACOS 0
++#endif
  #include <sys/vnode_internal.h>
  #include <sys/uio.h>
  #include <sys/namei.h>
-@@ -1754,6 +1757,18 @@ parse_machfile(
+@@ -1754,6 +1763,18 @@ parse_machfile(
  					break;
  				}
  
@@ -992,7 +998,7 @@ index 2c16ff7..7fd4768 100644
 +				 * B1L-0428, macOS: attach it. Without a blob, csops gives no CodeDirectory and Security/secinit
 +				 * fail on every running process (lsd, authd SIGSEGV on a NULL CodeDirectory; MenuBarAgent, geod,
 +				 * mobileactivationd "ASBBinaryIdentity.CodeSignatureError"). A load error is still ignored below. */
-+				if (!cs_process_global_enforcement() && !XNU_TARGET_OS_OSX) {
++				if (!cs_process_global_enforcement() && !B2L_TARGET_MACOS) {
 +					printf("B2L CS: signature verification bypassed for %s\n", vp->v_name);
 +					ret = LOAD_SUCCESS;
 +					break;
@@ -1001,7 +1007,7 @@ index 2c16ff7..7fd4768 100644
  				/* pager -> uip ->
  				 *  load signatures & store in uip
  				 *  set VM object "signed_pages"
-@@ -1781,6 +1796,14 @@ parse_machfile(
+@@ -1781,6 +1802,14 @@ parse_machfile(
  					got_code_signatures = TRUE;
  				}
  
@@ -1016,13 +1022,13 @@ index 2c16ff7..7fd4768 100644
  				if (got_code_signatures) {
  					unsigned tainted = CS_VALIDATE_TAINTED;
  					boolean_t valid = FALSE;
-@@ -1801,10 +1824,18 @@ parse_machfile(
+@@ -1801,10 +1830,18 @@ parse_machfile(
  						    MIN(PAGE_SIZE, cmds_size),
  						    &tainted);
  						if (!valid || (tainted & CS_VALIDATE_TAINTED)) {
 -							if (cs_debug) {
 +							static unsigned b2l_initial_logged;
-+							if (cs_debug || (XNU_TARGET_OS_OSX && b2l_initial_logged++ < 32)) {
++							if (cs_debug || (B2L_TARGET_MACOS && b2l_initial_logged++ < 32)) {
  								printf("CODE SIGNING: %s[%d]: invalid initial page at offset %lld validated:%d tainted:%d csflags:0x%x\n",
  								    vp->v_name, proc_getpid(p), (long long)(file_offset + off), valid, tainted, result->csflags);
  							}
@@ -1036,7 +1042,7 @@ index 2c16ff7..7fd4768 100644
  							if (cs_process_global_enforcement() ||
  							    (result->csflags & (CS_HARD | CS_KILL | CS_ENFORCEMENT))) {
  								ret = LOAD_FAILURE;
-@@ -1979,13 +2010,20 @@ parse_machfile(
+@@ -1979,13 +2016,20 @@ parse_machfile(
  				ret = LOAD_FAILURE;
  			}
  #if CONFIG_ENFORCE_SIGNED_CODE

@@ -11,7 +11,7 @@ O=~/Developer/s10-port/build-metal/$V
 T=$O.src
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CC="xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot $SDK -O2 -fno-ptrauth-returns -fno-ptrauth-calls -Wno-deprecated-declarations -Wno-unused"   # B1L-0075/0076: no signed returns or calls (no PAC on the Exynos; the kernel accepts unsigned pointers)
-M=${MESA_BUILD:-$HOME/Developer/s10-port/build-mesa}/build-softpipe-panfrost/src/gallium/targets/hakiosair/libhakiosair.dylib
+M=${MESA_BUILD:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa}/build-softpipe-panfrost/src/gallium/targets/hakiosair/libhakiosair.dylib
 rm -rf "$O" "$T"; mkdir -p "$O" "$T"
 for f in "$R"/userspace/metal/scion/*.m "$R"/userspace/metal/scion/*.h; do
 	sed "s#/redwood/lib/#/usr/local/lib/$V/#g" "$f" > "$T/$(basename "$f")"

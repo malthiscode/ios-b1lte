@@ -3,7 +3,7 @@
 # Mesa's real format tables. Needs scripts/build-mesa.sh (the tree) and scripts/build-air-host.sh (libmesa_util.a).
 import os, re, subprocess, tempfile
 
-B = os.environ.get('MESA_BUILD', os.path.expanduser('~/Developer/s10-port/build-mesa'))
+B = os.environ.get('MESA_BUILD', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'out', 'mesa'))
 M = B + '/mesa-25.0.7'
 src = open(M + '/src/compiler/air/air_metal.c').read()
 

@@ -8,7 +8,7 @@ set -euo pipefail
 V=${V:-b2l-gl-v2}
 R=$(cd "$(dirname "$0")/.." && pwd)
 H=${HAKIOS:-$HOME/Developer/s10-port/ref-scion/hackios-xnu-kernel}/userland
-M=${MESA_OUT:-$HOME/Developer/s10-port/build-mesa/out}
+M=${MESA_OUT:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa/out}
 O=${GL_BUILD:-$HOME/Developer/s10-port/build-gl}
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 mkdir -p "$O/src" "$O/$V"

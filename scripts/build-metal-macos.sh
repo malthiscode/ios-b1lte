@@ -12,7 +12,7 @@ O=~/Developer/s10-port/build-metal/$V-macos
 T=$O.src
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 CC="xcrun --sdk macosx clang -target arm64e-apple-macos26.0 -isysroot $SDK -O2 -fno-ptrauth-returns -fno-ptrauth-calls -Wno-deprecated-declarations -Wno-unused"
-M=${MESA_BUILD:-$HOME/Developer/s10-port/build-mesa}/build-softpipe-panfrost/src/gallium/targets/hakiosair/libhakiosair.dylib
+M=${MESA_BUILD:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa}/build-softpipe-panfrost/src/gallium/targets/hakiosair/libhakiosair.dylib
 rm -rf "$O" "$T"; mkdir -p "$O" "$T"
 cp "$R"/userspace/metal/scion/*.m "$R"/userspace/metal/scion/*.h "$T/"
 /usr/bin/vtool -set-build-version macos 26.0 26.5 -replace -output "$O/libhakiosair.dylib" "$M"

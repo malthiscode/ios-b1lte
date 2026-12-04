@@ -1,0 +1,6 @@
+# Our changes to Mesa 25.0.7's own files, one patch a topic (tools/srctree.py).
+build.patch      meson.build */meson.build include/
+compiler.patch   src/compiler/
+panfrost.patch   src/panfrost/
+freedreno.patch  src/freedreno/
+gallium.patch    src/gallium/

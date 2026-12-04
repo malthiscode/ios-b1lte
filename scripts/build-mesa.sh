@@ -1,47 +1,28 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause
 # GPU step G5 (docs/gpu-plan.md): Mesa 25.0.7's panfrost (Bifrost compiler) as libOSMesa for iOS 26 arm64e,
-# talking to the kernel's HakiosMali service through HakiOS's libdrm stand-in. Adapted from
-# Scion-Project/hackios-xnu-kernel tools/mk-mesa.sh (its tools/mesa/*.patch and hakios-drm are used unchanged).
+# talking to the kernel's HakiosMali service through HakiOS's libdrm stand-in. The source tree is Mesa 25.0.7 +
+# gpu/mesa (our files and patches, assembled by tools/srctree.py; it replaced Scion's tools/mesa/*.patch + apply.py).
 # Output: $B/out/libOSMesa.8.dylib (install name /usr/local/lib/b2l-gl/libOSMesa.8.dylib), exported-gl.txt, gl.xml.
-#   bash scripts/build-mesa.sh            (DRIVERS=softpipe,panfrost by default)
+#   bash scripts/build-mesa.sh            (DRIVERS=softpipe,panfrost by default; MESA_BUILD=out/mesa by default)
 set -euo pipefail
 RROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=25.0.7
-SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
-REF=${HAKIOS:-$HOME/Developer/s10-port/ref-scion/hackios-xnu-kernel}
-B=${MESA_BUILD:-$HOME/Developer/s10-port/build-mesa}
+B=${MESA_BUILD:-$RROOT/out/mesa}
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CC=$(xcrun --sdk iphoneos -f clang)
 CXX=$(xcrun --sdk iphoneos -f clang++)
 TARGET=arm64e-apple-ios26.0
-mkdir -p "$B/out"; cd "$B"
-PATCHES=$(cat "$REF"/tools/mesa/*.patch | shasum -a 256 | cut -d' ' -f1)
-if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.b2l-patches 2>/dev/null)" != "$PATCHES" ]; then
-	[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
-	echo "$SHA256  mesa-$VERSION.tar.xz" | shasum -a 256 -c --quiet
-	rm -rf mesa-$VERSION build-*
-	tar xJf mesa-$VERSION.tar.xz
-	for p in "$REF"/tools/mesa/*.patch; do echo "patch ${p##*/}"; patch -s --no-backup-if-mismatch -d mesa-$VERSION -p1 < "$p"; done
-	echo "$PATCHES" > mesa-$VERSION/.b2l-patches
-fi
-rm -rf mesa-$VERSION/src/hakios-drm mesa-$VERSION/src/compiler/air
-cp -r "$RROOT/userspace/mesa/hakios-drm" mesa-$VERSION/src/hakios-drm   # B1L-0034: our traced copy
-cp -r "$REF/tools/mesa/air" mesa-$VERSION/src/compiler/air
-python3 "$RROOT/userspace/mesa/air-b2l/apply.py" mesa-$VERSION/src/compiler/air   # B1L-0058
-# B1L-0051 (Metal M3): libhakiosair (Scion's air_metal.c, the Metal driver's compiler library, panfrost-capable) needs
-# driconf, which its meson file leaves out (idep_xmlconfig)
-grep -q idep_xmlconfig mesa-$VERSION/src/gallium/targets/hakiosair/meson.build || \
-	sed -i '' 's/dependencies : \[dep_m, idep_air, idep_mesautil,/dependencies : [dep_m, idep_air, idep_mesautil, idep_xmlconfig,/' \
-	mesa-$VERSION/src/gallium/targets/hakiosair/meson.build
-# B1L-0048 (Metal M2): the Metal core over Gallium panfrost, in libOSMesa beside the screen it uses
-cp "$RROOT/userspace/metal/b2l_metal_core.c" "$RROOT/userspace/metal/hakios_metal.h" mesa-$VERSION/src/gallium/targets/osmesa/
-grep -q b2l_metal_core.c mesa-$VERSION/src/gallium/targets/osmesa/meson.build || \
-	sed -i '' "s/  'osmesa_target.c',/  'osmesa_target.c', 'b2l_metal_core.c',/" mesa-$VERSION/src/gallium/targets/osmesa/meson.build
+mkdir -p "$B/out"
+# Refuses to overwrite a tree with changes that are not in the repository (then: tools/srctree.py gpu/mesa export).
+python3 "$RROOT/tools/srctree.py" gpu/mesa assemble --tree "$B/mesa-$VERSION"
+cd "$B"
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging
 fi
+# The assembled tree is a git checkout (tools/srctree.py); keep the version string the plain "Mesa 25.0.7" it always was.
+export MESA_GIT_SHA1_OVERRIDE=
 export PATH=$B/venv/bin:$HOME/Developer/tools/mamba/envs/s10/bin:$PATH
 # B1L-0075: -fno-ptrauth-returns. The Exynos 9820 has no PAC, so every signed return (retab) of an arm64e function
 # is a trap the kernel emulates (~11 us); a draw through Mesa returned from hundreds of functions (1.2-3.4 ms a draw,
@@ -73,14 +54,13 @@ if ! cmp -s cross.ini.new cross.ini; then rm -rf build-${DRIVERS_//,/-}; mv cros
 DRIVERS=${DRIVERS:-softpipe,panfrost}
 BUILD=build-${DRIVERS//,/-}
 # B1L-0089: B2L_MESA_ASSERTS=1 builds Mesa with its assertions on (-Db_ndebug=false); libhakiosair's own __assert_rtn
-# (apply.py) writes a failed one to the kernel's log and carries on, so the driver's real compile path says which
+# (gpu/mesa/air) writes a failed one to the kernel's log and carries on, so the driver's real compile path says which
 # shader breaks a rule instead of producing code the Mali stops on. Changing it reconfigures the build directory.
 NDEBUG=true; [ "${B2L_MESA_ASSERTS:-0}" = 1 ] && NDEBUG=false
 if [ -f $BUILD/build.ninja ] && ! grep -q "b_ndebug=$NDEBUG" $BUILD/.b2l-ndebug 2>/dev/null; then
 	meson configure $BUILD -Db_ndebug=$NDEBUG > /dev/null
 fi
-echo "b_ndebug=$NDEBUG" > $BUILD/.b2l-ndebug.next
-# B1L-0095: Mesa's shader cache on (the Mali's binaries kept in /b2l-dump/mesa-cache, apply.py)
+# B1L-0095: Mesa's shader cache on (the Mali's binaries kept in /b2l-dump/mesa-cache, gpu/mesa/air)
 if [ -f $BUILD/build.ninja ] && ! grep -q "shader-cache=enabled" $BUILD/.b2l-shader-cache 2>/dev/null; then
 	meson configure $BUILD -Dshader-cache=enabled > /dev/null && echo "shader-cache=enabled" > $BUILD/.b2l-shader-cache
 fi
@@ -92,7 +72,7 @@ fi
 	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
 	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log
 ninja -C $BUILD > ninja.log
-mv $BUILD/.b2l-ndebug.next $BUILD/.b2l-ndebug 2>/dev/null || true
+echo "b_ndebug=$NDEBUG" > $BUILD/.b2l-ndebug   # (after a good build: a fresh build directory has no file before meson setup)
 # B1L-0070: libhakiosair (the Metal driver's compiler library) is not a default target: built by name
 ninja -C $BUILD src/gallium/targets/hakiosair/libhakiosair.dylib >> ninja.log
 "$(xcrun -f strip)" -x -o out/libOSMesa.8.dylib $BUILD/src/gallium/targets/osmesa/libOSMesa.8.dylib

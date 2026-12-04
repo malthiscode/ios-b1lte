@@ -2,7 +2,7 @@
 # B1L-0224: rebuild b2l-bicomp (userspace/mesa/b2l-bicomp.c) against build-mesa/build-host-pan (debug Mesa, assertions on)
 # with whatever src/compiler/air currently holds. Usage: bash scripts/build-bicomp.sh
 set -euo pipefail
-B=${MESA_BUILD:-$HOME/Developer/s10-port/build-mesa}
+B=${MESA_BUILD:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa}
 R=$(cd "$(dirname "$0")/.." && pwd)
 export SDKROOT=$(xcrun --sdk macosx --show-sdk-path) PATH=$B/venv/bin:$HOME/Developer/tools/mamba/envs/s10/bin:$PATH
 cd "$B/build-host-pan"

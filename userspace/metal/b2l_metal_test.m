@@ -493,7 +493,7 @@ run_drvtest(void)
 	 * right pictures here and wrong ones on the Mali put the fault in panfrost's path; wrong ones here too put it in the
 	 * Metal-to-Gallium translation itself, on iOS 26. */
 	/* (B1L-0059: RWA_SOFTWARE=1 -- done) */
-	/* B1L-0058: libhakiosair gathers nir->info before panfrost compiles (userspace/mesa/air-b2l). The same three
+	/* B1L-0058: libhakiosair gathers nir->info before panfrost compiles (gpu/mesa/air). The same three
 	 * pictures: the constant draw, the indexed draws, the attribute draw. */
 	static const char *const libs[][2] = {
 		/* B1L-0062: constant buffers uploaded by panfrost at each draw; the three pictures again */

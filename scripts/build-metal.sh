@@ -11,7 +11,7 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CC="xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot $SDK -O2 -Wall -Wno-deprecated-declarations"
 rm -rf "$O"; mkdir -p "$O"
 # B1L-0048: the plug-in with the GPU (HAKIOS_METAL_GPU), over the Metal core in our libOSMesa (b2l_metal_core.c)
-M=${MESA_OUT:-$HOME/Developer/s10-port/build-mesa/out}
+M=${MESA_OUT:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa/out}
 cp "$M/libOSMesa.8.dylib" "$O/libOSMesa.8.dylib"
 /usr/bin/install_name_tool -id /usr/local/lib/$V/libOSMesa.8.dylib "$O/libOSMesa.8.dylib" 2>/dev/null || true
 /usr/bin/codesign --force --sign - "$O/libOSMesa.8.dylib"

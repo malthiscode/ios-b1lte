@@ -1,0 +1,932 @@
+diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+index 58769e0..c54434d 100644
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -16,6 +16,12 @@
+ #include        <libkern/libkern.h>
+ #include        <machine/exec.h>
+ #include        <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_arm64e_compat.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#endif
+ 
+ int ml_grade_binary(cpu_type_t, cpu_subtype_t, cpu_subtype_t, bool);
+ 
+@@ -87,6 +93,16 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
+ 		switch (hostsubtype) {
+ 		case CPU_SUBTYPE_ARM64_V8:
+ 			switch (execsubtype) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			case CPU_SUBTYPE_ARM64E:
++				/* Runtime service opt-in, never a changed host CPU identity. */
++				if (b2l_arm64e_compat_enabled() &&
++				    (execfeatures & CPU_SUBTYPE_PTRAUTH_ABI) &&
++				    CPU_SUBTYPE_ARM64_PTR_AUTH_VERSION(execfeatures) <=
++				    CPU_SUBTYPE_ARM64_PTR_AUTH_MAX_PREFERRED_VERSION)
++					return grade_arm64e_binary(execfeatures);
++				return 0;
++#endif
+ 			case CPU_SUBTYPE_ARM64_V8:
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+@@ -202,3 +218,14 @@ v7:
+ 
+ 	return 0;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* BSD-side process metadata access; no task flag or host subtype fabrication. */
++bool
++b2l_arm64e_current_task(void)
++{
++	proc_t process = current_proc();
++	return process && process->p_cputype == CPU_TYPE_ARM64;   /* B1L-0341: arm64 apps too: they run the arm64e cache */
++	/* until B1L-0340: and (p_cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E */
++}
++#endif
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d9993..df575a0 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -135,6 +135,7 @@
+ #include <security/mac_framework.h>
+ #endif
+ #include <os/overflow.h>
++#include <pexpert/pexpert.h>   /* B1L-0283: PE_parse_boot_argn (b2l_wk_jit) */
+ 
+ /*
+  * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
+@@ -475,6 +476,29 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * B1L-0283 (patch 0109): WebKit's JIT freezes the whole phone right after its first JIT cache flush (B1L-0218..0223:
++	 * the flush itself completes, then nothing more is logged). Until that is understood, WebKit processes get the
++	 * answer a process without the JIT entitlement gets (EPERM, as below), so JavaScriptCore runs without JIT.
++	 * Kill switch: boot-arg b2l_wk_jit=1 gives WebKit its JIT back.
++	 * shortcut: slower JavaScript in Safari and web views; remove once the JIT freeze is fixed.
++	 */
++	static int b2l_wk_jit = -1;
++	if (b2l_wk_jit < 0) {
++		int v = 0;
++		PE_parse_boot_argn("b2l_wk_jit", &v, sizeof(v));
++		b2l_wk_jit = v;
++	}
++	if ((flags & MAP_JIT) && !b2l_wk_jit) {
++		char b2l_name[2 * MAXCOMLEN + 1];
++		proc_name(proc_pid(p), b2l_name, sizeof(b2l_name));
++		if (strncmp(b2l_name, "com.apple.WebKit", 16) == 0) {
++			printf("[%d] B2L: JIT mapping refused for %s (B1L-0283)\n", proc_pid(p), b2l_name);
++			return EPERM;
++		}
++	}
++#endif
+ 	/* Entitlement check against code signing monitor */
+ 	if ((flags & MAP_JIT) && (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS)) {
+ 		printf("[%d] code signing monitor denies JIT mapping\n", proc_pid(p));
+diff --git a/osfmk/arm/commpage/commpage_asm.s b/osfmk/arm/commpage/commpage_asm.s
+index 4a74130..8ee8ae0 100644
+--- a/osfmk/arm/commpage/commpage_asm.s
++++ b/osfmk/arm/commpage/commpage_asm.s
+@@ -28,6 +28,9 @@
+ 
+ #include <machine/asm.h>
+ #include <arm64/machine_machdep.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++.arch_extension lse /* B2L: built as armv8.0, but every Exynos 9820 core (M4, A75, A55) is ARMv8.2 with LSE. */
++#endif
+ 
+ /* This section has all the code necessary for the atomic operations supported by
+  * OSAtomicFifoEnqueue, OSAtomicFifoDequeue APIs in libplatform.
+diff --git a/osfmk/arm64/copyio.c b/osfmk/arm64/copyio.c
+index 506754c..b3d8fbb 100644
+--- a/osfmk/arm64/copyio.c
++++ b/osfmk/arm64/copyio.c
+@@ -37,6 +37,10 @@
+ #include <san/kasan.h>
+ #include <arm/pmap.h>
+ #include <arm64/speculation.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_early.h>
++#include <arm64/b2l_arm64e_compat.h>
++#endif
+ 
+ #undef copyin
+ #undef copyout
+@@ -434,17 +438,31 @@ copyin(const user_addr_t user_addr, void *kernel_addr, vm_size_t nbytes)
+ int
+ copyin_atomic32(const user_addr_t user_addr, uint32_t *kernel_addr)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	static unsigned samples;
++	bool trace = b2l_arm64e_compat_enabled() && samples < 2;
++	if (trace) { ++samples; b2l_early_trace("B2L COPY32: validate begin address=0x%llx\n", user_addr); }
++#endif
+ 	vm_map_t map = current_thread()->map;
+ 	int result = copy_validate(map, user_addr, (uintptr_t)kernel_addr, 4,
+ 	    COPYIO_IN | COPYIO_ATOMIC);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (trace) b2l_early_trace("B2L COPY32: validate result=%d\n", result);
++#endif
+ 	if (__improbable(result)) {
+ 		return result;
+ 	}
+ 
+ 	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, user_addr);
+-
+-	return WRAP_COPYIO(USER_ACCESS_READ, map,
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (trace) b2l_early_trace("B2L COPY32: scalar load begin PAN=%u SCTLR=0x%llx\n", __builtin_arm_rsr("pan"), __builtin_arm_rsr64("sctlr_el1"));
++#endif
++	result = WRAP_COPYIO(USER_ACCESS_READ, map,
+ 	           _copyin_atomic32(guarded_user_addr, kernel_addr));
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (trace) b2l_early_trace("B2L COPY32: scalar load result=%d PAN=%u\n", result, __builtin_arm_rsr("pan"));
++#endif
++	return result;
+ }
+ 
+ #if HAS_MTE
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index f4d148b..0f8e236 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -243,7 +243,7 @@
+ /* D-Cache, 128KB for Acc8 PCore, 8-way. 64KB for ECore, 8-way. */
+ #define MMU_CLINE   6                      /* cache line size is 1<<MMU_CLINE (64) */
+ 
+-#elif defined (VMAPPLE)
++#elif defined (VMAPPLE) || defined (B2L)
+ 
+ /* I-Cache. */
+ #define MMU_I_CLINE 6
+@@ -751,8 +751,16 @@
+ 
+ #define SCTLR_OTHER            0
+ 
++/* B2L: EL0 cache maintenance by VA (IC IVAU, DC CVAU...) traps to sleh.c b2l_user_cache_op, which adds the D-cache
++ * clean that iOS's sys_icache_invalidate leaves out (Apple cores have CTR_EL0.IDC=1, the Exynos 9820 does not). */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#define SCTLR_UCI_BOARD        0
++#else
++#define SCTLR_UCI_BOARD        SCTLR_UCI_ENABLED
++#endif
++
+ #define SCTLR_EL1_REQUIRED \
+-	(SCTLR_RESERVED | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
++	(SCTLR_RESERVED | SCTLR_UCI_BOARD | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
+ 	 SCTLR_I_ENABLED | SCTLR_SED_DISABLED | SCTLR_CP15BEN_ENABLED | SCTLR_BT_DEFAULT | \
+ 	 SCTLR_SA0_ENABLED | SCTLR_SA_ENABLED | SCTLR_C_ENABLED | SCTLR_M_ENABLED |        \
+ 	 SCTLR_EPAN_DEFAULT | SCTLR_EIS_DEFAULT | SCTLR_EOS_DEFAULT | SCTLR_DSSBS_DEFAULT | \
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0554aa8..8e1711d 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -35,6 +35,11 @@
+ #include <arm/trap_internal.h> /* for IS_ARM_GDB_TRAP() et al */
+ #include <arm64/proc_reg.h>
+ #include <arm64/machine_machdep.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_arm64e_compat.h>
++#include <arm64/b2l_early.h>
++#include <arm64/b2l_persistent_log.h>
++#endif
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+ 
+@@ -167,7 +172,7 @@ static inline uint64_t fault_addr_bitmask(unsigned int bit_from, unsigned int bi
+ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
+ 
+-static void handle_uncategorized(arm_saved_state_t *);
++static void handle_uncategorized(arm_saved_state_t *, arm_neon_saved_state_t *);
+ 
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+@@ -624,6 +629,10 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
+ 
+ 	ss_valid = is_saved_state64(ss);
+ 	arm_saved_state64_t *state = saved_state64(ss);
++#if defined(B2L)
++    extern void b2l_early_fault(const char *, uint64_t, uint64_t, uint64_t, uint64_t);
++    if (ss_valid) b2l_early_fault(msg, state->pc, state->lr, state->esr, state->far);
++#endif
+ 
+ 	os_atomic_cmpxchg(&original_faulting_state, NULL, state, seq_cst);
+ 
+@@ -783,6 +792,20 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ #endif /* CONFIG_XNUPOST */
+ 
+ 	ASSERT_CONTEXT_SANITY(context);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* At most one record per EC. Direct early output avoids console locks
++	 * while an exception may have interrupts masked. No user memory reads. */
++	if (b2l_arm64e_compat_enabled() && is_saved_state64(state) &&
++	    PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		static uint64_t seen_classes;
++		uint64_t bit = UINT64_C(1) << (unsigned)class;
++		if (!(os_atomic_or_orig(&seen_classes, bit, relaxed) & bit)) {
++			b2l_early_trace("B2L EL0: sync ec=0x%x pc=0x%llx lr=0x%llx far=0x%llx esr=0x%llx x16=0x%llx\n",
++			    (unsigned)class, get_saved_state_pc(state), get_saved_state_lr(state),
++			    (uint64_t)far, esr, get_saved_state_reg(state, 16));
++		}
++	}
++#endif
+ 
+ 	task_vtimer_check(thread);
+ 
+@@ -935,6 +958,16 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 	if (is_user) {
+ 		thread->machine.el0_synchronous_trap = true;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* B1L-0223: WebKit froze the phone after its first JIT cache flush. Every EL0 exception from code outside the
++	 * shared region (JIT, the app binary), except system calls and data aborts, goes to the WebKit trace. */
++	if (is_user && class != ESR_EC_SVC_64 && class != ESR_EC_DABORT_EL0 && is_saved_state64(state)) {
++		uint64_t b2l_pc = get_saved_state_pc(state);
++		if (b2l_pc < 0x180000000ULL || b2l_pc >= 0x300000000ULL) {
++			b2l_wk_trace("trap", esr, b2l_pc, (uint64_t)far);
++		}
++	}
++#endif
+ 
+ 	switch (class) {
+ 	case ESR_EC_SVC_64:
+@@ -1010,7 +1043,7 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 			break;
+ 		}
+ #endif /* CONFIG_XNUPOST */
+-		handle_uncategorized(&context->ss);
++		handle_uncategorized(&context->ss, &context->ns);
+ 		break;
+ 
+ 	case ESR_EC_SP_ALIGN:
+@@ -1115,7 +1148,7 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 		__builtin_unreachable();
+ 
+ 	default:
+-		handle_uncategorized(state);
++		handle_uncategorized(state, &context->ns);
+ 	}
+ 
+ #ifdef CONFIG_XNUPOST
+@@ -1181,15 +1214,55 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+  */
++#include "b2l_simd_emul.h"   /* B1L-0429 */
++
+ static void
+-handle_uncategorized(arm_saved_state_t *state)
++handle_uncategorized(arm_saved_state_t *state, arm_neon_saved_state_t *neon __unused)
+ {
+ 	exception_type_t           exception = EXC_BAD_INSTRUCTION;
+ 	mach_exception_data_type_t codes[2]  = {EXC_ARM_UNDEFINED};
+ 	mach_msg_type_number_t     numcodes  = 2;
+ 	uint32_t                   instr     = 0;
+ 
+-	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	static unsigned instruction_read_samples;
++	bool read_trace = os_atomic_load(&instruction_read_samples, relaxed) < 2 &&
++	    os_atomic_inc_orig(&instruction_read_samples, relaxed) < 2;
++	if (read_trace) b2l_early_trace("B2L TRAP: instruction fetch32 begin pc=0x%llx\n", get_saved_state_pc(state));
++#endif
++	int instruction_read_error __unused;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (b2l_arm64e_compat_enabled() && is_saved_state64(state) && PSR64_IS_USER64(get_saved_state_cpsr(state)))
++		instruction_read_error = copyin_atomic32(get_saved_state_pc(state), &instr);
++	else
++#endif
++		instruction_read_error = COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (read_trace) b2l_early_trace("B2L TRAP: instruction fetch32 result=%d insn=0x%x\n", instruction_read_error, instr);
++	uint64_t original_pc = get_saved_state_pc(state);
++	if (original_pc < 0x180000000ULL || original_pc >= 0x300000000ULL) {
++		b2l_wk_trace("emu", original_pc, instr, 0);   /* B1L-0220; B1L-0223: not corecrypto's PAC traps */
++	}
++	if (b2l_arm64e_compat_emulate(state, instr)) {
++		static unsigned emulated_samples;
++		if (os_atomic_load(&emulated_samples, relaxed) < 4 &&
++		    os_atomic_inc_orig(&emulated_samples, relaxed) < 4)
++			b2l_early_trace("B2L ARM64e: emulated pc=0x%llx insn=0x%x next=0x%llx\n", original_pc, instr, get_saved_state_pc(state));
++		return;
++	}
++#if XNU_TARGET_OS_OSX
++	if (is_saved_state64(state) && PSR64_IS_USER64(get_saved_state_cpsr(state)) && b2lg_emulate_user(state, neon, instr)) {
++		return;   /* B1L-0429 */
++	}
++#endif
++	if (b2l_arm64e_compat_enabled() && is_saved_state64(state) && PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		static unsigned unhandled_samples;
++		if (os_atomic_load(&unhandled_samples, relaxed) < 4 &&
++		    os_atomic_inc_orig(&unhandled_samples, relaxed) < 4)
++			b2l_early_trace("B2L ARM64e: unhandled-or-fault pc=0x%llx insn=0x%x\n", original_pc, instr);
++	}
++#endif
+ 
+ #if CONFIG_DTRACE
+ 
+@@ -2801,7 +2874,55 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ }
+ 
+ 
+-__attribute__((noreturn))
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/*
++ * B2L: SCTLR_EL1.UCI is clear on this board (proc_reg.h), so EL0 cache maintenance by VA traps here.
++ * iOS's sys_icache_invalidate (libsystem_platform, the only EL0 cache maintenance in the whole 23G90 cache) runs
++ * IC IVAU without a DC CVAU first: enough on Apple cores (CTR_EL0.IDC=1), not on the Exynos 9820, where freshly
++ * written JIT code then ran stale (WebKit: 262 "undefined instruction" deaths on valid words, B1L-0202..0213).
++ * Each trapped line is done here by its user address: D-cache clean to PoU, then I-cache invalidate. An address EL0
++ * cannot read has nothing to maintain.
++ */
++#define B2L_CACHE_LINE 64ULL
++static bool
++b2l_user_cache_op(arm_saved_state_t *state, uint64_t esr)
++{
++	uint32_t iss = (uint32_t)ESR_ISS(esr);
++	unsigned op0 = (iss >> 20) & 3, op2 = (iss >> 17) & 7, op1 = (iss >> 14) & 7;
++	unsigned crn = (iss >> 10) & 15, rt = (iss >> 5) & 31, crm = (iss >> 1) & 15;
++	/* SYS #3, C7, Cm, #1: IC IVAU (C5), DC CVAC (C10), DC CVAU (C11), DC CVAP (C12), DC CIVAC (C14) */
++	if (op0 != 1 || op1 != 3 || crn != 7 || op2 != 1 || (iss & 1) ||
++	    (crm != 5 && crm != 10 && crm != 11 && crm != 12 && crm != 14)) {
++		return false;
++	}
++	uint64_t va = rt == 31 ? 0 : get_saved_state_reg(state, rt);
++	va &= 0x00ffffffffffffffULL & ~(B2L_CACHE_LINE - 1);   /* EL0 top-byte tag */
++	uint64_t par = 1;
++	b2l_wk_trace(crm == 5 ? "ic" : "dc", crm, va, 0);   /* B1L-0220 */
++	if (va < MACH_VM_MAX_ADDRESS) {
++		/* B1L-0222: the line is maintained by its user address (TTBR0 is still the thread's), after AT S1E0R says
++		 * EL0 can read it; PAN does not apply to DC/IC by address. The copy window (0219) and phystokv() (0218) both
++		 * froze the phone on WebKit's first IC IVAU. Interrupts are off so PAR_EL1 and the check stay ours.
++		 * shortcut: another thread unmapping the line between the check and the op would fault in the kernel. */
++		boolean_t istate = ml_set_interrupts_enabled(FALSE);
++		__asm__ volatile ("at s1e0r, %1\n isb\n mrs %0, par_el1" : "=r"(par) : "r"(va) : "memory");
++		if (!(par & 1)) {
++			if (crm == 5) {
++				__asm__ volatile ("dc cvau, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" : : "r"(va) : "memory");
++			} else if (crm == 11) {
++				__asm__ volatile ("dc cvau, %0\n dsb ish" : : "r"(va) : "memory");
++			} else {
++				__asm__ volatile ("dc civac, %0\n dsb ish" : : "r"(va) : "memory");
++			}
++		}
++		ml_set_interrupts_enabled(istate);
++	}
++	b2l_wk_trace("done", crm, va, par);   /* B1L-0222 */
++	add_saved_state_pc(state, 4);
++	return true;
++}
++#endif
++
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ {
+@@ -2818,6 +2939,12 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 		panic("MSR/MRS trap (ESR 0x%llx) from kernel", esr);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (b2l_user_cache_op(state, esr)) {
++		return;
++	}
++#endif
++
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+ 	codes[1] = instr;
+ 
+@@ -2999,6 +3126,18 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(B2L)
++extern void cpu_signal_handler(void);
++extern uint32_t b2l_irq_ack(void);
++extern void b2l_irq_eoi(uint32_t iar);
++extern void b2l_irq_record(unsigned intid);
++extern task_t volatile b2l_prof_task;                 /* B1L-0113: osfmk/arm64/b2l_prof.c */
++extern void b2l_prof_irq(arm_saved_state_t *state);
++extern void b2l_hang_irq(arm_saved_state_t *state);  /* B1L-0200 */
++#define B2L_MALI_JOB_INTID 320   /* B1L-0385: S10 DTS mali@18500000 "JOB" = SPI 0x120 */
++extern void b2l_mali_job_irq(void);
++#endif
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -3010,7 +3149,38 @@ sleh_irq(arm_saved_state_t *state)
+ 
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+-#if USE_APPLEARMSMP
++#if defined(B2L)
++	if (b2l_prof_task != TASK_NULL && current_task() == b2l_prof_task) {
++		b2l_prof_irq(state);   /* B1L-0113 */
++	}
++	b2l_hang_irq(state);   /* B1L-0200: osfmk/arm64/b2l_prof.c */
++	if (b2l_arm64e_compat_enabled() && is_saved_state64(state) && PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		static unsigned user_irq_samples;
++		if (os_atomic_load(&user_irq_samples, relaxed) < 2 &&
++		    os_atomic_inc_orig(&user_irq_samples, relaxed) < 2)
++			b2l_early_trace("B2L EL0: IRQ sampled pc=0x%llx lr=0x%llx\n", get_saved_state_pc(state), get_saved_state_lr(state));
++	}
++	uint32_t iar = b2l_irq_ack();
++	unsigned intid = iar & 0x3ffU;
++	/* GICv2 reserves 1020..1023 as special/spurious acknowledgements. */
++	if (intid < 1020) {
++		b2l_irq_record(intid);
++		if (intid == B2L_TIMER_INTID) {
++			cdp->cpu_decrementer = -1;
++			ml_interrupt_masked_debug_start(rtclock_intr, DBG_INTR_TYPE_TIMER);
++			rtclock_intr(TRUE);
++			ml_interrupt_masked_debug_end();
++		} else if (intid == 1) {
++			cpu_signal_handler();
++		} else if (intid == B2L_MALI_JOB_INTID) {
++			b2l_mali_job_irq();   /* B1L-0385: bsd/dev/b2l_mali_core.c */
++		} else {
++			b2l_irq_eoi(iar);
++			panic("B2L GIC: unexpected unregistered IRQ %u", intid);
++		}
++		b2l_irq_eoi(iar);
++	}
++#elif USE_APPLEARMSMP
+ 	PE_handle_ext_interrupt();
+ #else
+ 	/* Run the registered interrupt handler. */
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 891abed..e632eb5 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -224,6 +224,24 @@ host_info(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_num
+ 		basic_info->memory_size = machine_info.memory_size;
+ 		basic_info->cpu_type = slot_type(master_id);
+ 		basic_info->cpu_subtype = slot_subtype(master_id);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		{
++			/* Userspace capability reporting only (MobileGestalt/installd
++			 * "arm64e"; MIInstallerErrorDomain 67 otherwise). arm64e images
++			 * already execute through the kernel compat path; exec grading
++			 * keeps using cpu_subtype(). Kill switch: b2l_report_arm64e=0. */
++			extern bool b2l_arm64e_compat_enabled(void);
++			static int report = -1;
++			if (report < 0) {
++				int v = 1;
++				PE_parse_boot_argn("b2l_report_arm64e", &v, sizeof(v));
++				report = v ? 1 : 0;
++			}
++			if (report && basic_info->cpu_subtype == CPU_SUBTYPE_ARM64_V8 && b2l_arm64e_compat_enabled()) {
++				basic_info->cpu_subtype = CPU_SUBTYPE_ARM64E;
++			}
++		}
++#endif
+ 		basic_info->max_cpus = machine_info.max_cpus;
+ #if CONFIG_SCHED_SMT
+ 		if (sched_allow_NO_SMT_threads && current_task()->t_flags & TF_NO_SMT) {
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+index d3cd6e8..e96e919 100644
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -60,6 +60,9 @@
+ 
+ #include <sys/kdebug_triage.h>
+ #include <mach-o/fixup-chains.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_arm64e_compat.h>
++#endif
+ #if defined(HAS_APPLE_PAC)
+ #include <ptrauth.h>
+ #include <arm/misc_protos.h>
+@@ -603,6 +606,23 @@ signPointer(
+ 	return KERN_SUCCESS;
+ }
+ 
++#elif defined(ARM64_BOARD_CONFIG_B2L)
++/* The B2L development ABI stores raw targets, never hardware signatures. */
++static kern_return_t
++signPointer(uint64_t unsignedAddr, void *loc __unused, bool addrDiv __unused,
++    uint16_t diversity __unused, ptrauth_key key, dyld_pager_t pager __unused,
++    uint64_t *signedAddr)
++{
++	if (!b2l_arm64e_compat_enabled() ||
++	    (key != ptrauth_key_asia && key != ptrauth_key_asda)) {
++		return KERN_FAILURE;
++	}
++	*signedAddr = unsignedAddr;
++	return KERN_SUCCESS;
++}
++#endif
++
++#if defined(HAS_APPLE_PAC) || defined(ARM64_BOARD_CONFIG_B2L)
+ /*
+  * Apply fixups to a page used by a 64 bit process using pointer authentication.
+  */
+@@ -623,6 +643,15 @@ fixupPageAuth64(
+ 	bool                 valid_chain = false;
+ 	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e pages
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* map_with_linking_np admits native page size only. Do not interpret
++	 * a larger logical chain as contiguous physical memory on B2L. */
++	if (!b2l_arm64e_compat_enabled() || hdr->mwli_page_size != PAGE_SIZE ||
++	    segInfo->page_size != PAGE_SIZE || pageIndex >= segInfo->page_count) {
++		return KERN_FAILURE;
++	}
++#endif
++
+ 	/*
+ 	 * range check against link_info, note +1 to include data we'll dereference
+ 	 */
+@@ -635,6 +664,11 @@ fixupPageAuth64(
+ 		return KERN_FAILURE;
+ 	}
+ 	uint16_t firstStartOffset = segInfo->page_start[pageIndex];
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (firstStartOffset != DYLD_CHAINED_PTR_START_NONE && (firstStartOffset & 7)) {
++		return KERN_FAILURE;
++	}
++#endif
+ 
+ 	/*
+ 	 * All done if no fixups on the page
+@@ -746,6 +780,15 @@ fixupCachePageAuth64(
+ 	bool                 valid_chain = false;
+ 	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* map_with_linking_np admits native page size only. Do not interpret
++	 * a larger logical chain as contiguous physical memory on B2L. */
++	if (!b2l_arm64e_compat_enabled() || hdr->mwli_page_size != PAGE_SIZE ||
++	    segInfo->page_size != PAGE_SIZE || pageIndex >= segInfo->page_count) {
++		return KERN_FAILURE;
++	}
++#endif
++
+ 	/*
+ 	 * range check against link_info, note +1 to include data we'll dereference
+ 	 */
+@@ -758,6 +801,11 @@ fixupCachePageAuth64(
+ 		return KERN_FAILURE;
+ 	}
+ 	uint16_t firstStartOffset = segInfo->page_start[pageIndex];
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (firstStartOffset != DYLD_CHAINED_PTR_START_NONE && (firstStartOffset & 7)) {
++		return KERN_FAILURE;
++	}
++#endif
+ 
+ 	/*
+ 	 * All done if no fixups on the page
+@@ -922,7 +970,15 @@ fixup_page(
+ 	 * Route to the appropriate fixup routine
+ 	 */
+ 	switch (hdr->mwli_pointer_format) {
+-#if defined(HAS_APPLE_PAC)
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	case DYLD_CHAINED_PTR_ARM64E:
++		return fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
++	case DYLD_CHAINED_PTR_ARM64E_USERLAND:
++	case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
++		return fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, true);
++	case DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE:
++		return fixupCachePageAuth64(userVA, contents, pager, segInfo, pageIndex);
++#elif defined(HAS_APPLE_PAC)
+ 	case DYLD_CHAINED_PTR_ARM64E:
+ 		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
+ 		break;
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 0b68829..e6e86a3 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -51,6 +51,9 @@
+  * without having to do a system call.
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_arm64e_compat.h>
++#endif
+ #include <debug.h>
+ 
+ #include <kern/ipc_tt.h>
+@@ -74,6 +77,9 @@
+ #include <sys/random.h>
+ #include <sys/errno.h>
+ #include <sys/code_signing.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <sys/codesign.h>
++#endif
+ 
+ #if defined(__arm64__)
+ #include <arm/cpu_data_internal.h>
+@@ -706,6 +712,17 @@ vm_shared_region_create(
+ 			size = SHARED_REGION_SIZE_ARM64;
+ 			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
+ 			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
++#if XNU_TARGET_OS_OSX
++			/*
++			 * B2L (M4): the macOS 27 arm64e dyld cache spans ~7.18 GiB (0x180000000..0x34bb24000),
++			 * more than SHARED_REGION_SIZE_ARM64 (6 GiB), so dyld cannot map it in the default region.
++			 * Give macOS an 8 GiB shared region: base 0x180000000 + 0x200000000 = 0x380000000, below the
++			 * 63 GiB user limit (0xFC0000000), leaving ~0.8 GiB of slide room (cache maxSlide 0x20000000).
++			 * iOS keeps the 6 GiB macro. Base stays at 0x180000000, so no commpage/pmap boundary moves.
++			 */
++			size = 0x200000000ULL;
++			pmap_nesting_size = 0x200000000ULL;
++#endif /* XNU_TARGET_OS_OSX */
+ 			break;
+ #else
+ 		case CPU_TYPE_I386:
+@@ -849,13 +866,17 @@ vm_shared_region_create(
+ 		goto done;
+ 	}
+ 
+-	/* shared regions should always enforce code-signing */
+-	vm_map_cs_enforcement_set(sub_map, true);
+-	assert(vm_map_cs_enforcement(sub_map));
+-	assert(pmap_get_vm_map_cs_enforced(vm_map_pmap(sub_map)));
+-	vm_map_cs_enforcement_set(config_map, true);
+-	assert(vm_map_cs_enforcement(config_map));
+-	assert(pmap_get_vm_map_cs_enforced(vm_map_pmap(config_map)));
++	/* B2L unsigned development mode uses the same global policy as exec. */
++	boolean_t enforce_shared_code = TRUE;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	enforce_shared_code = cs_system_enforcement() != 0;
++#endif
++	vm_map_cs_enforcement_set(sub_map, enforce_shared_code);
++	assert(!!vm_map_cs_enforcement(sub_map) == !!enforce_shared_code);
++	assert(!!pmap_get_vm_map_cs_enforced(vm_map_pmap(sub_map)) == !!enforce_shared_code);
++	vm_map_cs_enforcement_set(config_map, enforce_shared_code);
++	assert(!!vm_map_cs_enforcement(config_map) == !!enforce_shared_code);
++	assert(!!pmap_get_vm_map_cs_enforced(vm_map_pmap(config_map)) == !!enforce_shared_code);
+ 
+ 	assert(!sub_map->disable_vmentry_reuse);
+ 	sub_map->is_nested_map = TRUE;
+@@ -1549,6 +1570,9 @@ vm_shared_region_map_file_setup(
+ 		 */
+ 		if (shared_region->sr_slide == 0 && srfmp->slide != 0) {
+ 			shared_region->sr_slide = srfmp->slide;
++#if defined(B2L) && XNU_TARGET_OS_OSX
++			printf("B2L SR: shared cache slide=0x%x base=0x%llx\n", srfmp->slide, (unsigned long long)shared_region->sr_base_address); /* B1L-0398: to symbolize EL0 pcs in the cache */
++#endif
+ 		} else if (shared_region->sr_slide != 0 &&
+ 		    srfmp->slide != 0 &&
+ 		    shared_region->sr_slide != srfmp->slide) {
+@@ -3345,6 +3369,10 @@ vm_shared_region_slide_page_v3(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#elif defined(ARM64_BOARD_CONFIG_B2L)
++			if (!b2l_arm64e_compat_enabled()) return KERN_NOT_SUPPORTED;
++			/* Stripped-pointer ABI: preserve exact decoded user target. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3564,6 +3592,10 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#elif defined(ARM64_BOARD_CONFIG_B2L)
++			if (!b2l_arm64e_compat_enabled()) return KERN_NOT_SUPPORTED;
++			/* Stripped-pointer ABI: preserve exact decoded user target. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index 4236ee3..84fff4a 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -59,6 +59,9 @@
+ 
+ #include <sys/kdebug_triage.h>
+ #include <sys/random.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_arm64e_compat.h>
++#endif
+ 
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+@@ -479,6 +482,184 @@ shared_region_pager_data_initialize(
+  *
+  * Handles page-in requests from VM.
+  */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Read one physical VM page from the original vnode-backed object. Never
++ * assume that adjacent file pages have adjacent physical addresses. */
++static kern_return_t
++b2l_shared_region_read_page(vm_object_t object, vm_object_offset_t offset,
++    void *destination, struct vm_object_fault_info *info,
++    unsigned *validated, unsigned *tainted, unsigned *nx)
++{
++    vm_page_t page = VM_PAGE_NULL, top = VM_PAGE_NULL;
++    vm_object_t owner;
++    vm_prot_t prot;
++    kern_return_t error;
++    vm_fault_return_t result;
++    vm_offset_t address;
++    const struct vm_object_fault_info original_info = *info;
++    struct vm_object_fault_info local_info;
++retry:
++    /* vm_fault_page may adjust offsets while traversing shadows. */
++    local_info = original_info;
++    vm_page_grab_prime();
++    vm_object_lock(object);
++    vm_object_paging_begin(object);
++    prot = VM_PROT_READ;
++    error = 0;
++    page = VM_PAGE_NULL;
++    top = VM_PAGE_NULL;
++    result = vm_fault_page(object, offset, VM_PROT_READ, FALSE, FALSE,
++        &prot, &page, &top, NULL, &error, FALSE, &local_info, NULL);
++    switch (result) {
++    case VM_FAULT_SUCCESS:
++        break;
++    case VM_FAULT_RETRY:
++        goto retry;
++    case VM_FAULT_MEMORY_SHORTAGE:
++        if (vm_page_wait(info->interruptible)) goto retry;
++        return MACH_SEND_INTERRUPTED;
++    case VM_FAULT_INTERRUPTED:
++        return MACH_SEND_INTERRUPTED;
++    case VM_FAULT_SUCCESS_NO_VM_PAGE:
++        vm_object_paging_end(object);
++        vm_object_unlock(object);
++        return KERN_MEMORY_ERROR;
++    case VM_FAULT_BUSY:
++        return KERN_ALREADY_WAITING;
++    default:
++        return error ? error : KERN_MEMORY_ERROR;
++    }
++    assert(page != VM_PAGE_NULL);
++    owner = VM_PAGE_OBJECT(page);
++    assert(page->vmp_busy && owner->paging_in_progress > 0);
++    address = (vm_offset_t)phystokv((pmap_paddr_t)
++        VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT);
++    if (owner->code_signed) {
++        vm_page_validate_cs_mapped(page, PAGE_SIZE, 0, (const void *)address);
++    }
++    *validated = page->vmp_cs_validated;
++    *tainted = page->vmp_cs_tainted;
++    *nx = page->vmp_cs_nx;
++    bcopy((const void *)address, destination, PAGE_SIZE);
++    vm_page_wakeup_done(owner, page);
++    vm_object_paging_end(owner);
++    vm_object_unlock(owner);
++    if (top != VM_PAGE_NULL) {
++        assert(VM_PAGE_OBJECT(top) == object);
++        vm_object_lock(object);
++        VM_PAGE_FREE(top);
++        vm_object_paging_end(object);
++        vm_object_unlock(object);
++    }
++    return KERN_SUCCESS;
++}
++
++/* Validate all original chain links before the upstream slide routine writes
++ * anything. Metadata is file input; an offset must never escape wired scratch. */
++static boolean_t
++b2l_shared_region_chain_valid(uint32_t version, uint16_t start,
++    const uint8_t *page, uint32_t size)
++{
++    uint64_t offset = start;
++    if (version != 3 && version != 5) return FALSE;
++    if (start == 0xffff) return TRUE;
++    for (;;) {
++        uint64_t value, delta;
++        if (size < sizeof(value) || offset > size - sizeof(value)) return FALSE;
++        memcpy(&value, page + offset, sizeof(value));
++        if (version == 3) {
++            if (value & (UINT64_C(1) << 62)) return FALSE;
++            delta = ((value >> 51) & 0x7ff) * sizeof(value);
++        } else {
++            delta = ((value >> 52) & 0x7ff) * sizeof(value);
++        }
++        if (delta == 0) return TRUE;
++        if (delta > size || offset > size - delta) return FALSE;
++        offset += delta;
++    }
++}
++
++/* A 16 KiB slide chain can start in any of its four 4 KiB VM pages. Assemble
++ * the original logical page in wired scratch, rebase there, then publish only
++ * the requested physical page. The backing file and other VM pages stay clean.
++ * This also avoids recursively faulting a source page already held busy. */
++static kern_return_t
++b2l_shared_region_copy_large(shared_region_pager_t pager, vm_object_t object,
++    vm_object_offset_t source_offset, vm_offset_t destination,
++    struct vm_object_fault_info *info, unsigned *validated,
++    unsigned *tainted, unsigned *nx)
++{
++    vm_shared_region_slide_info_t si = pager->srp_slide_info;
++    uint32_t size = si->si_slide_info_entry->page_size;
++    vm_object_offset_t first, relative, end;
++    kern_return_t result = KERN_FAILURE;
++    unsigned good = ~0u, bad = 0, noexec = 0;
++    uint8_t *scratch;
++    if (!b2l_arm64e_compat_enabled() || PAGE_SIZE != 4096 || size != 16384 ||
++        (source_offset & PAGE_MASK) || (si->si_start & PAGE_MASK) ||
++        (si->si_end & PAGE_MASK) || si->si_start > si->si_end) {
++        return KERN_FAILURE;
++    }
++    if (source_offset < si->si_start || source_offset >= si->si_end) {
++        return b2l_shared_region_read_page(object, source_offset,
++            (void *)destination, info, validated, tainted, nx);
++    }
++    relative = source_offset - si->si_start;
++    first = si->si_start + (relative & ~((uint64_t)size - 1));
++    if (first > UINT64_MAX - size || (end = first + size) > si->si_end ||
++        ((first - si->si_start) / size) > UINT32_MAX) {
++        return KERN_FAILURE;
++    }
++    scratch = kalloc_data(size, Z_WAITOK);
++    if (scratch == NULL) return KERN_RESOURCE_SHORTAGE;
++    for (uint32_t part = 0; part < size; part += PAGE_SIZE) {
++        unsigned v = 0, t = 0, n = 0;
++        result = b2l_shared_region_read_page(object, first + part,
++            scratch + part, info, &v, &t, &n);
++        if (result != KERN_SUCCESS) goto done;
++        /* All chain input pages influence the result. Propagate any taint. */
++        good &= v;
++        bad |= t;
++        if (first + part == source_offset) noexec = n;
++    }
++    uint32_t index = (uint32_t)((first - si->si_start) / size);
++    uint32_t version = si->si_slide_info_entry->version;
++    uint16_t start;
++    if (version == 3) {
++        if (index >= si->si_slide_info_entry->v3.page_starts_count) {
++            result = KERN_FAILURE;
++            goto done;
++        }
++        start = si->si_slide_info_entry->v3.page_starts[index];
++    } else if (version == 5) {
++        if (index >= si->si_slide_info_entry->v5.page_starts_count) {
++            result = KERN_FAILURE;
++            goto done;
++        }
++        start = si->si_slide_info_entry->v5.page_starts[index];
++    } else {
++        result = KERN_FAILURE;
++        goto done;
++    }
++    if (!b2l_shared_region_chain_valid(version, start, scratch, size)) {
++        result = KERN_FAILURE;
++        goto done;
++    }
++    result = vm_shared_region_slide_page(si, (vm_offset_t)scratch,
++        si->si_slid_address + first - si->si_start,
++        (uint32_t)((first - si->si_start) / size), 0);
++    if (result == KERN_SUCCESS) {
++        bcopy(scratch + source_offset - first, (void *)destination, PAGE_SIZE);
++        *validated = good;
++        *tainted = bad;
++        *nx = noexec;
++    }
++done:
++    kfree_data(scratch, size);
++    return result;
++}
++#endif /* ARM64_BOARD_CONFIG_B2L */
++
+ int shared_region_pager_data_request_debug = 0;
+ kern_return_t
+ shared_region_pager_data_request(
+@@ -591,6 +772,29 @@ shared_region_pager_data_request(
+ 			continue;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++        if (slide_info_page_size > PAGE_SIZE) {
++            unsigned valid = 0, taint = 0, nx = 0;
++            vm_object_offset_t source;
++            if (offset > UINT64_MAX - cur_offset ||
++                offset + cur_offset > UINT64_MAX - pager->srp_backing_offset) {
++                retval = KERN_FAILURE;
++                break;
++            }
++            source = pager->srp_backing_offset + offset + cur_offset;
++            vm_offset_t destination = (vm_offset_t)phystokv((pmap_paddr_t)
++                upl_phys_page(upl_pl, (int)(cur_offset / PAGE_SIZE)) << PAGE_SHIFT);
++            retval = b2l_shared_region_copy_large(pager, src_top_object,
++                source, destination, &fault_info, &valid, &taint, &nx);
++            if (retval != KERN_SUCCESS) break;
++            UPL_SET_CS_VALIDATED(upl_pl, cur_offset / PAGE_SIZE, valid);
++            UPL_SET_CS_TAINTED(upl_pl, cur_offset / PAGE_SIZE, taint);
++            UPL_SET_CS_NX(upl_pl, cur_offset / PAGE_SIZE, nx);
++            shared_region_pager_slid++;
++            continue;
++        }
++#endif
++
+ 		/*
+ 		 * Map the source (dyld shared cache) page in the kernel's
+ 		 * virtual address space.

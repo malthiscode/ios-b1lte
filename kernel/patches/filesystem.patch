@@ -1,0 +1,597 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffe7ce0..1d529f6 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -700,6 +700,10 @@ bsd_init(void)
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	extern void b2l_hfs_register(void);
++	b2l_hfs_register();
++#endif
+ 
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
+@@ -947,6 +951,12 @@ bsd_init(void)
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			extern int b2l_hfs_root_unsealed(dev_t, vnode_t);
++			if (autherr && b2l_hfs_root_unsealed(rootdev, rootvnode)) {
++				printf("B2L HFS: development root is unsealed (authentication error %d)\n", autherr);
++			} else
++#endif
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
+@@ -1105,6 +1115,13 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++	/* HFS root is mounted and its journal replayed; no EL0 has run yet. */
++#if defined(B2L)
++	extern void b2l_native_cache_before_init(void);
++	b2l_native_cache_before_init();
++	extern void b2l_persona_before_init(void);
++	b2l_persona_before_init();
++#endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+@@ -1126,6 +1143,12 @@ bsd_autoconf(void)
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* Native read-only UFS discovery; does not change root selection. */
++	extern void b2l_ufs_disk_init(void);
++	b2l_ufs_disk_init();
++#endif
++
+ 	return IOKitBSDInit();
+ }
+ 
+diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+index 4c4b204..c6d5eb8 100644
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -2350,6 +2350,11 @@ SECURITY_READ_ONLY_EARLY(static decmpfs_registration) Type1Reg =
+ 	.get_flags         = NULL/* no flags */
+ };
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* HFS+ compression types 3/4/9 (AppleFSCompression is not on this device). */
++#include "b2l_decmpfs.h"
++#endif
++
+ #pragma mark --- decmpfs initialization ---
+ 
+ void
+@@ -2363,6 +2368,9 @@ decmpfs_init(void)
+ 	decmpfs_ctx = vfs_context_create(vfs_context_kernel());
+ 
+ 	register_decmpfs_decompressor(CMP_Type1, &Type1Reg);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_decmpfs_register();
++#endif
+ 
+ 	ktriage_register_subsystem_strings(KDBG_TRIAGE_SUBSYS_DECMPFS, &ktriage_decmpfs_subsystem_strings);
+ 
+diff --git a/bsd/sys/pthread_internal.h b/bsd/sys/pthread_internal.h
+index 42e23d8..c400998 100644
+--- a/bsd/sys/pthread_internal.h
++++ b/bsd/sys/pthread_internal.h
+@@ -34,7 +34,12 @@
+ 
+ struct ksyn_waitq_element {
+ #if __LP64__
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* libpthread-539.100.4: trailing kwe_uth at offset 48. */
++	char opaque[56] __attribute__((aligned(8)));
++#else
+ 	char opaque[48];
++#endif
+ #else
+ 	char opaque[32];
+ #endif
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index b4a5832..c40dc66 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -77,6 +77,10 @@
+  */
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "../kern/b2l_amfi.h"
++#include <arm64/b2l_early.h>
++#endif
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/proc_internal.h>
+@@ -4660,6 +4664,21 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
+ 					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+ 				}
+ 			}
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++            /* A5 0052/0117: data exchange is restricted to two regular files.
++             * Preserve errors for directories, other flags and other mounts. */
++            if (_err == ENOTSUP && flags == VFS_RENAME_SWAP &&
++                *fvpp != NULLVP && *tvpp != NULLVP &&
++                b2l_amfi_vnode_is_platform(*fvpp) && vnode_isreg(*tvpp) &&
++                vnode_mount(*fvpp) == vnode_mount(*tvpp) &&
++                !strcmp(vfs_statfs(vnode_mount(*fvpp))->f_fstypename, "hfs")) {
++                _err = VNOP_EXCHANGE(*fvpp, *tvpp, 0, ctx);
++                static unsigned samples;
++                if (__atomic_fetch_add(&samples, 1, __ATOMIC_RELAXED) < 16)
++                    b2l_early_trace("B2L HFS: regular-file swap exchange result=%d\n", _err);
++            }
++#endif
+ 		} else {
+ 			_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+ 		}
+diff --git a/bsd/vfs/vfs_cluster.c b/bsd/vfs/vfs_cluster.c
+index 7ae2f39..293103b 100644
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -6276,20 +6276,34 @@ cluster_io_type(struct uio *uio, int *io_type, u_int32_t *io_length, u_int32_t m
+ 		upl_flags = UPL_QUERY_OBJECT_TYPE;
+ 
+ 		vm_map_t map = UIO_SEG_IS_USER_SPACE(uio->uio_segflg) ? current_map() : kernel_map;
+-		if ((vm_map_get_upl(map,
++		u_int32_t asked_size = upl_size;
++		kern_return_t upl_kr;
++		if ((upl_kr = vm_map_get_upl(map,
+ #if HAS_MTE || HAS_MTE_EMULATION_SHIMS
+ 		    vm_memtag_canonicalize(map, vm_map_trunc_page(iov_base, vm_map_page_mask(map))),
+ #else /* HAS_MTE || HAS_MTE_EMULATION_SHIMS */
+ 		    vm_map_trunc_page(iov_base, vm_map_page_mask(map)),
+ #endif /* HAS_MTE || HAS_MTE_EMULATION_SHIMS */
+-		    &upl_size, &upl, NULL, NULL, &upl_flags, VM_KERN_MEMORY_FILE, 0)) != KERN_SUCCESS) {
++		    &upl_size, &upl, NULL, NULL, &upl_flags, VM_KERN_MEMORY_FILE, 0)) != KERN_SUCCESS || upl_size == 0) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			/* B1L-0426 (ios-guacamole xnu/macos27/0025): when the direct-I/O query fails for ordinary user memory,
++			 * every F_NOCACHE read/write (copyfile, NSFileManager copies) failed with EFAULT. Go through the cache
++			 * instead: copyin/copyout still fail with EFAULT for an address that really is bad. */
++			static uint32_t b2l_logged;
++			if (b2l_logged < 4) {
++				b2l_logged++;
++				printf("B2L VFS: direct I/O query failed (kr %d, size %u): copying instead\n", upl_kr, asked_size);
++			}
++			*io_length = asked_size;
++			*io_type = IO_COPY;
++			KERNEL_DEBUG((FSDBG_CODE(DBG_FSRW, 94)) | DBG_FUNC_END, iov_base, *io_type, *io_length, 0, 0);
++			return 0;
++#else
+ 			/*
+ 			 * the user app must have passed in an invalid address
+ 			 */
+ 			retval = EFAULT;
+-		}
+-		if (upl_size == 0) {
+-			retval = EFAULT;
++#endif
+ 		}
+ 
+ 		*io_length = upl_size;
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..46b9297 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -11432,11 +11432,22 @@ vfs_getextflags(mount_t mp)
+ 	return flags_ext;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_fstype.h"
++#endif
+ char *
+ vfs_getfstypenameref_locked(mount_t mp, size_t *lenp)
+ {
+ 	char *name;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (b2l_fstype_spoof_apfs(mp)) {
++		if (lenp != NULL) {
++			*lenp = strlen(b2l_apfs_name);
++		}
++		return __DECONST(char *, b2l_apfs_name);
++	}
++#endif
+ 	if (mp->mnt_kern_flag & MNTK_TYPENAME_OVERRIDE) {
+ 		name = mp->fstypename_override;
+ 	} else {
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 942dc24..baab09f 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3740,6 +3740,24 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+ 	return munge_statfs(mp, &mp->mnt_vfsstat, bufp, NULL, IS_64BIT_PROCESS(p), TRUE);
+ }
+ 
++#if defined(B2L) && XNU_TARGET_OS_OSX
++/*
++ * B1L-0407: on B2L the macOS root is one HFS volume, so /System/Volumes/Preboot is a plain
++ * directory with the root's fsid. CarbonCore (FSNodeServer_PreWarmVolumeCache) statfs()s "/" and
++ * "/System/Volumes/Preboot/", then aborts on the duplicate device id. Report Preboot as absent.
++ */
++static int
++b2l_statfs_hidden(user_addr_t path)
++{
++	char buf[32];
++	size_t len = 0;
++	if (copyinstr(path, buf, sizeof(buf), &len) != 0) {
++		return 0;
++	}
++	return (strcmp(buf, "/System/Volumes/Preboot") == 0 || strcmp(buf, "/System/Volumes/Preboot/") == 0) ? ENOENT : 0;
++}
++#endif
++
+ /*
+  * Get filesystem statistics.
+  *
+@@ -3760,6 +3778,11 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ 
+ 	NDINIT(&nd, LOOKUP, OP_STATFS, FOLLOW | AUDITVNPATH1,
+ 	    UIO_USERSPACE, uap->path, ctx);
++#if defined(B2L) && XNU_TARGET_OS_OSX
++	if ((error = b2l_statfs_hidden(uap->path)) != 0) {
++		return error;
++	}
++#endif
+ 	error = namei(&nd);
+ 	if (error != 0) {
+ 		return error;
+@@ -3861,6 +3884,11 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
+ 
+ 	NDINIT(ndp, LOOKUP, OP_STATFS, FOLLOW | AUDITVNPATH1,
+ 	    UIO_USERSPACE, uap->path, ctxp);
++#if defined(B2L) && XNU_TARGET_OS_OSX
++	if ((error = b2l_statfs_hidden(uap->path)) != 0) {
++		goto out;
++	}
++#endif
+ 	error = namei(ndp);
+ 	if (error != 0) {
+ 		goto out;
+@@ -10365,6 +10393,41 @@ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t
+ 	           uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* In-kernel rename by absolute path, never replacing the target (B1L-0024,
++ * b2l_apps_layout.h). Falls back to a plain rename when the file system has
++ * no RENAME_EXCL; the caller has checked that the target does not exist. */
++int b2l_kernel_rename_excl(const char *from, const char *to, vfs_context_t ctx);
++int
++b2l_kernel_rename_excl(const char *from, const char *to, vfs_context_t ctx)
++{
++	int error = renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from),
++	    AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, RENAME_EXCL);
++	if (error == ENOTSUP) {
++		error = renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from),
++		    AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++	}
++	return error;
++}
++
++/* B1L-0378: the USB console's file commands (bsd/dev/b2l_usb_tools.c), by absolute kernel path. */
++int b2l_kernel_rename(const char *from, const char *to, int replace, vfs_context_t ctx);
++int
++b2l_kernel_rename(const char *from, const char *to, int replace, vfs_context_t ctx)
++{
++	return replace ? renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++	           UIO_SYSSPACE, 0) : b2l_kernel_rename_excl(from, to, ctx);
++}
++int b2l_kernel_unlink(const char *path, vfs_context_t ctx);
++int
++b2l_kernel_unlink(const char *path, vfs_context_t ctx)
++{
++	return unlinkat_internal(ctx, AT_FDCWD, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++int b2l_kernel_rmdir(const char *path, vfs_context_t ctx);
++int b2l_kernel_mkdir(const char *path, int mode, vfs_context_t ctx);
++#endif
++
+ int
+ renameat(__unused proc_t p, struct renameat_args *uap, __unused int32_t *retval)
+ {
+@@ -13677,6 +13740,46 @@ unlock:
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/* B1L-0254: 0xC0084A44 is _IOWR('J', 0x44, uint64_t), the APFS "mark purgeable" request PosterBoard and
++		 * PosterFoundation send (fsctl/ffsctl, read in their code). The HFS+ root refuses it, PosterBoard then
++		 * registers no poster and SpringBoard gets no icon style (icons drawn empty). Purgeable is only a hint
++		 * to reclaim space: on HFS+ it is answered as done, nothing is changed. Kill switch: b2l_hfs_purgeable=0. */
++		/* B1L-0255: PosterFoundation pf_isPurgable / pf_setPurgable / pf_unmarkAsPurgable use these five
++		 * (0x40304A6D, 0x40184A03, 0xC1104A71, 0xC0304A6F, 0xC0084A44); out buffers stay zeroed = "not purgeable". */
++		if (error != 0 && (cmd == 0xC0084A44UL || cmd == 0xC0304A6FUL || cmd == 0xC1104A71UL ||
++		    cmd == 0x40304A6DUL || cmd == 0x40184A03UL) && vp->v_mount != NULL &&
++		    strncmp(vp->v_mount->mnt_vfsstat.f_fstypename, "hfs", sizeof("hfs")) == 0) {
++			static int b2l_purgeable_on = -1;
++			if (b2l_purgeable_on < 0) {
++				int v = 1;
++				PE_parse_boot_argn("b2l_hfs_purgeable", &v, sizeof(v));
++				b2l_purgeable_on = v ? 1 : 0;
++			}
++			if (b2l_purgeable_on) {
++				static int b2l_purgeable_said;
++				if (b2l_purgeable_said < 64) {
++					b2l_purgeable_said++;
++					printf("B2L PURGEABLE: %s fsctl 0x%lx on HFS+ (error %d): answered done\n",
++					    proc_best_name(p), cmd, error);
++				}
++				error = 0;
++			}
++		}
++#if XNU_TARGET_OS_OSX
++		/* macOS: cryptexd asks the root for APFS graft records and retries forever on ENOTTY. HFS+ has none:
++		 * answer an empty list (approach from ios-guacamole xnu/macos27/0011). */
++		if (error != 0 && cmd == FSIOC_GET_GRAFT_INFO && vp->v_mount != NULL &&
++		    strncmp(vp->v_mount->mnt_vfsstat.f_fstypename, "hfs", sizeof("hfs")) == 0) {
++			fsioc_get_graft_info_t *ggi = (fsioc_get_graft_info_t *)data;
++			ggi->ggi_count = 0;
++			ggi->ggi_graft_index = 0;
++			ggi->ggi_is_in_graft = 0;
++			bzero(ggi->ggi_padding, sizeof(ggi->ggi_padding));
++			error = 0;
++		}
++#endif
++#endif
+ 	}
+ 	} /* end switch stmt */
+ 
+@@ -15525,3 +15628,21 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* B1L-0378: see b2l_kernel_rename above */
++int
++b2l_kernel_rmdir(const char *path, vfs_context_t ctx)
++{
++	return rmdirat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++int
++b2l_kernel_mkdir(const char *path, int mode, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(ctx, CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++#endif
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 8ab165e..5eff9c2 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -416,6 +416,25 @@ again:
+ 	ref_failed = FALSE;
+ 	fmode = *fmodep;
+ 	origcnflags = ndp->ni_cnd.cn_flags;
++#if defined(ARM64_BOARD_CONFIG_B2L) && XNU_TARGET_OS_OSX
++	/* B1L-0426: lsd dies reading a NULL CodeDirectory (Security, from LaunchServices): the files it opens, to name the
++	 * one whose signature is broken. First 3000 opens of the boot. */
++	{
++		static uint32_t b2l_lsd_opens;
++		if (b2l_lsd_opens < 3000 && strcmp(proc_best_name(current_proc()), "lsd") == 0) {
++			char path[200];
++			size_t len = 0;
++			int e = UIO_SEG_IS_USER_SPACE(ndp->ni_segflg) ?
++			    copyinstr(ndp->ni_dirp, path, sizeof(path), &len) :
++			    copystr(CAST_DOWN(void *, ndp->ni_dirp), path, sizeof(path), &len);
++			if (e == 0 || e == ENAMETOOLONG) {
++				path[sizeof(path) - 1] = 0;
++				b2l_lsd_opens++;
++				printf("B2L LSDOPEN %d: %s\n", proc_pid(current_proc()), path);
++			}
++		}
++	}
++#endif
+ 
+ 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_flags)) {
+ 		if ((authvp != NULLVP)
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2bbd161..8b51326 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -65,6 +65,9 @@ extern "C" {
+ 
+ extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
+ extern dev_t mdevlookup(int devid);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++extern "C" int b2l_ufs_root_device(dev_t *);
++#endif
+ extern void mdevremoveall(void);
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+ extern void di_root_ramfile(IORegistryEntry * entry);
+@@ -799,6 +802,28 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ //	Now check if we are trying to root on a memory device
+ //
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!strcmp(rdBootVar, "b2l-system") || !strcmp(rdBootVar, "b2l-userdata") ||
++	    !strncmp(rdBootVar, "b2lufs0p", sizeof("b2lufs0p") - 1)) {
++		dev_t nativeRoot;
++		int error = b2l_ufs_root_device(&nativeRoot);
++		if (error) panic("B2L UFS: requested HFS root unavailable: %d", error);
++		char nativeName[32];
++		snprintf(nativeName, sizeof(nativeName), "b2lufs0p%u", minor(nativeRoot));
++		if (strcmp(rdBootVar, "b2l-system") && strcmp(rdBootVar, "b2l-userdata") &&
++		    strcmp(rdBootVar, nativeName)) {
++			panic("B2L UFS: rd names a device other than the selected validated root");
++		}
++		OSSafeReleaseNULL(matching);
++		strlcpy(rootName, nativeName, rootNameSize);
++		*root = nativeRoot;
++		*oflags = 0;
++		IOLog("BSD root: %s, major %d, minor %d (native HFS root)\n",
++		    rootName, major(*root), minor(*root));
++		goto iofrootx;
++	}
++#endif
++
+ 	if ((rdBootVar[0] == 'm') && (rdBootVar[1] == 'd') && (rdBootVar[3] == 0)) {
+ 		dchar = xchar = rdBootVar[2];                                                   /* Get the actual device */
+ 		if ((xchar >= '0') && (xchar <= '9')) {
+@@ -1564,6 +1589,13 @@ IOCurrentTaskHasStringEntitlement(const char *entitlement, const char *value)
+ extern "C" boolean_t
+ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *value)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi || amfi->OSEntitlements.version < OSENTITLEMENTS_INTERFACE_VERSION ||
++	    !amfi->OSEntitlements.queryEntitlementStringWithProc) {
++		return false;
++	}
++#endif
++
+ 	if (task == NULL) {
+ 		task = current_task();
+ 	}
+@@ -1607,6 +1639,13 @@ IOCurrentTaskHasEntitlement(const char *entitlement)
+ extern "C" boolean_t
+ IOTaskHasEntitlement(task_t task, const char *entitlement)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi || amfi->OSEntitlements.version < OSENTITLEMENTS_INTERFACE_VERSION ||
++	    !amfi->OSEntitlements.queryEntitlementBooleanWithProc) {
++		return false;
++	}
++#endif
++
+ 	if (task == NULL) {
+ 		task = current_task();
+ 	}
+@@ -1635,6 +1674,17 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
+ extern "C" boolean_t
+ IOTaskGetIntegerEntitlement(task_t task, const char *entitlement, uint64_t *value)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (value) *value = 0;
++#endif
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi || amfi->OSEntitlements.version < OSENTITLEMENTS_INTERFACE_VERSION ||
++	    !amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc) {
++		return false;
++	}
++#endif
++
+ 	void *entitlement_object = NULL;
+ 
+ 	if (task == NULL) {
+@@ -1659,7 +1709,11 @@ IOTaskGetIntegerEntitlement(task_t task, const char *entitlement, uint64_t *valu
+ 	if (ret != KERN_SUCCESS) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (entitlement_object == NULL) return false;
++#else
+ 	assert(entitlement_object != NULL);
++#endif
+ 
+ 	OSObject *os_object = (OSObject*)entitlement_object;
+ 	OSNumber *os_number = OSDynamicCast(OSNumber, os_object);
+@@ -1684,6 +1738,13 @@ IOCurrentTaskGetEntitlement(const char *entitlement)
+ extern "C" char*
+ IOTaskGetEntitlement(task_t task, const char *entitlement)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi || amfi->OSEntitlements.version < OSENTITLEMENTS_INTERFACE_VERSION ||
++	    !amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc) {
++		return NULL;
++	}
++#endif
++
+ 	void *entitlement_object = NULL;
+ 	char *return_value = NULL;
+ 
+@@ -1709,7 +1770,11 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
+ 	if (ret != KERN_SUCCESS) {
+ 		return NULL;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (entitlement_object == NULL) return NULL;
++#else
+ 	assert(entitlement_object != NULL);
++#endif
+ 
+ 	OSObject *os_object = (OSObject*)entitlement_object;
+ 	OSString *os_string = OSDynamicCast(OSString, os_object);
+@@ -1726,6 +1791,10 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
+ extern "C" boolean_t
+ IOTaskHasEntitlementAsBooleanOrObject(task_t task, const char *entitlement)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi || amfi->OSEntitlements.version < OSENTITLEMENTS_INTERFACE_VERSION) return false;
++#endif
++
+ 	if (task == NULL) {
+ 		task = current_task();
+ 	}
+@@ -1740,7 +1809,11 @@ IOTaskHasEntitlementAsBooleanOrObject(task_t task, const char *entitlement)
+ 		return false;
+ 	}
+ 
+-	kern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(
++	kern_return_t ret = KERN_NOT_SUPPORTED;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (amfi->OSEntitlements.queryEntitlementBooleanWithProc)
++#endif
++	ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(
+ 		proc,
+ 		entitlement);
+ 	if (ret == KERN_SUCCESS) {
+@@ -1749,6 +1822,9 @@ IOTaskHasEntitlementAsBooleanOrObject(task_t task, const char *entitlement)
+ 
+ 	/* Check for the presence of an object */
+ 	void *entitlement_object = NULL;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc) return false;
++#endif
+ 	ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(
+ 		proc,
+ 		entitlement,
+@@ -1756,7 +1832,11 @@ IOTaskHasEntitlementAsBooleanOrObject(task_t task, const char *entitlement)
+ 	if (ret != KERN_SUCCESS) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (entitlement_object == NULL) return false;
++#else
+ 	assert(entitlement_object != NULL);
++#endif
+ 
+ 	OSObject *os_object = (OSObject*)entitlement_object;
+ 
+@@ -1817,6 +1897,11 @@ IOVnodeGetBooleanEntitlement(
+ 	const char *entitlement,
+ 	bool *value)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!value) return false;
++	*value = false;
++#endif
++
+ 	OSObject * obj;
+ 	off_t offset = (off_t)off;
+ 
+@@ -1840,6 +1925,11 @@ IOVnodeGetBooleanEntitlement(
+ extern boolean_t
+ IOVnodeGetIntegerEntitlement(struct vnode *vnode, int64_t off, const char *entitlement, uint64_t *value)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!value) return false;
++	*value = 0;
++#endif
++
+ 	OSObject *obj;
+ 	boolean_t ret = false;
+ 	off_t offset = (off_t)off;

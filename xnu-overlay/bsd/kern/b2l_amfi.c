@@ -15,6 +15,7 @@
 #include <sys/systm.h>
 #include <sys/ucred.h>
 #include <sys/uio.h>
+#include <sys/ubc_internal.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 #include <security/mac_framework.h>
@@ -224,6 +225,11 @@ static int label_exec(kauth_cred_t old __unused,kauth_cred_t new,
         *csflags&=~CS_PLATFORM_BINARY;
         if(b2l_ent_platform(e))*csflags|=CS_PLATFORM_BINARY;
     }
+#if XNU_TARGET_OS_OSX
+    /* B1L-0428 (as ios-guacamole xnu/patches/0036): an executable with its signature attached is CS_SIGNED, as AMFI
+     * marks it; csproc_get_blob() (csops blob/cdhash/identity for Security, secinit, lsd) ignores a process without. */
+    if(b2l_amfi_active()&&csflags&&vp&&ubc_cs_blob_get(vp,-1,-1,offset)!=NULL)*csflags|=CS_SIGNED;
+#endif
     return 0;
 }
 static kern_return_t ent_bool(const void*e,const char*n)

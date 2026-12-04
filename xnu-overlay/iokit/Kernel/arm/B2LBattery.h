@@ -404,9 +404,18 @@ static volatile bool b2l_max_dead;                       /* the battery thread g
 static void b2l_haptic_start(void);                     /* B2LHaptic.h */
 static void b2l_usb_probe(void);                        /* B2LUsb.h, B1L-0374 */
 
+/* B1L-0439: macOS boots cut by the PMIC (SMPL after UVLOB, battery at 2 %): battery and GPU side by side, every
+ * second for the first 5 minutes, each line pushed to the SYSTEM log at once. shortcut: diagnostic, remove when done. */
+extern "C" int hakios_mali_second(uint64_t *, uint32_t *, uint64_t *, uint32_t *, uint32_t *, int32_t *);
+extern "C" void b2l_log_kick(void);
+
 static void b2l_batt_thread(void *, wait_result_t)
 {
+#if XNU_TARGET_OS_OSX
+    IOSleep(5000);      /* B1L-0439: the macOS boots are cut ~10 s after user space starts: read the battery before */
+#else
     IOSleep(20000);                                      /* never on the boot path */
+#endif
     struct b2l_batt_bus &bus = b2l_max_bus;
     b2l_max_lock = IOLockAlloc();
     bus.pins = (volatile uint8_t *)ml_io_map(0x15C30000, 0x1000);
@@ -458,7 +467,21 @@ static void b2l_batt_thread(void *, wait_result_t)
                     v[BATT_MAIN1], v[BATT_MCONFIG], v[BATT_MCONFIG2]);
             }
         }
-        IOSleep(15000);
+        uint64_t up = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &up);
+        if (up < 300ull * NSEC_PER_SEC) {
+            if (err == BATT_OK) {
+                uint64_t busy = 0, queued = 0; uint32_t jobs = 0, mhz = 0, sw = 0; int32_t mc = 0;
+                int g = hakios_mali_second(&busy, &jobs, &queued, &mhz, &sw, &mc);
+                b2l_diag_record("B2L PWR %llus: %umV %dmA soc=%u%% | gpu=%d busy=%llums jobs=%u mhz=%u g3d=%d.%dC\n",
+                    up / NSEC_PER_SEC, b2l_batt_mv(v[BATT_VCELL]), b2l_batt_ma(v[BATT_CURRENT]),
+                    b2l_batt_centi(v[BATT_SOC]) / 100, g, busy / 1000000, jobs, mhz, mc / 1000, (mc % 1000) / 100);
+                b2l_log_kick();
+            }
+            IOSleep(1000);
+        } else {
+            IOSleep(15000);
+        }
     }
     b2l_diag_record("B2L BATT: off until the next start\n");
     thread_terminate(current_thread());

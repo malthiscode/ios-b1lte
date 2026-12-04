@@ -47,6 +47,14 @@
 #include <sys/proc.h>
 
 #include "B2LMemoryIO.h"
+/* B1L-0429: on macOS the panel's surfaces are WindowServer's, in '&BGA' (linear BGRA here, guacamole 0010) */
+#if XNU_TARGET_OS_OSX
+#define B2L_PANEL_FMT(f)   ((f) == 0x42475241 || (f) == 0x26424741u)
+#define B2L_PANEL_OWNER(w) (strcmp((w), "backboardd") == 0 || strcmp((w), "WindowServer") == 0)
+#else
+#define B2L_PANEL_FMT(f)   ((f) == 0x42475241)
+#define B2L_PANEL_OWNER(w) (strcmp((w), "backboardd") == 0)
+#endif
 
 enum {
 	kB2LSurfaceCreate             = 0,
@@ -533,8 +541,13 @@ IOCoreSurfaceRoot::start(IOService *provider)
 	}
 	b2l_surface_init_lock();
 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+#if XNU_TARGET_OS_OSX
+	/* B1L-0418 (from ios-guacamole 0007): macOS's IOSurface.framework matches IOServiceNameMatching("IOSurfaceRoot")
+	 * and retries until it appears; WindowServer otherwise waits forever in CAWindowServer _detectDisplays. */
+	setName("IOSurfaceRoot");
+#endif
 	registerService();
-	IOLog("B2L SURF: IOCoreSurfaceRoot registered\n");
+	IOLog("B2L SURF: IOCoreSurfaceRoot registered as %s\n", getName());
 	return true;
 }
 
@@ -847,8 +860,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			proc_selfname(who, sizeof(who));
 			if (b2l_scanout_contig && b2l_scanout_w != 0 && s->width == b2l_scanout_w && s->height == b2l_scanout_h &&
 			    s->bytesPerRow >= b2l_scanout_bpr && s->bytesPerRow <= b2l_scanout_bpr + 1024 && (s->bytesPerRow & 63) == 0 &&
-			    s->planeCount == 0 && s->pixelFormat == 0x42475241 &&
-			    s->bytesPerElement == 4 && strcmp(who, "backboardd") == 0 && b2l_scanout_count < 4) {
+			    s->planeCount == 0 && B2L_PANEL_FMT(s->pixelFormat) &&
+			    s->bytesPerElement == 4 && B2L_PANEL_OWNER(who) && b2l_scanout_count < 4) {
 				mem = b2l_scanout_take(s->allocSize);   /* B1L-0297: the boot's reserve first */
 				if (mem == NULL) {
 					mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
@@ -873,7 +886,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 				/* B1L-0098: backboardd's panel-sized BGRA surfaces are write-combined even when not contiguous:
 				 * the GPU draws them, nothing of theirs is ever in a processor cache, no cleaning is needed */
 				bool wc = b2l_scanout_w != 0 && s->width == b2l_scanout_w && s->height == b2l_scanout_h &&
-				    s->planeCount == 0 && s->pixelFormat == 0x42475241 && strcmp(who, "backboardd") == 0;
+				    s->planeCount == 0 && B2L_PANEL_FMT(s->pixelFormat) && B2L_PANEL_OWNER(who);
 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 				    kIODirectionInOut | kIOMemoryKernelUserShared | (wc ? kIOMapWriteCombineCache : 0),
 				    s->allocSize, page_size);
@@ -888,10 +901,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			s->memory = mem;
 			s->mapCache = scanout ? kIOMapWriteCombineCache : kIOMapDefaultCache;
 			if (b2l_scanout_w != 0 && s->width == b2l_scanout_w && s->height == b2l_scanout_h &&
-			    s->planeCount == 0 && s->pixelFormat == 0x42475241) {
+			    s->planeCount == 0 && B2L_PANEL_FMT(s->pixelFormat)) {
 				char who2[32];
 				proc_selfname(who2, sizeof(who2));
-				s->flushOnce = strcmp(who2, "backboardd") == 0;   /* B1L-0097 */
+				s->flushOnce = B2L_PANEL_OWNER(who2);   /* B1L-0097 */
 			}
 			if (!b2l_surface_publish(s)) {
 				ret = kIOReturnNoResources;

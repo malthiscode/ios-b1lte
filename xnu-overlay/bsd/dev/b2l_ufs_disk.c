@@ -550,4 +550,13 @@ b2l_ufs_disk_init(void)
 		if (error) printf("B2L UFS: partition node p%u failed error=%d\n", p->index, error);
 	}
 	printf("B2L UFS: native BSD devices ready; only the selected validated HFS partition can be a writable root\n");
+	/* B1L-0420: macOS only (no-op on iOS): describe the root slice to Disk Arbitration as an IOMedia, so
+	 * CoreServices/lsd can resolve the root volume (iokit/Kernel/arm/B2LMedia.cpp, from ios-guacamole). */
+	if (b2l_root_index && b2l_views[b2l_root_index].ready) {
+		extern void b2l_media_publish(const char *name, int major, int minor, uint64_t bytes, uint32_t blockSize, int writable);
+		char mname[32];
+		snprintf(mname, sizeof(mname), "b2lufs0p%u", b2l_root_index);
+		b2l_media_publish(mname, b2l_block_major, (int)b2l_root_index, b2l_views[b2l_root_index].size,
+		    b2l_views[b2l_root_index].sector_size, b2l_views[b2l_root_index].writable);
+	}
 }

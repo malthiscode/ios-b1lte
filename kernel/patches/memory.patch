@@ -1,0 +1,1081 @@
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..79314e6 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -55,6 +55,44 @@
+ 
+ #ifndef __ARM_COHERENT_IO__
+ 
++#if defined(B2L)
++/*
++ * B1L-0038: a physical cache operation on a page the kernel does not own (a reserved hole between the B2L RAM ranges,
++ * e.g. 0xf05a4000) panicked in phystokv_range(): copypv(cppvPsnk | cppvFsnk), IOMemoryDescriptor::writeBytes()'s, copies
++ * through a CPU copy window for such a page and then flushes it by physical address. The flush goes through the same
++ * kind of window here, as dcache_incoherent_io_flush64() already does; the first callers are said.
++ */
++static unsigned b2l_unowned_cache_said;
++static vm_size_t
++b2l_unowned_cache_op(pmap_paddr_t paddr, unsigned length, bool clean_only, uintptr_t caller)
++{
++	vm_size_t count = PAGE_SIZE - (paddr & PAGE_MASK);
++	unsigned int wimg_bits, index;
++	vm_offset_t vaddr;
++
++	if (count > length) {
++		count = length;
++	}
++	if (b2l_unowned_cache_said < 8) {
++		b2l_unowned_cache_said++;
++		printf("B2L CACHE: %s of PA 0x%llx (%u bytes), not the kernel's RAM, through a copy window; caller 0x%lx (unslid)\n",
++		    clean_only ? "clean" : "flush", (unsigned long long)paddr, length, (unsigned long)VM_KERNEL_UNSLIDE(caller));
++	}
++	wimg_bits = pmap_cache_attributes((ppnum_t)(paddr >> PAGE_SHIFT));
++	mp_disable_preemption();
++	index = pmap_map_cpu_windows_copy((ppnum_t)(paddr >> PAGE_SHIFT), VM_PROT_READ | VM_PROT_WRITE, wimg_bits);
++	vaddr = pmap_cpu_windows_copy_addr(cpu_number(), index) | (paddr & PAGE_MASK);
++	if (clean_only) {
++		CleanPoC_DcacheRegion(vaddr, (unsigned)count);
++	} else {
++		FlushPoC_DcacheRegion(vaddr, (unsigned)count);
++	}
++	pmap_unmap_cpu_windows_copy(index);
++	mp_enable_preemption();
++	return count;
++}
++#endif
++
+ TUNABLE(bool, up_style_idle_exit, "up_style_idle_exit", false);
+ 
+ void
+@@ -72,6 +110,14 @@ flush_dcache(
+ 		if (phys) {
+ 			count = length;
+ 			paddr = CAST_DOWN(pmap_paddr_t, addr);
++#if defined(B2L)
++			if (!pmap_valid_address(paddr)) {
++				count = b2l_unowned_cache_op(paddr, length, false, (uintptr_t)__builtin_return_address(0));
++				addr += count;
++				length -= count;
++				continue;
++			}
++#endif
+ 			vaddr = phystokv_range(paddr, &count);
+ 		} else {
+ 			paddr = kvtophys(addr);
+@@ -106,6 +152,14 @@ clean_dcache(
+ 		if (phys) {
+ 			count = length;
+ 			paddr = CAST_DOWN(pmap_paddr_t, addr);
++#if defined(B2L)
++			if (!pmap_valid_address(paddr)) {
++				count = b2l_unowned_cache_op(paddr, length, true, (uintptr_t)__builtin_return_address(0));
++				addr += count;
++				length -= count;
++				continue;
++			}
++#endif
+ 			vaddr = phystokv_range(paddr, &count);
+ 		} else {
+ 			paddr = kvtophys(addr);
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 19e7e67..43accb6 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -84,8 +84,10 @@
+ 
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/boot.h>
++#if !defined(B2L)
+ #include <arm64/ppl/sart.h>
+ #include <arm64/ppl/uat.h>
++#endif
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ #include <arm64/amcc_rorgn.h>
+@@ -112,6 +114,12 @@
+ #if HIBERNATION
+ #include <IOKit/IOHibernatePrivate.h>
+ #endif /* HIBERNATION */
++#if defined(B2L)
++#include <pexpert/arm64/b2l_ram.h>
++#define B2L_IS_OWNED_RAM(pa) (b2l_managed_pa((unsigned long long)(pa)) != 0)
++#else
++#define B2L_IS_OWNED_RAM(pa) 0
++#endif
+ 
+ #define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
+ #define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
+@@ -1544,7 +1552,7 @@ pmap_set_xprr_perm(
+ {
+ 	pvh_assert_locked(pai);
+ 
+-	const vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	const vm_offset_t kva = phystokv(b2l_pai_to_pa(pai));
+ 	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
+ 
+ 	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
+@@ -2334,7 +2342,9 @@ pmap_bootstrap(
+ 	/**
+ 	 * Bootstrap any necessary SART data structures and values needed from the device tree.
+ 	 */
++#if !defined(B2L)
+ 	sart_bootstrap();
++#endif
+ 
+ 	/**
+ 	 * Don't make any assumptions about the alignment of avail_start before this
+@@ -2349,8 +2359,16 @@ pmap_bootstrap(
+ 
+ 	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
+ 
+-	vm_first_phys = gPhysBase;
+-	vm_last_phys = trunc_page(avail_end);
++	#if defined(B2L)
++ vm_first_phys=b2l_owned_ram[0].base;
++#else
++ vm_first_phys = gPhysBase;
++#endif
++	#if defined(B2L)
++ vm_last_phys=b2l_owned_ram[b2l_owned_ram_count-1].base+b2l_owned_ram[b2l_owned_ram_count-1].size;
++#else
++ vm_last_phys = trunc_page(avail_end);
++#endif
+ 
+ 	queue_init(&map_pmap_list);
+ 	queue_enter(&map_pmap_list, kernel_pmap, pmap_t, pmaps);
+@@ -2713,6 +2731,37 @@ static bool need_ram_ranges_init = true;
+  * Initialize the count of available pages. No lock needed here,
+  * as this code is called while kernel boot up is single threaded.
+  */
++#if defined(B2L)
++static unsigned b2l_free_region;
++static uint64_t b2l_free_cursor[B2L_RAM_MAX_RANGES];
++static void initialize_ram_ranges(void)
++{
++ avail_page_count=0;
++ for(unsigned i=0;i<b2l_owned_ram_count;i++){
++  uint64_t start=b2l_owned_ram[i].base,end=start+b2l_owned_ram[i].size;
++  if(start==gPhysBase)start=first_avail;
++  assert(start<=end);b2l_free_cursor[i]=start;
++  avail_page_count+=(unsigned)atop(end-start);
++ }
++ need_ram_ranges_init=false;
++}
++unsigned int pmap_free_pages(void){if(need_ram_ranges_init)initialize_ram_ranges();return avail_page_count;}
++unsigned int pmap_free_pages_span(void){return pmap_free_pages();}
++boolean_t pmap_next_page_hi(ppnum_t *pnum,__unused boolean_t might_free){return pmap_next_page(pnum);}
++boolean_t pmap_next_page(ppnum_t *pnum)
++{
++ if(need_ram_ranges_init)initialize_ram_ranges();
++ for(;b2l_free_region<b2l_owned_ram_count;b2l_free_region++){
++  unsigned i=b2l_free_region;uint64_t end=b2l_owned_ram[i].base+b2l_owned_ram[i].size;
++  if(b2l_free_cursor[i]==end)continue;
++  uint64_t pa=b2l_free_cursor[i];assert(b2l_managed_pa(pa));
++  *pnum=(ppnum_t)atop(pa);b2l_free_cursor[i]+=PAGE_SIZE;
++  if(b2l_owned_ram[i].base==gPhysBase)first_avail=b2l_free_cursor[i];
++  assert(avail_page_count);--avail_page_count;return TRUE;
++ }
++ assert(!avail_page_count);return FALSE;
++}
++#else
+ static void
+ initialize_ram_ranges(void)
+ {
+@@ -2776,6 +2825,8 @@ pmap_next_page(
+ 	return FALSE;
+ }
+ 
++#endif
++
+ /**
+  * Helper function to check wheter the given physical
+  * page number is a restricted page.
+@@ -4120,7 +4171,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+ {
+ #if __ARM_PTE_PHYSMAP__
+ 	pvh_assert_locked(pai);
+-	vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	vm_offset_t kva = phystokv(b2l_pai_to_pa(pai));
+ 	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
+ 
+ 	pt_entry_t tmplate = *pte_p;
+@@ -4953,7 +5004,13 @@ pmap_page_protect_options_with_flush_range(
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+ 				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				    ppnum,
++#if defined(B2L)
++				    pte_p,
++#else
++				    ptep_get_iommu(pte_p),
++#endif
++				    pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -6011,7 +6068,7 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_POSTED_REORDERED:
+-		if (is_dram_addr(pa)) {
++		if (is_dram_addr(pa) || B2L_IS_OWNED_RAM(pa)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
+ 		} else {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_REORDERED);
+@@ -6028,7 +6085,10 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		if (is_dram_addr(pa)) {
++		/* B1L-0040: every RAM range the kernel owns is DRAM (gDramBase/gDramSize name only the loader's primary
++		 * one); a write-combined mapping of low-bank RAM was device memory, and Mesa's unaligned stores into a
++		 * GPU buffer took alignment faults */
++		if (is_dram_addr(pa) || B2L_IS_OWNED_RAM(pa)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -6180,6 +6240,8 @@ pmap_construct_pte(
+ 	return pte;
+ }
+ 
++MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
+ MARK_AS_PMAP_TEXT kern_return_t
+ pmap_enter_options_internal(
+ 	pmap_t pmap,
+@@ -6217,6 +6279,14 @@ pmap_enter_options_internal(
+ 
+ 	__unused const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 
++#if defined(B2L) && XNU_TARGET_OS_OSX
++	/* B1L-0393: macOS hit "PTE write is unaligned"; show the 4K-but-not-16K VA and who asked for it */
++	if (TEST_PAGE_RATIO_4 && (v & (PAGE_SIZE - 1))) {
++		extern void b2l_early_fault(const char *, uint64_t, uint64_t, uint64_t, uint64_t);
++		b2l_early_fault("B2L PMAP ENTER: v not 16K-aligned (pc=v lr=caller esr=pa far=pmap)",
++		    v, (uint64_t)VM_KERNEL_UNSLIDE(__builtin_return_address(2)), (uint64_t)pa, (uint64_t)pmap);
++	}
++#endif
+ 	if (__improbable(v & pt_attr_leaf_offmask(pt_attr))) {
+ 		panic("%s: pmap %p v 0x%llx not page-aligned",
+ 		    __func__, pmap, (unsigned long long)v);
+@@ -7235,7 +7305,8 @@ void
+ pmap_sync_page_attributes_phys(
+ 	ppnum_t pp)
+ {
+-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
++	/* B1L-0040: ptoa(), not pp << PAGE_SHIFT on the 32-bit ppnum_t, which cut 0x8f1e1c000 down to 0xf1e1c000 */
++	flush_dcache((vm_offset_t) ptoa(pp), PAGE_SIZE, TRUE);
+ }
+ 
+ #if CONFIG_COREDUMP
+@@ -7804,6 +7875,11 @@ pmap_disconnect(
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
++#if defined(B2L)
++ for(unsigned i=0;i<b2l_owned_ram_count;i++)
++  if(ptoa(first)<b2l_owned_ram[i].base+b2l_owned_ram[i].size && ptoa(last)>=b2l_owned_ram[i].base)return TRUE;
++ return FALSE;
++#else
+ 	if (ptoa(first) >= vm_last_phys) {
+ 		return FALSE;
+ 	}
+@@ -7812,6 +7888,7 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ 	}
+ 
+ 	return TRUE;
++#endif
+ }
+ 
+ /*
+@@ -11491,6 +11568,11 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 
+ 	do {
+ 		int text_leaf_index = random() % num_ptes;
++#if defined(B2L)
++		/* B1L-0396: 16K VM pages on 4K hardware pages (PAGE_RATIO 4): the text commpage must sit on a 16K boundary,
++		 * or pmap_enter writes its 4 PTEs unaligned (panic "PTE write is unaligned", 3 boots in 4). */
++		text_leaf_index &= ~(int)(PAGE_RATIO - 1);
++#endif
+ 
+ 		// Generate a VA for the commpage text within the same nesting block as
+ 		// the data comm page, with a new leaf index we've just generated.
+@@ -11590,7 +11672,12 @@ static_assert((_COMM_PAGE32_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK) >= VM_MAX_ADDRESS
+  * Ensure that 64-bit devices using 4K pages can nest the commpage completely
+  * above the maximum userspace VA.
+  */
++#if defined(B2L) && XNU_PLATFORM_MacOSX
++/* B2L macOS: like 16K macOS, the commpage sits inside user VA; its whole L1 block is a VM reserved region. */
++static_assert((_COMM_PAGE64_NESTING_START & ARM_TT_L1_OFFMASK) == 0 && _COMM_PAGE64_NESTING_SIZE == ARM_TT_L1_SIZE);
++#else
+ static_assert((_COMM_PAGE64_BASE_ADDRESS & ~ARM_TT_L1_OFFMASK) >= MACH_VM_MAX_ADDRESS);
++#endif
+ #else
+ #error Nested shared page mapping is unsupported on this config
+ #endif
+@@ -11918,7 +12005,13 @@ pmap_max_64bit_offset(
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_MAX) {
+ 		max_offset_ret = MACH_VM_MAX_ADDRESS;
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_DEVICE) {
++#if defined(B2L) && XNU_PLATFORM_MacOSX
++		if (true) {
++			max_offset_ret = MACH_VM_MAX_ADDRESS; /* B2L: macOS processes get the whole user VA */
++		} else if (arm64_pmap_max_offset_default) {
++#else
+ 		if (arm64_pmap_max_offset_default) {
++#endif
+ 			max_offset_ret = arm64_pmap_max_offset_default;
+ 		} else if (max_mem > 0xC0000000) {
+ 			// devices with > 3GB of memory
+@@ -12242,6 +12335,9 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ {
+ #if XNU_MONITOR
+ 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
++#elif defined(B2L)
++	/* B2L has no PPL monitor or PPL-owned pages. */
++	#pragma unused(kva, size, ppl_writable)
+ #else
+ 	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
+ #endif
+@@ -12252,6 +12348,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ {
+ #if XNU_MONITOR
+ 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
++#elif defined(B2L)
++	#pragma unused(kva, size, ppl_writable)
+ #else
+ 	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
+ #endif
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index f9e841f..4ad7f22 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,7 +116,12 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
++#if defined(B2L)
++/* Two extra L2 pages map only the already reserved GOP scanout buffer. */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * B2L_BOOTSTRAP_TABLE_PAGES)
++#else
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++#endif
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ typedef uint64_t tt_entry_t; /* translation table entry type */
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+index 9c758b0..e371d30 100644
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -1235,7 +1235,7 @@ pmap_enqueue_pages(vm_page_t list)
+ 
+ 	_vm_page_list_foreach_consume(mem, &list) {
+ 		const vm_object_offset_t offset =
+-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++		    (vm_object_offset_t) ptoa(pa_index(ptoa(VM_PAGE_GET_PHYS_PAGE(mem))));
+ 
+ 		vm_page_insert_internal(mem, pmap_object, offset,
+ 		    VM_KERN_MEMORY_PTE, VMPI_NONE, &delayed_acct);
+@@ -1553,7 +1553,7 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, ptoa(pa_index(pa)));
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+@@ -2626,7 +2626,7 @@ pmap_remove_pv(
+ 	}
+ #endif /* PVH_FLAG_EXEC */
+ 	if (__improbable((pvh_flags & PVH_FLAG_FLUSH_NEEDED) && pvh_test_type(pvh, PVH_TYPE_NULL))) {
+-		pmap_flush_noncoherent_page((pmap_paddr_t)ptoa(pai) + vm_first_phys);
++		pmap_flush_noncoherent_page(b2l_pai_to_pa(pai));
+ 	}
+ 
+ 	*is_internal_p = is_internal;
+@@ -3481,7 +3481,12 @@ pmap_compute_io_rgns(void)
+ 		}
+ 
+ 		if (!(ranges[i].wimg & PMAP_IO_RANGE_NOT_IO) &&
+-		    !(ranges[i].addr >= avail_end || rgn_end <= gPhysBase)) {
++		    #if defined(B2L)
++            ({bool overlap=false;for(unsigned j=0;j<b2l_owned_ram_count;j++)
++              if(ranges[i].addr<b2l_owned_ram[j].base+b2l_owned_ram[j].size && rgn_end>b2l_owned_ram[j].base)overlap=true;overlap;})) {
++#else
++            !(ranges[i].addr >= avail_end || rgn_end <= gPhysBase)) {
++#endif
+ 			panic("%s: I/O %u addr 0x%llx length 0x%llx overlaps physical memory",
+ 			    __func__, i, ranges[i].addr, ranges[i].len);
+ 		}
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index f66dfba..f6f6ecf 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -1,3 +1,6 @@
++#if defined(B2L)
++#include <pexpert/arm64/b2l_ram.h>
++#endif
+ /*
+  * Copyright (c) 2020 Apple Inc. All rights reserved.
+  *
+@@ -74,7 +77,11 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
++	#if defined(B2L)
++ return b2l_managed_pa(pa);
++#else
++ return (pa >= vm_first_phys) && (pa < vm_last_phys);
++#endif
+ }
+ 
+ /**
+@@ -98,7 +105,11 @@ pa_valid(pmap_paddr_t pa)
+ static inline unsigned int
+ pa_index(pmap_paddr_t pa)
+ {
+-	return (unsigned int)atop(pa - vm_first_phys);
++	#if defined(B2L)
++ unsigned idx=b2l_managed_index(pa);assert(idx!=~0u);return idx;
++#else
++ return (unsigned int)atop(pa - vm_first_phys);
++#endif
+ }
+ 
+ /* See the definition of pv_head_table for more information. */
+@@ -2084,4 +2095,15 @@ extern void pmap_flush_noncoherent_page(pmap_paddr_t paddr);
+ extern unsigned int pmap_wcrt_on_non_dram_count_get(void);
+ extern void pmap_wcrt_on_non_dram_count_increment_atomic(void);
+ #endif /* DEBUG || DEVELOPMENT */
++
++/* Inverse of pa_index; B2L's indices omit physical holes. */
++static inline pmap_paddr_t b2l_pai_to_pa(unsigned pai)
++{
++#if defined(B2L)
++ pmap_paddr_t pa=b2l_managed_pa_for_index(pai);assert(pa);return pa;
++#else
++ return vm_first_phys+(pmap_paddr_t)ptoa(pai);
++#endif
++}
++
+ #endif /* _ARM_PMAP_PMAP_DATA_H_ */
+diff --git a/osfmk/arm/pmap/pmap_misc.c b/osfmk/arm/pmap/pmap_misc.c
+index dacf3b5..3b766c4 100644
+--- a/osfmk/arm/pmap/pmap_misc.c
++++ b/osfmk/arm/pmap/pmap_misc.c
+@@ -51,3 +51,11 @@ pmap_abandon_measurement(void)
+ 	pmap_interrupts_restore(istate);
+ #endif /* SCHED_HYGIENE_DEBUG */
+ }
++
++#if defined(B2L) && SCHED_HYGIENE_DEBUG && (DEVELOPMENT || DEBUG) && !XNU_MONITOR
++bool
++pmap_pending_preemption(void)
++{
++        return _pmap_pending_preemption_real();
++}
++#endif
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 756af52..985e09c 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1,3 +1,6 @@
++#if defined(B2L)
++#include <pexpert/arm64/b2l_ram.h>
++#endif
+ /*
+  * Copyright (c) 2007-2011 Apple Inc. All rights reserved.
+  *
+@@ -26,6 +29,8 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <arm64/b2l_early.h>
++
+ #include <mach_kdp.h>
+ #include <debug.h>
+ 
+@@ -366,7 +371,9 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
+-#if HAS_MTE
++#if defined(B2L)
++#define PTOV_TABLE_SIZE (B2L_RAM_MAX_RANGES + 8)
++#elif HAS_MTE
+ #define PTOV_TABLE_SIZE 9
+ #else /* HAS_MTE */
+ #define PTOV_TABLE_SIZE 8
+@@ -420,6 +427,19 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ 	return pa - gPhysBase + gVirtBase;
+ }
+ 
++#if defined(B2L)
++/* Physical I-cache operations must use the remapped aperture, including low
++ * banks. Keep each operation inside one actually owned physical range. */
++extern void InvalidatePoU_IcacheRegion(vm_offset_t,size_t);
++void b2l_invalidate_icache_phys(pmap_paddr_t pa,unsigned length)
++{
++ while(length){vm_size_t part=length;vm_map_address_t va=phystokv_range(pa,&part);
++  if(!part)panic("B2L RAM: empty I-cache translation");
++  InvalidatePoU_IcacheRegion(va,part);pa+=part;length-=(unsigned)part;
++ }
++}
++#endif
++
+ vm_offset_t
+ ml_static_vtop(vm_offset_t va)
+ {
+@@ -1010,7 +1030,13 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 		va &= ~ARM_TT_L2_OFFMASK;
+ 		pa = va - gVirtBase + gPhysBase - pa_offset;
+ 
+-		if (pa >= real_avail_end) {
++		#if defined(B2L)
++        pmap_paddr_t map_end=b2l_ram_range_end(b2l_owned_ram,b2l_owned_ram_count,start-gVirtBase+gPhysBase-pa_offset);
++        if (!map_end) return;
++#else
++        pmap_paddr_t map_end=real_avail_end;
++#endif
++        if (pa >= map_end) {
+ 			return;
+ 		}
+ 
+@@ -1037,10 +1063,14 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 		}
+ 
+ 		vm_offset_t len = _end - va;
+-		if ((pa + len) > real_avail_end) {
+-			_end -= (pa + len - real_avail_end);
++		if ((pa + len) > map_end) {
++			_end -= (pa + len - map_end);
+ 		}
+-		assert((start - gVirtBase + gPhysBase - pa_offset) >= gPhysBase);
++		#if defined(B2L)
++        assert(b2l_ram_contains_range(b2l_owned_ram,b2l_owned_ram_count,start-gVirtBase+gPhysBase-pa_offset,_end-start));
++#else
++        assert((start - gVirtBase + gPhysBase - pa_offset) >= gPhysBase);
++#endif
+ 
+ 		/* Round up to the nearest PAGE_SIZE boundary when creating mappings:
+ 		 * PAGE_SIZE may be a multiple of ARM_PGBYTES, and we don't want to leave
+@@ -1140,7 +1170,11 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 
+ 			tte2 = arm_kva_to_tte(align_start);
+ 
+-			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
++			#if defined(B2L)
++            if(b2l_ram_contains_range(b2l_owned_ram,b2l_owned_ram_count,pa,ARM_TT_L2_SIZE)) {
++#else
++            if ((pa >= gPhysBase) && (pa < real_avail_end)) {
++#endif
+ 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
+ 				    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
+ 				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
+@@ -1639,6 +1673,13 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
+ 
++#if defined(B2L)
++ for(unsigned i=0;i<b2l_owned_ram_count;i++){
++  if(b2l_owned_ram[i].base==args->physBase)continue;
++  arm_vm_physmap_slide(temp_ptov_table,b2l_owned_ram[i].base-gPhysBase+gVirtBase,
++   b2l_owned_ram[i].size,AP_RWNA,ARM64_GRANULE_ALLOW_BLOCK);
++ }
++#endif
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1807,6 +1848,66 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
+ 
++#if defined(B2L)
++/* This virtual window is already excluded from the VM allocator by
++ * pmap_virtual_region(3): VM_MIN_KERNEL_ADDRESS .. LOW_GLOBAL_BASE_ADDRESS.
++ * It maps only the existing firmware GOP. No physical RAM guard is changed. */
++#define B2L_EARLY_FB_VA (LOW_GLOBAL_BASE_ADDRESS - (32ULL * 1024 * 1024))
++static vm_offset_t
++b2l_map_early_framebuffer(void)
++{
++	uint64_t physical, length;
++	if (!b2l_early_range(&physical, &length)) return 0;
++	uint64_t page_base = physical & ~ARM_TT_L2_OFFMASK;
++	uint64_t offset = physical - page_base;
++	uint64_t span = (offset + length + ARM_TT_L2_OFFMASK) & ~ARM_TT_L2_OFFMASK;
++	if (page_base < B2L_FB_RESERVED_BASE ||
++	    page_base + span > B2L_FB_RESERVED_BASE + B2L_FB_RESERVED_SIZE ||
++	    span > 32ULL * 1024 * 1024 || B2L_EARLY_FB_VA < VM_MIN_KERNEL_ADDRESS ||
++	    B2L_EARLY_FB_VA + span > LOW_GLOBAL_BASE_ADDRESS) {
++		panic("B2L console: framebuffer does not fit reserved virtual window");
++	}
++	init_ptpages(cpu_tte, B2L_EARLY_FB_VA, B2L_EARLY_FB_VA + span, TRUE,
++	    ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	for (uint64_t done = 0; done < span; done += ARM_TT_L2_SIZE) {
++		vm_map_address_t va = B2L_EARLY_FB_VA + done;
++		tt_entry_t l1 = cpu_tte[L1_TABLE_T1_INDEX(va, TCR_EL1_BOOT)];
++		tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
++		tt_entry_t *entry = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
++		if (*entry != ARM_TTE_EMPTY) panic("B2L console: framebuffer VA is already mapped");
++		*entry = (page_base + done) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
++		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	}
++	__asm__ volatile("dsb ishst" ::: "memory");
++	return B2L_EARLY_FB_VA + offset;
++}
++#endif
++
++#if defined(B2L)
++struct b2l_ram_range b2l_owned_ram[B2L_RAM_MAX_RANGES];
++unsigned b2l_owned_ram_count;
++unsigned long long b2l_owned_ram_bytes;
++static void b2l_ram_init(boot_args *args)
++{
++ DTEntry chosen;const void *raw=NULL;unsigned int size=0;
++ if(SecureDTLookupEntry(NULL,"/chosen",&chosen)!=kSuccess ||
++    SecureDTGetProperty(chosen,"b2l,owned-ram-v1",&raw,&size)!=kSuccess ||
++    !size || size%sizeof(struct b2l_ram_range) || size>sizeof(b2l_owned_ram))
++  panic("B2L RAM: missing or oversized EFI-owned range list");
++ b2l_owned_ram_count=size/sizeof(struct b2l_ram_range);
++ memcpy(b2l_owned_ram,raw,size);
++ if(PAGE_SIZE!=B2L_RAM_PAGE || b2l_ram_validate(b2l_owned_ram,b2l_owned_ram_count,args->physBase,args->memSize))
++  panic("B2L RAM: invalid EFI-owned range list");
++ b2l_owned_ram_bytes=b2l_ram_bytes(b2l_owned_ram,b2l_owned_ram_count);
++ pmap_first_pnum=(ppnum_t)atop(b2l_owned_ram[0].base);
++ if(args->memSizeActual!=b2l_owned_ram_bytes)panic("B2L RAM: total differs from boot_args");
++ b2l_early_trace("B2L RAM: owned=%llu MiB ranges=%u primary=%llu MiB\n",b2l_owned_ram_bytes>>20,b2l_owned_ram_count,args->memSize>>20);
++ for(unsigned i=0;i<b2l_owned_ram_count;i++)b2l_early_trace("B2L RAM RANGE: %u PA=0x%llx bytes=0x%llx\n",i,b2l_owned_ram[i].base,b2l_owned_ram[i].size);
++}
++#endif
++
+ void
+ arm_vm_init(uint64_t memory_size, boot_args * args)
+ {
+@@ -1825,6 +1926,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	gVirtBase = args->virtBase;
+ 	gPhysBase = args->physBase;
++#if defined(B2L)
++	b2l_ram_init(args);
++#endif
+ #if KASAN
+ 	real_phys_size = args->memSize + (shadow_ptop - shadow_pbase);
+ #else
+@@ -1884,7 +1988,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(ARM_LARGE_MEMORY)
+ 	/* For large memory systems with no PPL such as virtual machines */
+ 	static_memory_end = phystokv(args->topOfKernelData);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/*
++	 * B2L macOS: block mappings align each region's VA to its PA within a twig; outside a VM the offsets differ, so
++	 * keep the same worst-case room as the small-memory case (idea from ios-guacamole xnu/macos27/0002).
++	 */
++	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++#else
+ 	physmap_end = physmap_base + real_phys_size;
++#endif
+ #else
+ 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+ 	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+@@ -1895,6 +2007,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	/* add the KASAN stolen memory to the physmap */
+ 	dynamic_memory_begin = static_memory_end + (shadow_ptop - shadow_pbase);
+ #else
++#if defined(B2L)
++ static_memory_end += b2l_owned_ram_bytes - args->memSize;
++ physmap_end += b2l_owned_ram_bytes - args->memSize;
++#endif
+ 	dynamic_memory_begin = static_memory_end;
+ #endif
+ #if XNU_MONITOR
+@@ -2161,14 +2277,27 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	kasan_init();
+ #endif /* KASAN */
+ 
++#if defined(B2L)
++	b2l_early_mark(8, "installing final framebuffer mapping");
++	vm_offset_t b2l_fb_alias = b2l_map_early_framebuffer();
++	b2l_early_mark(9, "switching kernel translation tables");
++#endif
+ 	arm_vm_physmap_init(args);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
++#if defined(B2L)
++	if (b2l_fb_alias != 0) b2l_early_relocate(b2l_fb_alias);
++#endif
+ 
++#if !defined(B2L)
+ 	ml_enable_monitor();
++#endif
+ 
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+ 	flush_mmu_tlb();
++#if defined(B2L)
++	b2l_early_mark(12, "bootstrap TTBR0 removed");
++#endif
+ 	kva_active = TRUE;
+ 	// global table pointers may need to be different due to physical aperture remapping
+ 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
+@@ -2221,6 +2350,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		flush_mmu_tlb();
+ 	}
+ 
++#if defined(B2L)
++ mem_size=b2l_owned_ram_bytes; /* aperture/avail_end remain the primary span */
++#endif
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+@@ -2264,8 +2396,14 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+         arm_vm_map(cpu_tte, cur, ARM_PTE_EMPTY);
+     }
+ #endif
++#endif
++#if defined(B2L)
++	b2l_early_mark(13, "calling pmap_bootstrap");
+ #endif
+ 	pmap_bootstrap(dynamic_memory_begin);
++#if defined(B2L)
++	b2l_early_mark(14, "pmap_bootstrap complete");
++#endif
+ 
+ 	disable_preemption();
+ 
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 1588830..e8d31e1 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -354,6 +354,17 @@ LEXT(CleanPoC_DcacheRegion_Force)
+ 	b		EXT(CleanPoC_DcacheRegion_internal)
+ #endif /* APPLE_ARM64_ARCH_FAMILY */
+ 
++#if defined(B2L)
++/* Generic ARMv8 cache maintenance has no Apple HID register sequence. */
++        .text
++        .align 2
++        .globl EXT(CleanPoC_DcacheRegion_Force_nopreempt)
++        .globl EXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++        b EXT(CleanPoC_DcacheRegion_internal)
++#endif
++
+ /*
+  *	void FlushPoC_Dcache(void)
+  *
+@@ -469,6 +480,9 @@ LEXT(invalidate_icache)
+ 	ARM64_PROLOG
+ 	cmp     w2, #0								// Is it physical?
+ 	b.eq	Lcall_invalidate_worker
++#if defined(B2L)
++	b	EXT(b2l_invalidate_icache_phys)
++#else
+ 	adrp	x2, _gPhysBase@page
+ 	add		x2, x2, _gPhysBase@pageoff
+ 	ldr		x2, [x2]
+@@ -477,6 +491,7 @@ LEXT(invalidate_icache)
+ 	add		x2, x2, _gVirtBase@pageoff
+ 	ldr		x2, [x2]
+ 	add		x0, x0, x2
++#endif
+ Lcall_invalidate_worker:
+ 	b		EXT(InvalidatePoU_IcacheRegion)
+ 
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 25245be..8f6c93e 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4439,3 +4439,118 @@ dtrace_thread_didexec(thread_t thread)
+ 	thread->t_dtrace_flags |= TH_DTRACE_EXECSUCCESS;
+ }
+ #endif /* CONFIG_DTRACE */
++
++#if defined(B2L)
++/* B1L-0409: where each thread of a process waits in the kernel (USB console "wchan PID"); unslid addresses. */
++void b2l_task_wchan(task_t task, int pid, void (*out)(const char *line));
++void
++b2l_task_wchan(task_t task, int pid, void (*out)(const char *line))
++{
++	thread_t th;
++	char line[256];
++	snprintf(line, sizeof(line), "B2L WCHAN %d: task active %d threads %d active_threads %u halting %d rwflags 0x%x inh %d\n", pid,
++	    task->active, task->thread_count, task->active_thread_count, task->halting, task->t_returnwaitflags, task->returnwait_inheritor != NULL);
++	out(line);
++	task_lock(task);
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		snprintf(line, sizeof(line), "B2L WCHAN %d: tid %llu state 0x%x hint %u event 0x%llx cont 0x%llx pri %d\n", pid,
++		    th->thread_id, th->state, th->block_hint,
++		    (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM((vm_offset_t)th->wait_event),
++		    (unsigned long long)VM_KERNEL_UNSLIDE((vm_offset_t)th->continuation), th->sched_pri);
++		out(line);
++		if ((th->state & TH_WAIT) && th->machine.kstackptr && th->kernel_stack) {
++			struct arm_kernel_saved_state *ks = &((thread_kernel_state_t)th->machine.kstackptr)->machine.ss;
++			vm_offset_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
++			uint64_t fp = ks->fp;
++			int n = snprintf(line, sizeof(line), "B2L WCHAN %d: bt %llx", pid,
++			    (unsigned long long)VM_KERNEL_UNSLIDE((vm_offset_t)(ks->lr & 0x0000007fffffffffULL | 0xffffff8000000000ULL)));
++			for (int i = 0; i < 12 && fp >= lo && fp + 16 <= hi && n < (int)sizeof(line) - 20; i++) {
++				uint64_t lr = ((uint64_t *)fp)[1] & 0x0000007fffffffffULL | 0xffffff8000000000ULL;
++				n += snprintf(line + n, sizeof(line) - n, " %llx", (unsigned long long)VM_KERNEL_UNSLIDE((vm_offset_t)lr));
++				fp = ((uint64_t *)fp)[0];
++			}
++			snprintf(line + n, sizeof(line) - n, "\n");
++			out(line);
++		}
++	}
++	/* B1L-0421: user-space pc/lr/fp of every thread (saved at its last kernel entry), walked after the lock. */
++	enum { UMAX = 24 };
++	uint64_t utid[UMAX], upc[UMAX], ulr[UMAX], ufp[UMAX], usp[UMAX], ux[UMAX][3];
++	int un = 0;
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		if (un < UMAX && th->machine.upcb != NULL) {
++			utid[un] = th->thread_id;
++			upc[un] = get_saved_state_pc(th->machine.upcb);
++			ulr[un] = get_saved_state_lr(th->machine.upcb);
++			ufp[un] = get_saved_state_fp(th->machine.upcb);
++			usp[un] = get_saved_state_sp(th->machine.upcb);   /* B1L-0435 */
++			for (int r = 0; r < 3; r++) {
++				ux[un][r] = get_saved_state_reg(th->machine.upcb, r);
++			}
++			un++;
++		}
++	}
++	vm_map_t map = task->map;
++	vm_map_reference(map);
++	task_unlock(task);
++	for (int t = 0; t < un; t++) {
++		uint64_t fp = ufp[t];
++		int n = snprintf(line, sizeof(line), "B2L UWCHAN %d: tid %llu pc %llx lr %llx", pid, utid[t],
++		    upc[t] & 0x0000007fffffffffULL, ulr[t] & 0x0000007fffffffffULL);
++		/* B1L-0440: 80 frames over several lines (was 10): who drives WindowServer's software render */
++		for (int i = 0; i < 80 && fp != 0 && (fp & 7) == 0; i++) {
++			uint64_t fr[2];
++			if (copyinmap(map, (vm_map_offset_t)fp, fr, sizeof(fr)) != KERN_SUCCESS) {
++				break;
++			}
++			if (n > (int)sizeof(line) - 20) {
++				snprintf(line + n, sizeof(line) - n, "\n");
++				out(line);
++				n = snprintf(line, sizeof(line), "B2L UWCHAN %d: tid %llu +", pid, utid[t]);
++			}
++			n += snprintf(line + n, sizeof(line) - n, " %llx", (unsigned long long)(fr[1] & 0x0000007fffffffffULL));
++			if (fr[0] <= fp) {
++				break;
++			}
++			fp = fr[0];
++		}
++		snprintf(line + n, sizeof(line) - n, "\n");
++		out(line);
++		/* B1L-0435: the syscall's first arguments and the words they point at (a ulock/once gate holds its owner's
++		 * thread port, a pthread mutex its owner's tid), then code-looking words on the stack (the frame chain breaks
++		 * in libdispatch's cold paths). */
++		uint64_t w[3] = { 0, 0, 0 };
++		for (int r = 0; r < 3; r++) {
++			if (ux[t][r] > 0x100000000ULL && (ux[t][r] & 3) == 0) {
++				(void)copyinmap(map, (vm_map_offset_t)(ux[t][r] & ~7ULL), &w[r], sizeof(w[r]));
++			}
++		}
++		snprintf(line, sizeof(line), "B2L UWCHAN %d: tid %llu sp %llx x0 %llx [%llx] x1 %llx [%llx] x2 %llx [%llx]\n", pid,
++		    utid[t], usp[t], ux[t][0], w[0], ux[t][1], w[1], ux[t][2], w[2]);
++		out(line);
++		/* B1L-0436: 32 KB and 120 words (several lines), the render's callers are deep */
++		n = snprintf(line, sizeof(line), "B2L UWSTACK %d: tid %llu", pid, utid[t]);
++		for (uint64_t a = usp[t] & ~7ULL, k = 0; a < (usp[t] & ~7ULL) + 32768 && k < 120; a += 64) {
++			uint64_t blk[8];
++			if (copyinmap(map, (vm_map_offset_t)a, blk, sizeof(blk)) != KERN_SUCCESS) {
++				break;
++			}
++			for (int j = 0; j < 8 && k < 120; j++) {
++				uint64_t v = blk[j] & 0x0000007fffffffffULL;
++				if (v >= 0x190000000ULL && v < 0x1c0000000ULL && (v & 3) == 0) {
++					if (n > (int)sizeof(line) - 20) {
++						snprintf(line + n, sizeof(line) - n, "\n");
++						out(line);
++						n = snprintf(line, sizeof(line), "B2L UWSTACK %d: tid %llu", pid, utid[t]);
++					}
++					n += snprintf(line + n, sizeof(line) - n, " %llx", (unsigned long long)v);
++					k++;
++				}
++			}
++		}
++		snprintf(line + n, sizeof(line) - n, "\n");
++		out(line);
++	}
++	vm_map_deallocate(map);
++}
++#endif
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 9edf8c5..e99d2db 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -167,13 +167,22 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAX_CHUNK_ALLOC_NUM        (10)
+ #endif /* ZSECURITY_CONFIG(SAD_FENG_SHUI) */
+ 
+-#if   XNU_PLATFORM_MacOSX
++#if   XNU_PLATFORM_MacOSX && !defined(B2L) /* B1L-0389: B2L kernel VA is only ~128 GiB */
+ #define ZONE_MAP_MAX            (32ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
++#if defined(B2L)
++/*
++ * B1L-0347: 8 GB less address space for zones (still twice ZONE_MAP_MAX), which kmem_range_startup hands on to the
++ * kmem ranges. Guard objects reserve 2-16 slots of a power of two for each GPU buffer and IOSurface of the shared
++ * data range: 2.6 GB of it ran out with 1.3 GB of RAM free (0346: 1229 refusals).
++ */
++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++#else
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+ #endif
++#endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
+ 	ZM_CHUNK_FREE           = 0x0,
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index 8d11b54..fd7abee 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -133,8 +133,12 @@ extern int PAGE_SHIFT_CONST;
+ 
+ /* system-wide values */
+ #define MACH_VM_MIN_ADDRESS_RAW 0x0ULL
+-#if defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)
++/* B2L: 4 KiB pages keep the commpage above user VA, so macOS keeps the iOS-sized VA. */
++#if (defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)) && !defined(ARM64_BOARD_CONFIG_B2L)
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
++#elif defined(XNU_PLATFORM_MacOSX) && defined(ARM64_BOARD_CONFIG_B2L)
++/* B2L: macOS libmalloc reserves 24G fixed near 0x71_8000_0000; open the full 39-bit (T0SZ 25) user VA. */
++#define MACH_VM_MAX_ADDRESS_RAW 0x0000007FFFFFC000ULL
+ #else
+ #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
+ #endif
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 147488f..0878347 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -848,6 +848,12 @@ vm_compressor_set_size(void)
+ 	if (compressor_pool_size > VM_COMPRESSOR_MAX_POOL_SIZE) {
+ 		compressor_pool_size = VM_COMPRESSOR_MAX_POOL_SIZE;
+ 	}
++#if defined(B2L)
++	/* B1L-0392: 8x RAM (54 GiB) does not fit in the ~128 GiB B2L kernel VA; keep 2x RAM */
++	if (compressor_pool_size > 2ULL * max_mem) {
++		compressor_pool_size = 2ULL * max_mem;
++	}
++#endif
+ 	if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 		compressor_pool_multiplier = 1;
+ 	} else if (max_mem <= (32ULL * 1024ULL * 1024ULL * 1024ULL)) {
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 34de1af..e30e66d 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -1031,6 +1031,17 @@ kmem_alloc_guard_internal(
+ 		vmk_flags.vmf_permanent = true;
+ 	}
+ 	kmem_apply_security_policy(map, flags, guard, &vmk_flags);
++#if defined(B2L)
++	/*
++	 * B1L-0322: in the shared data range (every Mali GPU buffer and IOSurface of this port), buffers of 1 MB and more
++	 * are placed from the end, the small ones from the start (first fit). Mixed, the small ones filled the holes the
++	 * full-screen render targets left, and 19-36 MB requests failed with 780 MB free and ~1 GB of GPU buffers alive
++	 * in a 2880 MB range (0307, 0317, 0321: black blocks, flashing, frames going back).
++	 */
++	if ((flags & KMA_DATA_SHARED) && map_size >= (1ull << 20) && !(flags & KMA_PERMANENT)) {
++		vmk_flags.vmkf_last_free = true;
++	}
++#endif
+ 
+ 	vm_map_ilk_lock(map);
+ 	kmr.kmr_return = kmem_find_space(map, map_size, mask, vmk_flags, &entry);
+@@ -3107,8 +3118,22 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 	 * these sizes to page size, and we need to make sure we never
+ 	 * exceed the remaining allocable space we divided.
+ 	 */
++#if defined(B2L)
++	/*
++	 * B1L-0121: two thirds to the SHARED range. Every IOSurface and every Mali GPU buffer of this port is
++	 * kIOMemoryKernelUserShared memory, taken from this range; with half (1930 MB) the Liquid Glass render
++	 * targets (36 MB RGBA16Float textures) were refused 284 times a boot with 1.2 GB of RAM still free and
++	 * ~880 MB of GPU buffers alive (B1L-0119's diagnostic). The private range keeps a third (~1.3 GB).
++	 */
++	{
++		vm_map_size_t b2l_total = data_range_size;
++		shared_data_range_size = trunc_page((b2l_total / 3) * 2);
++		data_range_size = trunc_page(b2l_total - shared_data_range_size);
++	}
++#else
+ 	shared_data_range_size = data_range_size =
+ 	    trunc_page(data_range_size / 2);
++#endif
+ 
+ 	/* Less any necessary allocation padding... */
+ 	data_range_size = kmem_allocation_to_claim_size(data_range_size);
+@@ -3214,6 +3239,15 @@ kmem_scramble_ranges(void)
+ 		    km_range.min_address, vm_map_max(kernel_map));
+ 		sp_size   = kmem_claim_to_allocation_size(sp.kc_size, is_last);
+ 
++#if defined(B2L) && XNU_TARGET_OS_OSX
++		/* B1L-0390: show each claim on screen, the B2L panic screen only prints the format */
++		if (hole_size < sp_size) {
++			/* B1L-0391: the B2L panic screen prints only the format; show the claim as a fault line
++			 * (pc=claim size, lr=hole, esr=claim count, far=index) */
++			extern void b2l_early_fault(const char *, uint64_t, uint64_t, uint64_t, uint64_t);
++			b2l_early_fault(sp.kc_name, sp_size, hole_size, kmem_claim_count, i);
++		}
++#endif
+ 		if (hole_size < sp_size) {
+ 			panic("kmem_range_init: vm_map_store_lookup_hole() "
+ 			    "failing for claim %s, hole %#llx < size %#llx",
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108..d34343d 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -22283,7 +22283,8 @@ vm_map_range_offmask(void)
+ 	 * note, this function assumes _non exotic mappings_
+ 	 * which is why it uses the native kernel's PAGE_SHIFT.
+ 	 */
+-#if XNU_PLATFORM_MacOSX
++/* B2L: macOS ranges sit at 97T+, far above the S10's 63G user VA; disable them like iOS does. */
++#if XNU_PLATFORM_MacOSX && !defined(B2L)
+ 	pte_depth = PAGE_SHIFT > 12 ? 2 : 3;
+ #else /* !XNU_PLATFORM_MacOSX */
+ 	pte_depth = PAGE_SHIFT > 12 ? 1 : 0;
+diff --git a/osfmk/vm/vm_page.h b/osfmk/vm/vm_page.h
+index 08f5e0c..f1f2383 100644
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -87,8 +87,12 @@
+ #else
+ #define XNU_VM_HAS_DELAYED_PAGES        0
+ #define XNU_VM_HAS_LOPAGE               0
++#if defined(B2L)
++#define XNU_VM_HAS_LINEAR_PAGES_ARRAY   0
++#else
+ #define XNU_VM_HAS_LINEAR_PAGES_ARRAY   1
+ #endif
++#endif
+ 
+ 
+ #if HAS_MTE
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index c082d1a..4cbf4a7 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -5342,6 +5342,10 @@ vm_pressure_response()
+ 			memorystatus_vm_pressure_level = (vm_pressure_level_t) new_level;
+ 
+ 			if (new_level != (int) old_level) {
++#if defined(B2L)
++				/* B1L-0425: daemons with EnablePressuredExit kill themselves under pressure (lsd, cfprefsd loops) */
++				printf("B2L VMPRESSURE: level %d -> %d (free %u)\n", (int)old_level, new_level, vm_page_free_count);
++#endif
+ 				VM_DEBUG_CONSTANT_EVENT(vm_pressure_level_change, DBG_VM_PRESSURE_LEVEL_CHANGE, DBG_FUNC_NONE,
+ 				    new_level, old_level, 0, 0);
+ 			}

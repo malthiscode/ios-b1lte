@@ -6,6 +6,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <libkern/libkern.h>
 #include <IOKit/IOKitKeys.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
@@ -211,9 +212,82 @@ const char *B2LPlatformExpert::excludeList(void)
 	return "('chosen', 'defaults', 'cpus', 'options')";
 }
 
+#if XNU_TARGET_OS_OSX
+/*
+ * macOS: kernelmanagerd/kmutil abort with "NVRAM isn't supported" without IODeviceTree:/options, and IODTNVRAM needs an
+ * image in /chosen (nvram-proxy-data + bank properties) or IONVRAMCHRPHandler fails. Publish one empty 64 KiB CHRP
+ * bank held in RAM only: no controller, nothing persists across boots. Layout follows IONVRAMCHRPHandler.cpp
+ * (approach from ios-guacamole xnu/macos27/0004).
+ */
+#define B2L_NVRAM_BANK 0x10000u
+
+static void
+b2l_chrp_part(uint8_t *at, uint8_t sig, uint32_t bytes, const char *name)
+{
+	uint16_t len = (uint16_t)(bytes / 16);
+	at[0] = sig;
+	memcpy(at + 2, &len, sizeof(len));
+	strlcpy((char *)at + 4, name, 12);
+	uint16_t sum = at[0];
+	for (int i = 2; i < 16; i++) sum += at[i];
+	while (sum > 0xff) sum = (uint16_t)((sum & 0xff) + (sum >> 8));
+	at[1] = (uint8_t)sum;
+}
+
+static void
+b2l_set_u32(IORegistryEntry *e, const char *key, uint32_t v)
+{
+	OSData *d = OSData::withBytes(&v, sizeof(v));
+	if (d) { e->setProperty(key, d); d->release(); }
+}
+
+static void
+b2l_nvram_publish_image(IORegistryEntry *root)
+{
+	IORegistryEntry *chosen = root->childFromPath("chosen", gIODTPlane);
+	if (!chosen) return;
+	OSObject *have = chosen->copyProperty("nvram-proxy-data");
+	if (have) { have->release(); chosen->release(); return; }
+	uint8_t *img = (uint8_t *)IOMallocZeroData(B2L_NVRAM_BANK);
+	if (img) {
+		b2l_chrp_part(img, 0x5a, 0x20, "nvram");
+		uint32_t generation = 1;
+		memcpy(img + 20, &generation, sizeof(generation));
+		b2l_chrp_part(img + 0x20, 0x70, 0x8000 - 0x20, "common");
+		b2l_chrp_part(img + 0x8000, 0x70, 0x8000, "system");
+		uint32_t lo = 1, hi = 0;                       /* adler32 from the generation field to the end */
+		for (uint32_t i = 20; i < B2L_NVRAM_BANK; i++) { lo = (lo + img[i]) % 65521u; hi = (hi + lo) % 65521u; }
+		uint32_t adler = (hi << 16) | lo;
+		memcpy(img + 16, &adler, sizeof(adler));
+		OSData *d = OSData::withBytes(img, B2L_NVRAM_BANK);
+		if (d) { chosen->setProperty("nvram-proxy-data", d); d->release(); }
+		IOFreeData(img, B2L_NVRAM_BANK);
+	}
+	b2l_set_u32(chosen, "nvram-bank-size", B2L_NVRAM_BANK);
+	b2l_set_u32(chosen, "nvram-bank-count", 1);
+	b2l_set_u32(chosen, "nvram-current-bank", 0);
+	chosen->release();
+}
+#endif /* XNU_TARGET_OS_OSX */
+
 void
 B2LPlatformExpert::processTopLevel(IORegistryEntry *root)
 {
+#if XNU_TARGET_OS_OSX
+	/* macOS only: RAM-backed NVRAM on an empty /options node (see b2l_nvram_publish_image). iOS keeps none. */
+	b2l_nvram_publish_image(root);
+	if (IORegistryEntry *existing = root->childFromPath("options", gIODTPlane)) {
+		existing->release();
+	} else {
+		IORegistryEntry *options = new IORegistryEntry;
+		if (options && options->init()) {
+			options->setName("options");
+			options->attachToParent(root, gIODTPlane);
+		}
+		OSSafeReleaseNULL(options);
+	}
+	publishNVRAM();
+#endif
 	/* There is no Apple NVRAM /options service.  Publish the real boot CPU
 	 * without fabricating a firmware NVRAM device. */
 	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);

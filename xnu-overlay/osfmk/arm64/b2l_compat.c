@@ -76,7 +76,7 @@ enum b2l_compat_result
 b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
                    const struct b2l_compat_ops *o)
 {
-    enum { IDENTITY, BRANCH, GENERIC, LOAD_AUTH, LOAD_ACQUIRE, JSCVT, NOP, READ_ZERO, RCPC2 } kind;
+    enum { IDENTITY, BRANCH, GENERIC, LOAD_AUTH, LOAD_ACQUIRE, JSCVT, NOP, READ_ZERO, RCPC2, FLAGS } kind;
     unsigned rn = (i >> 5) & 31u, rd = i & 31u;
     unsigned rm = (i >> 16) & 31u, width = 8, opc = 0;
     int link = 0, wb = 0;
@@ -126,6 +126,11 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
         opc = (i >> 22) & 3u;
         if ((width == 8 && opc >= 2u) || (width == 4 && opc == 3u)) return B2L_COMPAT_UNHANDLED;   /* unallocated */
         kind = RCPC2;
+    } else if (i == UINT32_C(0xd500401f) || i == UINT32_C(0xd500405f) || i == UINT32_C(0xd500403f) ||
+               (i & UINT32_C(0xffe07c10)) == UINT32_C(0xba000400) || (i & UINT32_C(0xffffbc1f)) == UINT32_C(0x3a00080d)) {
+        /* B1L-0426: FEAT_FlagM CFINV, RMIF, SETF8/16 and FlagM2 AXFLAG/XAFLAG (v8.4; macOS 27 userland, as
+         * ios-guacamole xnu/macos27/0012) */
+        kind = FLAGS;
     } else {
         return B2L_COMPAT_UNHANDLED;
     }
@@ -192,6 +197,33 @@ b2l_compat_emulate_reference(uint32_t i, struct b2l_compat_ctx *c,
     }
     candidate = *c;
     candidate.pc = next;
+    if (kind == FLAGS) {
+        const uint32_t N = UINT32_C(1) << 31, Z = UINT32_C(1) << 30, C = UINT32_C(1) << 29, V = UINT32_C(1) << 28;
+        uint32_t f = c->cpsr;
+        int fz = (f & Z) != 0, fc = (f & C) != 0, fv = (f & V) != 0;
+        if (i == UINT32_C(0xd500401f)) {                     /* CFINV */
+            f ^= C;
+        } else if (i == UINT32_C(0xd500405f)) {              /* AXFLAG */
+            f &= ~(N | Z | C | V);
+            f |= ((fz || fv) ? Z : 0) | ((fc && !fv) ? C : 0);
+        } else if (i == UINT32_C(0xd500403f)) {              /* XAFLAG */
+            f &= ~(N | Z | C | V);
+            f |= ((!fc && !fz) ? N : 0) | ((fz && fc) ? Z : 0) | ((fc || fz) ? C : 0) | ((!fc && fz) ? V : 0);
+        } else if ((i & UINT32_C(0xffe07c10)) == UINT32_C(0xba000400)) {   /* RMIF Xn, #shift, #mask */
+            unsigned sh = (i >> 15) & 63u, mask = i & 15u;
+            uint64_t x = reg_zr(c, rn), t = sh ? ((x >> sh) | (x << (64u - sh))) : x;
+            static const uint32_t bit[4] = { UINT32_C(1) << 28, UINT32_C(1) << 29, UINT32_C(1) << 30, UINT32_C(1) << 31 };
+            for (unsigned k = 0; k < 4; k++)
+                if (mask & (1u << k)) f = (t >> k) & 1u ? (f | bit[k]) : (f & ~bit[k]);
+        } else {                                             /* SETF8 / SETF16 Wn: C unchanged */
+            unsigned msb = (i & (1u << 14)) ? 15u : 7u;
+            uint64_t x = reg_zr(c, rn);
+            f &= ~(N | Z | V);
+            f |= (((x >> msb) & 1u) ? N : 0) | ((x & ((UINT64_C(1) << (msb + 1u)) - 1u)) == 0 ? Z : 0) |
+                ((((x >> (msb + 1u)) ^ (x >> msb)) & 1u) ? V : 0);
+        }
+        candidate.cpsr = f;
+    }
     if (kind == JSCVT) {
         write_zr(&candidate, rd, value);
         candidate.cpsr = (c->cpsr & UINT32_C(0x0fffffff)) | (z ? UINT32_C(0x40000000) : 0);

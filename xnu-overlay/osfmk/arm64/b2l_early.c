@@ -145,6 +145,8 @@ static struct {
     uint64_t code;
     char description[256];
 } b2l_critical_exit;
+/* B1L-0406: last user-side diagnostic, shown on the panic screen (console scrollback is lost). */
+char b2l_diag_line[640];
 void b2l_early_critical_exit(int pid,unsigned name_space,uint64_t code,int signal,int status,const char *description)
 {
     unsigned expected=0;
@@ -194,6 +196,7 @@ b2l_early_panic(const char *fmt, va_list *args)
             b2l_critical_exit.pid,b2l_critical_exit.name_space,b2l_critical_exit.code,
             b2l_critical_exit.signal,b2l_critical_exit.status);
         b2l_string("B2L INIT REASON: ");b2l_string(b2l_critical_exit.description);b2l_early_putc('\n');
+        if(b2l_diag_line[0]){b2l_string("B2L DIAG: ");b2l_string(b2l_diag_line);b2l_early_putc('\n');}
     } else {
         b2l_string("B2L PANIC FORMAT: ");
         for (unsigned i = 0; i < 160 && fmt[i] && fmt[i] != '\n'; ++i)

@@ -14,11 +14,27 @@
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 
+#if XNU_TARGET_OS_OSX
+/* B1L-0418 (from ios-guacamole 0009): macOS Metal discovery matches IOServiceMatching("IOAccelerator"), the
+ * IOGraphicsFamily base; without it WindowServer logs "No suitable Metal devices" and aborts after 30 s. */
+class IOAccelerator : public IOService
+{
+	OSDeclareDefaultStructors(IOAccelerator);
+};
+OSDefineMetaClassAndStructors(IOAccelerator, IOService);
+
+class IOAcceleratorES : public IOAccelerator
+{
+	OSDeclareDefaultStructors(IOAcceleratorES);
+};
+OSDefineMetaClassAndStructors(IOAcceleratorES, IOAccelerator);
+#else
 class IOAcceleratorES : public IOService
 {
 	OSDeclareDefaultStructors(IOAcceleratorES);
 };
 OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+#endif
 
 extern "C" void b2l_metal_accel_start(void);
 extern "C" void b2l_metal_ui_fallback(void);

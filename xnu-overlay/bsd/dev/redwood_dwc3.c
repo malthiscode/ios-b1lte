@@ -315,7 +315,7 @@ SYSCTL_DECL(_kern_redwood);
 #define NPEPS                   12
 
 /* memory the controller reaches: one 32 KB block below 4 GB, mapped uncached */
-#define DMA_SIZE                (192 * 1024)
+#define DMA_SIZE                (320 * 1024)    /* B1L-0446: + a get buffer and two put buffers, 64 KB each */
 #define EVT_OFF                 0x0000u
 #define EVT_SIZE                4096u
 #define TRB_OFF(slot)           (0x1000u + (slot) * 64u)       /* one TRB per cache line */
@@ -336,6 +336,9 @@ SYSCTL_DECL(_kern_redwood);
 #define MUX_OUT_OFF             0x18000u
 #define MUX_IN_OFF              0x1c000u
 #define MUX_BUF                 16384u
+#define GET_OFF                 0x20000u        /* B1L-0446: a get's file, GET_CHUNK at a time */
+#define GET_CHUNK               65536u
+#define PUT_OFF(k)              (0x30000u + (k) * 0x10000u)    /* B1L-0446: a put received in two buffers, in turn */
 
 #define RING_SIZE               (1024u * 1024u)        /* the log on its way out; a power of two */
 
@@ -531,14 +534,18 @@ static struct {
 } shot;
 
 /* B1L-0378: a "put": what comes on bulk OUT goes to this file until `left` is 0 */
-#define PUT_CHUNK               4096u   /* at OUT_OFF: 0x2400..0x3400, below IN_OFF */
+#define PUT_CHUNK               65536u  /* B1L-0446: at PUT_OFF(0/1) (was 4 KB at OUT_OFF, ~0.5 MB/s) */
 static struct {
 	void *file;
 	uint64_t size, off, last;       /* last: mach_absolute_time of the last bytes */
 	uint32_t crc;
 	int err;
+	uint32_t next;                  /* B1L-0446: the buffer the next chunk goes to */
+	uint64_t start, xfers;          /* B1L-0447: when it began, bulk OUT transfers it took */
 	char path[256];
 } put;
+static uint32_t out_off = OUT_OFF;      /* B1L-0446: where bulk OUT's transfer under way puts its bytes */
+static uint32_t in_off = IN_OFF;        /* B1L-0446: where bulk IN's transfer takes them */
 extern int b2l_usb_file_open_read(const char *path, void **out, uint64_t *size);
 extern int b2l_usb_file_open_write(const char *path, int mode, void **out);
 extern int b2l_usb_file_io(void *vp, bool writing, uint64_t off, void *buf, uint32_t n);
@@ -801,6 +808,7 @@ apply(const struct usbacm_reply *r)
 				(void)start_xfer(p,dma_pa+MUX_OUT_OFF,MUX_BUF,TRBCTL_NORMAL);
 			}
 			if (p == PEP_OUT && steps >= 5 && !pep[PEP_OUT].active) {
+				out_off = OUT_OFF;
 				(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, 512, TRBCTL_NORMAL);
 			}
 			if (p == PEP_ECM_OUT && acm.ecm_alt == 1 && !pep[PEP_ECM_OUT].active) {
@@ -1116,6 +1124,7 @@ bulk_up(void)
             redwood_usbmux_link(true);
             (void)start_xfer(PEP_MUX_OUT,dma_pa+MUX_OUT_OFF,MUX_BUF,TRBCTL_NORMAL);
         }
+		out_off = OUT_OFF;
 		(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, mps, TRBCTL_NORMAL);
 		pump_in();
 	}
@@ -1160,8 +1169,10 @@ shot_fill(void)
 	}
 	if (shot.phase == SHOT_PIXELS && shot.file != NULL) {
 		uint64_t left = shot.fsize - shot.foff;
-		uint32_t take = left > IN_CHUNK ? IN_CHUNK : (uint32_t)left;
+		uint32_t take = left > GET_CHUNK ? GET_CHUNK : (uint32_t)left;
 
+		out = dma + GET_OFF;    /* B1L-0446: 64 KB a transfer, not 16 */
+		in_off = GET_OFF;
 		if (take != 0) {
 			int e = shot.ferr ? shot.ferr : b2l_usb_file_io(shot.file, false, shot.foff, (void *)(uintptr_t)out, take);
 
@@ -1249,6 +1260,12 @@ shot_fill(void)
 	return 4;
 }
 
+/* B1L-0444: "sshot ID [N]" (B2LFramebuffer.cpp b2l_surface_shot_info) */
+extern int b2l_surface_shot_info(uint32_t id, uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes);
+static uintptr_t shot_surface_base;
+static uint32_t shot_surface_w, shot_surface_h, shot_surface_bpr;
+extern uint32_t b2l_fb_shown_surface(void);   /* B1L-0455: B2LFramebuffer.cpp */
+
 /* the console's "shot [N]": the panel's picture, every Nth pixel, queued behind what the log has already said */
 static void
 shot_begin(const char *arg)
@@ -1274,6 +1291,32 @@ shot_begin(const char *arg)
 	unsigned index = 0;
 	int scanned = redwood_fb_scanned(&base, &width, &height, &rowbytes, &index);
 
+	if (shot_surface_base == 0 && b2l_fb_shown_surface() != 0) {
+		/*
+		 * B1L-0455: the surface on screen rather than the panel memory: read through the IOSurface's cached kernel
+		 * mapping, some 1 MB/s against 30 KB/s through the panel's uncached one (a full shot took minutes, and the
+		 * frame changed under it). shortcut: b2l_surface_shot_info keeps a reference each time (as sshot), a few KB a
+		 * shot; drop it when the shot is done if shots ever become frequent.
+		 */
+		uintptr_t sb = 0;
+		uint32_t sw = 0, sh = 0, sbpr = 0;
+
+		if (b2l_surface_shot_info(b2l_fb_shown_surface(), &sb, &sw, &sh, &sbpr) && sb != 0) {
+			shot_surface_base = sb;
+			shot_surface_w = sw;
+			shot_surface_h = sh;
+			shot_surface_bpr = sbpr;
+		}
+	}
+	if (shot_surface_base != 0) {   /* B1L-0444: "sshot ID [N]", an IOSurface instead of the panel */
+		base = shot_surface_base;
+		width = shot_surface_w;
+		height = shot_surface_h;
+		rowbytes = shot_surface_bpr;
+		scanned = 3;
+		shot_surface_base = 0;
+	}
+
 	if (scanned == 0 && (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32)) {
 		con("usb: shot failed: no 32-bit panel framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height, vinfo.v_depth);
 		return;
@@ -1295,7 +1338,7 @@ shot_begin(const char *arg)
 	shot.sent = 0;
 	if (scanned != 0) {
 		con("usb: shot: %s buffer %u (%ux%u, %u bytes a row), every %uth pixel: %ux%u RGB, %u bytes, after this line\n",
-		    scanned == 2 ? "fb_dpp: VGF0's" : "fb_flip: the shown", index, width, height, rowbytes, n, shot.w, shot.h,
+		    scanned == 3 ? "sshot: the surface's" : scanned == 2 ? "fb_dpp: VGF0's" : "fb_flip: the shown", index, width, height, rowbytes, n, shot.w, shot.h,
 		    shot.w * shot.h * 3);
 	} else {
 		con("usb: shot: the panel (%ux%u, %u bytes a row), every %uth pixel: %ux%u RGB, %u bytes, after this line\n",
@@ -1437,9 +1480,10 @@ pump_in(void)
 		return;                 /* a picture being set up: the log waits for it */
 	}
 	if (phase != SHOT_OFF) {
+		in_off = IN_OFF;
 		n = shot_fill();
 		if (n != 0) {
-			(void)start_xfer(PEP_IN, dma_pa + IN_OFF, n, TRBCTL_NORMAL);
+			(void)start_xfer(PEP_IN, dma_pa + in_off, n, TRBCTL_NORMAL);
 		}
 		return;
 	}
@@ -1511,6 +1555,27 @@ pump_mux(void)
 
 static void console(char *line);
 
+/* the next bulk OUT transfer: a put's next chunk (B1L-0446: 64 KB, in the two buffers in turn), else a packet */
+static void
+out_start(void)
+{
+	uint32_t bulk = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, want = bulk, at = OUT_OFF;
+
+	if (acm.config == 0 || (acm.halted & 1)) {
+		return;
+	}
+	if (put.file != NULL) {
+		uint64_t left = put.size - put.off;
+
+		/* a multiple of the packet size, never more than is left: the host sends no zero-length packet */
+		want = left >= PUT_CHUNK ? PUT_CHUNK : (uint32_t)((left + bulk - 1) / bulk * bulk);
+		at = PUT_OFF(put.next);
+		put.next ^= 1;
+	}
+	out_off = at;
+	(void)start_xfer(PEP_OUT, dma_pa + at, want, TRBCTL_NORMAL);
+}
+
 static void
 bulk_complete(int p)
 {
@@ -1546,39 +1611,37 @@ bulk_complete(int p)
 		n_in += done;
 		pump_in();
 	} else if (p == PEP_OUT) {
-		uint32_t i = 0;
+		uint32_t i = 0, at = out_off;
+		bool started = false;
 
 		n_out += done;
 		if (put.file != NULL && done != 0) {
 			/* B1L-0378: a put's bytes, then what follows goes to the console again */
-			uint64_t left = put.size - put.off;
+			uint64_t left = put.size - put.off, o = put.off;
 
 			i = done < left ? done : (uint32_t)left;
-			if (put.err == 0) {
-				put.err = b2l_usb_file_io(put.file, true, put.off, (void *)(uintptr_t)(dma + OUT_OFF), i);
-			}
-			put.crc = b2l_usb_crc(put.crc, (const void *)(uintptr_t)(dma + OUT_OFF), i);
 			put.off += i;
+			put.xfers++;
+			if (put.off < put.size) {
+				out_start();    /* B1L-0446: the next chunk first, into the other buffer, while this one is written */
+				started = true;
+			}
+			if (put.err == 0) {
+				put.err = b2l_usb_file_io(put.file, true, o, (void *)(uintptr_t)(dma + at), i);
+			}
+			put.crc = b2l_usb_crc(put.crc, (const void *)(uintptr_t)(dma + at), i);
 			put.last = mach_absolute_time();
 			if (put.off == put.size) {
 				put_finish(put.err == 0);
 			}
 		}
 		for (; i < done; i++) {
-			if (usbacm_line_feed(&cline, dma[OUT_OFF + i])) {
+			if (usbacm_line_feed(&cline, dma[at + i])) {
 				console(cline.line);
 			}
 		}
-		if (acm.config != 0 && !(acm.halted & 1)) {
-			uint32_t bulk = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, want = bulk;
-
-			if (put.file != NULL) {
-				uint64_t left = put.size - put.off;
-
-				/* a multiple of the packet size, never more than is left: the host sends no zero-length packet */
-				want = left >= PUT_CHUNK ? PUT_CHUNK : (uint32_t)((left + bulk - 1) / bulk * bulk);
-			}
-			(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, want, TRBCTL_NORMAL);
+		if (!started) {
+			out_start();
 		}
 	}
 }
@@ -1823,17 +1886,19 @@ swipe_thread(__unused void *arg, __unused wait_result_t wr)
 static uint32_t
 console_number(const char **arg, uint32_t otherwise, uint32_t least, uint32_t most)
 {
-	uint32_t n = 0;
+	uint64_t n = 0;   /* B1L-0432: was uint32_t with n < 100000, a 7-digit put SIZE lost its last digit */
 	bool any = false;
 
 	while (**arg == ' ') {
 		(*arg)++;
 	}
-	for (; **arg >= '0' && **arg <= '9' && n < 100000; (*arg)++) {
-		n = n * 10 + (uint32_t)(**arg - '0');
+	for (; **arg >= '0' && **arg <= '9'; (*arg)++) {
+		if (n <= most) {
+			n = n * 10 + (uint64_t)(**arg - '0');
+		}
 		any = true;
 	}
-	return !any ? otherwise : n < least ? least : n > most ? most : n;
+	return !any ? otherwise : n < least ? least : n > most ? most : (uint32_t)n;
 }
 
 static void
@@ -1981,6 +2046,11 @@ procs_one(proc_t p, void *arg)
 	return PROC_RETURNED;
 }
 static void
+console_wchan_line(const char *line)
+{
+	con("%s", line);
+}
+static void
 console_procs(const char *cmd, char *arg)
 {
 	struct procs_walk w = { .name = NULL, .sig = 9, .hits = 0 };
@@ -2018,6 +2088,20 @@ console_procs(const char *cmd, char *arg)
 		con("usb: kill: signal %d to %d\n", w.sig, pid);
 		return;
 	}
+	if (strcmp(cmd, "wchan") == 0) {   /* B1L-0409 */
+		const char *q = arg;
+		int pid = (int)console_number(&q, 0, 0, 100000);
+		proc_t p = proc_find(pid);
+		if (p == PROC_NULL) {
+			con("usb: wchan: no process %d\n", pid);
+			return;
+		}
+		extern void b2l_task_wchan(task_t task, int pid, void (*out)(const char *line));
+		b2l_task_wchan(proc_task(p), pid, console_wchan_line);
+		proc_rele(p);
+		con("usb: wchan %d done\n", pid);
+		return;
+	}
 	if (strcmp(cmd, "pkill") == 0) {
 		if (*arg == 0) {
 			con("usb: pkill NAME [SIG]\n");
@@ -2036,10 +2120,16 @@ static void
 put_finish(bool keep)
 {
 	int e = b2l_usb_file_close(put.file, put.path, keep);
+	uint64_t ms;
 
+	absolutetime_to_nanoseconds(mach_absolute_time() - put.start, &ms);
+	ms /= NSEC_PER_MSEC;
 	put.file = NULL;
 	con("usb: put %s %s %llu of %llu crc %08x error %d\n", keep && e == 0 ? "done" : "failed", put.path, put.off,
 	    put.size, put.crc, put.err ? put.err : e);
+	/* B1L-0447: the rate, and the host's chunk (a short packet ends a transfer: small ones mean a wait each) */
+	con("usb: put took %llu ms, %llu KB/s, %llu transfers of %llu bytes on average\n", ms, ms ? put.off / ms : 0,
+	    put.xfers, put.xfers ? put.off / put.xfers : 0);
 }
 
 /* "get PATH": the file sent as "FILE SIZE\n", its bytes, "END\n", then "usb: get done PATH SIZE crc C error E" */
@@ -2118,6 +2208,9 @@ put_begin(char *arg)
 	put.off = 0;
 	put.crc = 0;
 	put.err = 0;
+	put.next = 0;
+	put.start = mach_absolute_time();
+	put.xfers = 0;
 	put.last = mach_absolute_time();
 	con("usb: put ready %s %u\n", put.path, size);
 }
@@ -2202,7 +2295,7 @@ console(char *line)
 		con("usb: %s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %u lost, %llu events, "
 		    "%llu shots, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets, n_setups, n_stalls, n_in, n_out,
 		    ring_dropped, n_events, n_shots, n_restarts);
-	} else if (strcmp(line, "ps") == 0 || strcmp(line, "kill") == 0 || strcmp(line, "pkill") == 0) {
+	} else if (strcmp(line, "ps") == 0 || strcmp(line, "kill") == 0 || strcmp(line, "pkill") == 0 || strcmp(line, "wchan") == 0) {
 		console_procs(line, arg);   /* B1L-0377 */
 	} else if (strcmp(line, "usb") == 0) {
 		console_usb(arg);
@@ -2248,6 +2341,20 @@ console(char *line)
 		con("usb: (end of what the kernel keeps; the rest was sent as it came)\n");
 	} else if (strcmp(line, "shot") == 0) {
 		shot_begin(arg);
+	} else if (strcmp(line, "sshot") == 0) {
+		uint32_t id = 0;
+		const char *p = arg;
+		for (; *p >= '0' && *p <= '9' && id < 100000; p++) {
+			id = id * 10 + (uint32_t)(*p - '0');
+		}
+		while (*p == ' ') {
+			p++;
+		}
+		if (b2l_surface_shot_info(id, &shot_surface_base, &shot_surface_w, &shot_surface_h, &shot_surface_bpr) == 0) {
+			con("usb: sshot failed: no 4-byte surface %u mapped in the kernel\n", id);
+		} else {
+			shot_begin(*p ? p : "4");
+		}
 	} else if (strcmp(line, "camshot") == 0) {
 		camshot_begin(arg);
 	} else if (strcmp(line, "irshot") == 0) {
@@ -2739,6 +2846,22 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		pump_in();
 		pump_ecm();
 		pump_mux();
+		if (put.file != NULL || shot.file != NULL) {
+			/*
+			 * B1L-0447: a file on its way: the controller watched for 4 ms, not once a tick. The host sends a put in
+			 * small writes, each ending a transfer with a short packet, and the next waited for the next tick (0446:
+			 * 0.25 MB/s with 64 KB transfers).
+			 */
+			uint64_t until, ns4;
+
+			nanoseconds_to_absolutetime(4 * NSEC_PER_MSEC, &ns4);
+			until = mach_absolute_time() + ns4;
+			while (mach_absolute_time() < until && (put.file != NULL || shot.file != NULL) && !link_stopped) {
+				delay(20);
+				events();
+				pump_in();
+			}
+		}
 	}
 	if (!connected && !link_stopped && glue->phy_state != NULL) {
 		uint64_t now = mach_absolute_time(), ns;
@@ -2767,11 +2890,13 @@ again:
 	 * A76s asleep 4 s of 10, woken 600 times a second each).
 	 */
 	{
-		static uint64_t seen_events, seen_tx, seen_rx, seen_in, busy_until;
+		static uint64_t seen_events, seen_tx, seen_rx, seen_in, seen_out, busy_until;
 		uint64_t now = mach_absolute_time(), window;
 		uint32_t period = poll_ms;
 
-		if (n_events != seen_events || ecm_tx_frames != seen_tx || ecm_rx_frames != seen_rx || n_in != seen_in) {
+		if (n_events != seen_events || ecm_tx_frames != seen_tx || ecm_rx_frames != seen_rx || n_in != seen_in ||
+		    n_out != seen_out) {
+			seen_out = n_out;
 			seen_events = n_events;
 			seen_tx = ecm_tx_frames;
 			seen_rx = ecm_rx_frames;
@@ -2781,6 +2906,9 @@ again:
 		}
 		if (now > busy_until && period < POLL_IDLE_MS) {
 			period = POLL_IDLE_MS;
+		}
+		if (put.file != NULL || shot.file != NULL) {
+			period = 1;     /* B1L-0446: a file on its way */
 		}
 		/* (A, 2026-11-15) no host and the screen off: every 250 ms, not 20 (50 wake-ups a second on the battery
 		 * with no cable, for nothing); a cable plugged in meanwhile is found within a quarter of a second */

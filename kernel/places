@@ -1,0 +1,6 @@
+# Our files added to the xnu tree: "repository directory  tree directory" (kernel/kernel.py).
+# Every file of the repository directory goes to the same relative path under the tree directory.
+# The place whose tree directory is "." also takes files that are new in the tree.
+xnu-overlay    .
+common/cache   bsd/kern
+common/smp     iokit/Kernel/arm

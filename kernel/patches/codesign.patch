@@ -1,0 +1,1419 @@
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+index c1c3929..92fd802 100644
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -26,6 +26,9 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_amfi.h"
++#endif
+ #include <sys/types.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -284,6 +287,17 @@ cs_invalid_page(addr64_t vaddr, boolean_t *cs_killed)
+ 		retval = 1;
+ 		proc_csflags_update(p, flags);
+ 	} else {
++#if defined(ARM64_BOARD_CONFIG_B2L) && XNU_TARGET_OS_OSX
++		/* B1L-0428 (as ios-guacamole 0263): the page is allowed and the process keeps CS_VALID; without it csops
++		 * refuses its entitlements and Security its identity. */
++		if (flags & CS_VALID) {
++			static unsigned b2l_kept;
++			if (b2l_kept < 32) {
++				b2l_kept++;
++				printf("B2L CS: %s[%d] page 0x%llx invalid, keeps VALID\n", p->p_comm, proc_getpid(p), vaddr);
++			}
++		} else
++#endif
+ 		if (flags & CS_VALID) {
+ 			flags &= ~CS_VALID;
+ 			cs_procs_invalidated++;
+@@ -511,6 +525,9 @@ csblob_invalidate_flags(struct cs_blob *csblob)
+ 	}
+ 
+ 	if (csblob->csb_entitlements != NULL) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (amfi && amfi->OSEntitlements_invalidate)
++#endif
+ 		amfi->OSEntitlements_invalidate(csblob->csb_entitlements);
+ 	}
+ 
+@@ -786,6 +803,10 @@ csblob_get_code_directory(struct cs_blob *csblob)
+ void *
+ csblob_entitlements_dictionary_copy(struct cs_blob *csblob)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!csblob || !amfi || !amfi->OSEntitlements_asdict) return NULL;
++#endif
++
+ 	if (!csblob->csb_entitlements) {
+ 		return NULL;
+ 	}
+@@ -922,6 +943,10 @@ csvnode_get_teamid(struct vnode *vp, off_t offset)
+ int
+ csproc_get_platform_binary(struct proc *p)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (b2l_amfi_is_platform(p)) return 1;
++#endif
++
+ 	struct cs_blob *csblob;
+ 
+ 	csblob = csproc_get_blob(p);
+@@ -948,6 +973,14 @@ csproc_clear_platform_binary(struct proc *p)
+ 	struct cs_blob *csblob = csproc_get_blob(p);
+ 	struct cs_blob_platform_flags platform_flags;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (b2l_amfi_active() && csblob == NULL) {
++		/* Native CS_OPS_CLEARPLATFORM cleared proc flags before this call. */
++		task_set_platform_binary(proc_task(p), FALSE);
++		return;
++	}
++#endif
++
+ 	if (csblob == NULL) {
+ 		return;
+ 	}
+@@ -1824,6 +1857,9 @@ cs_entitlements_dictionary_copy_vnode(vnode_t vnode, off_t offset, void **entitl
+ 	}
+ 
+ 	if ((csblob = ubc_cs_blob_get(vnode, -1, -1, offset)) == NULL) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++        if (b2l_amfi_active()) return b2l_amfi_vnode_copy_dict(vnode, offset, entitlements);
++#endif
+ 		return 0;
+ 	}
+ 
+@@ -1870,6 +1906,9 @@ cs_entitlements_dictionary_copy(proc_t p, void **entitlements)
+ 	*entitlements = NULL;
+ 
+ 	if ((proc_getcsflags(p) & CS_SIGNED) == 0) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++        if (b2l_amfi_active()) return b2l_amfi_proc_copy_dict(p, entitlements);
++#endif
+ 		return 0;
+ 	}
+ 
+diff --git a/bsd/kern/kern_csr.c b/bsd/kern/kern_csr.c
+index 604f16a..1dd7945 100644
+--- a/bsd/kern/kern_csr.c
++++ b/bsd/kern/kern_csr.c
+@@ -226,6 +226,11 @@ csr_bootstrap(void)
+ 	} else {
+ 		csr_config &= ~CSR_ALLOW_UNAUTHENTICATED_ROOT;
+ 	}
++#if defined(B2L)
++	/* B1L-0394: no boot policy on the S10; boot as "csrutil disable" + unsealed root, like guacamole.
++	 * Needed so the dyld cache on the HFS root (no SF_RESTRICTED) can be mapped. */
++	csr_config |= (CSR_DISABLE_FLAGS & ~CSR_ALLOW_APPLE_INTERNAL) | CSR_ALLOW_UNAUTHENTICATED_ROOT;
++#endif
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, csr_bootstrap);
+ 
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index fac307f..5f7493c 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -72,6 +72,9 @@
+  * Version 2.0.
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_amfi.h"
++#endif
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+@@ -2841,6 +2844,28 @@ outdrop:
+ 	return sys_fcntl_outdrop(p, fd, fp, vp, error);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_amfi_detached.h"
++/* Unsigned development registration never attaches a cs_blob or signs VM pages. */
++static int
++b2l_unsigned_cache_extent(off_t file_size, off_t file_start,
++    uint64_t blob_start, uint64_t blob_size, off_t *extent)
++{
++	if (file_size < 0 || file_start < 0 || file_start > file_size || blob_size == 0) {
++		return EINVAL;
++	}
++	if (blob_size > 40ULL * 1024ULL * 1024ULL) {
++		return E2BIG;
++	}
++	uint64_t available = (uint64_t)(file_size - file_start);
++	if (blob_start > available || blob_size > available - blob_start) {
++		return EINVAL;
++	}
++	*extent = file_size - file_start;
++	return 0;
++}
++#endif
++
+ int
+ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ {
+@@ -4121,6 +4146,40 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 			goto outdrop;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++        if (cmd == F_ADDSIGS && b2l_amfi_active()) {
++            error = b2l_detached_cache_map(p, vp, &fs);
++            if (error != ENOTSUP) {
++                vnode_put(vp);
++                if (error) goto outdrop;
++                break;
++            }
++            error = 0; /* Unknown files keep the stock F_ADDSIGS path. */
++        }
++		if (cmd == F_ADDFILESIGS_RETURN && !cs_system_enforcement()) {
++			off_t file_size = 0, extent = 0;
++			error = vnode_vtype(vp) == VREG ? vnode_size(vp, &file_size, &context) : EINVAL;
++			if (error == 0) {
++				error = b2l_unsigned_cache_extent(file_size, fs.fs_file_start,
++				    fs.fs_blob_start, fs.fs_blob_size, &extent);
++			}
++			if (error == 0) {
++				/* This is an unsigned file extent, not a verified code limit. */
++				error = copyout(&extent, argp, sizeof(extent));
++				static uint32_t reports;
++				if (error == 0 && os_atomic_inc_orig(&reports, relaxed) < 4) {
++					printf("B2L cache: unsigned registration extent=%llu\n",
++					    (unsigned long long)extent);
++				}
++			}
++			vnode_put(vp);
++			if (error) {
++				goto outdrop;
++			}
++			break;
++		}
++#endif
++
+ 		/*
+ 		 * First check if we have something loaded a this offset
+ 		 */
+@@ -4441,8 +4500,19 @@ dropboth:
+ 		}
+ 
+ 		blob = ubc_cs_blob_get(vp, CPU_TYPE_ANY, CPU_SUBTYPE_ANY, sigsinfo.fg_file_start);
+-		if (blob == NULL) {
+-			error = ENOENT;
++        if (blob == NULL) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++            if (sigsinfo.fg_info_request == GETSIGSINFO_PLATFORM_BINARY &&
++                b2l_amfi_vnode_has_cdhash(vp, sigsinfo.fg_file_start)) {
++                sigsinfo.fg_sig_is_platform = 1;
++                error = copyout(&sigsinfo.fg_sig_is_platform,
++                    (vm_address_t)argp + offsetof(struct fgetsigsinfo, fg_sig_is_platform),
++                    sizeof(sigsinfo.fg_sig_is_platform));
++                vnode_put(vp);
++                goto outdrop;
++            }
++#endif
++            error = ENOENT;
+ 			vnode_put(vp);
+ 			goto outdrop;
+ 		}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2467b24..6ab9966 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -78,6 +78,12 @@
+  * is included in support of clause 2.2 (b) of the Apple Public License,
+  * Version 2.0.
+  */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_amfi.h"
++#include <arm64/b2l_arm64e_compat.h>
++#include <arm64/b2l_early.h>
++extern char b2l_diag_line[640];
++#endif
+ #include <machine/reg.h>
+ #include <machine/cpu_capabilities.h>
+ 
+@@ -1352,7 +1358,7 @@ imgact_setup_has_checked_allocations_entitlement(struct image_params *imgp, load
+ 	 */
+ 	if (load_result->platform_binary) {
+ #if KERN_AMFI_SUPPORTS_MTE >= 2
+-		if (__improbable(amfi->has_mte_opt_out && amfi->has_mte_opt_out(cs_blob))) {
++		if (__improbable(amfi && amfi->has_mte_opt_out && amfi->has_mte_opt_out(cs_blob))) {
+ 			EXEC_LOG("Binary checked-allocations enablement was denied by AMFI static list\n");
+ 			return EXEC_SECURITY_NOT_ENTITLED;
+ 		}
+@@ -2075,7 +2081,13 @@ grade:
+ 	/*
+ 	 * Actually load the image file we previously decided to load.
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (proc_getpid(p) == 1) b2l_early_trace("B2L EXEC: load_machfile begin\n");
++#endif
+ 	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (proc_getpid(p) == 1) b2l_early_trace("B2L EXEC: load_machfile result=%d entry=0x%llx\n", lret, (uint64_t)load_result.entry_point);
++#endif
+ 	if (lret != LOAD_SUCCESS) {
+ 		error = load_return_to_errno(lret);
+ 
+@@ -2125,6 +2137,14 @@ grade:
+ 	}
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (b2l_amfi_active()) {
++		/* Main executable only. The existing branch below updates the
++		 * selected new task and clears stale platform state on re-exec. */
++		load_result.platform_binary = b2l_amfi_vnode_is_platform(imgp->ip_vp);
++	}
++#endif
++
+ 	proc_lock(p);
+ 	p->p_cputype = imgp->ip_origcputype;
+ 	p->p_cpusubtype = imgp->ip_origcpusubtype;
+@@ -4187,7 +4207,7 @@ proc_apply_jit_and_vm_policies(struct image_params *imgp, proc_t p, task_t task)
+ 
+ #if KERN_AMFI_SUPPORTS_MTE
+ 		if (get_lockdown_mode_state() == 0 &&
+-		    amfi->has_mte_soft_mode &&
++		    amfi && amfi->has_mte_soft_mode &&
+ 		    amfi->has_mte_soft_mode(p)) {
+ 			EXEC_LOG("AMFI says: enable soft-mode\n");
+ 			task_set_sec_soft_mode(task);
+@@ -4452,6 +4472,35 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			/*
++			 * B1L-0427 (ios-guacamole xnu/ios27/xnu12377-spawnattr27.diff): Darwin 26 libsystem_kernel (macOS 27,
++			 * iOS 27) passes a 256-byte _posix_spawnattr (ours: 248). Offsets 0..168 match; then u32 sec_flags @172,
++			 * u8 use_sanitizers @176, crash_count @180, throttle_timeout @184, kqworkloop soft/hard @188/192,
++			 * conclave mem @196. Read as our layout, launchd's throttle_timeout became the kqworkloop HARD limit:
++			 * daemons over it got the task fatal port and SIGKILLed themselves (lsd, cfprefsd, opendirectoryd loops).
++			 */
++			{
++				static bool b2l_psa_said;
++				if (!b2l_psa_said) {
++					b2l_psa_said = true;
++					printf("B2L SPAWNATTR: attr_size %llu, kernel layout %llu\n",
++					    (unsigned long long)px_args.attr_size, (unsigned long long)px_sa_offset);
++				}
++			}
++			if (px_args.attr_size == 256 && px_sa_offset == 192) {
++				uint32_t tail27[7];     /* offsets 172..199 */
++				if ((error = copyin(px_args.attrp + 172, tail27, sizeof(tail27))) != 0) {
++					goto bad;
++				}
++				px_sa.psa_sec_flags = 0;
++				px_sa.psa_crash_count = tail27[2];
++				px_sa.psa_throttle_timeout = tail27[3];
++				px_sa.psa_kqworkloop_soft_limit = tail27[4];
++				px_sa.psa_kqworkloop_hard_limit = tail27[5];
++				px_sa.psa_conclave_mem_limit = tail27[6];
++			}
++#endif
+ 
+ 			imgp->ip_px_sa = &px_sa;
+ 		}
+@@ -5537,7 +5586,13 @@ bad:
+ 	 * fire.
+ 	 */
+ 	if (error == 0) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (proc_getpid(p) == 1) b2l_early_trace("B2L EXEC: process_signature begin\n");
++#endif
+ 		error = process_signature(p, imgp);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (proc_getpid(p) == 1) b2l_early_trace("B2L EXEC: process_signature result=%d\n", error);
++#endif
+ 
+ 		/*
+ 		 * Pay for our earlier safety; deliver the delayed signals from
+@@ -5736,6 +5791,9 @@ bad:
+ 		if (!spawn_no_exec && !exec_done && error != 0) {
+ 			clearwait_flags |= TCRW_CLEAR_EXEC_COMPLETE;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		printf("B2L RETWAIT spawn parent %d err %d exec_done %d noexec %d\n", proc_getpid(p), error, exec_done, spawn_no_exec);
++#endif
+ 		/* wake up the new thread */
+ 		task_clear_return_wait(get_threadtask(imgp->ip_new_thread), clearwait_flags);
+ 		thread_deallocate(imgp->ip_new_thread);
+@@ -6189,7 +6247,13 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+ 		 * Similarly, this must happen after resettextvp.
+ 		 */
+ 		ipc_task_enable(new_task);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (proc_getpid(p) == 1) b2l_early_trace("B2L EXEC: process_signature begin\n");
++#endif
+ 		error = process_signature(p, imgp);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (proc_getpid(p) == 1) b2l_early_trace("B2L EXEC: process_signature result=%d\n", error);
++#endif
+ 	}
+ 
+ 
+@@ -6354,6 +6418,9 @@ exit_with_error:
+ 			if (!exec_done && error != 0) {
+ 				clearwait_flags |= TCRW_CLEAR_EXEC_COMPLETE;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			printf("B2L RETWAIT exec pid %d err %d exec_done %d\n", proc_getpid(p), error, exec_done);
++#endif
+ 			/* wake up the new exec thread */
+ 			task_clear_return_wait(get_threadtask(imgp->ip_new_thread), clearwait_flags);
+ 			thread_deallocate(imgp->ip_new_thread);
+@@ -6725,6 +6792,11 @@ bad:
+  *		to arrays of user space pointers.
+  */
+ __attribute__((noinline))
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_exec_graphics_diag.h"
++#include "b2l_exec_bootstrap_cache.h"
++#endif
++
+ static int
+ exec_extract_strings(struct image_params *imgp)
+ {
+@@ -6858,6 +6930,12 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_argc++;
+ 	}
+ 
++	/* B2L: use the verified derived cache only for its native loader. */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	error = b2l_exec_bootstrap_cache(imgp, new_ptr_size);
++	if (error) goto bad;
++#endif
++
+ 	/* Save space for argv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -6897,6 +6975,11 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	error = b2l_exec_graphics_diag(imgp, new_ptr_size);
++	if (error) goto bad;
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -7052,6 +7135,41 @@ is_arm64e_running_as_arm64(const struct image_params *imgp)
+ 
+ _Atomic uint64_t libmalloc_experiment_factors = 0;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Malloc requires a boot-scoped executable identity even for unsigned exec.
++ * This is not a CodeDirectory digest, signature, entitlement or trust claim. */
++static int
++b2l_exec_unsigned_boothash(struct image_params *imgp)
++{
++	if (imgp->ip_vattr == NULL) {
++		return EINVAL;
++	}
++	static const char domain[] = "B2L unsigned executable identity";
++	uint64_t identity[3] = {
++		vnode_get_va_fsid(imgp->ip_vattr),
++		imgp->ip_vattr->va_fileid,
++		imgp->ip_arch_offset,
++	};
++	uint8_t digest[SHA256_DIGEST_LENGTH];
++	SHA256_CTX ctx;
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, domain, sizeof(domain));
++	SHA256_Update(&ctx, &exe_boothash_salt, sizeof(exe_boothash_salt));
++	SHA256_Update(&ctx, bootsessionuuid_string, sizeof(bootsessionuuid_string));
++	SHA256_Update(&ctx, identity, sizeof(identity));
++	SHA256_Final(digest, &ctx);
++
++	char value[sizeof(APP_BOOT_SESSION_KEY) + 2 * SHA1_RESULTLEN];
++	memcpy(value, APP_BOOT_SESSION_KEY, sizeof(APP_BOOT_SESSION_KEY) - 1);
++	char *p = value + sizeof(APP_BOOT_SESSION_KEY) - 1;
++	for (unsigned i = 0; i < SHA1_RESULTLEN; ++i) {
++		snprintf(p, 3, "%02x", (unsigned)digest[i]);
++		p += 2;
++	}
++	return exec_add_user_string(imgp, CAST_USER_ADDR_T(value), UIO_SYSSPACE, FALSE);
++}
++#endif
++
+ static int
+ exec_add_apple_strings(struct image_params *imgp,
+     const load_result_t *load_result, task_t task)
+@@ -7213,6 +7331,14 @@ exec_add_apple_strings(struct image_params *imgp,
+ 			goto bad;
+ 		}
+ 		imgp->ip_applec++;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	} else if (!cs_process_global_enforcement()) {
++		error = b2l_exec_unsigned_boothash(imgp);
++		if (error) {
++			goto bad;
++		}
++		imgp->ip_applec++;
++#endif
+ 	}
+ #if (DEVELOPMENT || DEBUG)
+ 	if (dyld_flags) {
+@@ -7253,6 +7379,15 @@ exec_add_apple_strings(struct image_params *imgp,
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L) && !__has_feature(ptrauth_calls)
++	if (b2l_arm64e_compat_enabled() &&
++	    (imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T("ptrauth_disabled=1"), UIO_SYSSPACE, FALSE);
++		if (error) goto bad;
++		imgp->ip_applec++;
++	}
++#endif
++
+ 	/*
+ 	 * Add main thread mach port name
+ 	 * +1 uref on main thread port, this ref will be extracted by libpthread in __pthread_init
+@@ -8023,7 +8158,14 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path)
+ 	 */
+ 	set_security_token(p, proc_ucred_unsafe(p));
+ 
+-	return execve(p, &init_exec_args, retval);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_early_trace("B2L INIT: execve begin %s\n", path);
++#endif
++	error = execve(p, &init_exec_args, retval);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_early_trace("B2L INIT: execve returned %d for %s\n", error, path);
++#endif
++	return error;
+ }
+ 
+ static const char * init_programs[] = {
+@@ -8680,6 +8822,13 @@ process_signature(proc_t p, struct image_params *imgp)
+ 		error = 0;
+ 		goto done;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* B2L: our AMFI vouches for the image; taskgated upcall fails (TASKGATED_OTHER) and freezes the spawn. */
++	if (b2l_amfi_active()) {
++		error = 0;
++		goto done;
++	}
++#endif
+ 
+ 	/* The rest of the code is for signatures that either already have been externally
+ 	 * attached (likely, but not necessarily by a previous run through the taskgated
+@@ -8805,6 +8954,14 @@ done:
+ 			    "'%s' with cdhash %s\n", p->p_name, cdhash_string);
+ 		}
+ 	} else {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		printf("B2L SIGFAIL pid %d %s err %d ns %u code 0x%llx mac %d csflags 0x%x spawn %d\n", proc_getpid(p), p->p_name, error,
++		    signature_failure_reason ? signature_failure_reason->osr_namespace : 0,
++		    signature_failure_reason ? signature_failure_reason->osr_code : 0ULL, imgp->ip_mac_return, proc_getcsflags(p), (int)spawn);
++		snprintf(b2l_diag_line, sizeof(b2l_diag_line), "SIGFAIL pid %d %s err %d ns %u code 0x%llx mac %d", proc_getpid(p), p->p_name, error,
++		    signature_failure_reason ? signature_failure_reason->osr_namespace : 0,
++		    signature_failure_reason ? signature_failure_reason->osr_code : 0ULL, imgp->ip_mac_return);
++#endif
+ 		if (!unexpected_failure) {
+ 			proc_csflags_set(p, CS_KILLED);
+ 		}
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index dfb3a45..31829a7 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -76,6 +76,10 @@
+  */
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_amfi.h"
++#include <arm64/b2l_early.h>
++#endif
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+@@ -3693,6 +3697,38 @@ csops_copy_token(const void *start, size_t length, user_size_t usize, user_addr_
+ 	return copyout(start, uaddr, length);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Match the native CS_OPS_IDENTITY wire format. Identity is unauthenticated
++ * development metadata, not a statement of signature validity or team trust. */
++static int
++b2l_csops_copy_identity(proc_t process, size_t usize, user_addr_t uaddr)
++{
++	uint8_t header[8] = { 0 };
++	void *identity = NULL;
++	size_t length = 0;
++	int error;
++	if (usize < sizeof(header)) return ERANGE;
++	error = b2l_amfi_proc_copy_identity(process, &identity, &length);
++	if (error) return error;
++	if (!identity || length < 2 || length > 1024 ||
++	    ((const char *)identity)[length - 1] != '\0' ||
++	    strnlen(identity, length) != length - 1) {
++		error = EINVAL;
++		goto done;
++	}
++	uint32_t total = htonl((uint32_t)(sizeof(header) + length));
++	memcpy(header + 4, &total, sizeof(total));
++	error = copyout(header, uaddr, sizeof(header));
++	if (!error) {
++		if (usize < sizeof(header) + length) error = ERANGE;
++		else error = copyout(identity, uaddr + sizeof(header), length);
++	}
++done:
++	if (identity) kfree_data(identity, length);
++	return error;
++}
++#endif
++
+ static int
+ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
+ {
+@@ -3788,6 +3824,11 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		}
+ 		if (csproc_get_platform_binary(pt)) {
+ 			retflags |= CS_PLATFORM_BINARY;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			/* Development status compatibility for SecTask platform checks.
++			 * Query-only acceptance: no cs_blob or signed VM page is created. */
++			if (b2l_amfi_active()) retflags |= CS_VALID;
++#endif
+ 		}
+ 		if (csproc_get_platform_path(pt)) {
+ 			retflags |= CS_PLATFORM_PATH;
+@@ -3798,6 +3839,24 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		}
+ 		proc_unlock(pt);
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/* CS_SIGNED means signature presence, not signature validity. MCM
++		 * rejects clients without this bit before asking for their CDHash.
++		 * Read immutable metadata outside proc_lock. This explicit development
++		 * query does not create a cs_blob, signed VM page or trust chain. */
++		if (b2l_amfi_active() && (retflags & CS_PLATFORM_BINARY)) {
++			uint8_t hash[20], type = 0;
++			int metadata_error = b2l_amfi_proc_copy_cdhash(pt, hash, &type);
++			if (!metadata_error) retflags |= CS_SIGNED;
++			proc_t caller = current_proc();
++			if (!strncmp(caller->p_comm, "containermanager", 15)) {
++				static unsigned samples;
++				if (__atomic_fetch_add(&samples, 1, __ATOMIC_RELAXED) < 12)
++					b2l_early_trace("B2L CSSTATUS: caller=%d target=%d flags=0x%x signature_metadata=%d\n",
++					    proc_getpid(caller), proc_getpid(pt), retflags, metadata_error);
++			}
++		}
++#endif
+ 		if (uaddr != USER_ADDR_NULL) {
+ 			error = copyout(&retflags, uaddr, sizeof(uint32_t));
+ 		}
+@@ -3872,7 +3931,12 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 			return EINVAL;
+ 		}
+ 
+-		error = vn_getcdhash(tvp, toff, cdhash_info.hash, &cdhash_info.type);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (b2l_amfi_active())
++			error = b2l_amfi_proc_copy_cdhash(pt, cdhash_info.hash, &cdhash_info.type);
++		else
++#endif
++			error = vn_getcdhash(tvp, toff, cdhash_info.hash, &cdhash_info.type);
+ 		proc_rele(pt);
+ 
+ 		if (error == 0) {
+@@ -3892,7 +3956,12 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 			return EINVAL;
+ 		}
+ 
+-		error = vn_getcdhash(tvp, toff, cdhash_info.hash, &cdhash_info.type);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (b2l_amfi_active())
++			error = b2l_amfi_proc_copy_cdhash(pt, cdhash_info.hash, &cdhash_info.type);
++		else
++#endif
++			error = vn_getcdhash(tvp, toff, cdhash_info.hash, &cdhash_info.type);
+ 		proc_rele(pt);
+ 
+ 		if (error == 0) {
+@@ -3906,6 +3975,21 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		size_t length;
+ 		struct cs_blob* blob;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (b2l_amfi_active()) {
++			/* Existing csops target/access checks ran before this switch.
++			 * Metadata copy owns its storage; no CS_VALID/SIGNED assertion. */
++			void *xml = NULL;
++			size_t xml_length = 0;
++			error = b2l_amfi_proc_copy_xml(pt, &xml, &xml_length);
++			if (!error) {
++				error = csops_copy_token(xml, xml_length, usize, uaddr);
++				kfree_data(xml, xml_length);
++			}
++			goto out;
++		}
++#endif
++
+ 		proc_lock(pt);
+ 		if ((proc_getcsflags(pt) & (CS_VALID | CS_DEBUGGED)) == 0) {
+ 			proc_unlock(pt);
+@@ -3925,6 +4009,9 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (!amfi || !amfi->OSEntitlements_get_xml) { error = ENOTSUP; goto out; }
++#endif
+ 		if (amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
+ 			start = (void*)xmlblob;
+ 			length = (size_t)ntohl(xmlblob->length);
+@@ -3937,6 +4024,19 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		goto out;
+ 	}
+ 	case CS_OPS_DER_ENTITLEMENTS_BLOB: {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (b2l_amfi_active()) {
++			/* Existing target/audit-token checks ran before this switch.
++			 * Original opaque metadata, no signature or trust claim. */
++			void *der = NULL; size_t der_length = 0;
++			error = b2l_amfi_proc_copy_der(pt, &der, &der_length);
++			if (!error) {
++				error = csops_copy_token(der, der_length, usize, uaddr);
++				kfree_data(der, der_length);
++			}
++			goto out;
++		}
++#endif
+ 		const void *start;
+ 		size_t length;
+ 		struct cs_blob* blob;
+@@ -3961,6 +4061,9 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 				void* osent = csblob_os_entitlements_get(blob);
+ 
+ 				const CS_GenericBlob* transmuted = NULL;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++				if (!amfi->OSEntitlements_get_transmuted) { error = ENOTSUP; goto out; }
++#endif
+ 				if (amfi->OSEntitlements_get_transmuted(osent, &transmuted)) {
+ 					start = transmuted;
+ 					length = (size_t)ntohl(transmuted->length);
+@@ -4093,6 +4196,13 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 	}
+ 	case CS_OPS_IDENTITY:
+ 	case CS_OPS_TEAMID: {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (ops == CS_OPS_IDENTITY && b2l_amfi_active() &&
++		    !(proc_getcsflags(pt) & CS_SIGNED)) {
++			error = b2l_csops_copy_identity(pt, usize, uaddr);
++			goto out;
++		}
++#endif
+ 		const char *identity;
+ 		uint8_t fakeheader[8];
+ 		uint32_t idlen;
+@@ -4193,6 +4303,14 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		break;
+ 	}
+ out:
++#if defined(ARM64_BOARD_CONFIG_B2L)
++    if(b2l_amfi_active()&&!strncmp(current_proc()->p_comm,"containermanager",15)){
++        static unsigned queries;
++        if(__atomic_fetch_add(&queries,1,__ATOMIC_RELAXED)<96)
++            b2l_early_trace("B2L MCM-CSOPS: caller=%d target=%d op=%d size=%llu error=%d\n",
++                proc_getpid(current_proc()),proc_getpid(pt),ops,(uint64_t)usize,error);
++    }
++#endif
+ 	proc_rele(pt);
+ 	return error;
+ }
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 4b1e8a9..c1de2cd 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -51,6 +51,24 @@
+ static bool boot_os_tc_loaded = false;
+ static bool boot_app_tc_loaded = false;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* This open-source first-boot kernel has no bundled Image4/AMFI provider.
++ * Absence is an unavailable service, never evidence that an artifact is trusted.
++ * Keep public calls safe before initialization and after a declined runtime. */
++static SECURITY_READ_ONLY_LATE(bool) b2l_trust_cache_ready;
++
++static bool
++b2l_trust_cache_provider_complete(void)
++{
++	return img4if != NULL && amfi != NULL && amfi->TrustCache.version >= 2 &&
++	       amfi->TrustCache.load != NULL && amfi->TrustCache.loadModule != NULL &&
++	       amfi->TrustCache.query != NULL &&
++	       amfi->TrustCache.checkRuntimeForUUID != NULL &&
++	       amfi->TrustCache.getCapabilities != NULL;
++}
++#endif
++
++
+ SECURITY_READ_ONLY_LATE(uint32_t) num_static_trust_caches = 0;
+ SECURITY_READ_ONLY_LATE(uint32_t) num_engineering_trust_caches = 0;
+ uint32_t num_loadable_trust_caches = 0;
+@@ -124,6 +142,16 @@ get_trust_cache_info(void)
+ void
+ trust_cache_runtime_init(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!b2l_trust_cache_provider_complete()) {
++		trust_cache_rt = NULL;
++		trust_cache_mut_rt = NULL;
++		b2l_trust_cache_ready = false;
++		printf("B2L trust cache: Image4/AMFI unavailable; trust operations denied\n");
++		return;
++	}
++#endif
++
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+ 		panic("image4 interface not available");
+@@ -138,6 +166,9 @@ trust_cache_runtime_init(void)
+ 
+ 	/* Acquire trust cache information from the monitor */
+ 	get_trust_cache_info();
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_trust_cache_ready = true;
++#endif
+ }
+ 
+ static kern_return_t
+@@ -383,6 +414,16 @@ is_internal_iBoot(void)
+ void
+ trust_cache_runtime_init(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!b2l_trust_cache_provider_complete()) {
++		trust_cache_rt = NULL;
++		trust_cache_mut_rt = NULL;
++		b2l_trust_cache_ready = false;
++		printf("B2L trust cache: Image4/AMFI unavailable; trust operations denied\n");
++		return;
++	}
++#endif
++
+ 	bool allow_second_static_cache = false;
+ 	bool allow_engineering_caches = false;
+ 
+@@ -423,6 +464,9 @@ trust_cache_runtime_init(void)
+ 		IMG4_RUNTIME_PMAP_CS);
+ 
+ 	/* Locks are initialized in "pmap_bootstrap()" */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_trust_cache_ready = true;
++#endif
+ }
+ 
+ static kern_return_t
+@@ -563,6 +607,16 @@ SECURITY_READ_ONLY_LATE(TrustCacheMutableRuntime_t*) trust_cache_mut_rt = &trust
+ void
+ trust_cache_runtime_init(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!b2l_trust_cache_provider_complete()) {
++		trust_cache_rt = NULL;
++		trust_cache_mut_rt = NULL;
++		b2l_trust_cache_ready = false;
++		printf("B2L trust cache: Image4/AMFI unavailable; trust operations denied\n");
++		return;
++	}
++#endif
++
+ 	bool allow_second_static_cache = false;
+ 	bool allow_engineering_caches = false;
+ 	bool allow_legacy_caches = false;
+@@ -601,6 +655,9 @@ trust_cache_runtime_init(void)
+ 
+ 	/* Initialize the read-write lock */
+ 	lck_rw_init(&trust_cache_rt_lock, &trust_cache_lck_grp, 0);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_trust_cache_ready = true;
++#endif
+ }
+ 
+ static kern_return_t
+@@ -803,6 +860,11 @@ kern_return_t
+ check_trust_cache_runtime_for_uuid(
+ 	const uint8_t check_uuid[kUUIDSize])
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (check_uuid == NULL) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	kern_return_t ret = KERN_DENIED;
+ 
+ 	if (check_uuid == NULL) {
+@@ -823,6 +885,11 @@ check_trust_cache_runtime_for_uuid(
+ kern_return_t
+ unload_trust_cache(uuid_t uuid)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (uuid == NULL) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	kern_return_t ret = KERN_DENIED;
+ 	uuid_string_t uuid_string = {0};
+ 
+@@ -861,6 +928,11 @@ load_trust_cache(
+ 	const uint8_t *img4_object, const size_t img4_object_len,
+ 	const uint8_t *img4_ext_manifest, const size_t img4_ext_manifest_len)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!img4_object || !img4_object_len) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	TCType_t type = kTCTypeInvalid;
+ 	kern_return_t ret = KERN_DENIED;
+ 
+@@ -896,6 +968,11 @@ load_trust_cache_with_type(
+ 	const uint8_t *img4_ext_manifest, const size_t img4_ext_manifest_len,
+ 	const uint8_t *img4_aux_manifest, const size_t img4_aux_manifest_len)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!img4_object || !img4_object_len || type >= kTCTypeTotal) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	kern_return_t ret = KERN_DENIED;
+ 	uintptr_t length_check = 0;
+ 	const uint8_t *img4_payload = NULL;
+@@ -1038,6 +1115,11 @@ kern_return_t
+ load_legacy_trust_cache(
+ 	const uint8_t *module_data, const size_t module_size)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!module_data || !module_size) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	kern_return_t ret = KERN_DENIED;
+ 	uintptr_t length_check = 0;
+ 
+@@ -1072,6 +1154,12 @@ query_trust_cache(
+ 	const uint8_t cdhash[kTCEntryHashSize],
+ 	TrustCacheQueryToken_t *query_token)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (query_token != NULL) memset(query_token, 0, sizeof(*query_token));
++	if (cdhash == NULL || query_type >= kTCQueryTypeTotal) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	kern_return_t ret = KERN_NOT_FOUND;
+ 
+ 	if (cdhash == NULL) {
+@@ -1095,6 +1183,12 @@ query_trust_cache_for_rem(
+ 	const uint8_t cdhash[kTCEntryHashSize],
+ 	__unused uint8_t *rem_perms)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (rem_perms != NULL) *rem_perms = 0;
++	if (cdhash == NULL) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	kern_return_t ret = KERN_NOT_SUPPORTED;
+ 
+ 	if (cdhash == NULL) {
+@@ -1174,6 +1268,9 @@ load_static_trust_cache(void)
+ 
+ 	/* Mark this function as having been called */
+ 	trust_cache_static_init = true;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!b2l_trust_cache_ready) return;
++#endif
+ 
+ 	/* Nothing to do when the runtime isn't set */
+ 	if (trust_cache_rt == NULL) {
+@@ -1308,6 +1405,14 @@ static_trust_cache_capabilities(
+ 	TCCapabilities_t *capabilities0_ret,
+ 	TCCapabilities_t *capabilities1_ret)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (num_static_trust_caches_ret != NULL) *num_static_trust_caches_ret = 0;
++	if (capabilities0_ret != NULL) *capabilities0_ret = kTCCapabilityNone;
++	if (capabilities1_ret != NULL) *capabilities1_ret = kTCCapabilityNone;
++	if (!num_static_trust_caches_ret || !capabilities0_ret || !capabilities1_ret) return KERN_INVALID_ARGUMENT;
++	if (!b2l_trust_cache_ready) return KERN_NOT_SUPPORTED;
++#endif
++
+ 	TCReturn_t tcRet = {.error = kTCReturnError};
+ 
+ 	*num_static_trust_caches_ret = 0;
+diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
+index 1c104b3..bf8ce67 100644
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -39,6 +39,10 @@ int lockdown_mode_state = 0;
+ 
+ SYSCTL_DECL(_security_mac);
+ SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
++#if defined(B2L)
++/* B1L-0408: macOS 27 libsystem_darwin (os_lockdown_mode_enabled) asserts if this newer name is missing. */
++SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
++#endif
+ 
+ __startup_func
+ void
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 2c16ff7..7fd4768 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -38,6 +38,9 @@
+  */
+ 
+ #include <sys/param.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_early.h>
++#endif
+ #include <sys/vnode_internal.h>
+ #include <sys/uio.h>
+ #include <sys/namei.h>
+@@ -1754,6 +1757,18 @@ parse_machfile(
+ 					break;
+ 				}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++				/* Development-only unsigned execution. Do not attach an
++				 * unverified cs_blob or mark its VM object signed.
++				 * B1L-0428, macOS: attach it. Without a blob, csops gives no CodeDirectory and Security/secinit
++				 * fail on every running process (lsd, authd SIGSEGV on a NULL CodeDirectory; MenuBarAgent, geod,
++				 * mobileactivationd "ASBBinaryIdentity.CodeSignatureError"). A load error is still ignored below. */
++				if (!cs_process_global_enforcement() && !XNU_TARGET_OS_OSX) {
++					printf("B2L CS: signature verification bypassed for %s\n", vp->v_name);
++					ret = LOAD_SUCCESS;
++					break;
++				}
++#endif
+ 				/* pager -> uip ->
+ 				 *  load signatures & store in uip
+ 				 *  set VM object "signed_pages"
+@@ -1781,6 +1796,14 @@ parse_machfile(
+ 					got_code_signatures = TRUE;
+ 				}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L) && XNU_TARGET_OS_OSX
++				/* B1L-0428: the blob is there for csops/Security only; a page that does not match it must not
++				 * refuse or kill the process (CS_KILL/CS_HARD come from the signature's own flags). */
++				/* B1L-0430: and CS_ENFORCEMENT/CS_REQUIRE_LV: our lowered binaries' pages (headers included) differ */
++				if (got_code_signatures) {
++					result->csflags &= ~(CS_KILL | CS_HARD | CS_ENFORCEMENT | CS_REQUIRE_LV);
++				}
++#endif
+ 				if (got_code_signatures) {
+ 					unsigned tainted = CS_VALIDATE_TAINTED;
+ 					boolean_t valid = FALSE;
+@@ -1801,10 +1824,18 @@ parse_machfile(
+ 						    MIN(PAGE_SIZE, cmds_size),
+ 						    &tainted);
+ 						if (!valid || (tainted & CS_VALIDATE_TAINTED)) {
+-							if (cs_debug) {
++							static unsigned b2l_initial_logged;
++							if (cs_debug || (XNU_TARGET_OS_OSX && b2l_initial_logged++ < 32)) {
+ 								printf("CODE SIGNING: %s[%d]: invalid initial page at offset %lld validated:%d tainted:%d csflags:0x%x\n",
+ 								    vp->v_name, proc_getpid(p), (long long)(file_offset + off), valid, tainted, result->csflags);
+ 							}
++#if defined(ARM64_BOARD_CONFIG_B2L) && XNU_TARGET_OS_OSX
++							/* B1L-0430: lowered header page (arm64e -> arm64): noted, process keeps CS_VALID */
++							if (!cs_process_global_enforcement()) {
++								off += PAGE_SIZE;
++								continue;
++							}
++#endif
+ 							if (cs_process_global_enforcement() ||
+ 							    (result->csflags & (CS_HARD | CS_KILL | CS_ENFORCEMENT))) {
+ 								ret = LOAD_FAILURE;
+@@ -1979,13 +2010,20 @@ parse_machfile(
+ 				ret = LOAD_FAILURE;
+ 			}
+ #if CONFIG_ENFORCE_SIGNED_CODE
+-			if (!(result->csflags & CS_NO_UNTRUSTED_HELPERS)) {
++			if (!(result->csflags & CS_NO_UNTRUSTED_HELPERS)
++#if defined(ARM64_BOARD_CONFIG_B2L)
++			    && cs_process_global_enforcement()
++#endif
++			    ) {
+ 				ret = LOAD_FAILURE;
+ 			}
+ #endif
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (proc_getpid(p) == 1) b2l_early_trace("B2L EXEC: parse %s depth=%d result=%d entry=0x%llx\n", vp->v_name, depth, ret, (uint64_t)result->entry_point);
++#endif
+ 	if (ret == LOAD_BADMACHO && found_xhdr) {
+ 		ret = LOAD_BADMACHO_UPX;
+ 	}
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 79bf0cb..e0d2506 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -3955,6 +3955,9 @@ static void
+ cs_blob_cleanup(struct cs_blob *blob)
+ {
+ 	if (blob->csb_entitlements != NULL) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (amfi && amfi->OSEntitlements_invalidate)
++#endif
+ 		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
+ 		osobject_release(blob->csb_entitlements);
+ 		blob->csb_entitlements = NULL;
+@@ -4431,6 +4434,17 @@ static errno_t
+ accelerate_entitlement_queries(
+ 	struct cs_blob *cs_blob)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi || amfi->OSEntitlements.version < OSENTITLEMENTS_INTERFACE_VERSION) return EPERM;
++#if CODE_SIGNING_MONITOR
++	if (!amfi->OSEntitlements.adjustContext &&
++	    (!amfi->OSEntitlements.adjustContextWithMonitor || !libCoreEntitlements)) return EPERM;
++#else
++	if (!amfi->OSEntitlements.adjustContext &&
++	    !amfi->OSEntitlements.adjustContextWithoutMonitor) return EPERM;
++#endif
++#endif
++
+ 	kern_return_t ret = KERN_NOT_SUPPORTED;
+ 
+ #if CODE_SIGNING_MONITOR
+@@ -4487,11 +4501,21 @@ accelerate_entitlement_queries(
+ 	if (amfi->OSEntitlements.adjustContext != NULL) {
+ 		ret = amfi->OSEntitlements.adjustContext(cs_blob->csb_entitlements, cs_blob, NULL);
+ 	} else {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		if (!amfi->OSEntitlements.adjustContextWithoutMonitor) return EPERM;
++#endif
+ 		ret = amfi->OSEntitlements.adjustContextWithoutMonitor(
+ 			cs_blob->csb_entitlements,
+ 			cs_blob);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* B1L-0429: b2l_amfi.c has no entitlement acceleration (KERN_NOT_SUPPORTED): the blob stays usable, queries
++	 * take the slow path. Every macOS blob failed here with 46 (0428: "load code signature error 4"). */
++	if (ret == KERN_NOT_SUPPORTED) {
++		return 0;
++	}
++#endif
+ 	if (ret != KERN_SUCCESS) {
+ 		printf("unable to adjust OSEntitlements context without monitor: %d\n", ret);
+ 		return EPERM;
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e3c0911..9ecc984 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -1575,6 +1575,13 @@ OSObject *
+ IOUserClient::copyClientEntitlement( task_t task,
+     const char * entitlement )
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!amfi || amfi->OSEntitlements.version < OSENTITLEMENTS_INTERFACE_VERSION ||
++	    !amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc) {
++		return NULL;
++	}
++#endif
++
+ 	void *entitlement_object = NULL;
+ 
+ 	if (task == NULL) {
+@@ -1599,7 +1606,11 @@ IOUserClient::copyClientEntitlement( task_t task,
+ 	if (ret != KERN_SUCCESS) {
+ 		return NULL;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (entitlement_object == NULL) return NULL;
++#else
+ 	assert(entitlement_object != NULL);
++#endif
+ 
+ 	return (OSObject*)entitlement_object;
+ }
+@@ -1610,6 +1621,10 @@ IOUserClient::copyClientEntitlementVnode(
+ 	off_t offset,
+ 	const char *entitlement)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!vnode || !entitlement) return NULL;
++#endif
++
+ 	OSDictionary *entitlements;
+ 	OSObject *value;
+ 
+@@ -2728,6 +2743,126 @@ is_io_service_match_property_table_bin(
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+ 
++
++#include <pexpert/arm64/board_config.h>   /* B1L-0153: defines B2L */
++#include <pexpert/pexpert.h>
++#if defined(B2L)
++/* B1L-0153 (WiFi diagnostic, read only): which IOKit services the Wi-Fi daemons look up and
++ * open, and whether they are found, in the persistent log. Only processes whose name holds
++ * "wifi"/"WiFi"/"80211"; at most 400 lines a boot. Kill switch: b2l_iokit_trace=0. */
++#include <arm64/b2l_diag.h>
++extern "C" void proc_selfname(char *buf, int size);
++static unsigned b2l_iokit_trace_lines;
++static bool
++b2l_iokit_trace_wanted(char *who, int size)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 1;
++		PE_parse_boot_argn("b2l_iokit_trace", &v, sizeof(v));
++		on = v ? 1 : 0;
++	}
++	if (!on || b2l_iokit_trace_lines >= 400) {
++		return false;
++	}
++	proc_selfname(who, size);
++	/* B1L-0159: + configd, whose KernelEventMonitor never lists the interfaces (158) */
++	return strnstr(who, "wifi", size) || strnstr(who, "WiFi", size) || strnstr(who, "80211", size) ||
++	       strcmp(who, "configd") == 0;
++}
++static void
++b2l_iokit_trace_match(const char *what, OSDictionary *dict, bool found)
++{
++	char who[32];
++	/* B1L-0361 (haptics): any process's look-up of a haptics / AOP / SPU service, 200 lines at most, to find what
++	 * iOS 26 wants for its vibrations (0360: the plug-in's Actuator never started). */
++	static unsigned b2l_hap_lines, b2l_hap_calls;
++	bool hap = dict && b2l_hap_lines < 200 && b2l_hap_calls++ < 200000;
++	bool wanted = dict && b2l_iokit_trace_wanted(who, sizeof(who));
++	if (!dict || (!wanted && !hap)) {
++		return;
++	}
++	proc_selfname(who, sizeof(who));
++	OSSerialize *s = OSSerialize::withCapacity(512);
++	if (s && dict->serialize(s)) {
++		char text[300];
++		strlcpy(text, s->text(), sizeof(text));
++		if (!wanted) {
++			if (!strnstr(text, "aptic", sizeof(text)) && !strnstr(text, "AOP", sizeof(text)) && !strnstr(text, "SPU", sizeof(text)) &&
++			    !strnstr(text, "ctuator", sizeof(text)) && !strnstr(text, "Vibrat", sizeof(text))) {
++				OSSafeReleaseNULL(s);
++				return;
++			}
++			b2l_hap_lines++;
++		}
++		for (char *c = text; *c; c++) {
++			if (*c == '\n' || *c == '\t') {
++				*c = ' ';
++			}
++		}
++		b2l_iokit_trace_lines++;
++		b2l_diag_record("B2L IOKIT %s %s found=%d %s\n", who, what, found, text);
++	}
++	OSSafeReleaseNULL(s);
++}
++/* B1L-0277 (audio): /product product-id (D94's, B2LPlatformExpert) is what MGGetProductType() matches; audiomxd's
++ * VirtualAudio needs it (ProductID 43), but backboardd aborts with it (0275: CoreAnimation wants the D94's SILManager).
++ * With b2l_product_id=2 (default) only audiomxd reads it by name; everyone else gets "not found", as before 0275.
++ * shortcut: the whole-dictionary reads (get_properties*) still list it; fine while MG asks by name. */
++static bool
++b2l_hide_product_id(IORegistryEntry *entry, const char *name)
++{
++	static int mode = -1, chip_mode = -1;
++	/* B1L-0283: /chosen chip-id and unique-chip-id (B2LPlatformExpert, synthetic) only for the Apple identity
++	 * daemons (akd: SDID/Stable-ID, anisette); b2l_chip_id=2 default, 1 every process. */
++	if (strcmp(name, "chip-id") == 0 || strcmp(name, "unique-chip-id") == 0) {
++		if (chip_mode < 0) {
++			int v = 2;
++			PE_parse_boot_argn("b2l_chip_id", &v, sizeof(v));
++			chip_mode = v;
++		}
++		if (chip_mode != 2) {
++			return false;
++		}
++		IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++		bool is_chosen = chosen == entry;
++		OSSafeReleaseNULL(chosen);
++		if (!is_chosen) {
++			return false;
++		}
++		static const char *const allowed[] = {"akd", "adid", "appleaccountd", "fairplaydeviceidentityd", "mobileactivationd"};
++		char who[32];
++		proc_selfname(who, sizeof(who));
++		for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++			if (strcmp(who, allowed[i]) == 0) {
++				return false;
++			}
++		}
++		return true;
++	}
++	if (strcmp(name, "product-id") != 0) {
++		return false;
++	}
++	if (mode < 0) {
++		int v = 2;
++		PE_parse_boot_argn("b2l_product_id", &v, sizeof(v));
++		mode = v;
++	}
++	if (mode != 2) {
++		return false;
++	}
++	IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
++	bool is_product = product == entry;
++	OSSafeReleaseNULL(product);
++	if (!is_product) {
++		return false;
++	}
++	char who[32];
++	proc_selfname(who, sizeof(who));
++	return strcmp(who, "audiomxd") != 0;
++}
++#endif /* B2L */
++
+ static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2750,6 +2885,13 @@ internal_io_service_get_matching_services(
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
+ 		kr = kIOReturnSuccess;
++#if defined(B2L)
++		if (b2l_iokit_trace_lines < 400) {
++			IOService *one = IOService::copyMatchingService(dict);
++			b2l_iokit_trace_match("services", dict, one != NULL);
++			OSSafeReleaseNULL(one);
++		}
++#endif
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}
+@@ -2833,6 +2975,9 @@ internal_io_service_get_matching_service(
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
++#if defined(B2L)
++		b2l_iokit_trace_match("service", dict, *service != NULL);
++#endif
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}
+@@ -2936,6 +3081,17 @@ internal_io_service_add_notification(
+ 			continue;
+ 		}
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++#if defined(B2L)
++		/* B1L-0159: what a traced process waits for, and whether it is there now */
++		{
++			char who[32];
++			if (b2l_iokit_trace_wanted(who, sizeof(who))) {
++				IOService * one = IOService::copyMatchingService(dict);
++				b2l_iokit_trace_match(notification_type, dict, one != NULL);
++				OSSafeReleaseNULL(one);
++			}
++		}
++#endif
+ 
+ 		if ((sym == gIOPublishNotification)
+ 		    || (sym == gIOFirstPublishNotification)) {
+@@ -3704,6 +3860,11 @@ is_io_registry_entry_get_property_bytes(
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
++#if defined(B2L)
++	if (b2l_hide_product_id(entry, property_name)) {
++		return kIOReturnNotFound;
++	}
++#endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
+ 	if (!obj) {
+@@ -3772,6 +3933,11 @@ is_io_registry_entry_get_property(
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
++#if defined(B2L)
++	if (b2l_hide_product_id(entry, property_name)) {
++		return kIOReturnNotFound;
++	}
++#endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
+ 	if (!obj) {
+@@ -3819,6 +3985,11 @@ is_io_registry_entry_get_property_recursively(
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
++#if defined(B2L)
++	if (b2l_hide_product_id(entry, property_name)) {
++		return kIOReturnNotFound;
++	}
++#endif
+ 
+ 	obj = entry->copyProperty( property_name,
+ 	    IORegistryEntry::getPlane( plane ), options );
+@@ -4009,6 +4180,11 @@ is_io_registry_entry_get_property_bin_buf(
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
++#if defined(B2L)
++	if (b2l_hide_product_id(entry, property_name)) {
++		return kIOReturnNotFound;
++	}
++#endif
+ 
+ 	sym = OSSymbol::withCString(property_name);
+ 	if (!sym) {
+@@ -4392,6 +4568,15 @@ is_io_service_open_extended(
+ 
+ 	CHECK( IOService, _service, service );
+ 
++#if defined(B2L)
++	{
++		char who[32];
++		if (b2l_iokit_trace_wanted(who, sizeof(who))) {
++			b2l_iokit_trace_lines++;
++			b2l_diag_record("B2L IOKIT %s open %s type %u\n", who, service->getMetaClass()->getClassName(), connect_type);
++		}
++	}
++#endif
+ 	if (!owningTask) {
+ 		return kIOReturnBadArgument;
+ 	}
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 186c3a9..55c6d17 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -15715,7 +15715,7 @@ OSKext::foreachKextInBacktrace(
+ 		IOLockLock(sKextSummariesLock);
+ 	}
+ 
+-	for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (uint32_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary * summary;
+ 
+ 		summary = gLoadedKextSummaries->summaries + i;
+@@ -15771,7 +15771,7 @@ OSKext::summaryForAddress(uintptr_t addr)
+ #if  __has_feature(ptrauth_calls)
+ 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
+ #endif /*  __has_feature(ptrauth_calls) */
+-	for (unsigned i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (unsigned i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary *summary = &gLoadedKextSummaries->summaries[i];
+ 		if (!summary->address) {
+ 			continue;
+@@ -15902,7 +15902,7 @@ static OSKextLoadedKextSummary *
+ findSummary(uint32_t tagID)
+ {
+ 	OSKextLoadedKextSummary * summary;
+-	for (size_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++	for (size_t i = 0; gLoadedKextSummaries && i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		summary = gLoadedKextSummaries->summaries + i;
+ 		if (summary->loadTag == tagID) {
+ 			return summary;

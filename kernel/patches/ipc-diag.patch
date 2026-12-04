@@ -1,0 +1,1024 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 0906700..b79a3b7 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -27,6 +27,9 @@
+ #include <sys/kdebug.h>
+ #include <sys/sysent.h>
+ #include <sys/sysproto.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_diag.h>
++#endif
+ #include <sys/kauth.h>
+ #include <sys/bitstring.h>
+ 
+@@ -177,9 +180,15 @@ unix_syscall(
+ 	}
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++    b2l_diag_wait("syscall",code,get_saved_state_reg(state,0),get_saved_state_reg(state,1));
++#endif
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++    b2l_diag_syscall(code,error,(const uint64_t*)uthread->uu_arg);
++#endif
+ 
+ #if CONFIG_MACF
+ skip_syscall:
+diff --git a/bsd/kern/kern_core.c b/bsd/kern/kern_core.c
+index b422eaa..cae7792 100644
+--- a/bsd/kern/kern_core.c
++++ b/bsd/kern/kern_core.c
+@@ -86,7 +86,7 @@ kern_return_t thread_getstatus(thread_t act, int flavor,
+     thread_state_t tstate, mach_msg_type_number_t *count);
+ void task_act_iterate_wth_args(task_t, void (*)(thread_t, void *), void *);
+ 
+-#ifdef SECURE_KERNEL
++#if defined(SECURE_KERNEL) || (defined(B2L) && XNU_TARGET_OS_OSX)   /* B1L-0395: a dying launchd took minutes to dump */
+ __XNU_PRIVATE_EXTERN int do_coredump = 0;       /* default: don't dump cores */
+ #else
+ __XNU_PRIVATE_EXTERN int do_coredump = 1;       /* default: dump cores */
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..9c7286f 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -8815,6 +8815,17 @@ kev_attach(struct socket *so, __unused int proto, __unused struct proc *p)
+ 
+ 	ev_pcb->evp_socket = so;
+ 	ev_pcb->evp_vendor_code_filter = 0xffffffff;
++#if defined(B2L)
++	/* B1L-0158: does configd open its kernel event socket (Wi-Fi: en0 never reaches its interface list) */
++	{
++		static unsigned said;
++		char who[32] = "?";
++		proc_selfname(who, sizeof(who));
++		if (strcmp(who, "configd") == 0 && said++ < 20) {
++			printf("B2L KEV: configd opens an event socket %p\n", so);
++		}
++	}
++#endif
+ 
+ 	so->so_pcb = (caddr_t) ev_pcb;
+ 	lck_rw_lock_exclusive(&kev_rwlock);
+@@ -8922,12 +8933,20 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
+ 		total_size += event_msg->dv[i].data_length;
+ 	}
+ 
+-	if (total_size > MLEN) {
+-		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+-		return EMSGSIZE;
+-	}
++#if defined(B2L)
++	/* B1L-0204: Apple80211's ASSOC_DONE of iOS 26 carries 464 bytes (bsd/dev/b2l_hakios_apple80211.c): a cluster */
++	if (total_size > MLEN && total_size <= MCLBYTES) {
++		m = m_getcl(wait, MT_DATA, 0);
++	} else
++#endif
++	{
++		if (total_size > MLEN) {
++			os_atomic_inc(&kevtstat.kes_toobig, relaxed);
++			return EMSGSIZE;
++		}
+ 
+-	m = m_get(wait, MT_DATA);
++		m = m_get(wait, MT_DATA);
++	}
+ 	if (m == 0) {
+ 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
+ 		return ENOMEM;
+@@ -9048,6 +9067,17 @@ kev_control(struct socket *so,
+ 		ev_pcb->evp_vendor_code_filter = kev_req->vendor_code;
+ 		ev_pcb->evp_class_filter = kev_req->kev_class;
+ 		ev_pcb->evp_subclass_filter  = kev_req->kev_subclass;
++#if defined(B2L)
++		{
++			static unsigned said;
++			char who[32] = "?";
++			proc_selfname(who, sizeof(who));
++			if (strcmp(who, "configd") == 0 && said++ < 20) {
++				printf("B2L KEV: configd filter %p vendor %u class %u subclass %u\n", so,
++				    kev_req->vendor_code, kev_req->kev_class, kev_req->kev_subclass);
++			}
++		}
++#endif
+ 		break;
+ 	case SIOCGKEVFILT:
+ 		ev_pcb = (struct kern_event_pcb *) so->so_pcb;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b5633e4..697dcbe 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -77,6 +77,10 @@
+ #include <stdatomic.h>
+ 
+ #include <sys/param.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_early.h>
++#include <arm/thread.h>
++#endif
+ #include <sys/systm.h>
+ #include <sys/ioctl.h>
+ #include <sys/proc_internal.h>
+@@ -1647,6 +1651,24 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++#if defined(B2L) && XNU_TARGET_OS_OSX
++	/* B1L-0405: early daemon killed without a delivered signal (abort_with_payload, guard, crash...). */
++	if ((proc_pid(p) > 1 && WTERMSIG(rv) != 0) || strcmp(proc_best_name(p), "WindowServer") == 0 || strcmp(proc_best_name(p), "lsd") == 0 ||
++	    strcmp(proc_best_name(p), "opendirectoryd") == 0 || strcmp(proc_best_name(p), "hidd") == 0) {
++		extern void b2l_user_bt(const char *tag);
++		printf("B2L EXITR: pid %d (%s) rv 0x%x ns %u code 0x%llx by pid %d\n", proc_pid(p), proc_best_name(p), rv,
++		    exit_reason ? exit_reason->osr_namespace : 0, exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL,
++		    proc_pid(current_proc()));
++		extern char b2l_diag_line[640];
++		scnprintf(b2l_diag_line, sizeof(b2l_diag_line), "EXITR pid %d rv %x ns %u code %llx by %d",
++		    proc_pid(p), rv, exit_reason ? exit_reason->osr_namespace : 0,
++		    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL, proc_pid(current_proc()));
++		if (current_proc() == p) {
++			b2l_user_bt("exit");
++		}
++	}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -1979,6 +2001,13 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 
+ 	char *exit_reason_desc = exit_reason_get_string_desc(p->p_exit_reason);
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++    b2l_early_critical_exit(proc_getpid(p),
++        p->p_exit_reason==OS_REASON_NULL?0:p->p_exit_reason->osr_namespace,
++        p->p_exit_reason==OS_REASON_NULL?0:p->p_exit_reason->osr_code,
++        WTERMSIG(rv),WEXITSTATUS(rv),exit_reason_desc);
++#endif
++
+ 	if (p->p_exit_reason == OS_REASON_NULL) {
+ 		printf("pid %d exited -- no exit reason available -- (signal %d, exit %d)\n",
+ 		    proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv));
+@@ -2021,6 +2050,66 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Existing diagnostic boot parameter, bounded per process class. Keep this
++ * separate from the 96-byte system-event payload and the first-eight-exits
++ * sample budget. backtrace_user is already used below for crash processing. */
++/* Only a few pointers from selected crashing processes, never a heap scan. */
++static void
++b2l_trace_crash_text(int pid, const char *label, uint64_t address)
++{
++	char text[256]; size_t length = 0;
++	if (!address || copyinstr((user_addr_t)address, text, sizeof(text), &length) || length < 5) return;
++	for (size_t i = 0; i + 1 < length; i++)
++		if ((unsigned char)text[i] < 32 || (unsigned char)text[i] > 126) return;
++	b2l_early_trace("B2L FAULTMSG: pid=%d %s=%.255s\n", pid, label, text);
++}
++
++static void
++b2l_trace_crash(proc_t p, int rv, struct uthread *ut)
++{
++	static unsigned samples[14];
++	const char *names[] = { "SpringBoard", "usermanagerd", "UserEventAgent",
++	    "securityd", "ManagedSettings", "mobileactivat", "lsd",
++	    "cryptexd", "appprotectiond", "passd", "backboardd",
++	    "appplaceholdersy", "familycircled", "assetsd" };
++	unsigned slot;
++	if (!exception_log_max_pid || proc_getpid(p) > exception_log_max_pid ||
++	    p != current_proc() || (!rv && !ut->uu_exception)) return;
++	for (slot = 0; slot < 14; slot++)
++		if (!strncmp(p->p_comm, names[slot], strlen(names[slot]))) break;
++	if (slot == 14 || __atomic_fetch_add(&samples[slot], 1, __ATOMIC_RELAXED) >= 4) return;
++	const char *desc = exit_reason_get_string_desc(p->p_exit_reason);
++	b2l_early_trace("B2L CRASH: %s[%d] status=0x%x exception=%u code=0x%llx sub=0x%llx\n",
++	    p->p_comm, proc_getpid(p), rv, ut->uu_exception,
++	    (uint64_t)ut->uu_code, (uint64_t)ut->uu_subcode);
++	if (p->p_exit_reason != OS_REASON_NULL)
++		b2l_early_trace("B2L REASON: pid=%d ns=%u code=0x%llx desc=%.256s\n",
++		    proc_getpid(p), p->p_exit_reason->osr_namespace,
++		    p->p_exit_reason->osr_code, desc ? desc : "none");
++	arm_saved_state_t *state = get_user_regs(current_thread());
++	if (state && is_saved_state64(state)) {
++		uint64_t fp = get_saved_state_fp(state), arg = 0;
++		b2l_early_trace("B2L FAULTREG: pid=%d pc=0x%llx sp=0x%llx fp=0x%llx x0=0x%llx x19=0x%llx\n",
++		    proc_getpid(p), (uint64_t)get_saved_state_pc(state),
++		    (uint64_t)get_saved_state_sp(state), fp,
++		    (uint64_t)get_saved_state_reg(state, 0), (uint64_t)get_saved_state_reg(state, 19));
++		b2l_trace_crash_text(proc_getpid(p), "x0", get_saved_state_reg(state, 0));
++		b2l_trace_crash_text(proc_getpid(p), "x19", get_saved_state_reg(state, 19));
++		/* AArch64 variadic fatal helpers put their first stack argument here.
++		 * Failed copyin is expected for other frames; never dereference directly. */
++		if (fp && fp <= UINT64_MAX - 16 && !copyin((user_addr_t)(fp + 16), &arg, sizeof(arg)))
++			b2l_trace_crash_text(proc_getpid(p), "frame_arg", arg);
++	}
++	uintptr_t bt[12];
++	struct backtrace_user_info info = BTUINFO_INIT;
++	unsigned frames = backtrace_user(bt, 12, NULL, &info);
++	b2l_early_trace("B2L BT: pid=%d frames=%u error=%d\n", proc_getpid(p), frames, info.btui_error);
++	for (unsigned i = 0; i < frames && i < 12; i++)
++		b2l_early_trace("B2L BT: pid=%d frame=%u pc=0x%llx\n", proc_getpid(p), i, (uint64_t)bt[i]);
++}
++#endif
++
+ void
+ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ {
+@@ -2036,7 +2125,21 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	bool corpse_source = false;
+ 	task_t task = proc_task(p);
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_trace_crash(p, rv, ut);
++#endif
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* Before PID 1's critical-exit handler can panic or start a coredump. */
++	if (p == current_proc()) {
++		static unsigned exit_samples;
++		if (exit_samples < 8 || p == initproc) {
++			++exit_samples;
++			b2l_early_trace("B2L EXIT: %s[%d] status=0x%x exception=%u code=0x%llx sub=0x%llx\n",
++			    p->p_comm, proc_getpid(p), rv, ut->uu_exception, (uint64_t)ut->uu_code, (uint64_t)ut->uu_subcode);
++		}
++	}
++#endif
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index c25ed3f..9848cb1 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1139,6 +1139,12 @@ __pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
+ 	}
+ 
+ 	if (signum) {
++#if defined(B2L) && XNU_TARGET_OS_OSX
++		if (signum == SIGABRT && proc_pid(p) < 64) {
++			extern void b2l_user_bt(const char *tag);
++			b2l_user_bt("abort");
++		}
++#endif
+ 		psignal_uthread(target_act, signum);
+ 	}
+ out:
+@@ -2067,6 +2073,39 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ 	if ((u_int)signum >= NSIG || signum == 0) {
+ 		panic("psignal: bad signal number %d", signum);
+ 	}
++#if defined(B2L) && XNU_TARGET_OS_OSX
++	/* B1L-0404: who sends SIGABRT to an early daemon, and from where. */
++	if (signum == SIGABRT && p != PROC_NULL && proc_pid(p) < 64) {
++		extern void b2l_user_bt(const char *tag);
++		printf("B2L SIGABRT: to pid %d (%s) from pid %d (%s) flavor %d\n", proc_pid(p), proc_best_name(p),
++		    proc_pid(current_proc()), proc_best_name(current_proc()), flavor);
++		b2l_user_bt("sig");
++	}
++#if XNU_TARGET_OS_OSX
++	/* B1L-0425: the hang watchdog kills whatever starts slowly on the S10 (WindowServer, opendirectoryd...):
++	 * its SIGKILLs are dropped and said, so slow daemons get to finish starting. */
++	if (signum == SIGKILL && p != PROC_NULL && current_proc() != p &&
++	    (strcmp(proc_best_name(current_proc()), "spindump") == 0 || strcmp(proc_best_name(current_proc()), "symptomsd") == 0 ||
++	    strcmp(proc_best_name(current_proc()), "watchdogd") == 0)) {
++		printf("B2L WATCHDOG: SIGKILL to pid %d (%s) from %s dropped\n", proc_pid(p), proc_best_name(p),
++		    proc_best_name(current_proc()));
++		os_reason_free(signal_reason);
++		return;
++	}
++#endif
++	/* B1L-0417: who SIGKILLs lsd / WindowServer, with which reason. B1L-0425: every SIGKILL from another process. */
++	if (signum == SIGKILL && p != PROC_NULL &&
++	    (current_proc() != p || strcmp(proc_best_name(p), "lsd") == 0 || strcmp(proc_best_name(p), "WindowServer") == 0 ||
++	    strcmp(proc_best_name(p), "opendirectoryd") == 0)) {
++		printf("B2L SIGKILL: to pid %d (%s) from pid %d (%s) flavor %d ns %u code 0x%llx\n", proc_pid(p), proc_best_name(p),
++		    proc_pid(current_proc()), proc_best_name(current_proc()), flavor,
++		    signal_reason ? signal_reason->osr_namespace : 0, signal_reason ? (unsigned long long)signal_reason->osr_code : 0ULL);
++		if (current_proc() == p) {
++			extern void b2l_user_bt(const char *tag);
++			b2l_user_bt("selfkill");
++		}
++	}
++#endif
+ 
+ 	mask = sigmask(signum);
+ 	prop = sigprop[signum];
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index edac75b..beff764 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -158,6 +158,135 @@
+ /* for entitlement check */
+ #include <IOKit/IOBSD.h>
+ 
++#include <pexpert/arm64/board_config.h>   /* B1L-0155: defines B2L */
++#if defined(B2L)
++/* B1L-0155 (WiFi diagnostic, read only): what wifid writes to its standard error, into the
++ * persistent log. wifid is started with OS_ACTIVITY_DT_MODE=YES (b2l_exec_graphics_diag.h),
++ * so its os_log messages are mirrored there. Only the process named "wifid", only fd 2, only
++ * write/writev; at most 1500 lines a boot. Kill switch: b2l_wifid_log=0. */
++#include <arm64/b2l_diag.h>
++#include <pexpert/pexpert.h>
++static unsigned b2l_wifid_err_lines;
++static bool
++b2l_wifid_err_wanted(struct proc *p, int fd)
++{
++	static int on = -1;
++	if (fd != 2 || b2l_wifid_err_lines >= 1500) {
++		return false;
++	}
++	if (on < 0) {
++		int v = 1;
++		PE_parse_boot_argn("b2l_wifid_log", &v, sizeof(v));
++		on = v ? 1 : 0;
++	}
++	char name[32];
++	proc_name(proc_pid(p), name, sizeof(name));
++#if XNU_TARGET_OS_OSX
++	/* B2L macOS boot: echo early daemons' stderr (pid < 64) to find why they abort. */
++	if (on && ((proc_pid(p) > 1 && proc_pid(p) < 64) || strcmp(name, "WindowServer") == 0)) {
++		return true;
++	}
++#endif
++	return on && strcmp(name, "wifid") == 0;
++}
++static void
++b2l_wifid_err_lines_out(char *text, size_t n)
++{
++	text[n] = 0;
++	for (char *line = text; *line && b2l_wifid_err_lines < 1500;) {
++		char *end = strchr(line, '\n');
++		if (end) {
++			*end = 0;
++		}
++		for (char *c = line; *c; c++) {
++			if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7e) {
++				*c = '.';
++			}
++		}
++		if (*line) {
++			b2l_wifid_err_lines++;
++			b2l_diag_record("B2L WIFID| %s\n", line);
++		}
++		if (!end) {
++			break;
++		}
++		line = end + 1;
++	}
++}
++/* B1L-0377: every program's standard error (its os_log messages with OS_ACTIVITY_DT_MODE) to the USB host, while it
++ * has the port open (redwood_dwc3.c; boot-arg b2l_oslog_usb=0 stops it). Up to 1024 bytes a write. */
++extern bool redwood_usb_ulog_open(void);
++extern void redwood_usb_ulog(const char *name, const char *text, size_t n);
++static void
++b2l_usb_err_write(struct proc *p, int fd, user_addr_t buf, user_size_t len, user_addr_t iovp, int iovcnt)
++{
++	if (fd != 2 || !redwood_usb_ulog_open()) {
++		return;
++	}
++	char text[1024], name[32];
++	size_t n = 0;
++	if (iovcnt == 0) {
++		n = len < sizeof(text) ? (size_t)len : sizeof(text);
++		if (n == 0 || copyin(buf, text, n)) {
++			return;
++		}
++	} else {
++		struct user64_iovec iov[8];
++		int cnt = iovcnt < 8 ? iovcnt : 8;
++		if (iovcnt < 0 || !proc_is64bit(p) || copyin(iovp, iov, cnt * sizeof(iov[0]))) {
++			return;
++		}
++		for (int i = 0; i < cnt && n < sizeof(text); i++) {
++			size_t take = iov[i].iov_len < sizeof(text) - n ? (size_t)iov[i].iov_len : sizeof(text) - n;
++			if (take && copyin((user_addr_t)iov[i].iov_base, text + n, take) == 0) {
++				n += take;
++			}
++		}
++	}
++	proc_name(proc_pid(p), name, sizeof(name));
++	redwood_usb_ulog(name, text, n);
++}
++static void
++b2l_wifid_err_write(struct proc *p, int fd, user_addr_t buf, user_size_t len)
++{
++	b2l_usb_err_write(p, fd, buf, len, 0, 0);
++	if (!b2l_wifid_err_wanted(p, fd) || len == 0) {
++		return;
++	}
++	char text[481];
++	size_t n = len < 480 ? (size_t)len : 480;
++	if (copyin(buf, text, n) == 0) {
++		b2l_wifid_err_lines_out(text, n);
++	}
++}
++static void
++b2l_wifid_err_writev(struct proc *p, int fd, user_addr_t iovp, int iovcnt)
++{
++	if (iovcnt > 0) {
++		b2l_usb_err_write(p, fd, 0, 0, iovp, iovcnt);
++	}
++	if (!b2l_wifid_err_wanted(p, fd) || iovcnt <= 0 || !proc_is64bit(p)) {
++		return;
++	}
++	struct user64_iovec iov[8];
++	int cnt = iovcnt < 8 ? iovcnt : 8;
++	if (copyin(iovp, iov, cnt * sizeof(iov[0]))) {
++		return;
++	}
++	char text[481];
++	size_t n = 0;
++	for (int i = 0; i < cnt && n < 480; i++) {
++		size_t take = iov[i].iov_len < 480 - n ? (size_t)iov[i].iov_len : 480 - n;
++		if (take && copyin((user_addr_t)iov[i].iov_base, text + n, take) == 0) {
++			n += take;
++		}
++	}
++	if (n) {
++		b2l_wifid_err_lines_out(text, n);
++	}
++}
++#endif /* B2L */
++
+ /* XXX should be in a header file somewhere */
+ extern kern_return_t IOBSDGetPlatformUUID(__darwin_uuid_t uuid, mach_timespec_t timeoutp);
+ 
+@@ -700,6 +829,9 @@ write_internal(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte,
+ int
+ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
+ {
++#if defined(B2L)
++	b2l_wifid_err_write(p, uap->fd, uap->cbuf, uap->nbyte);
++#endif
+ 	return write_internal(p, uap->fd, uap->cbuf, uap->nbyte, (off_t)-1, 0,
+ 	           NULL, retval);
+ }
+@@ -797,6 +929,9 @@ out:
+ int
+ writev_nocancel(struct proc *p, struct writev_nocancel_args *uap, user_ssize_t *retval)
+ {
++#if defined(B2L)
++	b2l_wifid_err_writev(p, uap->fd, uap->iovp, uap->iovcnt);
++#endif
+ 	return writev_uio(p, uap->fd, uap->iovp, uap->iovcnt, 0, 0, NULL, retval);
+ }
+ 
+diff --git a/bsd/net/rtsock.c b/bsd/net/rtsock.c
+index b2784ac..117c904 100644
+--- a/bsd/net/rtsock.c
++++ b/bsd/net/rtsock.c
+@@ -2500,6 +2500,18 @@ sysctl_rtsock SYSCTL_HANDLER_ARGS
+ 	if (w.w_tmem != NULL) {
+ 		kfree_data_sized_by(w.w_tmem, w.w_tmemsize);
+ 	}
++#if defined(B2L)
++	/* B1L-0158: configd's interface list (getifaddrs = NET_RT_IFLIST2): does it get one, and how big */
++	if (w.w_op == NET_RT_IFLIST || w.w_op == NET_RT_IFLIST2) {
++		static unsigned said;
++		char who[32] = "?";
++		proc_selfname(who, sizeof(who));
++		if (strcmp(__unsafe_null_terminated_from_indexable(who), "configd") == 0 && said++ < 20) {
++			printf("B2L RTSOCK: configd op %d af %u -> error %d, %lld bytes%s\n", w.w_op, af, error,
++			    (long long)req->oldidx, req->oldptr == USER_ADDR_NULL ? " (size query)" : "");
++		}
++	}
++#endif
+ 	return error;
+ }
+ 
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 6824ed8..6e4dc84 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -28,6 +28,9 @@
+ 
+ #include <IOKit/system.h>
+ #include <IOKit/IOService.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_diag.h>
++#endif
+ #include <libkern/OSDebug.h>
+ #include <libkern/c++/OSAllocation.h>
+ #include <libkern/c++/OSContainers.h>
+@@ -5396,7 +5399,9 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++#if !defined(ARM64_BOARD_CONFIG_B2L)
+ 	assert(iomediaClass);
++#endif
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+@@ -5407,7 +5412,7 @@ IOService::publishHiddenMedia(IOService * parent)
+ 
+ 	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
+ 
+-	if (wasHiding) {
++	if (wasHiding && iomediaClass) {
+ 		iomediaClass->applyToInstances(publishHiddenMediaApplier, &ctx);
+ 	}
+ 	if (ctx.services) {
+@@ -5449,7 +5454,12 @@ IOService::setRootMedia(IOService * root)
+ 	bool unhide;
+ 
+ 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* No IOStorageFamily means no IOService owns the native BSD root device. */
++	if (!ioblockstoragedriverClass) root = NULL;
++#else
+ 	assert(ioblockstoragedriverClass);
++#endif
+ 
+ 	while (root) {
+ 		if (root->metaCast(ioblockstoragedriverClass)) {
+@@ -6721,6 +6731,12 @@ IOService::waitForMatchingServiceWithToken( OSDictionary * matching,
+ 		return NULL;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++    OSString *cls=OSDynamicCast(OSString,matching->getObject(kIOProviderClassKey));
++    OSString *name=OSDynamicCast(OSString,matching->getObject(kIONameMatchKey));
++    b2l_diag_service(cls?cls->getCStringNoCopy():NULL,name?name->getCStringNoCopy():NULL,timeout);
++#endif
++
+ 	result = NULL;
+ 	cancelArgs.ref = &result;
+ 	cancelArgs.canceled = false;
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index 181b47f..dd85f13 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -27,6 +27,9 @@
+  */
+ 
+ #ifdef  MACH_BSD
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_diag.h>
++#endif
+ #include <mach_ldebug.h>
+ 
+ #include <mach/kern_return.h>
+@@ -296,6 +299,10 @@ mach_syscall(struct arm_saved_state *state)
+ 
+ 
+ 	retval = mach_call(&args);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* User stack reads only after the native trap returns, with no IPC locks. */
++	b2l_diag_checkpoint();
++#endif
+ 
+ skip_machcall:
+ 
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 190e5d2..5793fd2 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -70,6 +70,9 @@
+  *	Operations on kernel messages.
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_diag.h>
++#endif
+ #include <mach/mach_types.h>
+ #include <mach/boolean.h>
+ #include <mach/kern_return.h>
+@@ -4856,6 +4859,13 @@ ipc_kmsg_put_to_user(
+ 		goto out;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (mr == MACH_MSG_SUCCESS) {
++		b2l_diag_receive(msg_rcv_addr, msgr->msgr_msg_size,
++		    msgr->msgr_trailer_size, recv_bufs->recv_msg_addr,
++		    recv_bufs->recv_msg_size, options);
++	}
++#endif
+ out:
+ 	if (mr == MACH_RCV_INVALID_DATA) {
+ 		msgr->msgr_msg_size     = 0;
+diff --git a/osfmk/ipc/ipc_notify.c b/osfmk/ipc/ipc_notify.c
+index 68f7bfc..8c6b300 100644
+--- a/osfmk/ipc/ipc_notify.c
++++ b/osfmk/ipc/ipc_notify.c
+@@ -63,6 +63,10 @@
+  *	Notification-sending functions.
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_diag.h>
++#include <vm/vm_kern.h>
++#endif
+ #include <mach/port.h>
+ #include <mach/mach_notify.h>
+ #include <kern/ipc_kobject.h>
+@@ -180,6 +184,12 @@ ipc_notify_no_senders_kobject(ipc_port_t port, mach_port_mscount_t mscount)
+ void
+ ipc_notify_send_once_and_unlock(ipc_port_t port)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* Scalar snapshots under the native lock; no extra lock/copy/allocation. */
++	uint64_t diag_key = VM_KERNEL_ADDRPERM((uintptr_t)port);
++	uint64_t diag_context = port->ip_reply_context;
++	uint32_t diag_receiver = ip_get_receiver_name(port);
++#endif
+ 	/*
+ 	 * clear any reply context:
+ 	 * no one will be sending the response b/c we are destroying
+@@ -195,6 +205,10 @@ ipc_notify_send_once_and_unlock(ipc_port_t port)
+ 		ipc_port_release_sonce_and_unlock(port);
+ 	} else {
+ 		ip_mq_unlock(port);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		/* Still own the original sonce ref. Only kernel stack data here. */
++		b2l_diag_sonce(diag_key, diag_receiver, diag_context);
++#endif
+ 		(void)mach_notify_send_once(port);
+ 	}
+ 	/* send-once right consumed */
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index afaaf38..92d3b71 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -71,6 +71,9 @@
+  */
+ 
+ #include <mach/mach_types.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_diag.h>
++#endif
+ #include <mach/kern_return.h>
+ #include <mach/port.h>
+ #include <mach/message.h>
+@@ -347,6 +350,13 @@ mach_msg_receive_results(
+ 	/* auto redeem the voucher in the message */
+ 	ipc_voucher_receive_postprocessing(kmsg, options);
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* Snapshot kernel port identities before copyout replaces them with names. */
++	mach_msg_header_t *diag_hdr = ikm_header(kmsg);
++	b2l_diag_ports(1, diag_hdr->msgh_id, diag_hdr->msgh_bits,
++	    VM_KERNEL_ADDRPERM((uintptr_t)diag_hdr->msgh_remote_port),
++	    VM_KERNEL_ADDRPERM((uintptr_t)diag_hdr->msgh_local_port), 0, 0);
++#endif
+ 	/* Save destination port context for the trailer before copyout */
+ 	msgr.msgr_context = ikm_header(kmsg)->msgh_remote_port->ip_context;
+ 
+@@ -701,6 +711,12 @@ mach_msg_trap_send(
+ 	 * Now that we have validated send_msg_size, send_aux_size and
+ 	 * send_dsc_count, copy in the message.
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++    b2l_diag_ipc(0,send_uctx->send_msg_addr,send_uctx->send_msg_size,
++        send_uctx->send_header.msgh_bits,send_uctx->send_header.msgh_id,
++        send_uctx->send_header.msgh_remote_port,send_uctx->send_header.msgh_local_port,
++        send_uctx->send_dsc_count);
++#endif
+ 	kmsg = ipc_kmsg_alloc(send_uctx->send_msg_size, send_uctx->send_aux_size,
+ 	    send_uctx->send_dsc_count, IPC_KMSG_ALLOC_USER);
+ 	if (kmsg == IKM_NULL) {
+@@ -721,6 +737,13 @@ mach_msg_trap_send(
+ 		return mr;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	mach_msg_header_t *diag_hdr = ikm_header(kmsg);
++	b2l_diag_ports(0, diag_hdr->msgh_id, diag_hdr->msgh_bits,
++	    VM_KERNEL_ADDRPERM((uintptr_t)diag_hdr->msgh_remote_port),
++	    VM_KERNEL_ADDRPERM((uintptr_t)diag_hdr->msgh_local_port),
++	    send_uctx->send_header.msgh_remote_port, send_uctx->send_header.msgh_local_port);
++#endif
+ 	mr = ipc_kmsg_send(kmsg, options, msg_timeout);
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+@@ -761,6 +784,9 @@ mach_msg_trap_receive(
+ 	mach_msg_return_t  mr = MACH_MSG_SUCCESS;
+ 
+ 	assert(option64 & MACH64_RCV_MSG);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++    b2l_diag_wait("mach-recv",rcv_name,option64,msg_timeout);
++#endif
+ 
+ 	mr = ipc_mqueue_copyin(space, rcv_name, &object);
+ 	if (mr != MACH_MSG_SUCCESS) {
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+index 7ef6a22..f70527e 100644
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -101,6 +101,12 @@
+ #include <kern/coalition.h>
+ #include <ipc/ipc_service_port.h>
+ #include <kern/mach_filter.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_diag.h>
++#if CONFIG_MACF
++#include <arm64/b2l_mach_filter.h>
++#endif
++#endif
+ #include <IOKit/IOBSD.h>
+ 
+ #if IMPORTANCE_INHERITANCE
+@@ -2611,6 +2617,22 @@ mach_port_construct(
+ 		kr = ipc_service_port_derive_sblabel(options->service_port_name,
+ 		    &label, options->flags);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L) && CONFIG_MACF
++	else if (label.io_type == IOT_CONNECTION_PORT &&
++	    options->service_port_name == MPO_ANONYMOUS_SERVICE &&
++	    !(options->flags & MPO_IMMOVABLE_RECEIVE)) {
++		/* Native anonymous forward channel: no named service to derive from.
++		 * Allocate only when B2L owns the callback table; native ipc_port_alloc
++		 * takes label ownership and frees it on allocation failure. */
++		void *anonymous_label = NULL;
++		kr = b2l_mach_filter_anonymous_connection(options->flags,
++		    options->service_port_name, &anonymous_label);
++		label.iol_connection = anonymous_label;
++		if (anonymous_label && (options->flags & MPO_FILTER_MSG)) {
++			label.io_filtered = true;
++		}
++	}
++#endif
+ 	if (kr != KERN_SUCCESS) {
+ 		return kr;
+ 	}
+@@ -2671,8 +2693,29 @@ mach_port_construct(
+ 		port->ip_context = context;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* Scalar snapshots only while locked. Never dereference these labels after
++	 * unlock: the native port owns their lifetime. No raw kernel pointers. */
++	void *b2l_construct_label = NULL;
++	if (ip_is_any_service_port_type(label.io_type)) {
++		b2l_construct_label = label.iol_service->ispl_sblabel;
++	} else if (ip_is_bootstrap_port_type(label.io_type)) {
++		b2l_construct_label = label.iol_bootstrap->ispl_sblabel;
++	} else if (label.io_type == IOT_CONNECTION_PORT) {
++		b2l_construct_label = label.iol_connection;
++	}
++	uint64_t b2l_construct_key = b2l_construct_label ?
++	    VM_KERNEL_ADDRPERM((uintptr_t)b2l_construct_label) : 0;
++	uint32_t b2l_construct_type = label.io_type;
++	uint64_t b2l_construct_port = VM_KERNEL_ADDRPERM((uintptr_t)port);
++#endif
+ 	/* Unlock port */
+ 	ip_mq_unlock(port);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_diag_mach_construct(*name, options->flags,
++	    port_type_flag == MPO_CONNECTION_PORT ? options->service_port_name : MACH_PORT_NULL,
++	    b2l_construct_type, b2l_construct_port, b2l_construct_key, KERN_SUCCESS);
++#endif
+ 
+ 	return KERN_SUCCESS;
+ }
+@@ -2957,36 +3000,58 @@ mach_port_is_connection_for_service(
+ 	struct ipc_conn_port_label *conn_port_sblabel = NULL;
+ 
+ 	kern_return_t ret;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	uint32_t b2l_service_type = UINT32_MAX, b2l_connection_type = UINT32_MAX;
++	uint64_t b2l_service_key = 0, b2l_connection_key = 0;
++	uint64_t b2l_service_port = 0, b2l_connection_port = 0;
++#define B2L_MACH_VALIDATE_RETURN(value, stage) do { \
++	kern_return_t b2l_result = (value); \
++	b2l_diag_mach_validate(connection_port_name, service_port_name, \
++	    b2l_service_type, b2l_service_port, b2l_service_key, b2l_connection_type, \
++	    b2l_connection_port, b2l_connection_key, b2l_result, (stage)); \
++	return b2l_result; \
++} while (0)
++#else
++#define B2L_MACH_VALIDATE_RETURN(value, stage) return (value)
++#endif
+ 
+ 	if (space == IS_NULL) {
+-		return KERN_INVALID_TASK;
++		B2L_MACH_VALIDATE_RETURN(KERN_INVALID_TASK, 0);
+ 	}
+ 
+ 	if (!MACH_PORT_VALID(connection_port_name) || !MACH_PORT_VALID(service_port_name)) {
+-		return KERN_INVALID_NAME;
++		B2L_MACH_VALIDATE_RETURN(KERN_INVALID_NAME, 0);
+ 	}
+ 
+ 	if (!filter_policy_id) {
+-		return KERN_INVALID_ARGUMENT;
++		B2L_MACH_VALIDATE_RETURN(KERN_INVALID_ARGUMENT, 0);
+ 	}
+ 
+ 	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
+-		return KERN_NOT_SUPPORTED;
++		B2L_MACH_VALIDATE_RETURN(KERN_NOT_SUPPORTED, 0);
+ 	}
+ 
+ 	ret = ipc_port_translate_receive(space, service_port_name, &service_port);
+ 	if (ret) {
+-		return ret;
++		B2L_MACH_VALIDATE_RETURN(ret, 1);
+ 	}
+ 
+ 	label = ip_label_get(service_port);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_service_type = label.io_type;
++	b2l_service_port = VM_KERNEL_ADDRPERM((uintptr_t)service_port);
++#endif
+ 	if (!ip_is_any_service_port_type(label.io_type)) {
+ 		ip_mq_unlock_label_put(service_port, &label);
+-		return KERN_INVALID_CAPABILITY;
++		B2L_MACH_VALIDATE_RETURN(KERN_INVALID_CAPABILITY, 2);
+ 	}
+ 
+ 	/* Port is locked and active */
+ 	service_port_sblabel = label.iol_service->ispl_sblabel;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_service_key = service_port_sblabel ?
++	    VM_KERNEL_ADDRPERM((uintptr_t)service_port_sblabel) : 0;
++#endif
+ 	if (service_port_sblabel) {
+ 		mach_msg_filter_retain_sblabel_callback(service_port_sblabel);
+ 	}
+@@ -2995,19 +3060,27 @@ mach_port_is_connection_for_service(
+ 	if (!service_port_sblabel) {
+ 		/* Nothing to check */
+ 		*filter_policy_id = 0;
+-		return KERN_SUCCESS;
++		B2L_MACH_VALIDATE_RETURN(KERN_SUCCESS, 3);
+ 	}
+ 
+ 	ret = ipc_port_translate_receive(space, connection_port_name, &connection_port);
+ 	if (ret) {
+ 		mach_msg_filter_dealloc_service_port_sblabel_callback(service_port_sblabel);
+-		return ret;
++		B2L_MACH_VALIDATE_RETURN(ret, 4);
+ 	}
+ 
+ 	/* Port is locked and active */
+ 	label = ip_label_get(connection_port);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	b2l_connection_type = label.io_type;
++	b2l_connection_port = VM_KERNEL_ADDRPERM((uintptr_t)connection_port);
++#endif
+ 	if (label.io_type == IOT_CONNECTION_PORT && label.iol_connection) {
+ 		conn_port_sblabel = label.iol_connection;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++		b2l_connection_key = conn_port_sblabel ?
++		    VM_KERNEL_ADDRPERM((uintptr_t)conn_port_sblabel) : 0;
++#endif
+ 		mach_msg_filter_retain_sblabel_callback(conn_port_sblabel);
+ 	}
+ 	ip_mq_unlock_label_put(connection_port, &label);
+@@ -3016,7 +3089,10 @@ mach_port_is_connection_for_service(
+ 	ret = mach_msg_filter_get_connection_port_filter_policy_callback(service_port_sblabel,
+ 	    conn_port_sblabel, filter_policy_id);
+ 
+-	return ret;
++	/* Callback consumed both references. Only the earlier scalar snapshots
++	 * are consulted by this diagnostic, after native locks were dropped. */
++	B2L_MACH_VALIDATE_RETURN(ret, 5);
++#undef B2L_MACH_VALIDATE_RETURN
+ }
+ 
+ #if CONFIG_SERVICE_PORT_INFO
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 48f9405..272511d 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -54,6 +54,10 @@
+  * the rights to redistribute these changes.
+  */
+ 
++#if defined(__arm64__)
++#include <arm64/b2l_early.h>
++#endif
++
+ #include <mach_assert.h>
+ #include <mach_kdp.h>
+ #include <kdp/kdp.h>
+@@ -729,15 +733,17 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ 
+ #if defined(__arm64__) && (DEVELOPMENT || DEBUG)
+ 	if (!PE_arm_debug_and_trace_initialized()) {
+-		/*
+-		 * In practice this can only happen if we panicked very early,
+-		 * when only the boot CPU is online and before it has finished
+-		 * initializing the debug and trace infrastructure. We're going
+-		 * to hang soon, so let's at least make sure the message passed
+-		 * to panic() is actually logged.
+-		 */
++		/* DebuggerWithContext passes no panic format or varargs for
++		 * DBOP_DEBUGGER. B2L can also enter here after boot because its
++		 * Apple debug/trace infrastructure remains unavailable. */
+ 		char buf[EARLY_PANIC_BUFLEN];
+-		vsnprintf(buf, EARLY_PANIC_BUFLEN, db_panic_str, *db_panic_args);
++		if (db_panic_str != NULL && db_panic_args != NULL) {
++			vsnprintf(buf, sizeof(buf), db_panic_str, *db_panic_args);
++		} else {
++			/* The debugger message is data, never a format string. */
++			snprintf(buf, sizeof(buf), "%s",
++			    db_message != NULL ? db_message : "Debugger entry (no message)");
++		}
+ 		paniclog_append_noflush("%s\n", buf);
+ 	}
+ #endif
+@@ -962,6 +968,13 @@ DebuggerWithContext(unsigned int reason, void *ctx, const char *message,
+ 	previous_interrupts_state = ml_set_interrupts_enabled(FALSE);
+ 	disable_preemption();
+ 
++#if defined(B2L)
++	/* Scalar-only, bounded diagnostics before debugger hooks can fault. */
++	b2l_early_trace("B2L DEBUGGER: reason=%u caller=0x%lx context=%u options=0x%llx message=%.160s\n",
++	    reason, debugger_caller, ctx != NULL, debugger_options_mask,
++	    message != NULL ? message : "(null)");
++#endif
++
+ 	/* track depth of debugger/panic entry */
+ 	CPUDEBUGGERCOUNT++;
+ 
+@@ -1257,6 +1270,9 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 	read_lbr();
+ #endif
+ 
++#if defined(B2L)
++	b2l_early_panic(panic_format_str, panic_args);
++#endif
+ 	/* For very early panics before XNU serial initialization. */
+ 	if (PE_kputc == NULL) {
+ 		char buf[EARLY_PANIC_BUFLEN];
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 29d7dbe..b2e4648 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -89,6 +89,9 @@
+ 
+ #include <vm/vm_map_xnu.h>
+ #include <vm/vm_map.h>
++#if defined(B2L) && XNU_TARGET_OS_OSX
++#include <vm/vm_shared_region_xnu.h>
++#endif
+ #include <sys/reason.h>
+ #include <security/mac_mach_internal.h>
+ #include <string.h>
+@@ -739,6 +742,38 @@ check_exc_receiver_dependency(
+  *	Returns:
+  *		KERN_SUCCESS if exception is handled by any of the handlers.
+  */
++#if defined(B2L) && XNU_TARGET_OS_OSX
++/* B1L-0403: print the user frame-pointer chain of the current thread (abort() leaves no exception). */
++void b2l_user_bt(const char *tag);
++void
++b2l_user_bt(const char *tag)
++{
++	thread_t thread = current_thread();
++	task_t task = current_task();
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	arm_saved_state_t *ss = get_user_regs(thread);
++	uint64_t fp = ss ? get_saved_state_fp(ss) : 0;
++	printf("B2L UBT %s: pid %d pc 0x%llx lr 0x%llx slide 0x%x\n", tag, proc_pid(get_bsdtask_info(task)),
++	    ss ? get_saved_state_pc(ss) : 0, ss ? get_saved_state_lr(ss) : 0, sr ? sr->sr_slide : 0);
++	extern char b2l_diag_line[640];
++	size_t used = strnlen(b2l_diag_line, sizeof(b2l_diag_line));
++	used += scnprintf(b2l_diag_line + used, sizeof(b2l_diag_line) - used, " %s pc %llx lr %llx sl %x:",
++	    tag, ss ? get_saved_state_pc(ss) : 0, ss ? get_saved_state_lr(ss) : 0, sr ? sr->sr_slide : 0);
++	for (int i = 0; i < 12 && fp; i++) {
++		uint64_t fr[2];
++		if (copyin((user_addr_t)fp, fr, sizeof(fr))) {
++			break;
++		}
++		printf("B2L UBT %s: #%d 0x%llx\n", tag, i, fr[1] & 0x0000007fffffffffULL);
++		used += scnprintf(b2l_diag_line + used, sizeof(b2l_diag_line) - used, " %llx", fr[1] & 0x0000007fffffffffULL);
++		fp = fr[0];
++	}
++	if (sr) {
++		vm_shared_region_deallocate(sr);
++	}
++}
++#endif
++
+ kern_return_t
+ exception_triage_thread(
+ 	exception_type_t        exception,
+@@ -939,6 +974,20 @@ exception_triage(
+ 		    "exception_log_max_pid: pid %d (%s): sending exception %d (0x%llx 0x%llx)",
+ 		    proc_pid(get_bsdtask_info(task)), proc_name_address(get_bsdtask_info(task)),
+ 		    exception, code[0], codeCnt > 1 ? code[1] : 0);
++#if defined(B2L) && XNU_TARGET_OS_OSX
++		{
++			/* B1L-0399: enough to symbolize a dying launchd inside the dyld cache offline */
++			vm_shared_region_t sr = vm_shared_region_get(task);
++			arm_saved_state_t *ss = get_user_regs(thread);
++			printf("B2L EXC: pid %d exc %d pc 0x%llx lr 0x%llx x0 0x%llx slide 0x%x base 0x%llx\n",
++			    proc_pid(get_bsdtask_info(task)), exception, codeCnt > 1 ? code[1] : 0,
++			    ss ? get_saved_state_lr(ss) : 0, ss ? get_saved_state_reg(ss, 0) : 0,
++			    sr ? sr->sr_slide : 0, sr ? (unsigned long long)sr->sr_base_address : 0);
++			if (sr) {
++				vm_shared_region_deallocate(sr);
++			}
++		}
++#endif
+ 	}
+ #endif /* MACH_BSD */
+ #endif /* DEVELOPMENT || DEBUG */

@@ -1,7 +1,7 @@
 # Questions ouvertes
 
-- **Licence du port** : il n'y a pas de LICENSE à la racine. Le code noyau dérive de xnu, donc l'APSL-2.0 s'impose. Faut-il
-  aussi MIT pour les outils et la doc, comme REF_KERNEL ? (décision du propriétaire)
+- **Licence du port** : tranchée (D5, `NOTICE.md`). Restent : la licence de `userspace/mesa/hakios-drm/` (aucun en-tête) et
+  celle des images BMP (logo HakiOS) de `boot/firmware/`.
 - **Numéro de série du téléphone** dans l'historique de `b1l` (`docs/build-0053.md`, 0064, 0065, 0068, 0069…) : à retirer de
   la doc de la branche refactor. L'historique local le garde ; ne jamais pousser ces commits.
 - **Reconstruction du noyau** : quel est l'ordre d'application voulu des patches 0100..0113 et des fichiers d'Apple copiés en
@@ -23,3 +23,8 @@
   la branche `mtk` (Mali) n'a pas de licence visible ; `product-id` D94 tiré d'un DT Apple.
 - **Anciens jeux GPU** publiés à chaque démarrage (`b2l-gl-v9`, `b2l-metal-v5`, `B2LMetalV3`) : encore utiles ?
 - **Repli CPU après 3 démarrages** (`B2LMetalAccel.cpp:70-79`) : il n'est jamais annulé. Est-ce voulu ?
+
+## Phase 2
+
+- **Payload userspace** : `scripts/build-userspace-bootstrap.py` ne sait plus le régénérer (« Derived cache does not fit
+  original handoff length »). Il est exclu de Git (dérivé d'Apple) ; il faut une copie locale pour construire le noyau.

@@ -1,0 +1,5 @@
+# Mu-Silicium (Project Silicium's Mu UEFI for Samsung phones): the firmware the XNU loader runs in (tools/srctree.py).
+# Its submodules stay at the commits this one pins; our change to Mu_Basecore is boot/firmware/mu-basecore.
+TREE=out/mu
+GIT_URL=https://github.com/Project-Silicium/Mu-Silicium
+GIT_COMMIT=a8ca6f0d63709a55f66e8f68b0356da4a7cc75d5

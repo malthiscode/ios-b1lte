@@ -1,0 +1,39 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = B2LTouchDxe
+  FILE_GUID                      = 1E1394A3-C49D-4719-BA45-328DCBD690B3
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = B2LTouchEntry
+
+[Sources]
+  B2LHsI2c.c
+  B2LSecTsParser.c
+  B2LTouchDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  SamsungPkg/SamsungPkg.dec
+  beyond2ltePkg/beyond2lte.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  MemoryAllocationHelperLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gB2LTouchDiagnosticProtocolGuid
+  gEfiAbsolutePointerProtocolGuid
+  gEfiGpioProtocolGuid
+  gEfiHsI2cProtocolGuid
+  gEfiPmicRegulatorProtocolGuid
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+
+[Depex]
+  gEfiHsI2cProtocolGuid AND gEfiPmicRegulatorProtocolGuid

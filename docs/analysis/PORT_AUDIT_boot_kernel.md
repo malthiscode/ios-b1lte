@@ -189,7 +189,7 @@ par le patch 0004 : c'est ce conflit qui arrête `prepare-xnu.sh:74-76` sur un c
 - `b1l-build.sh` : étapes mesa → libs → kernel → package → system → boot, statut dans `~/Developer/s10-port/progress/`.
   Travaille sur `R=$S/beyond2lte-ios` (`:21`), le dépôt d'origine, pas le worktree.
 - `flash-boot.sh` : gardes (TWRP, root, `SM-G973F`, `sda14`, 57 671 680 o, non monté), push, hash, `dd`, relecture
-  (`flash-boot.sh:3-11`). Série `RF8M41AJVRX` codée (`:3`).
+  (`flash-boot.sh:3-11`). Numéro de série codé en dur (`:3`).
 - `flash-delta.sh`, `system-add-fast.sh`, `hash-device.sh`, `flash-chunked.sh`, `pull-*.sh` : même série codée,
   `sda25` (SYSTEM) et `sda34` (USERDATA) codés.
 - Scripts ponctuels abandonnés : `install-b1l-0011-root.sh`, `install-b1l-0012-root.sh`, `install-b1l-0013-apps.sh`,
@@ -200,7 +200,7 @@ par le patch 0004 : c'est ce conflit qui arrête `prepare-xnu.sh:74-76` sur un c
 ### 5.5 Tests
 - 83 scripts, 45 passent, 38 échouent (BASELINE). Causes vérifiées dans `out/test*-*.log` :
   `test_package_boot.py` → `ModuleNotFoundError: b2l_board` ; `test-secondary-entry.py:9-10,77` et
-  `test-cpu-entry-guard.py:67` → `/opt/homebrew/...` absent ; `test-ram-ranges.py:101` → `/Users/orhuntx/...` et
+  `test-cpu-entry-guard.py:67` → `/opt/homebrew/...` absent ; `test-ram-ranges.py:101` → `/Users/…/...` et
   `out/build-env-0063` ; `test_early_console.py` attend un argument.
 - `scripts/test-loader.sh` est le seul lanceur, pour le loader seulement.
 
@@ -245,8 +245,8 @@ par le patch 0004 : c'est ce conflit qui arrête `prepare-xnu.sh:74-76` sur un c
   - Photo du propriétaire : `userspace/wallpaper/fond-proprietaire.jpg`, `fond-proprietaire-0125.jpg`, intégrée au dylib
     par `scripts/build-springboard-dylib.py:11-17`. Le tableau `ov/bsd/kern/b2l_springboard_payload.h` (3 Mo, + 3 copies
     `.before-*`) contient la section `__b2l_wall`. Pas de GPS dans les EXIF (vérifié).
-  - Numéros de série : `RF8M41AJVRX` (S10 actuel) dans `docs/build-b1l-0138.md:5` et `docs/plan-pilotes-b1l.md:134` ;
-    `R58M33609TR` dans `scripts/pull-b2l-unified-logs.py:23`, `docs/unified-log-export.md:4` et
+  - Numéros de série : celui du S10 actuel dans `docs/build-b1l-0138.md:5` et `docs/plan-pilotes-b1l.md:134` ;
+    un second (appareil de référence) dans `scripts/pull-b2l-unified-logs.py:23`, `docs/unified-log-export.md:4` et
     `docs/build-0053/0064/0065/0068/0069.md`.
   - Pas d'IMEI ni de vraie MAC trouvés (le seul motif MAC est `02:00:00:00:00:01`, factice,
     `tests/test_package_boot.py:103,114`).
@@ -326,8 +326,8 @@ par le patch 0004 : c'est ce conflit qui arrête `prepare-xnu.sh:74-76` sur un c
 - **P-M7. Nom du projet trompeur.** Tout s'appelle `b2l`/`beyond2lte` (S10+) alors que la cible est `beyond1lte`
   (README:3-4, `package-boot.py:264`, `DeviceTree.c:83`).
 - **P-M8. Avertissements coupés** (`-w`, `b1l-build.sh:60`) : impossible de savoir si le code en produit.
-- **P-M9. Chemins absolus propres à la machine dans le dépôt** : `tools/scan-isa.py:17-18` (`/Users/mathis/...`),
-  `tests/test-ram-ranges.py:101` (`/Users/orhuntx/...`), et les `$HOME/Developer/s10-port/...` des scripts GPU
+- **P-M9. Chemins absolus propres à la machine dans le dépôt** : `tools/scan-isa.py:17-18` (`~/...`),
+  `tests/test-ram-ranges.py:101` (`/Users/…/...`), et les `$HOME/Developer/s10-port/...` des scripts GPU
   (`scripts/build-mesa.sh:12-13`, `build-gl.sh:10-12`…, zone GPU, cités pour mémoire).
 
 ### Basse
@@ -362,7 +362,7 @@ par le patch 0004 : c'est ce conflit qui arrête `prepare-xnu.sh:74-76` sur un c
 8. Les anciens jeux GPU publiés à chaque démarrage (`b2l-gl-v9`, `b2l-metal-v5`, `B2LMetalV3`, `v169`,
    `b2l_userspace_seed.h:141-183`) sont-ils encore utilisés ? (à croiser avec l'agent GPU)
 9. Les modifications de `mu/` (34 fichiers) doivent-elles entrer dans le dépôt (sous forme de patches Mu), ou dans un fork ?
-10. `RF8M41AJVRX` et `R58M33609TR` : faut-il réécrire l'historique Git pour les enlever (interdit par le brief sans accord),
+10. Les deux numéros de série : faut-il réécrire l'historique Git pour les enlever (interdit par le brief sans accord),
     ou seulement les retirer des fichiers à partir de maintenant ?
 11. Quel est l'état réel de B1L-0388..0472 côté iOS (régressions éventuelles dues aux hunks macOS sous `XNU_TARGET_OS_OSX`) ?
     Aucune note de build ne le dit.

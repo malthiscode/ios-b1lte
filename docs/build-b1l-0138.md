@@ -2,7 +2,7 @@
 
 ## Diagnostic
 
-Le téléphone est un Galaxy S10 (SM-G973F, beyond1lte, Exynos 9820), série RF8M41AJVRX, TWRP installé, adb disponible.
+Le téléphone est un Galaxy S10 (SM-G973F, beyond1lte, Exynos 9820), série <B2L_SERIAL>, TWRP installé, adb disponible.
 
 **Noyau actuel :** arbre xnu patché B2L dans `beyond2lte-ios/xnu/` avec overlay dans `beyond2lte-ios/xnu-overlay/`. Le dernier build (0137) a recompilé, packagé et flashé le BOOT ; le téléphone démarre et atteint iOS. GPU Mali-G76 (HakiosMali), IOSurface (B2LSurface), framebuffer DECON/IDMA, écran, tactile (HID) et stockage UFS fonctionnent.
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Progression du téléchargement de l'IPSW macOS : Go, %, Mo/s, temps restant.
-f=/Users/mathis/Developer/s10-port/ipsw-macos-26B123/UniversalMac_27.2_26B123_Restore.ipsw
+f=${1:?usage: ipsw-progress.sh IPSW_FILE (the macOS 26B123 restore image being downloaded)}
 t=25595669503
 p=$(stat -f %z "$f")
 while true; do

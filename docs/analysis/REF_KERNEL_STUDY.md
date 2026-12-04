@@ -1,6 +1,6 @@
 # Étude du dépôt de référence noyau : hakios-xnu-kernel
 
-- **Dépôt étudié** : `/Users/mathis/Developer/s10-port/references/hakios-xnu-kernel` (clone de `https://github.com/oosexgang/hakios-xnu-kernel`)
+- **Dépôt étudié** : `~/Developer/s10-port/references/hakios-xnu-kernel` (clone de `https://github.com/oosexgang/hakios-xnu-kernel`)
 - **Commit exact** : `e72c3edd61e1fde30a1588fabdfb6c00b97b861e` (branche `common`, 2026-12-03 18:19 +0300, « Documentation/drivers.md: the system's sleep and XTRA »), 2445 commits sur `common`.
 - **Licence** : double. Ce qui étend XNU (`kernel/overlay/`, `kernel/patches/`, `arch/arm64/kernel/`, `arch/arm64/include/`, `arch/arm64/configs/xnu/`, `crypto/`, `fs/`, `security/`) + `userland/`, `arch/arm64/boot/` (ex-`xnuloader/`), `kernel/deps/` → **APSL-2.0** (`LICENSES/other/APSL-2.0`). `tools/`, `workbench/`, `arch/arm64/boot/dts/`, `bench`, `build.config.*`, la doc → **MIT** (`LICENSES/preferred/MIT`). Source : `NOTICE.md:3-17`. Détail en §9.
 - **Ancienne copie locale** : `~/Developer/s10-port/hakios-xnu-kernel` = `63fc2b4` (2026-11-06) = tête actuelle de la branche `main`, qui **n'a aucun ancêtre commun** avec `common` (`git merge-base origin/common origin/main` vide). `common` est une réécriture complète démarrée le 2026-10-27 (`62f74c69`).

@@ -45,7 +45,7 @@ les pages en verre.
 8. **Le nom du set Metal est codé à environ 9 endroits** (v169, et un reste v88), en plus de la règle « ne jamais remplacer un fichier publié ».
 9. **Fichiers fourre-tout** : `B2LCPU.cpp` gère SMP, DVFS, RTC, thermique et la première mise en route du GPU, et inclut l'audio, la batterie et l'USB écrits dans des `.h`. Le Mali est mis en route deux fois, le gouverneur DVFS GPU ne tourne jamais et la fréquence rapportée (26 MHz) est fausse.
 10. **Le noyau modifie la racine** à chaque démarrage, injecte `DYLD_INSERT_LIBRARIES` selon le nom du processus, et contient 37 tests sur des noms de processus. Le test Metal tourne aussi à chaque boot dans weatherd.
-11. **Hygiène** : 246 copies `.before-*` suivies par Git, 38 tests sur 83 obsolètes, chemins `/opt/homebrew` et `/Users/orhuntx`, warnings masqués par `-w`, doc à la build 0100 sur le S10+.
+11. **Hygiène** : 246 copies `.before-*` suivies par Git, 38 tests sur 83 obsolètes, chemins `/opt/homebrew` et `/Users/…`, warnings masqués par `-w`, doc à la build 0100 sur le S10+.
 12. **Outillage** : pas de point d'entrée unique ni de `--help`, série adb et partitions en dur, scripts en double (system-add, watch, usb-log, hash), dépendances non épinglées (ref-scion, mamba, KDK, Mu).
 
 Les questions ouvertes de ces audits sont reprises dans [../OPEN_QUESTIONS.md](../OPEN_QUESTIONS.md).

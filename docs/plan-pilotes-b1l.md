@@ -131,7 +131,7 @@ Tous les pilotes existent mais **ciblent le POCO X5 Pro (Qualcomm SM7325/SC7280)
 4. **Preuve avant correctif :** raisonner sur le journal, le code lu, ou un test physique ; préférer un diagnostic décisif à un correctif deviné.
 5. **Ne pas casser ce qui marche :** GPU Mali, IOSurface, écran, tactile doivent rester fonctionnels.
 6. **Flash et test :** noyau recompilé (`build-kernel.sh` avec `KDKROOT` et `B2L_DEPSROOT`), packagé dans le BOOT, flashé (`flash-boot.sh`), le téléphone doit démarrer jusqu'à iOS.
-7. **Après le dernier flash** (si aucun autre build prévu) : redémarrer vers iOS avec `adb -s RF8M41AJVRX reboot`.
+7. **Après le dernier flash** (si aucun autre build prévu) : redémarrer vers iOS avec `adb -s <B2L_SERIAL> reboot`.
 8. Le propriétaire teste, remet le téléphone en TWRP, et dit ; je lis alors le journal.
 
 ---

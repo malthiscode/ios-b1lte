@@ -242,14 +242,14 @@ Les `.py` ont presque tous `argparse` (donc `--help`) ; les `.sh` ont `set -euo 
 | `extract-b2lmod.py`, `b2limg-to-png.py`, `decode-b2l-diag.py`, `b2l-log-region.py` | Décodage de diagnostics | OK. |
 | `pull-b2l-log.py`, `pull-b2l-unified-logs.py` | Lecture des journaux par adb (TWRP) | Recouvrent partiellement `b1l-tools/b2l-usb.py log` / `usb-log.py`. |
 | `test-*.sh` | Tests hôte | `test-arm64e.sh:10` dépend de l'env mamba. |
-| `tests/test-ram-ranges.py:101` | — | Chemin absolu d'une **autre machine** (`/Users/orhuntx/…`) → test cassé ici. |
+| `tests/test-ram-ranges.py:101` | — | Chemin absolu d'une **autre machine** (`/Users/…/…`) → test cassé ici. |
 
 ### 7.2 `b1l-tools/` (non versionné, 56 entrées + sous-dossiers)
 
 | Script | Rôle | `set` | Problèmes |
 |---|---|---|---|
 | `b1l-build.sh` | Chaîne complète d'un build (mesa→libs→noyau→package→SYSTEM→BOOT) + statut | `-uo pipefail` (pas `-e`, volontaire) | Construit depuis `$S/beyond2lte-ios` et non le worktree (`:21`) ; KDK `KDK_26.5_25F71` codé en dur (`:58`) ; `mu-work-b1l-touch` et env mamba (`:62`) ; pas d'usage/`--help`, `N=$1; SET=$2` sans contrôle (`:15`) ; écrit dans `xnu/` (`:54-57`). |
-| `flash-boot.sh` | Écriture BOOT gardée + relecture | `-e` seulement | Série adb `RF8M41AJVRX` et `sda14` en dur (`:3, 6`), variables non quotées. Gardes solides (modèle, partition, taille, montage, hash). |
+| `flash-boot.sh` | Écriture BOOT gardée + relecture | `-e` seulement | Série adb et `sda14` en dur (`:3, 6`), variables non quotées. Gardes solides (modèle, partition, taille, montage, hash). |
 | `flash-delta.sh` | Écrit les blocs 4 Mio différents, relu | `-euo` | `hash_device` copié dans `hash-device.sh` (`:24-31` vs `hash-device.sh:13-17`) ; bon usage de `ADB`/`B2L_SERIAL`. |
 | `system-add-fast.sh` / `system-add-gl.sh` | Ajout d'un set à SYSTEM + delta-flash | `-euo` | ~70 % dupliqués ; `sda25`, 7340032000, série adb en dur ; `[ -d "$O" ]` échoue sans message (`:17`) ; `cd beyond2lte-ios` en dur (`:67`). |
 | `flash-saved.sh` | Reflash d'un build sauvegardé | `-euo` | Série en dur (`:8`), `adb reboot` final. |
@@ -257,7 +257,7 @@ Les `.py` ont presque tous `argparse` (donc `--help`) ; les `.sh` ont `set -euo 
 | `watch-build.sh` / `watch-progress.sh` | Suivi live de b1l-build | aucun / `-uo` | Doublon fonctionnel (même fichier de statut). |
 | `watch-flash.sh`, `watch-system-flash.sh` | Suivi des flashs | aucun | Recouvrement. |
 | `dashboard.sh` | Tableau de bord (zsh) | aucun | Chemins macOS-root en dur. |
-| `ipsw-progress.sh`, `m5-progress.sh`, `m6-diff-progress.sh`, `m6-pull-progress.sh` | Barres de progression ponctuelles | aucun | Tailles et chemins en dur (`ipsw-progress.sh:3` = `/Users/mathis/…`) ; scripts jetables à remplacer par un seul `progress FILE TOTAL`. |
+| `ipsw-progress.sh`, `m5-progress.sh`, `m6-diff-progress.sh`, `m6-pull-progress.sh` | Barres de progression ponctuelles | aucun | Tailles et chemins en dur (`ipsw-progress.sh:3` = `~/…`) ; scripts jetables à remplacer par un seul `progress FILE TOTAL`. |
 | `port-watch.sh` | Présence du port USB | aucun | OK. |
 | `b2l-usb.py` | Console USB complète (log, ps, shot, tap, push/pull, apps, uiperf…) | — | `--help` OK ; 5 copies `.before-*`. |
 | `usb-log.py` | Capture du port USB | — | Doublon de `b2l-usb.py log`. |
@@ -271,7 +271,7 @@ Dépendances externes non décrites dans le dépôt : `~/Developer/android/platf
 
 ### 7.3 Proposition de fusion (minimale)
 
-1. **Un seul fichier de configuration** (ex. `tools/b2l.env`, versionné, surchargeable par l'environnement) : série adb, chemins adb/KDK/mamba/Mu, partitions (`sda14` 57671680, `sda25` 7340032000), racine du dépôt. Tous les scripts le sourcent ; plus de `RF8M41AJVRX` en dur.
+1. **Un seul fichier de configuration** (ex. `tools/b2l.env`, versionné, surchargeable par l'environnement) : série adb, chemins adb/KDK/mamba/Mu, partitions (`sda14` 57671680, `sda25` 7340032000), racine du dépôt. Tous les scripts le sourcent ; plus de numéro de série en dur.
 2. **Nom de set unique** : `b1l-build.sh` génère déjà `b2l_build_epoch.h` ; générer de même `b2l_metal_set.h` (`#define B2L_METAL_SET "b2l-metal-vNNN"`, `B2L_METAL_BUNDLE "B2LMetalvNNN"`) consommé par `B2LMetalAccel.cpp`, `b2l_userspace_seed.h`, `b2l_exec_graphics_diag.h`, `B2LSurface.cpp`.
 3. **Déplacer `b1l-tools/` dans le dépôt** (`tools/host/`), sans les `.before-*`, en fusionnant : `system-add-gl.sh`→option de `system-add-fast.sh` ; `hash_device` en une fonction partagée ; `watch-progress.sh`→`watch-build.sh` ; `usb-log.py`→`b2l-usb.py log --out` ; les 4 `*-progress.sh`→un `progress.sh FILE TOTAL`.
 4. **Mesa reproductible** : versionner les modifications en patchs (`git format-patch` contre l'arbre de Scion épinglé), vérifier le commit de `REF` dans `build-mesa.sh`, scripter `build-host-pan`.

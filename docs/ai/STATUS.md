@@ -24,16 +24,16 @@ Mis à jour : 2026-12-04, fin de la phase 2.
   Mu (`mu-work-b1l-touch`, 34 modifs → `backups/mu-work-b1l-touch-*-2026-12-04.*`).
 
 ## En cours
-- Phase 2 terminée (chantiers 1 à 5, plus le build iOS du chantier 4) :
-  - `tools/srctree.py` reconstruit et vérifie les arbres noyau, Mesa, Mu et Mu_Basecore depuis le dépôt ;
-  - Mesa 25.0.7 se construit depuis le dépôt, dylibs identiques octet par octet à celles de `build-mesa` ;
-  - le noyau iOS se construit de nouveau (`mach_loader.c`, 6e86beb) ;
-  - arborescence par thème (`kernel/`, `platform/s10/`, `drivers/`, `gpu/`, `boot/`, `userland/`), même arbre xnu ;
-  - D3 et D5 appliquées (photo et séries hors de l'arbre, `LICENSES/` + `NOTICE.md`) ;
-  - `tests/run.py` : 27 tests sur 83 passent, comme la baseline ; `scripts/test-*.sh` passent.
-- Pas encore fait : build macOS de vérification (le changement de `mach_loader.c` garde sa logique), build à froid complet,
-  recette dans un Makefile (chantier 8), 56 tests périmés (chantier 9).
+- Phase 2 terminée, plus :
+  - build macOS à froid OK (10 min, `out/kernel-macos-ref`) ; noyau iOS identique après les constantes SoC (`tools/kernel-same.py`) ;
+  - tests : 81 passent, 3 sautés (pas de qemu, pas de `out/research-0073`), 0 échec (`tests/run.py`) ;
+  - loader UEFI depuis `boot/xnuloader/` : identique octet par octet à celui de `mu-work-b1l-touch` (avant le nettoyage).
+- Phase 3 commencée (rien n'a été écrit sur le téléphone) :
+  - `docs/boot-args.md` généré et vérifié par un test ; test de taille des lignes de commande ;
+  - loader : BootSurvey retiré, repli `\EFI\B2L\kernel` + `seed.bin` retiré, `b2l_pacga_siphash` retiré.
+    **Ce loader n'a pas été testé sur le téléphone.**
 
 ## Prochaines étapes
-- Phase 3 du brief. Côté plan : chantiers 6 (configuration unique : `tools/host` pointe encore vers
-  `~/Developer/s10-port/…`, `build-gl.sh` vers ref-scion), 7 (constantes matérielles), 8 (Makefile), 9 (tests).
+- Avec l'accord du propriétaire : flasher le loader nettoyé et vérifier que iOS et macOS démarrent comme avant.
+- Phase 3 suite : journalisation unifiée (outil logcheck à la façon de REF_KERNEL), device tree, constantes du loader
+  (`b2l_soc.h` partagé), questions ouvertes de la section Phase 3.

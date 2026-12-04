@@ -39,3 +39,13 @@
   Build incrémental 2 min 45 s.
 - `tests/run.py` : la vraie baseline est 27/83 (et non 45). `build-bicomp.sh` sait maintenant créer `build-host-pan`.
 - Restructuration : 244 `git mv` purs, puis chemins ; arbres xnu et Mesa identiques, mêmes 27 tests verts.
+
+## 2026-12-04 — Fin de phase 2 et début de phase 3
+
+- Build macOS à froid : OK en 10 min. Les tests périmés sont réparés : 81 OK, 3 sautés, 0 échec.
+- Loader : `srctree` récupère maintenant les sous-modules de Mu_Basecore (`SUBMODULES=`), `build-efi.sh` crée `Conf/`.
+  `XnuLoader.efi` reconstruit depuis le dépôt = celui de `mu-work-b1l-touch`, octet par octet.
+- Supprimés (l'historique Git les garde) : l'appli EFI BootSurvey (jamais embarquée) ; la lecture du noyau et de la graine
+  sur le volume EFI (jamais utilisée) ; l'option `b2l_pacga_siphash` (lue par aucun code noyau). Loader : 505 344 → 503 808 octets.
+- Gardé : le refus des images `B2LXNU01` (ce n'est pas du code mort). Le diagnostic batterie de B1L-0439 reste tant que
+  l'enquête macOS n'est pas close.

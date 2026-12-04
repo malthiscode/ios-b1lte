@@ -28,3 +28,18 @@
 
 - **Payload userspace** : `scripts/build-userspace-bootstrap.py` ne sait plus le régénérer (« Derived cache does not fit
   original handoff length »). Il est exclu de Git (dérivé d'Apple) ; il faut une copie locale pour construire le noyau.
+- **B1L-0466 sur iOS** : le correctif « matches » des contraintes de lancement non évaluables (pensé pour macOS) s'applique
+  aussi à iOS. Est-ce voulu ?
+- **qemu absent** de la machine de build : `test-secondary-entry` et `test-cpu-entry-guard` sont sautés (code 77).
+- **Audit de phase 1** : il disait `B2L_COUNTER_HZ` inutilisé, à tort (`B2LCPU.cpp:301`). Les autres « code mort » de
+  l'audit sont donc revérifiés un par un avant suppression.
+- **Sous-modules de Mu_Basecore** : réglé (`SUBMODULES=` dans `boot/firmware/mu-basecore/UPSTREAM`).
+- **`test-exec-graphics-diag`** ne couvre que le diagnostic CG.
+
+## Phase 3
+
+- **Diagnostic batterie + GPU de B1L-0439** (`drivers/battery/B2LBattery.h:407`, « remove when done ») : il sert encore au
+  travail macOS (coupures PMIC). Le retirer quand le propriétaire dit que l'enquête est close.
+- **Sonde USB « étape 1 »** (`drivers/usb/B2LUsb.h`, B1L-0374, lecture seule) : encore utile ?
+- **Magic `B2LXNU01`** : gardé. Ce n'est pas du code mort mais un refus explicite des vieilles images BOOT.
+- **Littéral PERI0 de `DeviceTree.c`** : `b2l_soc.h` n'est pas encore visible du loader (il vit avec le noyau).

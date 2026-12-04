@@ -1,4 +1,4 @@
-# Our changes to Apple's own files: one patch a topic, applied in this order (kernel/kernel.py).
+# Our changes to Apple's own files: one patch a topic, applied in this order (tools/srctree.py).
 # "patch  patterns...": a file of the tree belongs to the first line with a pattern that matches it
 # (a directory ending in /, a path, or a glob).
 

@@ -10,8 +10,8 @@
 #ifndef B2L_MALI_H
 #define B2L_MALI_H
 #include <stdint.h>
-
-#define B2L_MALI_PA          0x18500000ULL
+#include <pexpert/arm64/b2l_soc.h>
+#define B2L_MALI_PA          B2L_SOC_MALI_PA
 #define B2L_MALI_SIZE        0x5000u
 #define MALI_GPU_ID          0x000
 #define MALI_L2_FEATURES     0x004

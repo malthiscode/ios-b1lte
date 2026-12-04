@@ -101,8 +101,8 @@
  */
 #ifndef B2L_AUDIO_H
 #define B2L_AUDIO_H
-
-#define B2L_AUD_PMU_PA          0x15860000ULL
+#include <pexpert/arm64/b2l_soc.h>
+#define B2L_AUD_PMU_PA          B2L_SOC_PMU_PA
 #define B2L_AUD_PMU_PD_AUD      0x1900u    /* pd-aud: +0 configuration, +4 status */
 #define B2L_AUD_PMU_CORE0       0x2d80u    /* abox-core@18c55000 samsung,pmu_power */
 #define B2L_AUD_PMU_CORE1       0x2e00u    /* abox-core@18c55080 */
@@ -118,12 +118,12 @@
 #define B2L_AUD_P1_I2C_PCLK     0x2114u
 #define B2L_AUD_P1_GPIO_QCH     0x3010u
 #define B2L_AUD_P1_I2C_QCH      0x3074u
-#define B2L_AUD_PERIC1_PIN_PA   0x10830000ULL
+#define B2L_AUD_PERIC1_PIN_PA   B2L_SOC_GPIO_PERIC1_PA
 #define B2L_AUD_GPH0            0x0e0u
 #define B2L_AUD_GPH1            0x100u
-#define B2L_AUD_PERIC0_PIN_PA   0x10430000ULL
+#define B2L_AUD_PERIC0_PIN_PA   B2L_SOC_GPIO_PERIC0_PA
 #define B2L_AUD_GPG1            0x0a0u
-#define B2L_AUD_ALIVE_PIN_PA    0x15850000ULL
+#define B2L_AUD_ALIVE_PIN_PA    B2L_SOC_GPIO_ALIVE_PA
 #define B2L_AUD_GPA2            0x040u
 #define B2L_AUD_AMP_I2C_PA      0x109a0000ULL
 #define B2L_AUD_SCL             6u         /* gph0 */

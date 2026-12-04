@@ -42,9 +42,9 @@ extern "C" {
 #include "../../../bsd/sys/hakios.net.h"
 #include "../../../bsd/sys/b2l_wpa.h"      /* build 163: WPA2-PSK on the host (ios-pipa lx_wpa, MIT) */
 }
-
-#define B2L_WIFI_PERI0_PHYS   0x10430000ULL
-#define B2L_WIFI_ALIVE_PHYS   0x15850000ULL
+#include <pexpert/arm64/b2l_soc.h>
+#define B2L_WIFI_PERI0_PHYS   B2L_SOC_GPIO_PERIC0_PA
+#define B2L_WIFI_ALIVE_PHYS   B2L_SOC_GPIO_ALIVE_PA
 #define B2L_WIFI_GPG0_OFF     0x080u   /* gpp0..3, gpg0, gpg1, gpg2, gpg4 */
 #define B2L_WIFI_GPA0_OFF     0x000u   /* gpa0..4, gpq0 */
 #define B2L_WIFI_EN_PIN       5u       /* cfg_wlanen: gpg0-5 */
@@ -84,7 +84,7 @@ extern "C" {
  * sharability control (0x700). */
 #define B2L_WIFI_FSYS1_PIN_PHYS   0x13c40000ULL
 #define B2L_WIFI_GPF2_OFF         0x020u
-#define B2L_WIFI_PMU_PHYS         0x15860000ULL
+#define B2L_WIFI_PMU_PHYS         B2L_SOC_PMU_PA
 #define B2L_WIFI_PMU_PCIE_PHY     0x71cu
 #define B2L_WIFI_SYSREG_PHYS      0x13c10000ULL
 #define B2L_WIFI_SYSREG_SIZE      0x2000u

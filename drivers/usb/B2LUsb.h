@@ -12,13 +12,13 @@
  */
 #ifndef B2L_USB_H
 #define B2L_USB_H
-
-#define B2L_USB_PMU_PA        0x15860000ULL
+#include <pexpert/arm64/b2l_soc.h>
+#define B2L_USB_PMU_PA        B2L_SOC_PMU_PA
 #define B2L_USB_PD_FSYS0A     0x2200u        /* +0 config, +4 status (bit0: on); B1L-0375: 0374 wrongly wanted 0xF */
 #define B2L_USB_PHY_CTRL      0x072Cu
-#define B2L_USB_CMU_PA        0x10A00000ULL
-#define B2L_USB_DWC3_PA       0x10C00000ULL
-#define B2L_USB_PHY_PA        0x10B00000ULL
+#define B2L_USB_CMU_PA        B2L_SOC_CMU_FSYS0A_PA
+#define B2L_USB_DWC3_PA       B2L_SOC_USB_DWC3_PA
+#define B2L_USB_PHY_PA        B2L_SOC_USB_PHY_PA
 
 static void b2l_usb_probe(void)
 {

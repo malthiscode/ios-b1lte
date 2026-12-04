@@ -90,9 +90,9 @@ b2l_bt_fetch(void)
 	b2l_bt_fw_state = e ? -e : 1;
 	b2l_diag_record("B2L BLUETOOTH FW: fetch bt.hcd %llu bytes, error %d\n", len, e);
 }
-
-#define BT_PIN_ALIVE_PHYS   0x15850000ULL   /* gpa0..4, gpq0 */
-#define BT_PIN_PERI0_PHYS   0x10430000ULL   /* gpp0..3, gpg0, gpg1, gpg2, gpg4 */
+#include <pexpert/arm64/b2l_soc.h>
+#define BT_PIN_ALIVE_PHYS   B2L_SOC_GPIO_ALIVE_PA   /* gpa0..4, gpq0 */
+#define BT_PIN_PERI0_PHYS   B2L_SOC_GPIO_PERIC0_PA   /* gpp0..3, gpg0, gpg1, gpg2, gpg4 */
 #define BT_PIN_CMGP_PHYS    0x15C30000ULL   /* gpm0..31, one pin each */
 #define BT_GPA2             0x040u
 #define BT_GPQ0             0x0A0u

@@ -664,7 +664,7 @@ cmd_lsreset(bool springboard)
 	SAY("lsreset: %u stores found, %u set aside; lsd %d, SpringBoard %d stopped\n", ls_found, ls_renamed,
 	    b2l_usb_procs_kill("lsd", 9), springboard ? b2l_usb_procs_kill("SpringBoard", 9) : 0);
 }
-
+#include <pexpert/arm64/b2l_soc.h>
 /* ---- reboot ----
  *
  * B1L-0380: XNU ends every restart (the console's, Settings', launchd's) in PEHaltRestart(), which calls PE_halt_restart:
@@ -677,7 +677,7 @@ cmd_lsreset(bool springboard)
  * read back, and on a mismatch nothing more is written (the phone stays on the spinner, as before). Halt and panic are
  * left as they were (a panic keeps waiting, its log is read in TWRP).
  */
-#define PMU_BASE                0x15860000u
+#define PMU_BASE                ((uint32_t)B2L_SOC_PMU_PA)
 #define PMU_RST_STAT            0x0404u
 #define PMU_INFORM3             0x080Cu
 #define PMU_SYSIP_DAT0          0x0810u

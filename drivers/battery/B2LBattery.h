@@ -316,7 +316,7 @@ static void b2l_batt_publish(const uint16_t *v)
     b2l_diag_record("B2L BATT: given to iOS, %u%% %s\n", w.percent,
         w.charging ? "charging" : w.charged ? "charged" : w.external ? "on a cable, not charging" : "on battery");
 }
-
+#include <pexpert/arm64/b2l_soc.h>
 /* B1L-0356: torch and vibrator, step 1, read only, once. Pins from pinctrl-exynos-arm64.c (9820) and the phone's DTB:
  * PERIC0 0x10430000: gpp3-1 vib-pwm (+0x60), gpg1-7 motor-boost-en (+0xA0), gpg2-4 torch (+0xC0).
  * PERIC1 0x10830000: gpp6-0/1 S2MPB02 bus (+0x40, hsi2c@10920000), gpg3-6 flash (+0xC0). */
@@ -363,7 +363,7 @@ static void b2l_torch_test(struct b2l_batt_bus *bus, const uint16_t *v)
 }
 static void b2l_torch_vib_probe(void)
 {
-    volatile uint8_t *p0 = (volatile uint8_t *)ml_io_map(0x10430000, 0x1000);
+    volatile uint8_t *p0 = (volatile uint8_t *)ml_io_map(B2L_SOC_GPIO_PERIC0_PA, 0x1000);
     if (p0) {
         b2l_pin_log(p0, 0x60, 1, "HAPTIC gpp3-1 pwm");
         b2l_pin_log(p0, 0xA0, 7, "HAPTIC gpg1-7 boost");
@@ -378,7 +378,7 @@ static void b2l_torch_vib_probe(void)
         return;
     }
     static struct b2l_batt_bus bus;
-    bus.pins = (volatile uint8_t *)ml_io_map(0x10830000, 0x1000);
+    bus.pins = (volatile uint8_t *)ml_io_map(B2L_SOC_GPIO_PERIC1_PA, 0x1000);
     if (!bus.pins) return;
     b2l_pin_log(bus.pins, 0xC0, 6, "TORCH gpg3-6 flash");
     b2l_pin_log(bus.pins, 0x40, 0, "TORCH gpp6 bus");

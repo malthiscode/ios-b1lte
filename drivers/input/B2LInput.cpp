@@ -10,6 +10,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <arm64/b2l_early.h>
+#include <pexpert/arm64/b2l_soc.h>
 #include <arm64/b2l_diag.h>
 #include <pexpert/device_tree.h>
 extern "C" {
@@ -140,7 +141,7 @@ void B2LInput::initializeTouch(){
 }
 bool B2LInput::start(IOService *provider){
     if(!IOService::start(provider))return false;
-    gpioDesc=IOMemoryDescriptor::withPhysicalAddress(0x15850000,4096,kIODirectionInOut);
+    gpioDesc=IOMemoryDescriptor::withPhysicalAddress(B2L_SOC_GPIO_ALIVE_PA,4096,kIODirectionInOut);
     if(gpioDesc)gpioMap=gpioDesc->map(kIOMapInhibitCache);
     if(!gpioMap)return false;
     gpio=(volatile uint8_t*)gpioMap->getVirtualAddress();

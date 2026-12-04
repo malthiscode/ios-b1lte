@@ -217,9 +217,9 @@ say(const char *format, ...)
 }
 
 #define STARLTE_SOC_BASE        0x10000000UL    /* where the loader's platform "starlte" says the SoC's registers begin */
-
+#include <pexpert/arm64/b2l_soc.h>
 /* B2L: S10 pd-embedded_g3d@15862100 (reg 0x20), status +4 bit 0 */
-#define PMU_PHYS                0x15860000UL
+#define PMU_PHYS                B2L_SOC_PMU_PA
 #define PMU_SIZE                0x3000
 #define PMU_G3D_CONFIGURATION   0x2100
 #define PMU_G3D_STATUS          0x2104
@@ -273,7 +273,7 @@ static uint32_t mali_pll = 0;                   /* B2L: never (G4 uses ACPM) */
 #define DTZPC_RESTORE           1u              /* after it has come */
 #define DTZPC_G3D               0x17410204u
 
-#define MALI_PHYS               0x18500000UL    /* B2L: S10 mali@18500000 */
+#define MALI_PHYS               B2L_SOC_MALI_PA    /* B2L: S10 mali@18500000 */
 #define MALI_SIZE               0x5000
 #define MALI_G72                0x7211u         /* B2L: the G76 (name kept) */
 

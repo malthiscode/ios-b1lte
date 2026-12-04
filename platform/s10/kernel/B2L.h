@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Exynos 9820 first-boot target. Generic ARMv8 instructions, no Apple PAC/BTI.
- * GICv2 and 26 MHz architected counter are described by the stock DTB.
+ * GICv2 (HAS_GIC_V3 0) and the 26 MHz architected counter: XnuLoader's device tree describes them to XNU.
  * SMP trial adds the two M4 cores to the proven four A55 and two A75.
  */
 #ifndef _PEXPERT_ARM64_B2L_H

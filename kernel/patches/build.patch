@@ -443,16 +443,17 @@ index 878b515..e5ea422 100644
 +osfmk/arm64/b2l_log_core.c optional b2l
 +osfmk/arm64/b2l_persistent_log.c optional b2l
 diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
-index 75938b5..efb8752 100644
+index 75938b5..6416cf2 100644
 --- a/pexpert/pexpert/arm64/Makefile
 +++ b/pexpert/pexpert/arm64/Makefile
-@@ -21,6 +21,9 @@ PRIVATE_DATAFILES = \
+@@ -21,6 +21,10 @@ PRIVATE_DATAFILES = \
  
  
  PRIVATE_KERNELFILES = \
 +	b2l_ram.h \
 +	b2l_ram_ranges.h \
 +	B2L.h \
++	b2l_soc.h \
  	AIC.h \
  	apple_arm64_common.h \
  	apple_arm64_cpu.h \

@@ -22,14 +22,14 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void delay(int usec);
-
-#define PMU_PA                  0x15860000ULL
+#include <pexpert/arm64/b2l_soc.h>
+#define PMU_PA                  B2L_SOC_PMU_PA
 #define PMU_FSYS0A_STATUS       0x2204u
 #define PMU_USBDRD_PHY_CTRL     0x072Cu
 #define  PMU_PHY_ENABLE         (1u << 0)
-#define CMU_FSYS0A_PA           0x10A00000ULL
-#define USBCON_PA               0x10B00000ULL
-#define DWC3_PA                 0x10C00000ULL
+#define CMU_FSYS0A_PA           B2L_SOC_CMU_FSYS0A_PA
+#define USBCON_PA               B2L_SOC_USB_PHY_PA
+#define DWC3_PA                 B2L_SOC_USB_DWC3_PA
 #define DWC3_SIZE               0x10000u
 
 #define CTRL_VER                0x00u

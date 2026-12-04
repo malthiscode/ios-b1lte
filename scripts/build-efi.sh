@@ -15,6 +15,11 @@ for tool in clang llvm-lib llvm-rc lld-link; do
   [[ -x "$CLANG_BIN$tool" ]] || { echo "Missing tool: $CLANG_BIN$tool" >&2; exit 1; }
 done
 [[ -x "$EDK_TOOLS_BIN/GenFw" ]] || { echo 'Build native BaseTools first.' >&2; exit 1; }
+# Conf/ is what edksetup.sh would copy from the BaseTools templates.
+mkdir -p "$WORKSPACE/Conf"
+for f in build_rule tools_def target; do
+  [[ -f "$WORKSPACE/Conf/$f.txt" ]] || cp "$EDK_TOOLS_PATH/Conf/$f.template" "$WORKSPACE/Conf/$f.txt"
+done
 mkdir -p "$WORKSPACE/B2LXnuPkg"
 rsync -a "$repo_root/boot/xnuloader/" "$WORKSPACE/B2LXnuPkg/"
 rsync -a "$repo_root/kernel/cache/" "$WORKSPACE/B2LXnuPkg/XnuLoader/"

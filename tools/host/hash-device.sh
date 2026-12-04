@@ -3,7 +3,7 @@
 # nothing crosses USB but the hashes. Read-only. Same guards for the device as flash-delta.sh.
 set -euo pipefail
 expect=$1 psize=$2
-adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 bs=$((4 * 1024 * 1024)); n=$((psize / bs)); per=$(( (n + 7) / 8 ))
 [[ "$($adb get-state </dev/null)" == recovery ]] || { echo "not in TWRP" >&2; exit 1; }
 [[ "$($adb shell getprop ro.boot.em.model </dev/null | tr -d '\r')" == SM-G973F ]] || { echo "wrong model" >&2; exit 1; }

@@ -6,7 +6,7 @@
 #   flash-delta.sh IMAGE BY-NAME EXPECTED_BLOCK EXPECTED_PARTITION_BYTES
 set -euo pipefail
 image=$1 name=$2 expect=$3 psize=$4
-adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 # adb shell reads stdin: every call below must not consume the caller's input.
 bs=$((4 * 1024 * 1024)); maxrun=64
 size=$(stat -f %z "$image")

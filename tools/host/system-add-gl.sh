@@ -3,7 +3,7 @@
 # /VERSION_DIR (no HFS compression), delta-flash only the changed 4 MiB blocks. Keeps the live copy in sync.
 set -euo pipefail
 V=$1
-A="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+A="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 L=$HOME/Developer/s10-port/beyond2lte-ios/out/live
 O=${GL_BUILD:-$HOME/Developer/s10-port/build-gl}/$V
 [ -d "$O" ]

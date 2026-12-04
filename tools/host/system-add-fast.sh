@@ -10,7 +10,7 @@
 set -euo pipefail
 V=$1
 T=$HOME/Developer/s10-port/b1l-tools
-A="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+A="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 L=$HOME/Developer/s10-port/beyond2lte-ios/out/live
 O=${GL_BUILD:-$HOME/Developer/s10-port/build-gl}/$V
 DEV=/dev/block/sda25; BYTES=7340032000

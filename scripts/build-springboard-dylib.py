@@ -8,8 +8,9 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Pa
 sdk=subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
 with tempfile.TemporaryDirectory(prefix='b2l-sb-') as td:
  # B1L-0125: the owner's photo, cropped to the panel (1440x3040, centred: the surplus goes at the top and bottom)
- # and re-encoded as an 8-bit sRGB JPEG, linked into the library as __DATA,__b2l_wall
- wall=r/'userspace/wallpaper/fond-proprietaire.jpg'; wallargs=[]
+ # and re-encoded as an 8-bit sRGB JPEG, linked into the library as __DATA,__b2l_wall. It is private: it lives in
+ # config/local/wallpaper.jpg, never in Git (docs/adr/0001, D3).
+ wall=r/'config/local/wallpaper.jpg'; wallargs=[]
  if wall.exists():
   out=Path(td)/'wall.jpg'
   subprocess.run(['sips','--cropToHeightWidth','3040','1440','-s','format','jpeg','-s','formatOptions','88',str(wall),'--out',str(out)],check=True,capture_output=True)

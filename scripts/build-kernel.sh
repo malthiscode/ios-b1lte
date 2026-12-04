@@ -16,6 +16,7 @@ export B2L_DEPSROOT
 python3 "$repo_root/scripts/stage-libpthread.py" "$xnu_path"
 python3 "$repo_root/scripts/stage-bearssl.py" "$xnu_path"
 python3 "$repo_root/scripts/stage-hfs.py" "$xnu_path"
+python3 "$repo_root/scripts/build-springboard-dylib.py" --output "$xnu_path/bsd/kern/b2l_springboard_payload.h"
 cd "$xnu_path"
 exec make SDKROOT=macosx KDKROOT="$KDKROOT" \
   TARGET_CONFIGS='DEVELOPMENT ARM64 B2L' \

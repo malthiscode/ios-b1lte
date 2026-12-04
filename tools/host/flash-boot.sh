@@ -1,6 +1,6 @@
 #!/bin/bash
 # flash-boot.sh IMAGE SHA256 -- guarded BOOT write + readback (all adb calls with </dev/null)
-set -e; adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"; img=$1; want=$2; size=$(stat -f %z $img)
+set -e; adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"; img=$1; want=$2; size=$(stat -f %z $img)
 [ "$($adb get-state 2>/dev/null </dev/null)" = recovery ] || { echo not-in-twrp; exit 1; }
 [ "$(shasum -a 256 $img | cut -d' ' -f1)" = $want ] || { echo host-hash-bad; exit 1; }
 $adb shell "[ \"\$(id -u)\" = 0 ] && [ \"\$(getprop ro.boot.em.model)\" = SM-G973F ] && [ \"\$(readlink -f /dev/block/by-name/boot)\" = /dev/block/sda14 ] && [ \"\$(blockdev --getsize64 /dev/block/sda14)\" = 57671680 ] && ! grep -q '^/dev/block/sda14 ' /proc/mounts && echo GUARD_OK" </dev/null | grep -q GUARD_OK || { echo guard-failed; exit 1; }

@@ -8,7 +8,7 @@
 set -euo pipefail
 dev=$1 size=$2 out=$3 base=$4
 T=$(cd "$(dirname "$0")" && pwd)
-adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 bs=$((4 * 1024 * 1024)); n=$((size / bs)); maxrun=64   # one read at most 256 MiB
 start=$(date +%s)
 

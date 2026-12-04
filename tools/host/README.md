@@ -2,7 +2,7 @@
 
 Importés tels quels le 2026-12-04, sans les copies `.before-*` ni les binaires construits (`.ipa`, `nc-static`).
 Changements à l'import :
-- le numéro de série du téléphone et le chemin d'`adb` viennent de `B2L_SERIAL` et `ADB` (voir `config/local.example`) ;
+- le numéro de série du téléphone et le chemin d'`adb` viennent de `B2L_SERIAL` et `ADB` (voir `config/local.env.example`) ;
 - `b1l-build.sh` construit le dépôt qui le contient, et non plus `~/Developer/s10-port/beyond2lte-ios`.
 
 Ces scripts écrivent sur le téléphone (`flash-*`, `system-add-*`, `install-*`, `set-*`) : ne jamais les lancer sans

@@ -7,7 +7,7 @@
 # from it instead of being transferred; only changed chunks cross USB.
 set -euo pipefail
 block=$1 size=$2 out=$3 base=${4:-}
-adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 chunk=$((512 * 1024 * 1024)); bs=$((4 * 1024 * 1024)); per=$((chunk / bs))
 (( size % chunk == 0 )) || { echo "size must be a multiple of 512 MiB" >&2; exit 1; }
 count=$((size / chunk))

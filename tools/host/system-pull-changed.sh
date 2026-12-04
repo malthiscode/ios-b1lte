@@ -4,7 +4,7 @@
 # the phone. Used to read back files the phone wrote on SYSTEM (B1L-0086: /b2l-dump, the Metal driver's shader dumps).
 set -euo pipefail
 T=$HOME/Developer/s10-port/b1l-tools
-A="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+A="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 L=$HOME/Developer/s10-port/beyond2lte-ios/out/live
 DEV=/dev/block/sda25; BYTES=7340032000
 [ "$($A get-state </dev/null)" = recovery ]

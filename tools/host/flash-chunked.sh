@@ -6,7 +6,7 @@
 #   e.g. flash-chunked.sh ios26-userdata.hfs.img userdata /dev/block/sda34 499641200640
 set -euo pipefail
 image=$1 name=$2 block=$3 partition_bytes=$4
-adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 chunk=$((512 * 1024 * 1024)); bs=$((4 * 1024 * 1024)); per=$((chunk / bs))
 size=$(stat -f %z "$image")
 (( size % bs == 0 )) || { echo "image is not 4 MiB aligned" >&2; exit 1; }

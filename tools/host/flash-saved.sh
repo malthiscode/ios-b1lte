@@ -5,7 +5,7 @@
 set -euo pipefail
 N=${1:?usage: flash-saved.sh NNNN [--save SET]}
 S=$HOME/Developer/s10-port; D=$S/saved-builds/$N; T=$S/b1l-tools
-adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.example)}"
+adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 if [ "${2:-}" = --save ]; then
 	SET=${3:?--save needs the set name, e.g. b2l-metal-v77}
 	mkdir -p "$D"

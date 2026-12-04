@@ -9,6 +9,7 @@
 CONFIG is a directory of the repository (kernel, gpu/mesa) holding:
   UPSTREAM        TREE=<default tree, relative to the repository>, and either GIT_URL + GIT_COMMIT, or
                   TARBALL_URL + TARBALL_SHA256 + UPSTREAM_TREE (the git tree object of the unpacked release)
+                  optional SUBMODULES=<paths>: submodules of a GIT_URL upstream the build needs, fetched at the pinned commits
   places          "repository-path  tree-path" lines: our files (a directory, or one file) and where they go;
                   the place whose tree path is "." takes files that are new in the tree
   patches/series  "name.patch  patterns...": our changes to upstream's files, one patch a topic; a file belongs
@@ -166,6 +167,8 @@ def fetch_upstream(cfg, tree):
         print(f'fetching {cfg.up["GIT_COMMIT"][:12]}…')
         git(tree, 'fetch', '-q', '--depth', '1', 'origin', cfg.up['GIT_COMMIT'])
         git(tree, 'checkout', '-q', '--detach', 'FETCH_HEAD')
+        if cfg.up.get('SUBMODULES'):
+            git(tree, 'submodule', 'update', '--init', '--depth', '1', '--', *cfg.up['SUBMODULES'].split())
         return
     url, sha = cfg.up['TARBALL_URL'], cfg.up['TARBALL_SHA256']
     cache = Path(os.environ.get('B2L_CACHE', REPO / 'out' / 'cache')) / os.path.basename(url)

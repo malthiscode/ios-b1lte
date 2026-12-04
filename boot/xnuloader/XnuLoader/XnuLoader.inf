@@ -56,16 +56,12 @@
 
 [Protocols]
   gEfiLoadedImageProtocolGuid
-  gEfiSimpleFileSystemProtocolGuid
   gEfiGraphicsOutputProtocolGuid
   gEfiRngProtocolGuid
   gEfiBlockIoProtocolGuid
   gEfiDiskIoProtocolGuid
   gEfiPartitionInfoProtocolGuid
   gEfiDevicePathProtocolGuid
-
-[Guids]
-  gEfiFileInfoGuid
 
 [BuildOptions]
   *_*_*_CC_FLAGS = -DB2L_UEFI_BUILD -DB2L_MENU_TIMEOUT_S=5

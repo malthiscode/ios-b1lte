@@ -5,10 +5,8 @@
  */
 #include <Uefi.h>
 #include <Protocol/LoadedImage.h>
-#include <Protocol/SimpleFileSystem.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/Rng.h>
-#include <Guid/FileInfo.h>
 #include <Library/ArmLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -31,66 +29,15 @@ STATIC_ASSERT(B2L_SEED_BYTES == B2L_BOOT_SEED_SIZE, "BOOT payload and XNU seed s
 
 #define B2L_DT_SPACE (64 * 1024)
 #define B2L_MAP_SPACE (1024 * 1024)
-#define B2L_MAX_KERNEL (128 * 1024 * 1024)
 
 VOID EFIAPI B2LXnuHandoff(UINT64 EntryPhysical, UINT64 BootArgsPhysical,
                           const struct b2l_handoff_info *Info);
 
-static EFI_STATUS ReadFile(EFI_FILE_PROTOCOL *Root, CHAR16 *Path,
-                           UINTN Maximum, VOID **Data, UINTN *Length)
-{
-    EFI_FILE_PROTOCOL *File = NULL;
-    EFI_FILE_INFO *Info = NULL;
-    EFI_STATUS Status;
-    UINTN InfoSize = 0, ReadSize;
-    VOID *Buffer = NULL;
-    *Data = NULL; *Length = 0;
-    Status = Root->Open(Root, &File, Path, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(Status)) return Status;
-    Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, NULL);
-    if (Status != EFI_BUFFER_TOO_SMALL || InfoSize < SIZE_OF_EFI_FILE_INFO || InfoSize > 65536) {
-        if (!EFI_ERROR(Status)) Status = EFI_BAD_BUFFER_SIZE;
-        goto Done;
-    }
-    Info = AllocatePool(InfoSize);
-    if (Info == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
-    Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, Info);
-    if (EFI_ERROR(Status)) goto Done;
-    if ((Info->Attribute & EFI_FILE_DIRECTORY) || Info->FileSize == 0 ||
-        Info->FileSize > Maximum) { Status = EFI_BAD_BUFFER_SIZE; goto Done; }
-    ReadSize = (UINTN)Info->FileSize;
-    Buffer = AllocatePool(ReadSize);
-    if (!Buffer) { Status = EFI_OUT_OF_RESOURCES; goto Done; }
-    Status = File->Read(File, &ReadSize, Buffer);
-    if (EFI_ERROR(Status)) goto Done;
-    if (ReadSize != Info->FileSize) { Status = EFI_DEVICE_ERROR; goto Done; }
-    *Data = Buffer; *Length = ReadSize; Buffer = NULL;
-Done:
-    if (Buffer) FreePool(Buffer);
-    if (Info) FreePool(Info);
-    File->Close(File);
-    return Status;
-}
-
-static EFI_STATUS OpenRoot(EFI_HANDLE ImageHandle, EFI_FILE_PROTOCOL **Root)
-{
-    EFI_LOADED_IMAGE_PROTOCOL *Image;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-    EFI_STATUS Status;
-    Status = gBS->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Image);
-    if (EFI_ERROR(Status)) return Status;
-    Status = gBS->HandleProtocol(Image->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-    if (EFI_ERROR(Status)) return Status;
-    return Fs->OpenVolume(Fs, Root);
-}
-
-static EFI_STATUS GetSeed(EFI_FILE_PROTOCOL *Root, BOOLEAN HavePayloadSeed, UINT8 Seed[B2L_SEED_BYTES])
+static EFI_STATUS GetSeed(BOOLEAN HavePayloadSeed, UINT8 Seed[B2L_SEED_BYTES])
 {
     EFI_RNG_PROTOCOL *Rng;
     EFI_STATUS Status;
     UINT8 RngSeed[B2L_SEED_BYTES];
-    VOID *SeedFile;
-    UINTN SeedSize;
     Status = gBS->LocateProtocol(&gEfiRngProtocolGuid, NULL, (VOID **)&Rng);
     if (!EFI_ERROR(Status)) {
         Status = Rng->GetRNG(Rng, NULL, sizeof(RngSeed), RngSeed);
@@ -100,14 +47,7 @@ static EFI_STATUS GetSeed(EFI_FILE_PROTOCOL *Root, BOOLEAN HavePayloadSeed, UINT
         }
         ZeroMem(RngSeed, sizeof(RngSeed));
     }
-    if (HavePayloadSeed) return EFI_SUCCESS;
-    if (!Root) return EFI_NOT_FOUND;
-    Status = ReadFile(Root, L"\\EFI\\B2L\\seed.bin", B2L_SEED_BYTES, &SeedFile, &SeedSize);
-    if (EFI_ERROR(Status)) return Status;
-    if (SeedSize != B2L_SEED_BYTES) { ZeroMem(SeedFile, SeedSize); FreePool(SeedFile); return EFI_BAD_BUFFER_SIZE; }
-    CopyMem(Seed, SeedFile, B2L_SEED_BYTES);
-    ZeroMem(SeedFile, SeedSize); FreePool(SeedFile);
-    return EFI_SUCCESS;
+    return HavePayloadSeed ? EFI_SUCCESS : EFI_NOT_FOUND;
 }
 
 static UINT64 ReadCurrentEl(VOID)
@@ -274,7 +214,6 @@ static EFI_STATUS ClaimExtraRam(VOID *Map,struct b2l_dt_config *Dt)
 STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
 {
     EFI_STATUS Status;
-    EFI_FILE_PROTOCOL *Root = NULL;
     EFI_LOADED_IMAGE_PROTOCOL *Image;
     VOID *Kernel = NULL, *MemoryMap = NULL;
     UINTN KernelSize = 0, Pages = 0, DtSize, MapSize, MapKey, DescSize, Attempt;
@@ -302,11 +241,6 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
         if (!EFI_ERROR(B2lGetBootUfsLun(&Dt.boot_ufs_lun))) Dt.has_boot_ufs_lun = 1;
         else Print(L"B2L: BOOT UFS device path unrecognized; native storage will remain unavailable.\r\n");
     }
-    else if (!Macos && (Status == EFI_NOT_FOUND || Status == EFI_UNSUPPORTED)) {
-        Status = OpenRoot(ImageHandle, &Root);
-        if (!EFI_ERROR(Status))
-            Status = ReadFile(Root, L"\\EFI\\B2L\\kernel", B2L_MAX_KERNEL, &Kernel, &KernelSize);
-    }
     if (EFI_ERROR(Status)) { Print(L"Cannot read XNU payload: %r\r\n", Status); goto Fail; }
     ParseResult = b2l_parse_macho(Kernel, KernelSize, &Mach);
     if (ParseResult != 0) {
@@ -317,9 +251,9 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
     if (Used > B2L_MIN_ARENA - B2L_DT_SPACE - sizeof(*Args) - 8192) {
         Status = EFI_BAD_BUFFER_SIZE; goto Fail;
     }
-    Status = GetSeed(Root, PayloadSeed, Dt.random_seed);
+    Status = GetSeed(PayloadSeed, Dt.random_seed);
     if (EFI_ERROR(Status)) {
-        Print(L"No genuine entropy: EFI RNG or a fresh 256-byte host seed is required.\r\n");
+        Print(L"No genuine entropy: EFI RNG or a BOOT payload seed is required.\r\n");
         goto Fail;
     }
     Status = GetVideo(&Dt.video);
@@ -347,7 +281,6 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
         CopyMem(Dest, (UINT8 *)Kernel + S->file_offset, (UINTN)S->file_size);
     }
     FreePool(Kernel); Kernel=NULL;
-    if(Root){Root->Close(Root);Root=NULL;}
     /* Staging stays inside the already reserved conventional-memory arena.
      * top_of_kernel_data keeps the snapshot out of the free-page allocator. */
     UINT64 CachePhysical=ALIGN_VALUE(Base+Used,4096);
@@ -382,16 +315,15 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
         AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
                 "rd=b2l-userdata b2l_root_off_gib=64 b2l_root_gib=64 b2l_root_rw=1 ignition_level=0 b2l_unsealed_root=1 b2l_arm64e_compat=1 "
-                "b2l_pacga_siphash=1 b2l_pacga_pair=1 cs_enforcement_disable=1 b2l_system_log=1 b2l_diag=1 exception_log_max_pid=4096");
+                "b2l_pacga_pair=1 cs_enforcement_disable=1 b2l_system_log=1 b2l_diag=1 exception_log_max_pid=4096");
     else
     AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
-                "rd=b2l-userdata b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_siphash=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
+                "rd=b2l-userdata b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
                 "launchd_unsecure_cache=1 b2l_system_log=1 b2l_native_cache=1 b2l_diag=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096"
                 B2L_FB_LOGICAL_ARGS);
     Entry = Base + Mach.entry - Mach.virtual_base;
     if(Kernel){FreePool(Kernel); Kernel = NULL;}
-    if (Root) { Root->Close(Root); Root = NULL; }
     Status = gBS->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Image);
     if (EFI_ERROR(Status)) goto Fail;
     __asm__ volatile("mov %0, sp" : "=r"(Stack));
@@ -447,7 +379,6 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
     return EFI_ABORTED;
 Fail:
     ZeroMem(Dt.random_seed, sizeof(Dt.random_seed));
-    if (Root) Root->Close(Root);
     if (Kernel) FreePool(Kernel);
     if (MemoryMap) FreePool(MemoryMap);
     for(unsigned i=0;i<Dt.ram_count;i++)if(Dt.ram[i].base!=Allocation)gBS->FreePages(Dt.ram[i].base,EFI_SIZE_TO_PAGES(Dt.ram[i].size));

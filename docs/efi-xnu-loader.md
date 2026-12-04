@@ -17,13 +17,13 @@ partitions or persistent EFI variables.
 For native UFS takeover, the loader also decodes that exact BOOT partition's
 parent device path. Only the public Exynos UfsDxe vendor GUID, its one-byte LUN
 (0 through 7), and a following GPT hard-drive node are accepted. The resulting
-`/chosen/b2l,boot-ufs-lun` property is a native 32-bit value. Filesystem fallback
-or an unknown/malformed device path omits the property; the kernel must then
+`/chosen/b2l,boot-ufs-lun` property is a native 32-bit value. An unknown/malformed device path omits the property; the kernel must then
 leave native storage unavailable instead of guessing LUN 0. No firmware driver
 pointer, DMA descriptor address or device-unique identifier is handed to XNU.
 
-For independent EFI Shell testing, the fallback source is
-`\EFI\B2L\kernel` on the application's own filesystem volume. The file must be
+The kernel comes only from the BOOT payload (`B2LXNU02`); the old
+`\EFI\B2L\kernel` and `\EFI\B2L\seed.bin` files on the EFI volume are no longer
+read (removed in the refactor, never used on the phone). The kernel must be
 fully linked `MH_EXECUTE` for ARM64, with a file-backed executable entry, bounded
 non-overlapping segments, and no chained pointer fixups or dylib dependencies.
 AArch64 PAC (`arm64e`) kernels are rejected. The virtual slide is zero.
@@ -31,7 +31,7 @@ AArch64 PAC (`arm64e`) kernels are rejected. The virtual slide is zero.
 ## Entropy
 
 EFI RNG is preferred. If unavailable, the loader uses the 256-byte host-generated
-seed in the BOOT payload, or `\EFI\B2L\seed.bin` for filesystem loading.
+seed in the BOOT payload.
 The packager must generate this seed from the host operating system's random
 source. The loader does not substitute timestamps, counter values, zeros or
 fixed constants for entropy.

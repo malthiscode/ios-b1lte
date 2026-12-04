@@ -12,7 +12,6 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_diag=1` | `bsd/kern/b2l_amfi.c:204`, `bsd/kern/b2l_diag.c:37`, `bsd/kern/b2l_exec_graphics_diag.h:294` |
 | `b2l_native_cache=1` | `bsd/dev/b2l_ufs_disk.c:471`, `bsd/kern/b2l_native_cache.c:85` |
 | `b2l_pacga_pair=1` | `osfmk/arm64/b2l_arm64e_compat.c:231` |
-| `b2l_pacga_siphash=1` | nobody: **dead**, its SipHash PACGA code is no longer built (the pair method, b2l_pacga_pair, is) |
 | `b2l_root_gib=64` | `bsd/dev/b2l_ufs_disk.c:319` |
 | `b2l_root_off_gib=64` | `bsd/dev/b2l_ufs_disk.c:318` |
 | `b2l_root_rw=1` | `bsd/b2l_hfs/b2l_hfs_iokit.c:35` |

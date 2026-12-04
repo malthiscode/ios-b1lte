@@ -14,9 +14,7 @@ XNU = pathlib.Path(os.environ.get('XNU_PATH', R / 'xnu'))
 LOADER = R / 'boot/xnuloader/XnuLoader/XnuLoader.c'
 DOC = R / 'docs/boot-args.md'
 # Passed by the loader but read by no kernel code; each is removed at the next loader change (it needs a phone test).
-KNOWN_DEAD = {
-    'b2l_pacga_siphash': 'its SipHash PACGA code is no longer built (the pair method, b2l_pacga_pair, is)',
-}
+KNOWN_DEAD = {}
 # Not ours and not read by the kernel: read by iOS itself.
 USERSPACE = {
     'launchd_unsecure_cache': "launchd (B2L: it loads the unsigned dyld cache)",

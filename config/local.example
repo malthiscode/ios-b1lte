@@ -1,0 +1,4 @@
+# Copy to config/local (ignored by Git) and fill in. Values of this machine and this phone only.
+# Shell syntax: load it with  set -a; . config/local; set +a  (the Makefile will do it).
+ADB=$HOME/Developer/android/platform-tools/adb   # adb from Android platform-tools
+B2L_SERIAL=                                       # the phone's adb serial (adb devices)

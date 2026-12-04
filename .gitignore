@@ -16,3 +16,7 @@ out/
 
 __pycache__/
 *.pyc
+
+# Machine- and phone-specific values (config/local.example)
+config/local
+config/local/

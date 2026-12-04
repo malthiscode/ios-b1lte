@@ -5,7 +5,7 @@ import os,re,subprocess,tempfile,importlib.util,json
 R=Path(__file__).resolve().parents[1];X=Path(os.environ.get('XNU_PATH',R/'out/build-env-0063/src/xnu'))
 s=(X/'osfmk/arm/pmap/pmap.c').read_text();a=s.index('static unsigned b2l_free_region;');z=s.index('\n#else',a);iterator=s[a:z]
 assert 'b2l_pai_to_pa(pai)' in s and 'vm_first_phys + (pmap_paddr_t)ptoa(pai)' not in s
-for path in ('platform/s10/memory/b2l_ram_ranges.h','kernel/overlay/pexpert/pexpert/arm64/b2l_ram_ranges.h'):
+for path in ('platform/s10/memory/b2l_ram_ranges.h',X/'pexpert/pexpert/arm64/b2l_ram_ranges.h'):  # one file, placed in xnu by kernel/places
  assert (R/path).read_bytes()==(R/'platform/s10/memory/b2l_ram_ranges.h').read_bytes()
 assert '#define XNU_VM_HAS_LINEAR_PAGES_ARRAY   0' in (X/'osfmk/vm/vm_page.h').read_text()
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// b2l-springboard-v5.dylib, inserted into SpringBoard by the kernel
+// b2l-springboard-v9.dylib (v9, B1L-0379: launch says "requested", register/unregister gone (lsd refuses them from SpringBoard); v8, B1L-0378: the USB agent below; v7, B1L-0339: the forced picture again; each change takes a new name, the kernel never replaces a library already there), inserted into SpringBoard by the kernel
 // (b2l_exec_graphics_diag.h; AMFI dyld policy call 90 for that pid only).
 // PosterBoard has no working poster renderer on the CPU path, so the wallpaper
 // windows stay black. Like libherosb in wardevsa/ios-a5xelte (herolte), this
@@ -16,7 +16,9 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
+#include <sys/sysctl.h>
 
+#define B2L_FORCE_WALLPAPER 1   /* B1L-0337: 1 puts the built-in picture back over the wallpaper windows */
 static const NSInteger kB2LTag = 0x42324c42;
 static unsigned rounds;
 static FILE *b2l_logfile;
@@ -171,6 +173,7 @@ static void look(void)
         b2l_log(m);
     }
     for (UIWindow *w in ws) {
+        if (!B2L_FORCE_WALLPAPER) break;   /* B1L-0337: Apple's wallpaper system (PosterBoard) draws instead */
         if (wants_placeholder(w)) give_placeholder(w, YES);
         else if ([NSStringFromClass([w class]) isEqualToString:@"SBHomeScreenWindow"]) give_placeholder(w, NO);
     }
@@ -209,10 +212,92 @@ static void image_added(const struct mach_header *mh, intptr_t slide)
     hook_module_caps();
 }
 
+// B1L-0378: the USB agent. The kernel's USB console ("sb VERB ARGS", b1l-tools/b2l-usb.py) puts "SEQ VERB ARGS" in the
+// sysctl kern.redwood.usb_sb (bsd/dev/b2l_usb_tools.c); this looks at it three times a second and does each new request
+// once. Answers go to standard error as "sb: SEQ ..." lines: the kernel sends what SpringBoard writes there to the USB
+// host (sys_generic.c, B1L-0377). A request already there when SpringBoard starts is not done again.
+//   launch ID        LSApplicationWorkspace openApplicationWithBundleID:
+//   open URL         -[UIApplication openURL:options:completionHandler:]
+//   apps             every installed app: "sb: SEQ app ID | NAME | PATH | TYPE", then "sb: SEQ apps end N"
+static unsigned long agent_seq;
+static BOOL agent_started;
+
+static void sb_say(NSString *s)
+{
+    fprintf(stderr, "sb: %s\n", s.UTF8String);
+    fflush(stderr);
+    b2l_log([@"agent: " stringByAppendingString:s]);
+}
+
+static id workspace(void)
+{
+    Class c = NSClassFromString(@"LSApplicationWorkspace");
+    return c ? ((id (*)(id, SEL))objc_msgSend)(c, NSSelectorFromString(@"defaultWorkspace")) : nil;
+}
+
+static void agent_do(unsigned long seq, NSString *verb, NSString *arg)
+{
+    id ws = workspace();
+    if ([verb isEqualToString:@"launch"]) {
+        /* B1L-0379: openApplicationWithBundleID: answers NO from inside SpringBoard even when the app opens (0378) */
+        BOOL there = ws && ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, NSSelectorFromString(@"applicationIsInstalled:"), arg);
+        if (there) {
+            (void)((BOOL (*)(id, SEL, id))objc_msgSend)(ws, NSSelectorFromString(@"openApplicationWithBundleID:"), arg);
+        }
+        sb_say([NSString stringWithFormat:@"%lu launch %@ %@", seq, arg, there ? @"requested" : @"failed: not installed"]);
+    } else if ([verb isEqualToString:@"open"]) {
+        NSURL *u = [NSURL URLWithString:arg];
+        if (!u) { sb_say([NSString stringWithFormat:@"%lu open %@ failed: not a URL", seq, arg]); return; }
+        [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:^(BOOL ok) {
+            sb_say([NSString stringWithFormat:@"%lu open %@ %@", seq, arg, ok ? @"ok" : @"failed"]);
+        }];
+    } else if ([verb isEqualToString:@"apps"]) {
+        NSArray *apps = ws ? ((NSArray *(*)(id, SEL))objc_msgSend)(ws, NSSelectorFromString(@"allInstalledApplications")) : nil;
+        for (id a in apps) {
+            NSString *ident = [a respondsToSelector:NSSelectorFromString(@"applicationIdentifier")] ? [a valueForKey:@"applicationIdentifier"] : @"?";
+            NSString *name = [a respondsToSelector:NSSelectorFromString(@"localizedName")] ? [a valueForKey:@"localizedName"] : @"?";
+            NSURL *url = [a respondsToSelector:NSSelectorFromString(@"bundleURL")] ? [a valueForKey:@"bundleURL"] : nil;
+            NSString *type = [a respondsToSelector:NSSelectorFromString(@"applicationType")] ? [a valueForKey:@"applicationType"] : @"?";
+            sb_say([NSString stringWithFormat:@"%lu app %@ | %@ | %@ | %@", seq, ident, name, url.path ?: @"?", type]);
+        }
+        sb_say([NSString stringWithFormat:@"%lu apps end %lu", seq, (unsigned long)apps.count]);
+    } else {
+        sb_say([NSString stringWithFormat:@"%lu %@: unknown (launch, open, apps)", seq, verb]);
+    }
+}
+
+static void agent_poll(void)
+{
+    char buf[1024];
+    size_t n = sizeof(buf) - 1;
+    if (sysctlbyname("kern.redwood.usb_sb", buf, &n, NULL, 0) == 0 && n > 0) {
+        buf[n < sizeof(buf) ? n : sizeof(buf) - 1] = 0;
+        char *end = NULL;
+        unsigned long seq = strtoul(buf, &end, 10);
+        if (!agent_started) {
+            agent_seq = seq;
+            agent_started = YES;
+            sb_say([NSString stringWithFormat:@"agent ready (last request %lu)", seq]);
+        } else if (seq != agent_seq && end && *end == ' ') {
+            agent_seq = seq;
+            NSString *rest = [NSString stringWithUTF8String:end + 1] ?: @"";
+            NSRange sp = [rest rangeOfString:@" "];
+            NSString *verb = sp.location == NSNotFound ? rest : [rest substringToIndex:sp.location];
+            NSString *arg = sp.location == NSNotFound ? @"" : [rest substringFromIndex:sp.location + 1];
+            @try { agent_do(seq, verb, arg); }
+            @catch (NSException *e) { sb_say([NSString stringWithFormat:@"%lu %@ failed: %@", seq, verb, e.reason]); }
+        }
+    } else if (!agent_started) {
+        agent_started = YES;   /* no such sysctl (an older kernel): every later request is new */
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ agent_poll(); });
+}
+
 __attribute__((constructor)) static void b2l_springboard_init(void)
 {
-    b2l_log(@"b2l-springboard-v5 loaded");
+    b2l_log(@"b2l-springboard-v9 loaded");
     hook_module_caps();
     _dyld_register_func_for_add_image(image_added);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ look(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ agent_poll(); });
 }

@@ -40,6 +40,8 @@ static struct b2l_ufs_view b2l_views[B2L_GPT_MAX_ENTRIES + 1];
 static int b2l_block_major = -1, b2l_char_major = -1;
 static unsigned b2l_root_index, b2l_aux_cache_index;
 static uint64_t b2l_aux_cache_size;
+/* Root slice inside USERDATA (rd=b2l-userdata + b2l_root_off_gib/b2l_root_gib); 0/0 = whole partition. */
+static uint64_t b2l_root_slice_off, b2l_root_slice_len;
 
 static struct b2l_ufs_view *
 b2l_view(dev_t dev)
@@ -309,6 +311,23 @@ b2l_probe_selected(void)
 	size_t done = 0;
 	uint64_t base = selected->first_lba * b2l_reader.block_size;
 	uint64_t size = selected->block_count * b2l_reader.block_size;
+	b2l_root_slice_off = b2l_root_slice_len = 0;
+	if (userdata) {
+		/* macOS beside iOS: an HFS volume at a GiB offset inside USERDATA. Any bad value = no root, no fallback. */
+		uint32_t off_gib = 0, len_gib = 0;
+		(void)PE_parse_boot_argn("b2l_root_off_gib", &off_gib, sizeof(off_gib));
+		(void)PE_parse_boot_argn("b2l_root_gib", &len_gib, sizeof(len_gib));
+		uint64_t off = 0, len = 0;
+		if (b2l_ufs_root_slice(size, b2l_reader.block_size, off_gib, len_gib, &off, &len)) {
+			printf("B2L UFS: USERDATA slice off=%u GiB len=%u GiB rejected\n", off_gib, len_gib);
+			return;
+		}
+		if (off_gib) {
+			base += off; size = len;
+			b2l_root_slice_off = off; b2l_root_slice_len = len;
+			printf("B2L UFS: USERDATA slice off=%u GiB len=%u GiB\n", off_gib, len_gib);
+		}
+	}
 	int error = b2l_ufs_read_view(&b2l_reader, base, size, 0,
 	    sizeof(signature), 0, signature, &done);
 	if (error || done != sizeof(signature)) {
@@ -523,8 +542,11 @@ b2l_ufs_disk_init(void)
 	b2l_start_native_cache();
 	for (unsigned i = 0; i < b2l_partitions.partition_count; i++) {
 		const struct b2l_gpt_partition *p = &b2l_partitions.partitions[i];
-		error = b2l_publish(p->index, p->first_lba * geometry.block_size,
-		    p->block_count * geometry.block_size);
+		uint64_t pbase = p->first_lba * geometry.block_size, psize = p->block_count * geometry.block_size;
+		if (p->index == b2l_root_index && b2l_root_slice_len) {
+			pbase += b2l_root_slice_off; psize = b2l_root_slice_len;   /* the node is the slice, not the partition */
+		}
+		error = b2l_publish(p->index, pbase, psize);
 		if (error) printf("B2L UFS: partition node p%u failed error=%d\n", p->index, error);
 	}
 	printf("B2L UFS: native BSD devices ready; only the selected validated HFS partition can be a writable root\n");

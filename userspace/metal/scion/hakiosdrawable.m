@@ -395,7 +395,7 @@ static const struct rwd_format rwd_formats[] = {
 	{  80, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm" },
 	{  81, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB" },
 	{  90, 'R10k', 4, 0, "a ten-bit RGB format" },
-	{  94, 'l10r', 4, 1, "a ten-bit RGB format" },
+	{  94, 'BGRA', 4, 0, "MTLPixelFormatBGR10A2Unorm (B1L-0459: served as BGRA8, the surface the kernel made)" },
 	{ 115, 'RGhA', 8, 0, "MTLPixelFormatRGBA16Float" },
 	{ 550, 'b3a8', 4, 1, "a ten-bit XR format" },
 	{ 551, 'b3a8', 4, 1, "a ten-bit XR format" },
@@ -593,13 +593,19 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	if (rwd_surface_describe(connection, id, &surface, why, why_size) != 0) {
 		return NULL;
 	}
-	if (surface.width != want->width || surface.height != want->height) {
+	/* B1L-0471: Metal lets a texture be smaller than its IOSurface (same rows, fewer of them, each shorter):
+	 * macOS iconservicesagent draws icons as 34x78 inside 64x128 surfaces, and refusing them left the Dock's and
+	 * the sidebars' icons empty. The texture takes the surface's memory from offset 0 at the surface's pitch. */
+	if (want->width > surface.width || want->height > surface.height) {
 		rwd_say(why, why_size, "surface %u is %ux%u and the descriptor asks for %ux%u",
 		    id, surface.width, surface.height, want->width, want->height);
 		return NULL;
 	}
 	/* B1L-0098: a two-byte format is taken over any two-byte surface ('2C08' is one FourCC of several for it) */
-	if (surface.pixelFormat != fourcc &&
+	/* B1L-0338: a one-byte format is also taken over 'L008' (luminance, one byte: CollectionsPoster's wallpaper masks) */
+	/* B1L-0459: format 94 is served as BGRA8 over the surface's 4-byte 'l10r' pixels (written and read only by this driver) */
+	if (surface.pixelFormat != fourcc && !(bytes_per_pixel == 1 && surface.pixelFormat == 'L008') &&
+	    !(want->pixel_format == 94 && surface.pixelFormat == 'l10r') &&
 	    !(bytes_per_pixel == 2 && surface.width >= 64 && surface.rowBytes >= 2 * surface.width &&
 	      surface.rowBytes < 3 * surface.width)) {
 		rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is "

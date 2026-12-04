@@ -207,9 +207,43 @@ b2l_wifid_err_lines_out(char *text, size_t n)
 		line = end + 1;
 	}
 }
+/* B1L-0377: every program's standard error (its os_log messages with OS_ACTIVITY_DT_MODE) to the USB host, while it
+ * has the port open (redwood_dwc3.c; boot-arg b2l_oslog_usb=0 stops it). Up to 1024 bytes a write. */
+extern bool redwood_usb_ulog_open(void);
+extern void redwood_usb_ulog(const char *name, const char *text, size_t n);
+static void
+b2l_usb_err_write(struct proc *p, int fd, user_addr_t buf, user_size_t len, user_addr_t iovp, int iovcnt)
+{
+	if (fd != 2 || !redwood_usb_ulog_open()) {
+		return;
+	}
+	char text[1024], name[32];
+	size_t n = 0;
+	if (iovcnt == 0) {
+		n = len < sizeof(text) ? (size_t)len : sizeof(text);
+		if (n == 0 || copyin(buf, text, n)) {
+			return;
+		}
+	} else {
+		struct user64_iovec iov[8];
+		int cnt = iovcnt < 8 ? iovcnt : 8;
+		if (iovcnt < 0 || !proc_is64bit(p) || copyin(iovp, iov, cnt * sizeof(iov[0]))) {
+			return;
+		}
+		for (int i = 0; i < cnt && n < sizeof(text); i++) {
+			size_t take = iov[i].iov_len < sizeof(text) - n ? (size_t)iov[i].iov_len : sizeof(text) - n;
+			if (take && copyin((user_addr_t)iov[i].iov_base, text + n, take) == 0) {
+				n += take;
+			}
+		}
+	}
+	proc_name(proc_pid(p), name, sizeof(name));
+	redwood_usb_ulog(name, text, n);
+}
 static void
 b2l_wifid_err_write(struct proc *p, int fd, user_addr_t buf, user_size_t len)
 {
+	b2l_usb_err_write(p, fd, buf, len, 0, 0);
 	if (!b2l_wifid_err_wanted(p, fd) || len == 0) {
 		return;
 	}
@@ -222,6 +256,9 @@ b2l_wifid_err_write(struct proc *p, int fd, user_addr_t buf, user_size_t len)
 static void
 b2l_wifid_err_writev(struct proc *p, int fd, user_addr_t iovp, int iovcnt)
 {
+	if (iovcnt > 0) {
+		b2l_usb_err_write(p, fd, 0, 0, iovp, iovcnt);
+	}
 	if (!b2l_wifid_err_wanted(p, fd) || iovcnt <= 0 || !proc_is64bit(p)) {
 		return;
 	}

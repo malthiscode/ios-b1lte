@@ -1354,6 +1354,10 @@ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
  * every frame's rendering.
  */
 static int mali_wait_event;
+static uint32_t mali_irq;               /* B1L-0385: kern.hakios.mali_irq, below */
+static uint64_t ends_polling, ends_slept, irqs;   /* B1L-0385: for the `mali: GPU busy` line */
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
 static uint32_t mali_nap_us = 50;       /* boot-arg mali_nap_us (10 to 1000) */
 static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
 
@@ -1361,9 +1365,11 @@ static bool
 wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 {
 	uint64_t deadline;
+	uint32_t irq = mali_irq;
 
-	for (int i = 0; i < 20; i++) {
+	for (int i = 0; irq != 2 && i < 20; i++) {
 		if ((rd(mali, at) & mask) == want) {
+			ends_polling++;
 			return true;
 		}
 		delay(10);
@@ -1371,10 +1377,23 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	while (mach_absolute_time() < deadline) {
 		if ((rd(mali, at) & mask) == want) {
+			ends_slept++;
 			return true;
 		}
 		uint64_t nap;
 
+		if (irq != 0) {
+			/* asleep until the job interrupt; 2 ms at most, so that a lost one costs that and not the job */
+			clock_interval_to_deadline(2, NSEC_PER_MSEC, &nap);
+			(void)assert_wait_deadline((event_t)&mali_wait_event, THREAD_UNINT, nap);
+			if ((rd(mali, at) & mask) == want) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				ends_slept++;
+				return true;
+			}
+			(void)thread_block(NULL);     /* (declared above as bind_cpu has it) */
+			continue;
+		}
 		clock_interval_to_deadline(mali_nap_us, NSEC_PER_USEC, &nap);
 		lck_mtx_lock(&mali_wait_lock);
 		(void)lck_mtx_sleep_deadline(&mali_wait_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_wait_event, THREAD_UNINT, nap);
@@ -1382,6 +1401,59 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 	}
 	return (rd(mali, at) & mask) == want;
 }
+
+/*
+ * B1L-0385: kern.hakios.mali_irq (0 at boot): 0, a job's end is polled as above; 1, the same 200 us of polling, then
+ * asleep until the GPU's job interrupt instead of naps; 2, asleep on the interrupt at once (no polling: a core less
+ * spent). The interrupt: the S10's DTS (mali@18500000, "JOB" = SPI 0x120), GIC INTID 320, turned on in the GIC only
+ * while this is set; sleh_irq calls b2l_mali_job_irq(). The header's SPI 282 is the S9+'s 9810, not this SoC.
+ */
+extern bool b2l_gic_spi(unsigned intid, bool on);      /* pexpert/arm/pe_fiq.c */
+#define MALI_JOB_INTID  320
+
+void b2l_mali_job_irq(void);
+void
+b2l_mali_job_irq(void)
+{
+	if (mali != 0) {
+		wr(mali, JOB_INT_MASK, 0);      /* the line stays up until the job's bits are cleared: masked until the next job */
+	}
+	irqs++;
+	wakeup((caddr_t)&mali_wait_event);
+}
+
+static int
+sysctl_mali_irq SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int want = (int)mali_irq, error = sysctl_handle_int(oidp, &want, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (want < 0 || want > 2) {
+		return EINVAL;
+	}
+	if (reached < 9 || mali == 0) {
+		return ENODEV;
+	}
+	lck_mtx_lock(&mali_job_lock);           /* no job runs while the line changes */
+	wr(mali, JOB_INT_MASK, 0);
+	if (want == 0) {
+		mali_irq = 0;
+		(void)b2l_gic_spi(MALI_JOB_INTID, false);
+	} else if (mali_irq == 0 && !b2l_gic_spi(MALI_JOB_INTID, true)) {
+		error = EIO;
+	} else {
+		mali_irq = (uint32_t)want;
+	}
+	lck_mtx_unlock(&mali_job_lock);
+	printf("mali: B1L-0385: mali_irq = %u: a job's end %s\n", mali_irq,
+	    mali_irq == 0 ? "polled" : mali_irq == 1 ? "polled 200 us, then on the interrupt" : "on the interrupt");
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mali_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sysctl_mali_irq, "I", "B1L-0385: a job's end: 0 polled, 1 polled then interrupt, 2 interrupt");
 
 #define MMU_INT_RAWSTAT     0x2000
 #define MMU_INT_CLEAR       0x2004
@@ -1706,6 +1778,9 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 	lck_mtx_lock(&mali_job_lock);
 	lck_mtx_lock(&mali_lock);
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
+	if (mali_irq != 0) {
+		wr(mali, JOB_INT_MASK, (1u << slot) | (1u << (slot + 16)));   /* B1L-0385: its end raises INTID 320 */
+	}
 	wr(mali, js + JS_HEAD_NEXT_LO, (uint32_t)chain);
 	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
 	wr(mali, js + JS_AFFINITY_NEXT_LO, shader_mask);
@@ -1744,6 +1819,7 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 		as0_update(pt_transtab, pt_transcfg());
 		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
 	}
+	wr(mali, JOB_INT_MASK, 0);                  /* B1L-0385 (0 already when mali_irq is) */
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
 	lck_mtx_unlock(&mali_lock);
 	lck_mtx_unlock(&mali_job_lock);
@@ -1767,6 +1843,9 @@ static struct {
 static uint32_t mali_trace;
 static unsigned mali_queue_head, mali_queue_count;
 static uint64_t mali_queued_seq, mali_done_seq;
+/* B1L-0385: the GPU's idle time between two jobs, in three: no job queued yet (backboardd had sent none), the worker
+ * waking for one that came to an empty queue, and between a job and the next one already queued (mach time units) */
+static uint64_t idle_empty, idle_wake, idle_queued, prev_ended;
 static bool mali_worker_started;
 static LCK_MTX_DECLARE(mali_queue_lock, &mali_lock_group);
 
@@ -2018,6 +2097,14 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		uint64_t queued = mali_queue[mali_queue_head].queued, job_began = mach_absolute_time();
 		fragment = mali_queue[mali_queue_head].fragment;
 		lck_mtx_unlock(&mali_queue_lock);
+		if (prev_ended != 0) {
+			if (queued > prev_ended) {
+				idle_empty += queued - prev_ended;
+				idle_wake += job_began - queued;
+			} else {
+				idle_queued += job_began - prev_ended;
+			}
+		}
 
 		{
 			/* how busy the GPU is: every five seconds, its share of the time and by which slot */
@@ -2052,17 +2139,28 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 			} else {
 				absolutetime_to_nanoseconds(now - since, &ns);
 				if (ns >= 5ull * NSEC_PER_SEC) {
+					uint64_t ie, iw, iq;
+
+					absolutetime_to_nanoseconds(idle_empty, &ie);
+					absolutetime_to_nanoseconds(idle_wake, &iw);
+					absolutetime_to_nanoseconds(idle_queued, &iq);
 					printf("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
 					    "fragment %llu jobs %llu ms (%llu us each)\n", (busy[0] + busy[1]) * 100 / ns,
 					    ns / NSEC_PER_SEC, jobs[0], busy[0] / 1000000, jobs[0] ? busy[0] / 1000 / jobs[0] : 0,
 					    jobs[1], busy[1] / 1000000, jobs[1] ? busy[1] / 1000 / jobs[1] : 0);
+					printf("mali: GPU idle: no job queued %llu ms, the worker waking %llu ms, between queued jobs "
+					    "%llu ms; ends seen polling %llu, after sleeping %llu; interrupts %llu (mali_irq %u)\n",
+					    ie / 1000000, iw / 1000000, iq / 1000000, ends_polling, ends_slept, irqs, mali_irq);
 					busy[0] = busy[1] = jobs[0] = jobs[1] = 0;
+					idle_empty = idle_wake = idle_queued = ends_polling = ends_slept = irqs = 0;
 					since = now;
 				}
 			}
 		}
 
 		uint64_t ended = mach_absolute_time();
+
+		prev_ended = ended;
 
 		lck_mtx_lock(&mali_queue_lock);
 		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
@@ -2186,6 +2284,10 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 		    "%u pictures shown; %llu MB of the GPU's 4 GB of addresses in use\n", reached, STEPS, user_said,
 		    user_said == 1 ? " -- a program ran a job on the GPU" : "", gMaliClients, gMaliBuffers, gMaliSubmits,
 		    gMaliFailed, gMaliShown, mali_va.taken * MALI_VA_GRANULE >> 20);
+		{
+			extern void b2l_mali_mem_report(void);   /* B1L-0247: per client */
+			b2l_mali_mem_report();
+		}
 		lck_mtx_lock(&kept_lock);
 		for (uint32_t i = kept_next > KEPT_LINES ? kept_next - KEPT_LINES : 0; i < kept_next; i++) {
 			printf("kept: %s\n", kept_lines[i % KEPT_LINES]);

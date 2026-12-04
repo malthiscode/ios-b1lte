@@ -46,14 +46,34 @@ b2l_amfi_constraint_syscall(struct proc *process, int operation, user_addr_t arg
     if (!b2l_amfi_active() || !proc_is64bit(process)) return ENOPOLICY;
     if (operation == 90) {
         /* dyld's amfi_check_dyld_policy_self(): {u64 in, u64 *out}. Only the
-         * SpringBoard given b2l-springboard-v5.dylib gets DYLD_* allowed
+         * SpringBoard given b2l-springboard-v7.dylib gets DYLD_* allowed
          * (AT_PATH | PATH_VARS | FAILED_LIBRARY_INSERTION, as ios-a5xelte). */
         extern int b2l_sb_dyld_pid, b2l_bb_dyld_pid, b2l_app_dyld_pid;   /* B1L-0079: and the Clock app given M6a */
+        extern int b2l_glapp_dyld_pid;   /* B1L-0342: Geometry Dash given libb2l-gl-app.dylib */
+        extern int b2l_bt_dyld_pid, b2l_btd_dyld_pid;   /* Bluetooth: BlueTool and bluetoothd given b2l-bluetool-v3.dylib */
         struct { uint64_t in; uint64_t out; } dargs;
         uint64_t flags = (1ull << 0) | (1ull << 1) | (1ull << 5);
         int me = proc_getpid(process);
+        /* B1L-0377: bit 8 (ALLOW_DEVELOPMENT_VARS) lets libsystem_trace take OS_ACTIVITY_DT_MODE
+         * (_os_trace_allow_development_env_vars, 23G90: byte 1 of the answer), so os_log is copied to standard error and
+         * from there to the USB host (redwood_dwc3.c). dyld keeps it apart (Security+0x19) and gets no DYLD_* from it.
+         * b2l_oslog_usb: 1 while the host has the port open, 2 always, 0 never. */
+        extern int redwood_usb_ulog_mode(void);
+        extern bool redwood_usb_ulog_open(void);
+        int ulog = redwood_usb_ulog_mode();
+        uint64_t dev = (ulog == 2 || (ulog == 1 && redwood_usb_ulog_open())) ? 1ull << 8 : 0;
         if ((b2l_sb_dyld_pid < 0 || me != b2l_sb_dyld_pid) && (b2l_bb_dyld_pid < 0 || me != b2l_bb_dyld_pid) &&
-            (b2l_app_dyld_pid < 0 || me != b2l_app_dyld_pid)) return ENOTSUP;
+            (b2l_app_dyld_pid < 0 || me != b2l_app_dyld_pid) && (b2l_bt_dyld_pid < 0 || me != b2l_bt_dyld_pid) &&
+            (b2l_btd_dyld_pid < 0 || me != b2l_btd_dyld_pid) &&
+            (b2l_glapp_dyld_pid < 0 || me != b2l_glapp_dyld_pid)) {
+            if (!dev) return ENOTSUP;
+            int derr = copyin(argument, &dargs, sizeof(dargs));
+            return derr ? derr : copyout(&dev, (user_addr_t)dargs.out, sizeof(dev));
+        }
+        flags |= dev;
+        /* B1L-0275: dyld 23G90 reads bit 6 (ALLOW_LIBRARY_INTERPOSING) into Security+0x17; without it the dylib loads
+         * but its __interpose is dropped ("interposing disabled by AMFI"): 0273/0274 never reached the hooks. */
+        if (me == b2l_bt_dyld_pid || me == b2l_btd_dyld_pid) flags |= 1ull << 6;
         int derr = copyin(argument, &dargs, sizeof(dargs));
         if (derr) return derr;
         printf("B2L AMFI: dyld policy for pid %d: 0x%llx\n", proc_getpid(process), flags);
@@ -84,8 +104,15 @@ b2l_amfi_constraint_syscall(struct proc *process, int operation, user_addr_t arg
         "Failed to read launch constraint; not evaluated", error);
     if (parsed == EINVAL) return b2l_amfi_constraint_reply(args.result, 5,
         "Malformed launch constraint; not evaluated", EINVAL);
-    if (parsed) return b2l_amfi_constraint_reply(args.result, B2L_AMFI_CONSTRAINT_UNSUPPORTED,
-        "Launch constraint matching unavailable in B2L development mode; not evaluated", ENOTSUP);
+    if (parsed) {
+        /* B1L-0466: macOS's Swift XPC (PeerRequirement.swift) traps on any answer but a match, which killed
+         * Dock, duetexpertd, appleaccountd and visualintelligenced in a loop at every login. As Guacamole
+         * (sweet_amfi.c op 102): a requirement this API cannot evaluate is answered as matched (AICMR_MATCH 0). */
+        static int said;
+        if (said++ < 8) printf("B2L AMFI: launch constraint of pid %d not evaluable, answered as matched (B1L-0466)\n",
+            (int)args.audit_token[5]);
+        return b2l_amfi_constraint_reply(args.result, 0, "", 0);
+    }
     audit_token_t token;
     memcpy(&token, args.audit_token, sizeof(token));
     proc_t target = proc_find_audit_token(token);

@@ -1,0 +1,48 @@
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10381,6 +10381,23 @@
+ 	}
+ 	return error;
+ }
++
++/* B1L-0378: the USB console's file commands (bsd/dev/b2l_usb_tools.c), by absolute kernel path. */
++int b2l_kernel_rename(const char *from, const char *to, int replace, vfs_context_t ctx);
++int
++b2l_kernel_rename(const char *from, const char *to, int replace, vfs_context_t ctx)
++{
++	return replace ? renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++	           UIO_SYSSPACE, 0) : b2l_kernel_rename_excl(from, to, ctx);
++}
++int b2l_kernel_unlink(const char *path, vfs_context_t ctx);
++int
++b2l_kernel_unlink(const char *path, vfs_context_t ctx)
++{
++	return unlinkat_internal(ctx, AT_FDCWD, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++int b2l_kernel_rmdir(const char *path, vfs_context_t ctx);
++int b2l_kernel_mkdir(const char *path, int mode, vfs_context_t ctx);
+ #endif
+ 
+ int
+@@ -15570,3 +15587,21 @@
+ 
+ 	return error;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* B1L-0378: see b2l_kernel_rename above */
++int
++b2l_kernel_rmdir(const char *path, vfs_context_t ctx)
++{
++	return rmdirat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++int
++b2l_kernel_mkdir(const char *path, int mode, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(ctx, CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++#endif

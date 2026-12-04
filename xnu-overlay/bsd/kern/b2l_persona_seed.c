@@ -97,8 +97,12 @@ out:lookup_done(&nd);return error;
 #ifndef B2L_PERSONA_HOST_TEST
 #include "b2l_userspace_seed.h"
 #endif
+void b2l_reset_install(void);   /* bsd/dev/b2l_usb_tools.c, B1L-0380 */
 void b2l_persona_before_init(void)
 {
+#ifndef B2L_PERSONA_HOST_TEST
+    b2l_reset_install();
+#endif
 #ifndef B2L_PERSONA_HOST_TEST
     b2l_userspace_before_init();
 #endif

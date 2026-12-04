@@ -712,7 +712,12 @@ IOHIDEvent * IOHIDEvent::absolutePointerEvent(
     
     
     delta = buttonState ^ oldButtonState;
+#if XNU_TARGET_OS_OSX
+    /* B1L-0467 (as Guacamole 0018): number each changed button; the index never advanced, so a right click said button 1 */
+    for ( index=0; delta; delta>>=1, buttonState>>=1, index++) {
+#else
     for ( index=0; delta; delta>>=1, buttonState>>=1) {
+#endif
         IOHIDEvent * subEvent;
         
         if ( (delta & 0x1) == 0 )
@@ -771,7 +776,12 @@ IOHIDEvent * IOHIDEvent::relativePointerEventWithFixed(
     
     
     delta = buttonState ^ oldButtonState;
+#if XNU_TARGET_OS_OSX
+    /* B1L-0467 (as Guacamole 0018): number each changed button; the index never advanced, so a right click said button 1 */
+    for ( index=0; delta; delta>>=1, buttonState>>=1, index++) {
+#else
     for ( index=0; delta; delta>>=1, buttonState>>=1) {
+#endif
         IOHIDEvent * subEvent;
         
         if ( (delta & 0x1) == 0 )
@@ -847,7 +857,12 @@ IOHIDEvent * IOHIDEvent::multiAxisPointerEvent(
     data->button.mask   = buttonState;
     
     delta = buttonState ^ oldButtonState;
+#if XNU_TARGET_OS_OSX
+    /* B1L-0467 (as Guacamole 0018): number each changed button; the index never advanced, so a right click said button 1 */
+    for ( index=0; delta; delta>>=1, buttonState>>=1, index++) {
+#else
     for ( index=0; delta; delta>>=1, buttonState>>=1) {
+#endif
         IOHIDEvent * subEvent;
         
         if ( (delta & 0x1) == 0 )

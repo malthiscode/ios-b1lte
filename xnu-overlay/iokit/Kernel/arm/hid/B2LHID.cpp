@@ -22,6 +22,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSArray.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>   /* B1L-0468 */
 
 #include "IOHIDEventService.h"
 #include "IOHIDEventServiceUserClient.h"
@@ -394,6 +395,201 @@ b2l_touch_edge(int x, int y)
 static B2LHIDButtons *gB2LButtons;
 static B2LHIDTouch *gB2LTouch;
 
+#if XNU_TARGET_OS_OSX
+/*
+ * B1L-0467: the touch screen as a trackpad on macOS. WindowServer has no use for a touch screen; what it reads is a
+ * pointer. Logic taken from Guacamole's SweetHIDPointer::pad (xnu/macos27/0017 + 0018, MIT, Corey Cusick), set for the
+ * S10's portrait 1440x3040 panel: one finger slides the pointer by how far it moves (1.5x), a tap clicks, tap then
+ * touch again and slide drags, two fingers scroll, a two-finger tap is a right click, three fingers hold the button
+ * and slide (windows by their title bar). The digitizer's own events are no longer sent on macOS.
+ */
+class B2LHIDPointer : public IOHIDEventService {
+	OSDeclareDefaultStructors(B2LHIDPointer);
+public:
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	void pad(int count, const IOFixed *nx, const IOFixed *ny);
+	void point(IOFixed nx, IOFixed ny, bool down, bool was);
+protected:
+	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_GenericDesktop; }
+	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_GD_Mouse; }
+	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 5; }
+private:
+	int fCount, fMaxCount;          /* fingers now, most fingers in this gesture */
+	int64_t fLastX, fLastY;         /* screen points << 8 of the tracked point */
+	int64_t fMoved;                 /* travel in this gesture, points << 8 */
+	int64_t fRemX, fRemY;           /* sub-point remainders << 8 */
+	uint64_t fStart, fLastTapEnd;
+	bool fScrolled, fDragging, fDrag3;
+	uint32_t fButtons;
+	void buttons(uint32_t b);
+	void send(IOHIDEvent *event);
+};
+OSDefineMetaClassAndStructors(B2LHIDPointer, IOHIDEventService);
+static B2LHIDPointer *gB2LPointer;
+
+/*
+ * B1L-0468: sysctl kern.b2l_touch_trackpad: 1 trackpad (default), 0 absolute pointer (Guacamole's first mode: the
+ * pointer goes under the finger, button 1 down while it touches; press sent after a move-only event, release where
+ * the finger last was). Switchable while running (console: sysctl kern.b2l_touch_trackpad=0).
+ */
+static unsigned int gB2LTouchTrackpad = 1;
+SYSCTL_UINT(_kern, OID_AUTO, b2l_touch_trackpad, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &gB2LTouchTrackpad, 0,
+    "B1L-0468: 1 touch screen as a trackpad, 0 as an absolute pointer");
+
+void
+B2LHIDPointer::point(IOFixed nx, IOFixed ny, bool down, bool was)
+{
+	const IOFixed one = 0x10000;
+	IOFixed x = nx < 0 ? 0 : (nx > one ? one : nx);
+	IOFixed y = ny < 0 ? 0 : (ny > one ? one : ny);
+	if (down && !was) {
+		send(IOHIDEvent::absolutePointerEvent(mach_absolute_time(), x, y, 0, 0, 0));
+	}
+	send(IOHIDEvent::absolutePointerEvent(mach_absolute_time(), x, y, 0, down ? 1 : 0, was ? 1 : 0));
+	fButtons = down ? 1 : 0;
+	static unsigned said;
+	if (down != was && said++ < 20) {
+		IOLog("B2L HID: pointer %s at %d/1000, %d/1000\n", down ? "down" : "up", (int)(((int64_t)x * 1000) >> 16),
+		    (int)(((int64_t)y * 1000) >> 16));
+	}
+}
+
+/* the panel in points: 1440x3040 pixels at 2x */
+#define B2L_PAD_W 720
+#define B2L_PAD_H 1520
+
+bool
+B2LHIDPointer::start(IOService *provider)
+{
+	if (!IOHIDEventService::start(provider)) {
+		return false;
+	}
+	setProperty(kIOHIDProductKey, "B2L touch trackpad");
+	setProperty("HIDPointerAccelerationType", "HIDMouseAcceleration");
+	gB2LPointer = this;
+	registerService();
+	IOLog("B2L HID: touch trackpad registered (%dx%d points)\n", B2L_PAD_W, B2L_PAD_H);
+	return true;
+}
+
+void
+B2LHIDPointer::send(IOHIDEvent *event)
+{
+	static unsigned sent;
+	if (event && (sent < 12 || sent % 200 == 0)) {   /* B1L-0469: does anyone take the pointer's events? */
+		IOLog("B2L HID: pointer event %u (type %u) to %u client(s)\n", sent, (unsigned)event->getType(),
+		    _clients ? _clients->getCount() : 0);
+	}
+	sent++;
+	if (event) {
+		dispatchEvent(event);
+		event->release();
+	}
+}
+
+void
+B2LHIDPointer::buttons(uint32_t b)
+{
+	send(IOHIDEvent::relativePointerEvent(mach_absolute_time(), 0, 0, 0, b, fButtons));
+	fButtons = b;
+}
+
+void
+B2LHIDPointer::pad(int count, const IOFixed *nx, const IOFixed *ny)
+{
+	const uint64_t now = mach_absolute_time();
+	uint64_t ns;
+	int64_t sx = 0, sy = 0;
+	int n = count >= 3 ? 3 : count;
+	for (int i = 0; i < n; i++) {
+		sx += ((int64_t)nx[i] * B2L_PAD_W) >> 8;
+		sy += ((int64_t)ny[i] * B2L_PAD_H) >> 8;
+	}
+	if (n > 1) {
+		sx /= n;
+		sy /= n;
+	}
+
+	if (fCount == 0 && count > 0) {
+		/* a gesture starts; a touch soon after a one-finger tap holds the button (tap-and-drag) */
+		fStart = now;
+		fMaxCount = count;
+		fMoved = 0;
+		fScrolled = false;
+		fDrag3 = false;
+		absolutetime_to_nanoseconds(now - fLastTapEnd, &ns);
+		if (count == 1 && fLastTapEnd != 0 && ns < 300 * NSEC_PER_MSEC) {
+			fDragging = true;
+			buttons(1);
+		} else if (count >= 3) {
+			fDrag3 = true;
+			buttons(1);
+		}
+		fLastX = sx;
+		fLastY = sy;
+	} else if (count > 0 && count != fCount) {
+		/* fingers added or lifted: deltas restart here, no jump */
+		fMaxCount = count > fMaxCount ? count : fMaxCount;
+		fLastX = sx;
+		fLastY = sy;
+		if (count >= 3 && !fDrag3 && !fDragging) {
+			fDrag3 = true;
+			buttons(1);
+		} else if (count < 3 && fDrag3) {
+			fDrag3 = false;
+			fScrolled = true;
+			buttons(0);
+		}
+	} else if (count > 0) {
+		int64_t dx = sx - fLastX, dy = sy - fLastY;
+		fLastX = sx;
+		fLastY = sy;
+		fMoved += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+		if (count == 1 || fDrag3) {
+			fRemX += dx * 3 / 2;
+			fRemY += dy * 3 / 2;
+			SInt32 mx = (SInt32)(fRemX / 256), my = (SInt32)(fRemY / 256);
+			fRemX -= (int64_t)mx * 256;
+			fRemY -= (int64_t)my * 256;
+			if (mx || my) {
+				send(IOHIDEvent::relativePointerEvent(now, mx, my, 0, fButtons, fButtons));
+			}
+		} else if (count == 2 && (dx || dy) && fMoved > (8 << 8)) {
+			/* content follows the fingers: one line per 10 points */
+			fScrolled = true;
+			send(IOHIDEvent::scrollEventWithFixed(now, (IOFixed)(dx * 256 / 10), (IOFixed)(dy * 256 / 10), 0));
+		}
+	}
+
+	if (fCount > 0 && count == 0) {
+		/* the gesture ends: short and still is a tap */
+		absolutetime_to_nanoseconds(now - fStart, &ns);
+		bool tap = ns < 250 * NSEC_PER_MSEC && fMoved < (12 << 8) && !fScrolled;
+		if (fDrag3 || fDragging) {
+			buttons(0);
+			fDrag3 = fDragging = false;
+			fLastTapEnd = 0;
+		} else if (tap && fMaxCount == 1) {
+			buttons(1);
+			buttons(0);
+			fLastTapEnd = now;
+		} else if (tap && fMaxCount == 2) {
+			buttons(2);
+			buttons(0);
+			fLastTapEnd = 0;
+		} else {
+			fLastTapEnd = 0;
+		}
+		fRemX = fRemY = 0;
+		static unsigned said;
+		if (said++ < 20) {
+			IOLog("B2L HID: trackpad gesture of %d finger(s), %s\n", fMaxCount, tap ? "tap" : "slide");
+		}
+	}
+	fCount = count;
+}
+#endif
+
 bool
 B2LHIDButtons::start(IOService *provider)
 {
@@ -529,6 +725,20 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		fX[finger] = nx;
 		fY[finger] = ny;
 	}
+#if XNU_TARGET_OS_OSX
+	/* B1L-0467: the fingers down after this event, for the trackpad */
+	int padCount = 0;
+	IOFixed padX[3] = { 0, 0, 0 }, padY[3] = { 0, 0, 0 };
+	for (int i = 0; i < B2L_TOUCH_FINGERS; i++) {
+		if (fDown[i]) {
+			if (padCount < 3) {
+				padX[padCount] = fX[i];
+				padY[padCount] = fY[i];
+			}
+			padCount++;
+		}
+	}
+#endif
 	collection->setFixedValue(kIOHIDEventFieldDigitizerX, nx);
 	collection->setFixedValue(kIOHIDEventFieldDigitizerY, ny);
 	collection->setIntegerValue(kIOHIDEventFieldDigitizerRange, any);
@@ -542,7 +752,19 @@ B2LHIDTouch::touch(int finger, bool down, int x, int y)
 		IOLog("B2L HID: touch %d %s at %d,%d edge=0x%x t_us=%llu\n", finger, down ? "down" : "up", x, y,
 		    (unsigned)(cmask & 0x0f003800), ns/1000);
 	}
+#if XNU_TARGET_OS_OSX
+	if (gB2LPointer && !gB2LTouchTrackpad) {
+		if (finger == 0) {
+			gB2LPointer->point(fX[0], fY[0], down, was);   /* B1L-0468: fX keeps the last position at a lift */
+		}
+	} else if (gB2LPointer) {
+		gB2LPointer->pad(padCount, padX, padY);   /* B1L-0467: the pointer only; the digitizer stays quiet */
+	} else {
+		dispatchEvent(collection);
+	}
+#else
 	dispatchEvent(collection);
+#endif
 	uint64_t dispatchNS=0;
 	absolutetime_to_nanoseconds(mach_absolute_time()-now,&dispatchNS);
 	if(dispatchNS>=50000000){
@@ -567,10 +789,19 @@ b2l_hid_key(int key, int down)
 	}
 }
 
+#if XNU_TARGET_OS_OSX
+extern "C" void b2l_hidsys_touch(int down, int x, int y);      /* B2LHIDSystem.cpp (B1L-0417) */
+#endif
+
 extern "C" void
 b2l_hid_touch(int finger, int down, int x, int y)
 {
 	if (gB2LTouch) {
 		gB2LTouch->touch(finger, down != 0, x, y);
 	}
+#if XNU_TARGET_OS_OSX
+	if (finger == 0) {
+		b2l_hidsys_touch(down, x, y);
+	}
+#endif
 }

@@ -124,3 +124,50 @@ passage à 27. Les nouveautés Metal de 27 sont notées chez HakiOS (`Documentat
 | G5 | Widgets : enregistrement des extensions (hors GPU) | plus de « Extension not found » |
 | G6 | Performance : priorité du fil de fin de tâche, 4 surfaces d'affichage gardées, moins de passes, `JS_HEAD_NEXT`, L2 | `uiperf` avant et après, images par seconde mesurées |
 | G7 | Robustesse du noyau (audit) | test hôte des arguments des sélecteurs, cycles d'ouverture et fermeture d'apps |
+
+## 5. Mémoire et vitesse : reproduire HakiOS (décision du propriétaire, 2026-12-05)
+
+Point de départ mesuré (0476–0477) :
+- iconservicesagent tué par jetsam (raison 7) au-dessus de 384 Mo alors que le noyau ne lui compte que 130 à 180 Mo de
+  tampons Mali. Ce compte additionne la taille d'adresses des tampons : le tas du tiler compte 128 Mo, mais seuls 16 Mo
+  sont réels (`MALI_HEAP_BACKED`).
+- Jetsam compte autre chose : chaque projection en espace utilisateur d'un descripteur IOKit charge sa taille entière au
+  registre `iokit_mapped`, qui fait partie de l'empreinte (xnu `vm_map.c`, `task.c`). Une page projetée deux fois compte
+  deux fois, et une projection garde ses pages après la libération du tampon.
+- backboardd, par tranche de 10 s : ~430 tampons créés puis fermés. Fermer (0x09) prend 1,5 ms et attend la tâche GPU
+  en cours sous le verrou global ; créer (0x42) prend 2 ms, jusqu'à 29 ms. Ensemble, ~15 % de son fil de rendu, et
+  SpringBoard attend le même verrou.
+- Une image du verre : 195 à 320 passes à ~230 µs, tâches une par une, L2 vidé avant et après chaque tâche.
+
+Causes probables, de l'analyse du code (à confirmer par M0) :
+1. Le cache de tampons de Mesa reste projeté (B1L-0306), jusqu'à 160 Mo par processus, et la purge du noyau saute les
+   tampons projetés ; B1L-0185 projette chaque tampon recyclé pour l'effacer au CPU.
+2. Le pool de textures du pilote (128 entrées, 320 Mo, `B2L_ML_POOL_BYTES`) est actif dans tous les processus, pas
+   seulement backboardd, et ne vieillit qu'à la demande suivante.
+3. Rien ne devient purgeable : `setPurgeableState:` répond toujours non volatile.
+4. Une projection peut survivre à son tampon : le chemin « still in a job's hands: kept » efface l'entrée, et le
+   `IOConnectUnmapMemory64` qui suit ne la trouve plus.
+
+Ce que fait HakiOS (`drivers/iokit/BoardGPU.cpp`, `MiniIOSurface.cpp`), repris ici :
+- tampons gardés **dans le noyau**, déprojetés du processus : 48 tampons / 160 Mo, ≥ 256 Ko, 60 s au plus, vidés
+  toutes les 5 s, en entier sous 15 % de mémoire libre et avant tout refus d'allocation ;
+- un tampon fermé encore utilisé par une tâche va sur une liste et est libéré plus tard, sans attendre ;
+- surfaces de la taille de l'écran gardées (4) : créées en 0,2 ms au lieu de 3 ms ;
+- équité : les processus autres que le serveur d'affichage n'ont qu'une tâche en avance (`gpu_fair_ms`) ;
+- passes qui dessinent dans les mêmes cibles fusionnées (200 dessins : 591 µs au lieu de 8 576 µs) ;
+- état de dessin répété omis, shaders compilés gardés sur disque.
+
+Étapes (une étape = un build + un test, chaque gain mesuré avant d'être annoncé) :
+
+| Étape | Contenu | Couche | Mesure |
+|---|---|---|---|
+| M0 | Empreinte réelle par client (`phys_footprint`, `iokit_mapped`, interne), tas compté à sa taille réelle | noyau | ligne `mali mem` |
+| M1 | Fermeture différée : un tampon encore en tâche va sur une liste, libéré par le fil Mali ; plus d'attente sous le verrou ; projection gardée jusqu'à sa déprojection | noyau | temps de 0x09, mémoire stable |
+| M2 | Tampons gardés dans le noyau à la HakiOS (≥ 256 Ko, 160 Mo, 60 s, vidés sous pression) | noyau | temps de 0x42 |
+| M3 | Cache de Mesa déprojeté, plus d'effacement CPU (B1L-0185) ; pool et cache plafonnés à 32 Mo hors backboardd ; pool vieilli à chaque commit | Mesa + pilote (nouveau set) | empreinte d'iconservicesagent |
+| M4 | Volatilité honorée (`setPurgeableState:` → `PANFROST_MADV_DONTNEED`) | pilote | empreinte au repos |
+| M5 | Retrait de la limite à 384 Mo de B1L-0477 si M0–M4 suffisent | noyau | plus de raison 7 |
+| V1 | Équité entre clients (une tâche en avance hors backboardd) | noyau | régularité des images |
+| V2 | Fusion des passes dans scion, passes vides sautées, cibles recyclées en « don't care » | pilote | passes par image (`B2L LG`), GPU occupé |
+| V3 | Deux emplacements de tâches (`JS_HEAD_NEXT`), vidage L2 seulement si nécessaire | noyau | `mali_trace`, temps GPU par image |
+| V4 | Fréquence : vérifier `mali_gov` et le plafond 572 MHz, puis vote de bande passante mémoire | noyau | lignes `mali_gov` |

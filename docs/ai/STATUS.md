@@ -31,9 +31,10 @@ Mis à jour : 2026-12-04, fin de la phase 2.
 - Phase 3 commencée (rien n'a été écrit sur le téléphone) :
   - `docs/boot-args.md` généré et vérifié par un test ; test de taille des lignes de commande ;
   - loader : BootSurvey retiré, repli `\EFI\B2L\kernel` + `seed.bin` retiré, `b2l_pacga_siphash` retiré.
-    **Ce loader n'a pas été testé sur le téléphone.**
+    Flashé avec l'accord du propriétaire (B1L-0473 = 0472 avec seulement ce loader) : iOS démarre jusqu'à l'interface.
+    macOS n'a pas été testé avec ce loader.
 
 ## Prochaines étapes
-- Avec l'accord du propriétaire : flasher le loader nettoyé et vérifier que iOS et macOS démarrent comme avant.
+- Avec l'accord du propriétaire : démarrer macOS avec le loader 0473.
 - Phase 3 suite : journalisation unifiée (outil logcheck à la façon de REF_KERNEL), device tree, constantes du loader
   (`b2l_soc.h` partagé), questions ouvertes de la section Phase 3.

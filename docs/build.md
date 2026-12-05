@@ -80,7 +80,15 @@ CLANG_BIN=/path/to/llvm-tools/ scripts/build-boot-firmware.sh
 ```
 
 This first builds the app, prepares the XNU firmware profile and rebuilds the
-external FD with its original 4 MiB size. [Packaging instructions](packaging.md)
+external FD with its original 4 MiB size.
+
+The S10 (SM-G973F) firmware is `B2L_BOARD=beyond1lte`. The tree made by
+`python3 tools/srctree.py boot/firmware/mu assemble` already has the XNU profile
+applied: copy `XnuLoader.efi` into `Platforms/Samsung/beyond1ltePkg/B2LXnuEmbedded/`
+and run only the last step (`DSC_PATH=beyond1ltePkg/beyond1lte.dsc scripts/build-efi.sh
+-D FD_BASE=0xC9000000 -D FD_SIZE=0x400000 -D FD_BLOCKS=0x400 -D ENABLE_SECUREBOOT=0
+-D DEVICE_MODEL=0`, with the `PACKAGES_PATH` of `build-boot-firmware.sh`). Built this
+way (4 min), the FD of B1L-0472 is rebuilt identical apart from the SMBIOS build date. [Packaging instructions](packaging.md)
 cover the final Android image and its XNU trailer.
 
 ## Host parser checks

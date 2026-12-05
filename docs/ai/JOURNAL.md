@@ -49,3 +49,14 @@
   sur le volume EFI (jamais utilisée) ; l'option `b2l_pacga_siphash` (lue par aucun code noyau). Loader : 505 344 → 503 808 octets.
 - Gardé : le refus des images `B2LXNU01` (ce n'est pas du code mort). Le diagnostic batterie de B1L-0439 reste tant que
   l'enquête macOS n'est pas close.
+
+## 2026-12-05 — B1L-0473 : loader nettoyé testé sur le téléphone
+
+- Le firmware Mu se reconstruit depuis le dépôt : `SUBMODULES=` dans `boot/firmware/mu/UPSTREAM` (Binaries, Common/Mu,
+  Mu_OEM_Sample, Silicium-ACPI, openssl). Témoin avec l'ancien loader : 63 modules sur 64 identiques à ceux de la 0472 ;
+  le dernier (SmBiosTableDxe) ne diffère que par la date de build.
+- Image 0473 = 0472 (mêmes noyaux iOS et macOS, même OS par défaut) avec seulement le nouveau loader.
+  BOOT avant flash = 0472 (134217c0…), relue après flash = 9418fc50… (BOOT-OK). Accord du propriétaire : « Oui, flashe ».
+- Résultat : port USB série 75 s après le redémarrage, iOS jusqu'à l'interface (SpringBoard, Réglages, Wi-Fi, batterie),
+  aucune panique dans 60 s de journal. macOS non testé.
+- Retour arrière possible : `beyond2lte-ios/out/b1l-metal-0472/boot.img`.

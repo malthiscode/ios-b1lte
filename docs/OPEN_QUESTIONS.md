@@ -48,3 +48,18 @@
   failed: No such process » ; fairplayd.H2 n'écrit rien. Les désactiver (override launchd, écriture sur le téléphone) ?
   Le coût CPU d'un lancement n'est pas mesuré. Au démarrage, analyticsd plante 3 fois, ainsi que
   MessagesBlastDoorService et biomed.
+
+## Set Metal v170 (iOS, 2026-12-05)
+
+- Le set iOS v170 est construit depuis le pilote actuel (`gpu/metal/scion`) avec la Mesa du set v169. Le pilote embarque
+  les changements faits pour macOS depuis v169 (B1L-0422 à 0471) qui ne sont pas sous `#if TARGET_OS_OSX`. Ce sont :
+  - un gestionnaire SIGBUS/SIGSEGV pour tout le processus (0470) ;
+  - les tas pleins qui rendent la ressource au lieu de nil (0466) ;
+  - le protocole MTLCommandBuffer ajouté (0465) ;
+  - le format 94 servi en BGRA8 (0459) ;
+  - des fichiers `.bc` écrits dans /private/tmp (0449, 0452) ;
+  - des journaux.
+  L'état exact du pilote v169 n'a jamais été committé, donc on ne peut pas reconstruire v169 + le seul correctif du
+  sampler. À surveiller sur le téléphone.
+- Le noyau macOS dans BOOT n'est pas reconstruit : il attend toujours le set v169 de macOS. Au prochain build du noyau
+  macOS, il faudra construire le set macOS v170 (`scripts/build-metal-macos.sh`, défaut maintenant v170).

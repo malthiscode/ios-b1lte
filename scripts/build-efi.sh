@@ -25,6 +25,7 @@ rsync -a "$repo_root/boot/xnuloader/" "$WORKSPACE/B2LXnuPkg/"
 rsync -a "$repo_root/kernel/cache/" "$WORKSPACE/B2LXnuPkg/XnuLoader/"
 rsync -a "$repo_root/platform/s10/smp/" "$WORKSPACE/B2LXnuPkg/XnuLoader/"
 rsync -a "$repo_root/platform/s10/memory/" "$WORKSPACE/B2LXnuPkg/XnuLoader/"
+cp "$repo_root/platform/s10/kernel/b2l_soc.h" "$WORKSPACE/B2LXnuPkg/XnuLoader/"
 # Optional board display profile for the loader, e.g. B2L_FB_LOGICAL=880x1912 B2L_DISPLAY_SCALE=2.
 display_options=()
 if [[ -n "${B2L_FB_LOGICAL:-}" ]]; then

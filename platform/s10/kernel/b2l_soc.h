@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Exynos 9820 (Galaxy S10) blocks that more than one driver uses, named once. Values from the S10's own DTB/DTS
- * (beyond1lte). Only #defines: host tests include it as well. A block one driver alone uses stays in that driver.
+ * (beyond1lte). Only #defines: XnuLoader and host tests include it as well. A block one driver alone uses stays in that driver.
  */
 #ifndef _PEXPERT_ARM64_B2L_SOC_H
 #define _PEXPERT_ARM64_B2L_SOC_H

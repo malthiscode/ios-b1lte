@@ -120,7 +120,7 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-edge-topology-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+structs+mid.split('static sched_clutch_edge get_edge')[0]+parser+policy+'\n'+group_init+'\nstatic sched_clutch_edge get_edge(unsigned src,unsigned dst,unsigned bucket){\n processor_set_t src_pset=pset_array[src],dst_pset=pset_array[dst];\n'+defaults+edges+post)
- flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'boot/xnuloader/XnuLoader'),'-I'+str(root/'platform/s10/smp'),'-I'+str(root/'platform/s10/memory')]
+ flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'boot/xnuloader/XnuLoader'),'-I'+str(root/'platform/s10/smp'),'-I'+str(root/'platform/s10/memory'),'-I'+str(root/'platform/s10/kernel')]
  subprocess.run(['clang','-std=c11',*flags,'-c',str(root/'boot/xnuloader/XnuLoader/DeviceTree.c'),'-o',str(p/'dt.o')],check=True)
  subprocess.run(['clang++','-std=c++17',*flags,str(p/'test.cpp'),str(p/'dt.o'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

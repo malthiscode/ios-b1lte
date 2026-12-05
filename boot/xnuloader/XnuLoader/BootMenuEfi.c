@@ -17,6 +17,7 @@
 #include <Protocol/GraphicsOutput.h>
 #include "BootMenu.h"
 #include "BootMenuEfi.h"
+#include "b2l_soc.h"
 #include "BootPayload.h"
 #include "BootMenuDraw.h"
 
@@ -29,7 +30,7 @@
  * bootloader for recovery by writing INFORM3 = 0x12345674 (drivers/samsung/sec_reboot.c, SEC_RESET_REASON_RECOVERY)
  * and SYSIP_DAT0 = 0xFF (drivers/soc/samsung/exynos-reboot.c, REBOOT_MODE_RECOVERY) before the software reset.
  * NOT YET TESTED ON THE PHONE: which of the two the S10 bootloader reads has not been checked. */
-#define B2L_PMU_BASE          0x15860000ULL
+#define B2L_PMU_BASE          B2L_SOC_PMU_PA
 #define B2L_PMU_INFORM3       0x080C
 #define B2L_PMU_SYSIP_DAT0    0x0810
 /* exynos-reboot.c (non-9810 path): clear RST_STAT, then SWRESET = 1 << 1. Silicium's S5E9820 ResetSystemLib writes

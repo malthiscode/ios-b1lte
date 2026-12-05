@@ -3,6 +3,7 @@
 #include "b2l_secondary.h"
 #include "b2l_cpu_topology.h"
 #include "BoardDisplay.h"
+#include "b2l_soc.h"
 struct writer { unsigned char *buf; b2l_size size, pos; int error; };
 struct node { b2l_size offset; b2l_u32 properties, children; };
 static void bytes(struct writer *w, const void *data, b2l_size length)
@@ -53,8 +54,8 @@ int b2l_build_device_tree(void *buffer, b2l_size capacity,
     b2l_u32 two = 2, one = 1, zero = 0, three = 3, fifteen = 15, cpu_reg;
     b2l_u64 ranges[] = { 0, 0x10000000ULL, 0x20000000ULL };
     b2l_u64 gic_regs[] = { 0x101000, 0x1000, 0x102000, 0x1000 };
-    b2l_u64 peri0_regs[] = { 0x10430000ULL, 0x1000 };
-    b2l_u64 alive_regs[] = { 0x15850000ULL, 0x1000 };
+    b2l_u64 peri0_regs[] = { B2L_SOC_GPIO_PERIC0_PA, 0x1000 };
+    b2l_u64 alive_regs[] = { B2L_SOC_GPIO_ALIVE_PA, 0x1000 };
     b2l_u32 gpg0_phandle = 0x8e, cfg_wlanen_phandle = 0x17c;
     b2l_u32 gpa0_phandle = 0x134, wlan_wake_phandle = 0x13a;
     b2l_u32 wlan_gpios[] = { 0x8e, 5, 1, 0x134, 7, 1 };

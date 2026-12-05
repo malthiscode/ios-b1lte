@@ -43,3 +43,8 @@
 - **Sonde USB « étape 1 »** (`drivers/usb/B2LUsb.h`, B1L-0374, lecture seule) : encore utile ?
 - **Magic `B2LXNU01`** : gardé. Ce n'est pas du code mort mais un refus explicite des vieilles images BOOT.
 - **Littéral PERI0 de `DeviceTree.c`** : `b2l_soc.h` n'est pas encore visible du loader (il vit avec le noyau).
+- **Démons relancés en boucle (B1L-0473, iOS)** : wifip2pd et fairplayd.H2 quittent tout de suite et launchd les
+  relance toutes les 10 s (12 lancements/min, plus autant de xpcproxy). wifip2pd écrit seulement « Sandbox check
+  failed: No such process » ; fairplayd.H2 n'écrit rien. Les désactiver (override launchd, écriture sur le téléphone) ?
+  Le coût CPU d'un lancement n'est pas mesuré. Au démarrage, analyticsd plante 3 fois, ainsi que
+  MessagesBlastDoorService et biomed.

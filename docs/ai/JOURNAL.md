@@ -69,3 +69,6 @@
 - Loader : PMU, PERIC0 et ALIVE viennent de `b2l_soc.h` ; `XnuLoader.efi` identique octet par octet.
 - Question du propriétaire (lenteur et journaux GPU) : ~75 lignes noyau/s dont ~39 GPU, chemin sans verrou ni attente →
   estimé < 1 % CPU, non mesuré. Vu au passage : ~70 processus ouvrent le GPU en une minute, 133 lancements de xpcproxy.
+- Processus qui redémarrent (journaux USB de la 0473) : la rafale de la 1re minute (133 xpcproxy, ~70 ouvertures du GPU)
+  est le démarrage : apps, widgets et extensions qui se lancent. En régime établi : 24 xpcproxy/min, aucune ouverture
+  du GPU, même liste de 312 processus à 60 s d'écart, mais wifip2pd et fairplayd.H2 relancés toutes les 10 s.

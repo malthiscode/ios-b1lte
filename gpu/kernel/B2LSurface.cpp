@@ -945,6 +945,13 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		s->release();
 		return ret;
 	}
+	{
+		/* B1L-0477: icon-sized surfaces of the programs that draw icons and widgets for the window server */
+		char maker[32];
+		proc_selfname(maker, sizeof(maker));
+		s->snapSource = s->allocSize != 0 && s->allocSize <= 1024 * 1024 &&
+		    (strcmp(maker, "iconservicesagent") == 0 || strcmp(maker, "SpringBoard") == 0 || strcmp(maker, "chronod") == 0);
+	}
 	ret = returnSurface(s, args);   /* takes the creator's user count */
 	s->release();
 	return ret;
@@ -1391,6 +1398,8 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
 	}
 	if ((uintptr_t)options & kIOSurfaceLockReadOnly) {
 		HakiosMaliCpuReads(s);
+	} else {
+		(void)OSIncrementAtomic(&s->writers);   /* B1L-0477: no copy of it is made until it is let go of */
 	}
 	IOReturn ret = b2l_surface_seed_out(s, seedOut, false);
 	s->release();
@@ -1406,6 +1415,13 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 		return kIOReturnNotFound;
 	}
 	s->cpuUsed();   /* after what was written or read: B1L-0351 */
+	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
+		/* B1L-0477: a whole picture written: the next copy for the window server takes it */
+		(void)OSIncrementAtomic((volatile SInt32 *)&s->writes);
+		if (OSDecrementAtomic(&s->writers) <= 0) {
+			(void)OSCompareAndSwap(0xffffffffu, 0, (volatile UInt32 *)&s->writers);   /* an unlock without its lock */
+		}
+	}
 	IOReturn ret = b2l_surface_seed_out(s, seedOut,
 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
 	s->release();

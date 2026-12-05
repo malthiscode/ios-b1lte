@@ -52,6 +52,11 @@ public:
 	uint32_t                  cleanedAt;    /* cpuUses + 1 at the last cleaning, 0 never */
 	bool                      cleanSkipped; /* a job went without: the next read-only lock invalidates */
 	bool                      cpuMapped;    /* mapped as a Mali buffer, written without locks: cleaned every time */
+	/* B1L-0477: drawn by another program for the window server (icons, live icons, widgets): backboardd's jobs read a
+	 * copy of it made once its writer let go (B2LMaliService.cpp, surfaceBuffer), never the pixels being redrawn */
+	bool                      snapSource;
+	volatile SInt32           writers;      /* write locks held now */
+	volatile UInt32           writes;       /* write locks let go of so far */
 
 	void cpuUsed() { (void)__atomic_fetch_add(&cpuUses, 1, __ATOMIC_SEQ_CST); }
 

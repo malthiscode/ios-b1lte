@@ -726,9 +726,8 @@ mesa_available(void)
 		 * from memory for each pixel (12-17 ms a full-screen pass on their G52). Only b2l_metal_test set it until now.
 		 * The shader cache's key does not see it, so a new cache directory, one per user as on macOS (mobile's daemons
 		 * could not write root's /b2l-dump). */
-		/* B1L-0479: not in backboardd. The clock's noise came with the push there: air_metal.c shortens a UBO to
-		 * what the shader reads (b2l_read_end) and the push then reads past it. Kept for the apps (A/B). */
-		BOOL push = strcmp(getprogname(), "backboardd") != 0;
+		/* B1L-0479 turned it off in backboardd: the clock's noise stayed, so it is on everywhere again (B1L-0480) */
+		BOOL push = YES;
 		if (push) {
 			setenv("B2L_PAN_PUSH_ALL", "1", 0);
 		}

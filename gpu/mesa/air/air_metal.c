@@ -225,6 +225,10 @@ struct rwa_texture {
    enum pipe_format b2l_view_format;   /* B2L (B1L-0104): a view's format, or PIPE_FORMAT_NONE */
    /* B2L (B1L-0123): the levels and layers this is a view of; counts of 0 mean all of them, from 0 */
    unsigned b2l_base_level, b2l_level_count, b2l_base_layer, b2l_layer_count;
+   /* B2L (B1L-0480), after HakiOS (air_metal.c, rwa_texture.rt): its render surface, made at its first draw and
+    * kept. panfrost_get_batch finds a pass by the surface POINTERS; one surface made per draw sent a target drawn
+    * again after another (A, B, A) to a new pass, the whole target loaded into the tiles and written back again. */
+   struct pipe_surface *b2l_rt;
 };
 
 /* A sampler is a Gallium state object and nothing more. The state it was built from is
@@ -1712,6 +1716,21 @@ b2l_fb_set(struct rwa_device *device, const struct pipe_framebuffer_state *fb)
    util_copy_framebuffer_state(&device->b2l_fb, fb);
 }
 
+/* B2L (B1L-0480): a new reference to `t`'s kept render surface (made at its first use); NULL if it cannot be made */
+static struct pipe_surface *
+b2l_rt(struct pipe_context *pipe, struct rwa_texture *t, enum pipe_format format)
+{
+   struct pipe_surface *s = NULL;
+   if (!t->b2l_rt)
+      t->b2l_rt = pipe->create_surface(pipe, t->res,
+         &(struct pipe_surface){ .format = format,
+                                  .u.tex.level = t->b2l_base_level,   /* B2L (B1L-0123) */
+                                  .u.tex.first_layer = t->b2l_base_layer,
+                                  .u.tex.last_layer = t->b2l_base_layer });
+   pipe_surface_reference(&s, t->b2l_rt);
+   return s;
+}
+
 /* Forget the kept framebuffer when one of its resources is going away (or always, with res NULL). */
 static void
 b2l_fb_forget(struct rwa_device *device, const struct pipe_resource *res)
@@ -1794,6 +1813,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
    if (!texture)
       return;
    b2l_fb_forget(texture->device, texture->res);   /* B2L (B1L-0074) */
+   pipe_surface_reference(&texture->b2l_rt, NULL);   /* B2L (B1L-0480) */
    argbuf_scrub(texture->device, NULL, texture, NULL);
    /* The view first: it holds a reference of its own on the resource. Nothing has to
     * be unbound here, because rwa_dispatch unbinds every texture it bound once its
@@ -7213,12 +7233,8 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
    for (unsigned i = 0; i < draw->color_count; i++) {
       if (!draw->color[i])
          continue;
-      surf[i] = pipe->create_surface(pipe, draw->color[i]->res,
-         &(struct pipe_surface){ .format = draw->color[i]->b2l_view_format ? draw->color[i]->b2l_view_format
-                                                                   : draw->color[i]->res->format,
-                                  .u.tex.level = draw->color[i]->b2l_base_level,   /* B2L (B1L-0123) */
-                                  .u.tex.first_layer = draw->color[i]->b2l_base_layer,
-                                  .u.tex.last_layer = draw->color[i]->b2l_base_layer });
+      surf[i] = b2l_rt(pipe, draw->color[i], draw->color[i]->b2l_view_format ? draw->color[i]->b2l_view_format
+                                                                            : draw->color[i]->res->format);
       if (!surf[i]) {
          say(why, why_size, "%s would not make a render surface of colour attachment %u",
              rwa_device_name(device), i);
@@ -7229,11 +7245,7 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
          mask |= PIPE_CLEAR_COLOR0 << i;
    }
    if (draw->depth) {
-      zsurf = pipe->create_surface(pipe, draw->depth->res,
-         &(struct pipe_surface){ .format = draw->depth->res->format,
-                                  .u.tex.level = draw->depth->b2l_base_level,   /* B2L (B1L-0123) */
-                                  .u.tex.first_layer = draw->depth->b2l_base_layer,
-                                  .u.tex.last_layer = draw->depth->b2l_base_layer });
+      zsurf = b2l_rt(pipe, draw->depth, draw->depth->res->format);
       if (!zsurf) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
@@ -7576,32 +7588,24 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                         .nr_cbufs = draw->color_count,
                                         .samples = samples };
    for (unsigned i = 0; i < draw->color_count; i++) {
-      surf[i] = pipe->create_surface(pipe, draw->color[i]->res,
-         &(struct pipe_surface){ .format = draw->color[i]->b2l_view_format ? draw->color[i]->b2l_view_format
-                                                                   : draw->color[i]->res->format,
-                                  .u.tex.level = draw->color[i]->b2l_base_level,   /* B2L (B1L-0123) */
-                                  .u.tex.first_layer = draw->color[i]->b2l_base_layer,
-                                  .u.tex.last_layer = draw->color[i]->b2l_base_layer });
+      surf[i] = b2l_rt(pipe, draw->color[i], draw->color[i]->b2l_view_format ? draw->color[i]->b2l_view_format
+                                                                            : draw->color[i]->res->format);
       if (!surf[i]) {
          say(why, why_size, "%s would not make a render surface of colour attachment %u",
              rwa_device_name(device), i);
          for (unsigned j = 0; j < i; j++)
-            pipe->surface_destroy(pipe, surf[j]);
+            pipe_surface_reference(&surf[j], NULL);
          return -1;
       }
       fb.cbufs[i] = surf[i];
    }
    if (draw->depth) {
-      zsurf = pipe->create_surface(pipe, draw->depth->res,
-         &(struct pipe_surface){ .format = draw->depth->res->format,
-                                  .u.tex.level = draw->depth->b2l_base_level,   /* B2L (B1L-0123) */
-                                  .u.tex.first_layer = draw->depth->b2l_base_layer,
-                                  .u.tex.last_layer = draw->depth->b2l_base_layer });
+      zsurf = b2l_rt(pipe, draw->depth, draw->depth->res->format);
       if (!zsurf) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
          for (unsigned j = 0; j < draw->color_count; j++)
-            pipe->surface_destroy(pipe, surf[j]);
+            pipe_surface_reference(&surf[j], NULL);
          return -1;
       }
       fb.zsbuf = zsurf;

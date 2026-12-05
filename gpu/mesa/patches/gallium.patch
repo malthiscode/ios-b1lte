@@ -687,10 +687,22 @@ index db6aa20..9b36d1b 100644
     struct mali_invocation_packed invocation;
     if (info->instance_count > 1) {
 diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
-index 9437f56..7419819 100644
+index 9437f56..98096ce 100644
 --- a/src/gallium/drivers/panfrost/pan_job.c
 +++ b/src/gallium/drivers/panfrost/pan_job.c
-@@ -83,7 +83,10 @@ panfrost_batch_init(struct panfrost_context *ctx,
+@@ -25,6 +25,11 @@
+  */
+ 
+ #include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/sysctl.h>   /* B2L (B1L-0480) */
++#include "util/os_time.h"
+ 
+ #include "util/format/u_format.h"
+ #include "util/hash_table.h"
+@@ -83,7 +88,10 @@ panfrost_batch_init(struct panfrost_context *ctx,
  
     batch->seqnum = ++ctx->batches.seqnum;
  
@@ -702,7 +714,7 @@ index 9437f56..7419819 100644
  
     batch->minx = batch->miny = ~0;
     batch->maxx = batch->maxy = 0;
-@@ -149,9 +152,11 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+@@ -149,15 +157,25 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
  
     util_unreference_framebuffer_state(&batch->key);
  
@@ -715,6 +727,126 @@ index 9437f56..7419819 100644
     BITSET_CLEAR(ctx->batches.active, batch_idx);
  }
  
+ static void panfrost_batch_submit(struct panfrost_context *ctx,
+                                   struct panfrost_batch *batch);
+ 
++/* B2L (B1L-0480): why each pass is sent to the GPU, said every 10 s (kern.hakios.say): the passes a frame of the
++ * window server costs, by cause, to tell which can be folded */
++enum b2l_why { B2L_WHY_FLUSH, B2L_WHY_SLOTS, B2L_WHY_FRESH, B2L_WHY_READ_DEP, B2L_WHY_WRITE_DEP, B2L_WHY_CPU,
++               B2L_WHY_BARRIER, B2L_WHY_N };
++static enum b2l_why b2l_why;
++static uint64_t b2l_why_n[B2L_WHY_N], b2l_why_empty, b2l_why_since;
++#define B2L_WHY(w) (b2l_why = (w))
++
+ static struct panfrost_batch *
+ panfrost_get_batch(struct panfrost_context *ctx,
+                    const struct pipe_framebuffer_state *key)
+@@ -183,6 +201,7 @@ panfrost_get_batch(struct panfrost_context *ctx,
+    /* The selected slot is used, we need to flush the batch */
+    if (batch->seqnum) {
+       perf_debug(ctx, "Flushing batch due to seqnum overflow");
++      B2L_WHY(B2L_WHY_SLOTS);
+       panfrost_batch_submit(ctx, batch);
+    }
+ 
+@@ -241,6 +260,7 @@ panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
+ 
+    if (batch->draw_count + batch->compute_count > 0) {
+       perf_debug(ctx, "Flushing the current FBO due to: %s", reason);
++      B2L_WHY(B2L_WHY_FRESH);
+       panfrost_batch_submit(ctx, batch);
+       batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
+    }
+@@ -273,8 +293,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+    struct panfrost_batch *writer = entry ? entry->data : NULL;
+ 
+    /* Both reads and writes flush the existing writer */
+-   if (writer != NULL && writer != batch)
++   if (writer != NULL && writer != batch) {
++      B2L_WHY(writes ? B2L_WHY_WRITE_DEP : B2L_WHY_READ_DEP);
+       panfrost_batch_submit(ctx, writer);
++   }
+ 
+    /* Writes (only) flush readers too */
+    if (writes) {
+@@ -287,8 +309,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+             continue;
+ 
+          /* Submit if it's a user */
+-         if (panfrost_batch_uses_resource(batch, rsrc))
++         if (panfrost_batch_uses_resource(batch, rsrc)) {
++            B2L_WHY(B2L_WHY_WRITE_DEP);
+             panfrost_batch_submit(ctx, batch);
++         }
+       }
+    }
+ }
+@@ -654,8 +678,32 @@ panfrost_batch_submit(struct panfrost_context *ctx,
+    int ret;
+ 
+    /* Nothing to do! */
+-   if (!has_frag && batch->compute_count == 0 && !batch->has_time_query)
++   if (!has_frag && batch->compute_count == 0 && !batch->has_time_query) {
++      b2l_why_empty++;
++      b2l_why = B2L_WHY_FLUSH;
+       goto out;
++   }
++   b2l_why_n[b2l_why]++;
++   b2l_why = B2L_WHY_FLUSH;
++   {
++      uint64_t now = os_time_get_nano();
++      if (b2l_why_since == 0) {
++         b2l_why_since = now;
++      } else if (now - b2l_why_since >= 10000000000ull) {
++         char line[256];
++         int n = snprintf(line, sizeof(line), "B2L PASSES: %s 10 s: commit %llu, slots full %llu, fresh %llu, "
++                          "read of a pending target %llu, write over a pending one %llu, CPU access %llu, "
++                          "barrier %llu; %llu empty skipped", getprogname(),
++                          (unsigned long long)b2l_why_n[B2L_WHY_FLUSH], (unsigned long long)b2l_why_n[B2L_WHY_SLOTS],
++                          (unsigned long long)b2l_why_n[B2L_WHY_FRESH], (unsigned long long)b2l_why_n[B2L_WHY_READ_DEP],
++                          (unsigned long long)b2l_why_n[B2L_WHY_WRITE_DEP], (unsigned long long)b2l_why_n[B2L_WHY_CPU],
++                          (unsigned long long)b2l_why_n[B2L_WHY_BARRIER], (unsigned long long)b2l_why_empty);
++         (void)sysctlbyname("kern.hakios.say", NULL, NULL, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
++         memset(b2l_why_n, 0, sizeof(b2l_why_n));
++         b2l_why_empty = 0;
++         b2l_why_since = now;
++      }
++   }
+ 
+    if (batch->key.zsbuf && has_frag) {
+       struct pipe_surface *surf = batch->key.zsbuf;
+@@ -723,11 +771,14 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+    if (!batch)
+       return;
+ 
++   B2L_WHY(reason ? B2L_WHY_BARRIER : B2L_WHY_FLUSH);
+    panfrost_batch_submit(ctx, batch);
+ 
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+-      if (ctx->batches.slots[i].seqnum)
++      if (ctx->batches.slots[i].seqnum) {
++         B2L_WHY(reason ? B2L_WHY_BARRIER : B2L_WHY_FLUSH);
+          panfrost_batch_submit(ctx, &ctx->batches.slots[i]);
++      }
+    }
+ }
+ 
+@@ -739,6 +790,7 @@ panfrost_flush_writer(struct panfrost_context *ctx,
+ 
+    if (entry) {
+       perf_debug(ctx, "Flushing writer due to: %s", reason);
++      B2L_WHY(B2L_WHY_CPU);
+       panfrost_batch_submit(ctx, entry->data);
+    }
+ }
+@@ -756,6 +808,7 @@ panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
+          continue;
+ 
+       perf_debug(ctx, "Flushing user due to: %s", reason);
++      B2L_WHY(B2L_WHY_CPU);
+       panfrost_batch_submit(ctx, batch);
+    }
+ }
 diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
 index a8b1bc0..6a8a489 100644
 --- a/src/gallium/drivers/panfrost/pan_job.h

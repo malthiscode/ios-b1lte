@@ -877,6 +877,7 @@ static unsigned b2l_fb_swaps;
 extern "C" unsigned b2l_fb_swap_count(void) { return __atomic_load_n(&b2l_fb_swaps, __ATOMIC_RELAXED); }
 extern "C" unsigned b2l_fb_zc_flip_count(void) { return __atomic_load_n(&b2l_zc_flips, __ATOMIC_RELAXED); }
 
+#define B2L_DPP_PA              0x19020000ULL
 #define B2L_DECON_PA            0x19030000ULL
 #define B2L_DMA_PA              0x19070000ULL
 #define B2L_DECON_UPDATE_REQ    (0x0060 / 4)
@@ -920,7 +921,7 @@ b2l_zc_init(uint64_t panel)
 	 * DECON 0x19030000, DMA 0x19070000 (each 32 KiB), and every place holding it is said. */
 	{
 		static const struct { uint64_t pa; const char *name; } area[] = {
-			{ 0x19020000ULL, "DPP" }, { 0x19030000ULL, "DECON" }, { 0x19070000ULL, "DMA" },
+			{ B2L_DPP_PA, "DPP" }, { B2L_DECON_PA, "DECON" }, { B2L_DMA_PA, "DMA" },
 		};
 		int hits = 0;
 		for (unsigned a = 0; a < sizeof(area) / sizeof(area[0]); a++) {
@@ -937,7 +938,7 @@ b2l_zc_init(uint64_t panel)
 					hits++;
 					IOLog("B2L ZC: the panel memory's address %#x is at %s+%#x (%#llx)\n", v, area[a].name, off,
 					    (unsigned long long)(area[a].pa + off));
-					if (b2l_zc_base == NULL && (off & 0xfff) == 0x40 && area[a].pa != 0x19030000ULL) {
+					if (b2l_zc_base == NULL && (off & 0xfff) == 0x40 && area[a].pa != B2L_DECON_PA) {
 						b2l_zc_base = &r[off / 4];
 						b2l_zc_base_pa = area[a].pa + off;
 						m->retain();

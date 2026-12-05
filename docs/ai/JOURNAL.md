@@ -123,3 +123,33 @@
   d'icône coupée ni de carré gris. Widgets toujours noirs (extensions introuvables, hors GPU).
 - Control Center : il s'ouvre ; les modules sont là, mais il manque toujours des glyphes (lecture/avance/recul,
   haut-parleur du curseur de volume, plusieurs ronds de la rangée du bas) et l'avion reste en traits.
+
+## 2026-12-05 — B1L-0476 : set v171, compteurs d'usage des surfaces, attente au verrou
+
+- Set v171 installé sur SYSTEM (6 blocs de 4 Mio écrits et relus) ; BOOT 0476 (59ef0127…, BOOT-OK). Accord du
+  propriétaire : « Oui, flashe ».
+- Noyau : compteurs d'usage des IOSurface (page d'état +0x18, pièges 0/1), verrou qui attend la tâche GPU de la
+  surface (500 ms), nouvelles tentatives d'allocation Mali ; pilote : lignes « B2L SWIZZLE ».
+- Résultat : démarrage sans plantage, mais aucune différence visuelle (traits sur les icônes, icônes vivantes
+  tardives). Aucune ligne « lock … without its GPU job », « made after waits » ni « SWIZZLE » dans 150 s de journal.
+- Style d'icônes transparent : iconservicesagent tué par jetsam (raison 7, limite par processus) avec ~150 Mo de
+  tampons Mali ; ses dernières images sont vides (tout à zéro) : icônes vides, 2 ou 3 dessinées.
+- `scripts/system-add-set.sh` passe aux empreintes par bloc (le téléphone hache SYSTEM sur 8 cœurs, seuls les blocs
+  changés sont lus), d'après `b1l-tools/system-add-fast.sh`. Pas encore mesuré.
+
+## 2026-12-05 — B1L-0477 : copies de surfaces pour backboardd, limite mémoire des démons d'icônes
+
+- Noyau seul (set v171 inchangé) ; BOOT 0477 (5347d2d2…, BOOT-OK). Accord du propriétaire : « Oui, flashe ».
+- Copies (d'après HakiOS `gpu_client_snapshot` et 02f5fc1e) : backboardd lit une copie des petites surfaces (≤ 1 Mo)
+  d'iconservicesagent, SpringBoard et chronod, refaite quand l'image est complète ; `b2l_snap=0` l'annule. Journal :
+  24 copies créées, 23 rafraîchissements, 2 gardées pendant un dessin.
+- Limite mémoire d'iconservicesagent et chronod portée à 384 Mo à l'ouverture du GPU (`memorystatus_set_memlimits`, 0).
+- Résultat :
+  - les traits restent sur les icônes dessinées : les copies ne les corrigent pas ; la cause est dans le dessin
+    même (iconservicesagent), pas dans la lecture par backboardd ;
+  - iconservicesagent dépasse quand même 384 Mo et il est tué deux fois en 2 minutes (raison 7) alors que ses tampons
+    Mali ne font que 130 à 180 Mo : sa mémoire grossit ailleurs (pilote, copies de textures). Les icônes disparaissent
+    à chaque mort puis reviennent une à une, comme l'a vu le propriétaire ;
+  - style transparent : les symboles (masques en niveaux de gris) et les chiffres de l'Horloge manquent, comme les
+    glyphes du Control Center.
+- Suite : analyse mémoire et vitesse de toute la pile GPU (demandée par le propriétaire), avant le prochain build.

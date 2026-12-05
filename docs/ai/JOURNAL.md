@@ -79,3 +79,16 @@
   Piège : un `#include` ajouté dans `b2l_userspace_seed.h` décale `__LINE__` des sites de zone (`zone_site_register_N`) ;
   l'include va dans `b2l_persona_seed.c`. Noyau iOS identique ensuite.
 - Il reste l'identité de carte (S10 au lieu de S10+ dans l'image BOOT), qui demande un test sur le téléphone.
+
+## 2026-12-05 — Phase 4 : architecture GPU et plan
+
+- `docs/gpu/ARCHITECTURE.md` : la pile actuelle, les symptômes vus par le propriétaire avec leur cause probable, la cible
+  et le plan G0–G7. Le document s'appuie sur deux sous-agents : notre pile comparée aux symptômes, et HakiOS
+  (`common` e72c3edd, `mtk` Mali-G52).
+- Décision proposée : garder la génération 1 (Gallium/panfrost) et reprendre de HakiOS, sous MIT :
+  - la synchronisation par surface (`surfaces.cpp`, branche mtk) ;
+  - le frontal AIR ;
+  - les chemins CA et le modèle de fin de tâche.
+- Cause principale des icônes, des widgets et des symboles du Control Center : ces processus n'ont pas le GPU (repli CPU
+  choisi contre les formes cassées). Les widgets sont un problème d'extensions (« Extension not found »), pas de GPU.
+- Rien n'est mesuré sur le téléphone à ce stade. La première mesure est G0 (démarrage avec `b2l_gpu_icons=1`, flash avec accord).

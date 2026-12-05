@@ -106,7 +106,7 @@ static volatile SInt32 b2l_scanout_count;
  * Asked for only when backboardd made its second panel surface (a minute in), 18 MB in one piece below 4 GiB came or
  * did not as the memory happened to lie: in 0291 it came (zero-copy every frame, up to 59.8 frames a second), in
  * 0269/0283/0296 it did not, and every other frame was copied by the processor (~65 ms, ~15 frames a second). */
-#define B2L_SCANOUT_RESERVE 2
+#define B2L_SCANOUT_RESERVE 3   /* B1L-0483: three, for a third display buffer */
 static IOBufferMemoryDescriptor * volatile b2l_scanout_reserve[B2L_SCANOUT_RESERVE];
 
 static IOBufferMemoryDescriptor *
@@ -202,6 +202,22 @@ b2l_surface_use_add(B2LSurface *s, unsigned int category, SInt32 delta)
 {
 	(void)OSAddAtomic(delta, (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + B2L_SURFACE_STATE_USE +
 	    4 * category));
+}
+
+/* B1L-0483: as Apple's display driver does, the surface on screen and the one waiting to be are "in use" for
+ * CoreAnimation, which then draws into a free one (and makes a third when none is) */
+void
+b2l_surface_display_use(B2LSurface *s, SInt32 delta)
+{
+	if (s != NULL && s->state != NULL) {
+		b2l_surface_use_add(s, 0, delta);
+	}
+}
+
+int
+b2l_surface_scanout_surfaces(void)
+{
+	return b2l_scanout_count;
 }
 
 /*

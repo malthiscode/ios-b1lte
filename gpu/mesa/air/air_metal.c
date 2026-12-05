@@ -1859,6 +1859,7 @@ rwa_texture_view(struct rwa_texture *base, unsigned mtl_format, char *why, size_
    }
    *t = *base;
    t->view = NULL;
+   t->b2l_rt = NULL;   /* B2L (B1L-0481): its own surface, in its own format (a copied one was freed under the base) */
    t->res = NULL;
    pipe_resource_reference(&t->res, base->res);
    t->shape.pixel_format = mtl_format;
@@ -8021,6 +8022,7 @@ rwa_texture_view_range(struct rwa_texture *base, unsigned mtl_format, unsigned f
       }
       *t = *base;
       t->view = NULL;
+      t->b2l_rt = NULL;   /* B2L (B1L-0481): its own surface, in its own format (a copied one was freed under the base) */
       t->res = NULL;
       pipe_resource_reference(&t->res, base->res);
    }

@@ -720,6 +720,22 @@ mesa_available(void)
 			setenv("MESA_SHADER_CACHE_DIR", dir, 0);
 		}
 	}
+#else
+	{
+		/* B1L-0478, after HakiOS's Mali port (panfrost-redwood-perf.patch): every UBO pushed into registers, not read
+		 * from memory for each pixel (12-17 ms a full-screen pass on their G52). Only b2l_metal_test set it until now.
+		 * The shader cache's key does not see it, so a new cache directory, one per user as on macOS (mobile's daemons
+		 * could not write root's /b2l-dump). */
+		setenv("B2L_PAN_PUSH_ALL", "1", 0);
+		char dir[64];
+		snprintf(dir, sizeof(dir), "/private/var/tmp/b2l-mesa-cache-push-%u", (unsigned)geteuid());
+		/* never the old directory, whose variants were compiled without the push: a sandboxed daemon that may not
+		 * make this one gets a new name there instead (no cache at all if it may not write that either) */
+		setenv("MESA_SHADER_CACHE_DIR", mkdir(dir, 0700) == 0 || errno == EEXIST ? dir : "/b2l-dump/mesa-cache-push", 0);
+		/* B1L-0478: no transaction elimination (tile CRCs): HakiOS's Mali port saw tiles of an older picture stay
+		 * when an IOSurface's memory changed behind the resource -- like our striped icons */
+		setenv("PAN_MESA_DEBUG", "nocrc", 0);
+	}
 #endif
 	mesa.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
@@ -2631,6 +2647,19 @@ static uint64_t b2l_txl_stale_cleared;   /* B2L (B1L-0315): stale reused targets
 static struct { struct rwa_texture_shape shape; struct rwa_texture *t; uint64_t at, bytes; } b2l_ml_pool[B2L_ML_POOL];
 static unsigned b2l_ml_n;
 static uint64_t b2l_ml_bytes;
+/* B1L-0478 (M3): 320 MB is for the window server's full-screen targets. Every other process (iconservicesagent,
+ * SpringBoard, chronod, apps) kept up to the same with this pool, counted in its footprint: iconservicesagent was killed
+ * at its 384 MB limit in 0477. Those keep 32 MB at most. */
+static uint64_t
+b2l_ml_cap(void)
+{
+	static uint64_t cap;
+	if (cap == 0) {
+		const char *me = getprogname();
+		cap = me != NULL && (!strcmp(me, "backboardd") || !strcmp(me, "WindowServer")) ? B2L_ML_POOL_BYTES : (32ull << 20);
+	}
+	return cap;
+}
 static uint64_t
 b2l_ml_size(const struct rwa_texture_shape *s)
 {
@@ -2669,14 +2698,22 @@ static BOOL
 b2l_ml_give(const struct rwa_texture_shape *shape, struct rwa_texture *t, uint64_t now)
 {
 	uint64_t bytes = b2l_ml_size(shape);
-	if (bytes > B2L_ML_POOL_BYTES)
+	if (bytes > b2l_ml_cap())
 		return NO;
+	/* B1L-0478: what waited too long goes now too, not only when a texture is asked for (an idle process kept all) */
+	for (unsigned i = 0; i < b2l_ml_n;) {
+		if (now - b2l_ml_pool[i].at > B2L_ML_POOL_AGE_NS) {
+			b2l_ml_drop(i);
+			continue;
+		}
+		i++;
+	}
 	/* B1L-0321: full, the oldest goes instead of this one (0318: 250 of 1439 reused; the slots filled with small
 	 * textures and the full-screen targets, freed last, were refused and made again each frame) */
-	while (b2l_ml_n == B2L_ML_POOL || b2l_ml_bytes + bytes > B2L_ML_POOL_BYTES) {
+	while (b2l_ml_n == B2L_ML_POOL || b2l_ml_bytes + bytes > b2l_ml_cap()) {
 		/* B1L-0330: full by count, the oldest SMALL one goes: a big target made again is a 30 MB allocation that
 		 * fragments the kernel's range (0327: 13277 evictions, 32 refusals), a small one is cheap */
-		BOOL by_count = b2l_ml_n == B2L_ML_POOL && b2l_ml_bytes + bytes <= B2L_ML_POOL_BYTES;
+		BOOL by_count = b2l_ml_n == B2L_ML_POOL && b2l_ml_bytes + bytes <= b2l_ml_cap();
 		unsigned old = b2l_ml_n;
 		for (unsigned i = 0; i < b2l_ml_n; i++)
 			if ((!by_count || b2l_ml_pool[i].bytes < (8ull << 20)) &&

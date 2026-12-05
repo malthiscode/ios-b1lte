@@ -19,6 +19,7 @@ KNOWN_DEAD = {}
 USERSPACE = {
     'launchd_unsecure_cache': "launchd (B2L: it loads the unsigned dyld cache)",
     'ignition_level': 'iOS user space (not read by the kernel)',
+    'b2l_gpu_icons': 'our Metal plug-in (gpu/metal/b2l_metal_plugin.m, through kern.bootargs)',
     'v': 'verbose boot (Apple); its name is not read as such by the kernel sources',
 }
 READ = re.compile(r'(?:PE_parse_boot_arg(?:n|_str)?\(\s*|TUNABLE(?:_WRITEABLE|_DEV_WRITEABLE)?\([^,]+,[^,]+,\s*)"(-?[A-Za-z0-9_.-]+)"')
@@ -70,7 +71,7 @@ def main():
     found, loader = kernel_reads(), loader_args()
     text = doc(found, loader)
     if sys.argv[1:] == ['--check']:
-        bad = [n for n in loader if n.startswith('b2l_') and n not in found and n not in KNOWN_DEAD]
+        bad = [n for n in loader if n.startswith('b2l_') and n not in found and n not in KNOWN_DEAD and n not in USERSPACE]
         gone = [n for n in KNOWN_DEAD if n not in loader]
         stale = not DOC.exists() or DOC.read_text() != text
         for n in bad:

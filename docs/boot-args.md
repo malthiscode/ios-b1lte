@@ -10,6 +10,7 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 |---|---|
 | `b2l_arm64e_compat=1` | `osfmk/arm64/b2l_arm64e_compat.c:216` |
 | `b2l_diag=1` | `bsd/kern/b2l_amfi.c:204`, `bsd/kern/b2l_diag.c:37`, `bsd/kern/b2l_exec_graphics_diag.h:294` |
+| `b2l_gpu_icons=1` | our Metal plug-in (gpu/metal/b2l_metal_plugin.m, through kern.bootargs) |
 | `b2l_native_cache=1` | `bsd/dev/b2l_ufs_disk.c:471`, `bsd/kern/b2l_native_cache.c:85` |
 | `b2l_pacga_pair=1` | `osfmk/arm64/b2l_arm64e_compat.c:231` |
 | `b2l_root_gib=64` | `bsd/dev/b2l_ufs_disk.c:319` |

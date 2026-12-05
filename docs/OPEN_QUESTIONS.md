@@ -63,3 +63,10 @@
   sampler. À surveiller sur le téléphone.
 - Le noyau macOS dans BOOT n'est pas reconstruit : il attend toujours le set v169 de macOS. Au prochain build du noyau
   macOS, il faudra construire le set macOS v170 (`scripts/build-metal-macos.sh`, défaut maintenant v170).
+
+## B1L-0484 — combien de tampons d'écran backboardd alloue-t-il ?
+
+backboardd n'alloue qu'une surface de la taille de l'écran et affiche en alternance celle-ci et la surface du
+noyau : double tampon. Qu'est-ce qui fait passer CoreAnimation/IOMobileFramebuffer à trois tampons sur un vrai
+iPhone (propriété du framebuffer, réponse d'un sélecteur, autre) ? Non vérifié, à chercher avant tout nouveau
+travail sur le triple tampon.

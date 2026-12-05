@@ -164,6 +164,7 @@ SYSCTL_UINT(_kern, OID_AUTO, b2l_fb_cursor, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_
 static void b2l_zc_init(uint64_t panel);
 static bool b2l_zc_show(uint64_t phys, uint32_t bytesPerRow);
 static void b2l_zc_hold(B2LSurface *s);   /* B1L-0483 */
+static unsigned b2l_fb_vsync_notes;   /* B1L-0484: vsync notifications handed to clients (enabled or not) */
 /* B1L-0432: the row pitch the pixels really have. macOS WindowServer's '&BGA' frames carry a surface bytesPerRow of
  * width*4 but one plane padded wider (5888 for 1440), which the GPU writes at (guacamole macos27/0017 sweet_fb_bpr). */
 static inline uint32_t
@@ -474,6 +475,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		IOMobileFramebufferUserClient *client =
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
 		client->notify(B2L_FB_NOTIFY_VSYNC, values, 6);
+		b2l_fb_vsync_notes++;   /* B1L-0484 */
 	}
 	IOLockUnlock(fb->fLock);
 	sender->setTimeoutUS(B2L_FB_VSYNC_US);
@@ -902,6 +904,8 @@ static uint64_t b2l_zc_panel, b2l_zc_shown;
 static uint32_t b2l_zc_src_size, b2l_zc_shown_bpr, b2l_zc_panel_bpr;   /* B1L-0098: IDMA_SRC_SIZE (width = row length in pixels) */
 static unsigned b2l_zc_flips;
 static unsigned b2l_zc_late;
+/* B1L-0484 (diagnostic): why triple buffering did not show in 0483 -- one line every 10 s */
+static struct { uint64_t since, wait_abs; unsigned flips, async, waited, panel, distinct; uint64_t phys[8]; } b2l_zc_diag;
 /* B1L-0483: with three scan-out surfaces or more, a flip does not wait for the panel to take it: the surfaces on
  * screen and pending are held "in use" (b2l_zc_hold) so backboardd draws into the third. Boot-arg b2l_zc_async=0: off. */
 static int b2l_zc_async = 1;
@@ -1089,10 +1093,16 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 				IOLog("B2L ZC: B1L-0483 %u flips without waiting for the panel (%d scan-out surfaces)\n",
 				    b2l_zc_async_flips, b2l_surface_scanout_surfaces());
 			}
+			b2l_zc_diag.async++;
 			req = 0;
-		} else for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 &&
-		    i < (b2l_zc_flips < 8 ? 200 : 80); i++) {
-			delay_for_interval(250, NSEC_PER_USEC);   /* 50 ms for the first eight, then 20 ms (over one refresh) */
+		} else {
+			uint64_t w0 = mach_absolute_time();
+			for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 &&
+			    i < (b2l_zc_flips < 8 ? 200 : 80); i++) {
+				delay_for_interval(250, NSEC_PER_USEC);   /* 50 ms for the first eight, then 20 ms (over one refresh) */
+			}
+			b2l_zc_diag.waited++;
+			b2l_zc_diag.wait_abs += mach_absolute_time() - w0;
 		}
 		if (b2l_zc_flips >= 8 && (req & B2L_DECON_UPDATE_BITS) != 0) {
 			if ((++b2l_zc_late & 63) == 1) {
@@ -1117,6 +1127,34 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 		return false;
 	}
 	b2l_zc_flips++;
+	{   /* B1L-0484 */
+		uint64_t now = mach_absolute_time(), ns, wait_ns;
+		unsigned k;
+		b2l_zc_diag.flips++;
+		if (phys == b2l_zc_panel) {
+			b2l_zc_diag.panel++;
+		}
+		for (k = 0; k < b2l_zc_diag.distinct && b2l_zc_diag.phys[k] != phys; k++) {
+		}
+		if (k == b2l_zc_diag.distinct && k < 8) {
+			b2l_zc_diag.phys[b2l_zc_diag.distinct++] = phys;
+		}
+		if (b2l_zc_diag.since == 0) {
+			b2l_zc_diag.since = now;
+		}
+		absolutetime_to_nanoseconds(now - b2l_zc_diag.since, &ns);
+		if (ns >= 10ull * NSEC_PER_SEC) {
+			absolutetime_to_nanoseconds(b2l_zc_diag.wait_abs, &wait_ns);
+			IOLog("B2L ZC: B1L-0484 10 s: %u flips (%u without waiting, %u waited %llu ms in all, %u to the panel "
+			    "memory), %u distinct addresses, %d scan-out surfaces, async %s, %u vsync notes\n",
+			    b2l_zc_diag.flips, b2l_zc_diag.async, b2l_zc_diag.waited, (unsigned long long)(wait_ns / 1000000),
+			    b2l_zc_diag.panel, b2l_zc_diag.distinct, b2l_surface_scanout_surfaces(),
+			    b2l_zc_async_now() ? "on" : "off", b2l_fb_vsync_notes);
+			memset(&b2l_zc_diag, 0, sizeof(b2l_zc_diag));
+			b2l_zc_diag.since = now;
+			b2l_fb_vsync_notes = 0;
+		}
+	}
 	b2l_zc_shown = phys;
 	b2l_zc_shown_bpr = bytesPerRow;
 	b2l_perf_note(B2L_PERF_FLIP, mach_absolute_time() - t0, 0);

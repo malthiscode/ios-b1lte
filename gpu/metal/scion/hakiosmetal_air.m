@@ -5811,6 +5811,118 @@ b2l_note_pass(HakiosMetalWork *work)
 	rw_print("%s\n", line);
 }
 
+/* B2L (B1L-0484): ONE SWEEP INSTEAD OF A TIMER PER COMMAND BUFFER. Every buffer used to arm two dispatch_after timers
+ * on a global queue (30 s for "never committed", 2 s for the deferred release of B1L-0111): at 60 frames a second that
+ * is ~120 timer wakeups and worker threads a second in backboardd, whose CPU time 0483 found two thirds in the kernel
+ * (workq_kernreturn, mach_msg2). Both now go on one list swept once a second from one serial queue. The list holds a
+ * reference to each entry, so a buffer is still let go no earlier than before (2 s / 30 s, rounded up to the sweep). */
+@interface HakiosMetalCommandBuffer (B2LSweep)
+- (void)hakiosReturnSlot;
+- (void)hakiosUnhold;
+- (NSUInteger)b2lStatus;
+@end
+enum { B2L_SWEEP_RELEASE = 0, B2L_SWEEP_UNCOMMITTED = 1 };
+static struct b2l_sweep_entry { id obj; uint64_t due; int kind; } *b2l_sweep_list;
+static unsigned b2l_sweep_n, b2l_sweep_cap;
+static pthread_mutex_t b2l_sweep_mu = PTHREAD_MUTEX_INITIALIZER;
+static int b2l_sweep_armed;
+static dispatch_queue_t b2l_sweep_queue;
+static unsigned b2l_wake_commits, b2l_wake_waits, b2l_wake_delivers, b2l_wake_sweeps, b2l_wake_released;
+static uint64_t b2l_wake_said;
+static void b2l_sweep_arm_locked(void);
+static void
+b2l_wake_say(uint64_t now)
+{
+	if (b2l_wake_said == 0) {
+		b2l_wake_said = now;
+		return;
+	}
+	if (now - b2l_wake_said < 10ull * NSEC_PER_SEC)
+		return;
+	char line[220];
+	int n = snprintf(line, sizeof(line), "hakiosmetal[%s %d]: B2L WAKE: B1L-0484 10 s: %u commits, %u fence waits on "
+			 "the completion queue, %u handler deliveries, %u sweeps, %u buffers let go, %u on the list",
+			 getprogname(), getpid(), b2l_wake_commits, b2l_wake_waits, b2l_wake_delivers, b2l_wake_sweeps,
+			 b2l_wake_released, b2l_sweep_n);
+	if (n > 0)
+		(void)sysctlbyname("kern.hakios.say", NULL, NULL, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
+	b2l_wake_commits = b2l_wake_waits = b2l_wake_delivers = b2l_wake_sweeps = b2l_wake_released = 0;
+	b2l_wake_said = now;
+}
+static void
+b2l_sweep_run(void)
+{
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	id unhold[64], drop[256];
+	unsigned nu = 0, nd = 0;
+
+	pthread_mutex_lock(&b2l_sweep_mu);
+	b2l_sweep_armed = 0;
+	b2l_wake_sweeps++;
+	unsigned w = 0;
+	for (unsigned i = 0; i < b2l_sweep_n; i++) {
+		struct b2l_sweep_entry e = b2l_sweep_list[i];
+		BOOL committed = e.kind == B2L_SWEEP_UNCOMMITTED && [(HakiosMetalCommandBuffer *)e.obj b2lStatus] >= RW_CB_COMMITTED;
+		if (nd < 256 && (committed || (e.due <= now && (e.kind == B2L_SWEEP_RELEASE || nu < 64)))) {
+			if (e.kind == B2L_SWEEP_UNCOMMITTED && !committed)
+				unhold[nu++] = e.obj;   /* still alive: the list's reference is dropped after the unhold */
+			drop[nd++] = e.obj;
+			continue;
+		}
+		b2l_sweep_list[w++] = e;
+	}
+	b2l_sweep_n = w;
+	b2l_wake_released += nd;
+	b2l_wake_say(now);
+	if (b2l_sweep_n)
+		b2l_sweep_arm_locked();
+	pthread_mutex_unlock(&b2l_sweep_mu);
+	/* outside the lock: a release may dealloc, and an unhold adds to this list */
+	for (unsigned i = 0; i < nu; i++) {
+		[(HakiosMetalCommandBuffer *)unhold[i] hakiosReturnSlot];
+		[(HakiosMetalCommandBuffer *)unhold[i] hakiosUnhold];
+	}
+	for (unsigned i = 0; i < nd; i++)
+		[drop[i] release];
+}
+static void
+b2l_sweep_arm_locked(void)
+{
+	if (b2l_sweep_armed)
+		return;
+	b2l_sweep_armed = 1;
+	if (b2l_sweep_queue == NULL)
+		b2l_sweep_queue = dispatch_queue_create("b2l.metal.sweep", DISPATCH_QUEUE_SERIAL);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), b2l_sweep_queue, ^{ b2l_sweep_run(); });
+}
+/* takes over the caller's reference to obj */
+static void
+b2l_sweep_add(id obj, uint64_t after_ns, int kind)
+{
+	pthread_mutex_lock(&b2l_sweep_mu);
+	if (b2l_sweep_n == b2l_sweep_cap) {
+		unsigned cap = b2l_sweep_cap ? b2l_sweep_cap * 2 : 256;
+		void *grown = realloc(b2l_sweep_list, cap * sizeof(*b2l_sweep_list));
+		if (grown == NULL) {
+			pthread_mutex_unlock(&b2l_sweep_mu);
+			/* out of memory: the old per-buffer timer, which needs no list */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)after_ns), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				if (kind == B2L_SWEEP_UNCOMMITTED && [(HakiosMetalCommandBuffer *)obj b2lStatus] < RW_CB_COMMITTED) {
+					[(HakiosMetalCommandBuffer *)obj hakiosReturnSlot];
+					[(HakiosMetalCommandBuffer *)obj hakiosUnhold];
+				}
+				[obj release];
+			});
+			return;
+		}
+		b2l_sweep_list = grown;
+		b2l_sweep_cap = cap;
+	}
+	b2l_sweep_list[b2l_sweep_n++] = (struct b2l_sweep_entry){ obj, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + after_ns, kind };
+	b2l_sweep_arm_locked();
+	pthread_mutex_unlock(&b2l_sweep_mu);
+}
+
 @implementation HakiosMetalCommandBuffer {
 	HakiosMetalCommandQueue *_queue;
 	NSMutableArray *_work;
@@ -5907,12 +6019,9 @@ b2l_note_pass(HakiosMetalWork *work)
 	 * second (B1L-0107) was too short: opening an app, QuartzCore commits more than a second after making the buffer
 	 * (shaders compiled meanwhile), and the hold was gone just before. */
 	[self hakiosHold];
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-		if (_status < RW_CB_COMMITTED) {
-			[self hakiosReturnSlot];   /* never committed: its queue slot back first (idempotent) */
-			[self hakiosUnhold];
-		}
-	});
+	/* never committed after 30 s: its queue slot back first (idempotent), then the hold (B1L-0484: on the sweep list,
+	 * which drops the entry as soon as the buffer is committed) */
+	b2l_sweep_add([self retain], 30 * NSEC_PER_SEC, B2L_SWEEP_UNCOMMITTED);
 	return self;
 }
 
@@ -6110,6 +6219,7 @@ b2l_note_pass(HakiosMetalWork *work)
 {
 	char why[512] = { 0 };
 
+	b2l_wake_commits++;   /* B1L-0484 diagnostic */
 	_status = RW_CB_COMMITTED;
 	for (HakiosMetalWork *work in _work) {   /* B2L (B1L-0236): the targets that live over a buffer */
 		/* B2L (B1L-0243): and no-copy buffers a copy or a fill writes into, so the caller's own bytes get it too.
@@ -6802,6 +6912,7 @@ done:
  * MetalContext::flush block (run under BlockMonitoring) sending -commitAndWaitUntilSubmitted to a command buffer
  * already freed: Metal keeps a command buffer alive until its work is done, and QuartzCore relies on it. Here a
  * buffer that is given a handler is held from then until its handlers have been delivered. */
+- (NSUInteger)b2lStatus { return _status; }
 - (void)hakiosHold
 {
 	@synchronized (self) {
@@ -6827,10 +6938,7 @@ done:
 				[_work removeAllObjects];
 			}
 		}
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-			       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			[self release];
-		});
+		b2l_sweep_add(self, 2 * NSEC_PER_SEC, B2L_SWEEP_RELEASE);   /* B1L-0484: the hold's reference, let go by the sweep */
 	}
 }
 
@@ -6931,8 +7039,21 @@ done:
 			waiter = dispatch_queue_create("b2l.metal.completion", DISPATCH_QUEUE_SERIAL);
 		});
 		[scheduled release];
+		b2l_wake_waits++;   /* B1L-0484 diagnostic; racy counts are fine */
 		dispatch_async(waiter, ^{
 			[self waitUntilCompleted];
+			dispatch_queue_t to = [_queue hakiosCompletionQueue];
+			b2l_wake_delivers += [completed count];
+			if (to != nil && [completed count] > 1) {
+				/* B1L-0484: one hop to the caller's queue for all of them, in order, not one per handler */
+				dispatch_async(to, ^{
+					for (id handler in completed)
+						((void (^)(id))handler)(self);
+					[completed release];
+					[self hakiosUnhold];   /* B2L (B1L-0106) */
+				});
+				return;
+			}
 			for (id handler in completed) {
 				[self hakiosDeliver:(void (^)(id))handler];
 			}

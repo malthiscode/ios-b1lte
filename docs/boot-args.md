@@ -64,10 +64,11 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_diag` | `bsd/kern/b2l_amfi.c:204`, `bsd/kern/b2l_diag.c:37`, `bsd/kern/b2l_exec_graphics_diag.h:294` |
 | `b2l_dvfs` | `iokit/Kernel/arm/B2LCPU.cpp:559` |
 | `b2l_ext_reset` | `bsd/kern/b2l_apps_layout.h:159` |
+| `b2l_fair_ms` | `iokit/Kernel/arm/B2LMaliService.cpp:482` |
 | `b2l_fb_lh` | `iokit/Kernel/arm/B2LFramebuffer.cpp:275` |
 | `b2l_fb_lw` | `iokit/Kernel/arm/B2LFramebuffer.cpp:274` |
 | `b2l_fb_zc` | `iokit/Kernel/arm/B2LFramebuffer.cpp:903` |
-| `b2l_flush_lazy` | `iokit/Kernel/arm/B2LMaliService.cpp:417` |
+| `b2l_flush_lazy` | `iokit/Kernel/arm/B2LMaliService.cpp:479` |
 | `b2l_fp_launchd` | `bsd/kern/b2l_bt_seed.h:73` |
 | `b2l_gl` | `bsd/kern/b2l_exec_graphics_diag.h:83`, `bsd/kern/b2l_userspace_seed.h:139` |
 | `b2l_gles_app` | `bsd/kern/b2l_exec_graphics_diag.h:158` |
@@ -81,8 +82,10 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_hw_model` | `iokit/Kernel/arm/B2LPlatformExpert.cpp:86` |
 | `b2l_iokit_trace` | `iokit/Kernel/IOUserClient.cpp:2762` |
 | `b2l_kbd_dictation` | `bsd/kern/b2l_kbd_dictation.h:17` |
+| `b2l_keep` | `iokit/Kernel/arm/B2LMaliService.cpp:483` |
+| `b2l_late_free` | `iokit/Kernel/arm/B2LMaliService.cpp:481` |
 | `b2l_log_sec` | `osfmk/arm64/b2l_persistent_log.c:32` |
-| `b2l_mali` | `bsd/dev/b2l_mali_core.c:2334` |
+| `b2l_mali` | `bsd/dev/b2l_mali_core.c:2430` |
 | `b2l_metal` | `bsd/kern/b2l_userspace_seed.h:155`, `iokit/Kernel/arm/B2LMetalAccel.cpp:58` |
 | `b2l_metal_app` | `bsd/kern/b2l_exec_graphics_diag.h:127` |
 | `b2l_metal_test` | `bsd/kern/b2l_exec_graphics_diag.h:84` |
@@ -103,6 +106,7 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_root_off_gib` | `bsd/dev/b2l_ufs_disk.c:318` |
 | `b2l_root_rw` | `bsd/b2l_hfs/b2l_hfs_iokit.c:35` |
 | `b2l_sb_inject` | `bsd/kern/b2l_exec_graphics_diag.h:182`, `bsd/kern/b2l_userspace_seed.h:248` |
+| `b2l_snap` | `iokit/Kernel/arm/B2LMaliService.cpp:480` |
 | `b2l_synth_mac` | `iokit/Kernel/arm/B2LPlatformExpert.cpp:42` |
 | `b2l_system_log` | `bsd/dev/b2l_ufs_disk.c:416` |
 | `b2l_thermal` | `iokit/Kernel/arm/B2LCPU.cpp:626` |

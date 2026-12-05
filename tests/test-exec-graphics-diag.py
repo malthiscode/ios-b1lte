@@ -79,5 +79,6 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-cg-env-') as d:
  p=Path(d);(p/'test.cpp').write_text(code)
- subprocess.run(['clang++','-std=c++17','-g','-O1','-Wall','-Wextra','-Werror','-Wno-sign-compare','-fsanitize=address,undefined','-I'+str(r/'kernel/overlay/bsd/kern'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ (p/'pexpert/arm64').mkdir(parents=True,exist_ok=True); (p/'pexpert/arm64/b2l_metal_set.h').write_bytes((r/'gpu/kernel/b2l_metal_set.h').read_bytes())
+ subprocess.run(['clang++','-std=c++17','-g','-O1','-Wall','-Wextra','-Werror','-Wno-sign-compare','-fsanitize=address,undefined','-I'+str(r/'kernel/overlay/bsd/kern'),'-I'+str(p),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

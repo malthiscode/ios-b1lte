@@ -13,7 +13,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
-
+#include <pexpert/arm64/b2l_metal_set.h>
 #if XNU_TARGET_OS_OSX
 /* B1L-0418 (from ios-guacamole 0009): macOS Metal discovery matches IOServiceMatching("IOAccelerator"), the
  * IOGraphicsFamily base; without it WindowServer logs "No suitable Metal devices" and aborts after 30 s. */
@@ -69,7 +69,7 @@ b2l_metal_accel_start(void)
 	int ui = 1;
 	(void)PE_parse_boot_argn("b2l_metal_ui", &ui, sizeof(ui));
 	accel->setName("B2LMetal");
-	accel->setProperty("MetalPluginName", ui ? "B2LMetalv169" : "B2LMetalV3");
+	accel->setProperty("MetalPluginName", ui ? B2L_METAL_PLUGIN : "B2LMetalV3");
 	accel->setProperty("MetalPluginClassName", ui ? "B2LMetalUIDevice" : "HakiosMetalDevice");
 	accel->setProperty("IOClass", "IOAcceleratorES");
 	if (!accel->attach(platform) || !accel->start(platform)) {
@@ -80,7 +80,7 @@ b2l_metal_accel_start(void)
 	accel->registerService();
 	b2l_accel = accel;      /* the attach keeps it alive; kept for b2l_metal_ui_fallback */
 	accel->release();
-	IOLog("B2L METAL: IOAcceleratorES published: MetalPluginName %s (b2l_metal_ui=%d)\n", ui ? "B2LMetalv169" : "B2LMetalV3", ui);
+	IOLog("B2L METAL: IOAcceleratorES published: MetalPluginName %s (b2l_metal_ui=%d)\n", ui ? B2L_METAL_PLUGIN : "B2LMetalV3", ui);
 }
 
 void

@@ -95,6 +95,7 @@ static int publish_seed(vnode_t vp,vfs_context_t ctx)
 out:lookup_done(&nd);return error;
 }
 #ifndef B2L_PERSONA_HOST_TEST
+#include <pexpert/arm64/b2l_metal_set.h>   /* used by b2l_userspace_seed.h, which has no blank line to spare */
 #include "b2l_userspace_seed.h"
 #endif
 void b2l_reset_install(void);   /* bsd/dev/b2l_usb_tools.c, B1L-0380 */

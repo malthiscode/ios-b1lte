@@ -65,7 +65,7 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_ext_reset` | `bsd/kern/b2l_apps_layout.h:159` |
 | `b2l_fb_lh` | `iokit/Kernel/arm/B2LFramebuffer.cpp:275` |
 | `b2l_fb_lw` | `iokit/Kernel/arm/B2LFramebuffer.cpp:274` |
-| `b2l_fb_zc` | `iokit/Kernel/arm/B2LFramebuffer.cpp:902` |
+| `b2l_fb_zc` | `iokit/Kernel/arm/B2LFramebuffer.cpp:903` |
 | `b2l_flush_lazy` | `iokit/Kernel/arm/B2LMaliService.cpp:417` |
 | `b2l_fp_launchd` | `bsd/kern/b2l_bt_seed.h:73` |
 | `b2l_gl` | `bsd/kern/b2l_exec_graphics_diag.h:83`, `bsd/kern/b2l_userspace_seed.h:139` |

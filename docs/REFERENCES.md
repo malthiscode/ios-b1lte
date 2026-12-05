@@ -18,3 +18,9 @@ Note : le dernier commit de hakios-metal indique que le pilote est désormais d�
 
 ## Ce qui a été repris
 (rempli au fil des phases 3 et 4 : fichier, commit d'origine, licence)
+
+| Notre fichier | Repris de | Comment | Licence |
+|---|---|---|---|
+| `tools/srctree.py` | REF_KERNEL `kernel/lib.sh`, `assemble.sh`, `export.sh` | méthode (amont + overlay + patchs par thème, aller-retour vérifié), réécrite en Python | MIT |
+| `tools/bootargs.py`, `docs/boot-args.md` | REF_KERNEL `tools/bootargs.py` | idée d'une page générée et vérifiée par un test, réécrite | MIT |
+| `tools/logcheck.py` | REF_KERNEL `tools/logcheck.py` (`e72c3edd`) | structure (états ok/STOPPED/disabled/said, `--against`) ; table des pilotes refaite pour les nôtres | MIT |

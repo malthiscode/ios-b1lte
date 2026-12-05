@@ -72,3 +72,10 @@
 - Processus qui redémarrent (journaux USB de la 0473) : la rafale de la 1re minute (133 xpcproxy, ~70 ouvertures du GPU)
   est le démarrage : apps, widgets et extensions qui se lancent. En régime établi : 24 xpcproxy/min, aucune ouverture
   du GPU, même liste de 312 processus à 60 s d'écart, mais wifip2pd et fairplayd.H2 relancés toutes les 10 s.
+
+## 2026-12-05 — Fin du lot de phase 3 hors téléphone
+
+- `B2LFramebuffer.cpp` : DPP, DECON et DMA nommés une fois. `b2l_metal_set.h` : set et plug-in Metal en un seul endroit.
+  Piège : un `#include` ajouté dans `b2l_userspace_seed.h` décale `__LINE__` des sites de zone (`zone_site_register_N`) ;
+  l'include va dans `b2l_persona_seed.c`. Noyau iOS identique ensuite.
+- Il reste l'identité de carte (S10 au lieu de S10+ dans l'image BOOT), qui demande un test sur le téléphone.

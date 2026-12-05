@@ -37,6 +37,11 @@ Mis à jour : 2026-12-04, fin de la phase 2.
 - Phase 3, suite : `tools/logcheck.py` (état de chaque pilote à partir d'un journal, `--against`) et `docs/logs.md`.
   Le loader prend ses adresses PMU et pinctrl dans `b2l_soc.h` (binaire identique). Tests : 82 OK, 3 sautés, 0 échec.
 
+- Phase 3 : adresses du framebuffer nommées une fois ; set Metal dans `gpu/kernel/b2l_metal_set.h` (un seul endroit
+  à changer, test `test-metal-set.py`). Noyau iOS identique (kernel-same). Le noyau macOS n'a pas été reconstruit pour ces
+  deux changements. Tests : 83 OK.
+- Phase 3 restante, avec un test sur le téléphone : identité de carte (`B2L_BOARD=beyond1lte` change la DTB ajoutée).
+
 ## Prochaines étapes
 - Avec l'accord du propriétaire : démarrer macOS avec le loader 0473.
 - Phase 3 suite : device tree (une seule source pour le DT du loader), gestion d'erreurs du loader, questions ouvertes de la

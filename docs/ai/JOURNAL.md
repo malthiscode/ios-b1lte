@@ -60,3 +60,12 @@
 - Résultat : port USB série 75 s après le redémarrage, iOS jusqu'à l'interface (SpringBoard, Réglages, Wi-Fi, batterie),
   aucune panique dans 60 s de journal. macOS non testé.
 - Retour arrière possible : `beyond2lte-ios/out/b1l-metal-0472/boot.img`.
+
+## 2026-12-05 — logcheck et constantes du loader
+
+- `tools/logcheck.py` : table des pilotes faite par un sous-agent (préfixes, phrases « monté » et « arrêté », fichier:ligne),
+  vérifiée sur trois vrais journaux (0442 complet, 0472 macOS relu de SYSTEM, 0473 iOS par USB). Sur 0442, tous les
+  pilotes sont `ok` ; « /bluetooth missing » n'est qu'informatif et a été retiré des motifs d'arrêt.
+- Loader : PMU, PERIC0 et ALIVE viennent de `b2l_soc.h` ; `XnuLoader.efi` identique octet par octet.
+- Question du propriétaire (lenteur et journaux GPU) : ~75 lignes noyau/s dont ~39 GPU, chemin sans verrou ni attente →
+  estimé < 1 % CPU, non mesuré. Vu au passage : ~70 processus ouvrent le GPU en une minute, 133 lancements de xpcproxy.

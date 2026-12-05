@@ -34,7 +34,10 @@ Mis à jour : 2026-12-04, fin de la phase 2.
     Flashé avec l'accord du propriétaire (B1L-0473 = 0472 avec seulement ce loader) : iOS démarre jusqu'à l'interface.
     macOS n'a pas été testé avec ce loader.
 
+- Phase 3, suite : `tools/logcheck.py` (état de chaque pilote à partir d'un journal, `--against`) et `docs/logs.md`.
+  Le loader prend ses adresses PMU et pinctrl dans `b2l_soc.h` (binaire identique). Tests : 82 OK, 3 sautés, 0 échec.
+
 ## Prochaines étapes
 - Avec l'accord du propriétaire : démarrer macOS avec le loader 0473.
-- Phase 3 suite : journalisation unifiée (outil logcheck à la façon de REF_KERNEL), device tree, constantes du loader
-  (`b2l_soc.h` partagé), questions ouvertes de la section Phase 3.
+- Phase 3 suite : device tree (une seule source pour le DT du loader), gestion d'erreurs du loader, questions ouvertes de la
+  section Phase 3. À regarder aussi : environ 70 processus ouvrent le GPU par minute (relances en boucle ?).

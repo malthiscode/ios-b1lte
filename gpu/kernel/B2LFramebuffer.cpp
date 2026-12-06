@@ -178,6 +178,17 @@ b2l_fb_bpr(const B2LSurface *s)
 static bool b2l_zc_active(void);
 bool HakiosMaliDrawn(B2LSurface *surface, uint64_t milliseconds);
 
+/* B1L-0479: frames not shown because their GPU job had not finished in 100 ms */
+static unsigned b2l_fb_undrawn;
+static void
+b2l_fb_note_undrawn(void)
+{
+	unsigned n = __atomic_add_fetch(&b2l_fb_undrawn, 1, __ATOMIC_RELAXED);
+	if (n <= 8 || (n & 63) == 0) {
+		IOLog("B2L FB: B1L-0479 frame %u not shown: its GPU job was not done in 100 ms\n", n);
+	}
+}
+
 /* B1L-0361 (brightness, step 2 of the brief: requests logged, nothing sent to the panel). As ios-pipa 0154 (MIT,
  * SweetFramebuffer.cpp): an AppleARMBacklight under AppleCLCD, backlight-control true, IODisplayParameters
  * brightness {0, 255, value}; CoreBrightness sets "brightness" (0..255) and "FadePeriod" (s, 16.16).
@@ -571,6 +582,7 @@ AppleCLCD::swap(const uint8_t *rec)
 			upper = false;
 		}
 		B2LSurface *sf[B2L_FB_LAYERS] = {};
+		bool undrawn = false;
 		if ((upper || composing) && lid[0] != 0) {
 			for (uint32_t i = 0; i < B2L_FB_LAYERS; i++) {
 				if (lid[i] != 0 && (i == 0 || upper)) {
@@ -579,11 +591,18 @@ AppleCLCD::swap(const uint8_t *rec)
 					    B2L_FB_IS_BGRA(sf[i]->pixelFormat))) {
 						OSSafeReleaseNULL(sf[i]);
 					}
-					if (sf[i] != NULL) {
-						(void)HakiosMaliDrawn(sf[i], 100);
+					if (sf[i] != NULL && !HakiosMaliDrawn(sf[i], 100)) {
+						undrawn = true;   /* B1L-0479: the screen keeps the previous frame rather than a half-drawn one */
 					}
 				}
 			}
+		}
+		if (undrawn) {
+			for (uint32_t i = 0; i < B2L_FB_LAYERS; i++) {
+				OSSafeReleaseNULL(sf[i]);
+			}
+			b2l_fb_note_undrawn();
+			return;
 		}
 		if (sf[0] != NULL) {
 			B2LSurface *base = sf[0];
@@ -693,7 +712,11 @@ AppleCLCD::swap(const uint8_t *rec)
 		}
 		/* B1L-0096: what the GPU draws into it, finished before it is shown (nothing waited for it until now:
 		 * frames were shown half drawn) */
-		(void)HakiosMaliDrawn(s, 100);
+		if (!HakiosMaliDrawn(s, 100)) {
+			b2l_fb_note_undrawn();   /* B1L-0479: not shown half drawn; the previous frame stays */
+			s->release();
+			continue;
+		}
 		{
 			uint64_t phys = s == fSurface ? fPhys : s->scanoutPhys;
 			if (phys != 0 && covered && (int)layer == top && b2l_zc_show(phys, b2l_fb_bpr(s))) {
@@ -872,6 +895,7 @@ static bool b2l_zc_on;
 static uint64_t b2l_zc_panel, b2l_zc_shown;
 static uint32_t b2l_zc_src_size, b2l_zc_shown_bpr, b2l_zc_panel_bpr;   /* B1L-0098: IDMA_SRC_SIZE (width = row length in pixels) */
 static unsigned b2l_zc_flips;
+static unsigned b2l_zc_late;   /* B1L-0479: flips the panel took more than 20 ms to take */
 /* B1L-0113: read by the backboardd sampler (osfmk/arm64/b2l_prof.c) */
 static unsigned b2l_fb_swaps;
 extern "C" unsigned b2l_fb_swap_count(void) { return __atomic_load_n(&b2l_fb_swaps, __ATOMIC_RELAXED); }
@@ -1021,12 +1045,18 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 		__asm__ volatile("dsb sy" ::: "memory");
 		b2l_zc_decon[B2L_DECON_UPDATE_REQ] = b2l_zc_decon[B2L_DECON_UPDATE_REQ] | B2L_DECON_UPDATE_BITS;
 		__asm__ volatile("dsb sy" ::: "memory");
-		if (b2l_zc_flips < 8) {
-			for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 && i < 50; i++) {
-				IOSleep(1);
+		/* B1L-0479: every flip waits for the panel to take it (about one refresh) before the caller hands the
+		 * previous buffer back to backboardd: with only two buffers, not waiting let it draw into the one still on
+		 * screen (tearing). Only the first eight can turn zero-copy off. */
+		for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 &&
+		    i < (b2l_zc_flips < 8 ? 200 : 80); i++) {
+			delay_for_interval(250, NSEC_PER_USEC);   /* 50 ms for the first eight, then 20 ms (over one refresh) */
+		}
+		if (b2l_zc_flips >= 8 && (req & B2L_DECON_UPDATE_BITS) != 0) {
+			if ((++b2l_zc_late & 63) == 1) {
+				IOLog("B2L ZC: B1L-0479 %u flips not taken within 20 ms (of %u)\n", b2l_zc_late, b2l_zc_flips);
 			}
-		} else {
-			req = 0;   /* taken or not, it is the next flip that will wait for it */
+			req = 0;   /* late, not refused: the next flip waits for it */
 		}
 	}
 	if (b2l_zc_flips < 8 || (req & B2L_DECON_UPDATE_BITS) != 0) {

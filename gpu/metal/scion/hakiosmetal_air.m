@@ -726,12 +726,19 @@ mesa_available(void)
 		 * from memory for each pixel (12-17 ms a full-screen pass on their G52). Only b2l_metal_test set it until now.
 		 * The shader cache's key does not see it, so a new cache directory, one per user as on macOS (mobile's daemons
 		 * could not write root's /b2l-dump). */
-		setenv("B2L_PAN_PUSH_ALL", "1", 0);
+		/* B1L-0479: not in backboardd. The clock's noise came with the push there: air_metal.c shortens a UBO to
+		 * what the shader reads (b2l_read_end) and the push then reads past it. Kept for the apps (A/B). */
+		BOOL push = strcmp(getprogname(), "backboardd") != 0;
+		if (push) {
+			setenv("B2L_PAN_PUSH_ALL", "1", 0);
+		}
 		char dir[64];
-		snprintf(dir, sizeof(dir), "/private/var/tmp/b2l-mesa-cache-push-%u", (unsigned)geteuid());
+		snprintf(dir, sizeof(dir), push ? "/private/var/tmp/b2l-mesa-cache-push-%u" : "/private/var/tmp/b2l-mesa-cache-%u",
+			 (unsigned)geteuid());
 		/* never the old directory, whose variants were compiled without the push: a sandboxed daemon that may not
 		 * make this one gets a new name there instead (no cache at all if it may not write that either) */
-		setenv("MESA_SHADER_CACHE_DIR", mkdir(dir, 0700) == 0 || errno == EEXIST ? dir : "/b2l-dump/mesa-cache-push", 0);
+		setenv("MESA_SHADER_CACHE_DIR", mkdir(dir, 0700) == 0 || errno == EEXIST ? dir :
+		       push ? "/b2l-dump/mesa-cache-push" : "/b2l-dump/mesa-cache", 0);
 		/* B1L-0478: no transaction elimination (tile CRCs): HakiOS's Mali port saw tiles of an older picture stay
 		 * when an IOSurface's memory changed behind the resource -- like our striped icons */
 		setenv("PAN_MESA_DEBUG", "nocrc", 0);

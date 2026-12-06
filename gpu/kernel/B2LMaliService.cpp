@@ -392,6 +392,19 @@ snapRefresh(struct mali_buffer * b)
 	if (b->snapWrites == writes && b->snapMali == ms) {
 		return true;
 	}
+	if (b->snapWrites == ~0u) {
+		/* B1L-0479: no copy kept yet (a blank one made flashes): the first waits up to 5 ms for its writer */
+		uint64_t deadline;
+		clock_interval_to_deadline(5, kMillisecondScale, &deadline);
+		while ((__atomic_load_n(&s->writers, __ATOMIC_ACQUIRE) > 0 ||
+		    (ms = __atomic_load_n(&s->maliSeq, __ATOMIC_ACQUIRE)) == MALI_SEQ_PENDING) && mach_absolute_time() < deadline) {
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
+		writes = __atomic_load_n(&s->writes, __ATOMIC_ACQUIRE);
+		if (ms != 0 && ms != MALI_SEQ_PENDING) {
+			(void) hakios_mali_wait(ms, 5 * NSEC_PER_MSEC);
+		}
+	}
 	/* shortcut: a writer that dies holding its lock leaves `writers` up and the copy is never redone; reboot if seen */
 	if (__atomic_load_n(&s->writers, __ATOMIC_ACQUIRE) > 0 || ms == MALI_SEQ_PENDING || (ms != 0 && !hakios_mali_wait(ms, 0))) {
 		gMaliSnapsKept++;

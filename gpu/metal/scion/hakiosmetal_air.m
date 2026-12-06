@@ -5897,6 +5897,70 @@ static pthread_mutex_t b2l_sweep_mu = PTHREAD_MUTEX_INITIALIZER;
 static int b2l_sweep_armed;
 static dispatch_queue_t b2l_sweep_queue;
 static unsigned b2l_wake_commits, b2l_wake_waits, b2l_wake_delivers, b2l_wake_sweeps, b2l_wake_released;
+static unsigned b2l_wake_signals;   /* B1L-0488: times the fence thread had to be woken (it was asleep) */
+/* B1L-0488: ONE THREAD FOR THE FENCES, ALWAYS THERE. 0487's profile of backboardd: ~2800 samples of the kernel's
+ * workqueue lock (workq_unpark_continue / park_and_unlock) -- every -commit's dispatch_async to the serial queue
+ * "b2l.metal.completion" unparked a GCD thread that parked again after one fence. This thread stays: it takes every
+ * waiting block in commit order, and is signalled only when it sleeps, so a burst of commits costs one wake-up. */
+static pthread_mutex_t b2l_fw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t b2l_fw_cv = PTHREAD_COND_INITIALIZER;
+static NSMutableArray *b2l_fw_list;
+static int b2l_fw_sleeping;
+static void *
+b2l_fw_main(void *arg)
+{
+	(void)arg;
+	pthread_setname_np("b2l.metal.fences");
+	for (;;) {
+		pthread_mutex_lock(&b2l_fw_mu);
+		while ([b2l_fw_list count] == 0) {
+			b2l_fw_sleeping = 1;
+			pthread_cond_wait(&b2l_fw_cv, &b2l_fw_mu);
+			b2l_fw_sleeping = 0;
+		}
+		NSArray *todo = b2l_fw_list;
+		b2l_fw_list = [[NSMutableArray alloc] init];
+		pthread_mutex_unlock(&b2l_fw_mu);
+		@autoreleasepool {
+			for (dispatch_block_t b in todo)
+				b();
+		}
+		[todo release];
+	}
+	return NULL;
+}
+static void
+b2l_fw_add(dispatch_block_t b)
+{
+	static int started;   /* under b2l_fw_mu */
+	pthread_mutex_lock(&b2l_fw_mu);
+	if (!started) {
+		pthread_attr_t a;
+		pthread_t t;
+		b2l_fw_list = [[NSMutableArray alloc] init];
+		pthread_attr_init(&a);
+		pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+		pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);   /* as backboardd's display thread */
+		started = pthread_create(&t, &a, b2l_fw_main, NULL) == 0 ? 1 : -1;
+		pthread_attr_destroy(&a);
+	}
+	if (started < 0) {   /* no thread: the old serial queue */
+		static dispatch_queue_t q;
+		static dispatch_once_t qo;
+		pthread_mutex_unlock(&b2l_fw_mu);
+		dispatch_once(&qo, ^{ q = dispatch_queue_create("b2l.metal.completion", DISPATCH_QUEUE_SERIAL); });
+		dispatch_async(q, b);
+		return;
+	}
+	dispatch_block_t c = [b copy];
+	[b2l_fw_list addObject:c];
+	[c release];
+	if (b2l_fw_sleeping) {
+		b2l_wake_signals++;
+		pthread_cond_signal(&b2l_fw_cv);
+	}
+	pthread_mutex_unlock(&b2l_fw_mu);
+}
 static uint64_t b2l_wake_said;
 static void b2l_sweep_arm_locked(void);
 static void
@@ -5908,16 +5972,17 @@ b2l_wake_say(uint64_t now)
 	}
 	if (now - b2l_wake_said < 10ull * NSEC_PER_SEC)
 		return;
-	char line[320];
+	char line[400];
 	int n = snprintf(line, sizeof(line), "hakiosmetal[%s %d]: B2L WAKE: B1L-0484 10 s: %u commits, %u fence waits on "
 			 "the completion queue, %u handler deliveries, %u sweeps, %u buffers let go, %u on the list; "
-			 "B1L-0486 waits for the panel %u (%llu ms, %u over 20 ms)",
+			 "B1L-0486 waits for the panel %u (%llu ms, %u over 20 ms); B1L-0488 fence thread woken %u",
 			 getprogname(), getpid(), b2l_wake_commits, b2l_wake_waits, b2l_wake_delivers, b2l_wake_sweeps,
 			 b2l_wake_released, b2l_sweep_n, b2l_disp_waits, (unsigned long long)(b2l_disp_wait_ns / 1000000),
-			 b2l_disp_late);
+			 b2l_disp_late, b2l_wake_signals);
 	if (n > 0)
 		(void)sysctlbyname("kern.hakios.say", NULL, NULL, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
 	b2l_wake_commits = b2l_wake_waits = b2l_wake_delivers = b2l_wake_sweeps = b2l_wake_released = 0;
+	b2l_wake_signals = 0;
 	b2l_disp_waits = b2l_disp_late = 0;
 	b2l_disp_wait_ns = 0;
 	b2l_wake_said = now;
@@ -7112,14 +7177,9 @@ done:
 		/* B2L (B1L-0105): the fence is waited for on a queue of this driver's, in commit order, and the handlers
 		 * delivered from there: -commit returns at once, and CoreAnimation encodes the next frame while the GPU
 		 * draws this one */
-		static dispatch_queue_t waiter;
-		static dispatch_once_t once;
-		dispatch_once(&once, ^{
-			waiter = dispatch_queue_create("b2l.metal.completion", DISPATCH_QUEUE_SERIAL);
-		});
 		[scheduled release];
 		b2l_wake_waits++;   /* B1L-0484 diagnostic; racy counts are fine */
-		dispatch_async(waiter, ^{
+		b2l_fw_add(^{   /* B1L-0488: the fence thread, not a GCD queue */
 			[self waitUntilCompleted];
 			dispatch_queue_t to = [_queue hakiosCompletionQueue];
 			b2l_wake_delivers += [completed count];

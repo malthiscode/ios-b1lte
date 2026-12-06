@@ -165,6 +165,7 @@ static void b2l_zc_init(uint64_t panel);
 static bool b2l_zc_show(uint64_t phys, uint32_t bytesPerRow);
 static void b2l_zc_hold(B2LSurface *s);   /* B1L-0483 */
 static void b2l_zc_note_shown(uint32_t id);   /* B1L-0486 */
+static void b2l_zc_swap_wait(void);   /* B1L-0488 */
 static unsigned b2l_fb_vsync_notes;   /* B1L-0484: vsync notifications handed to clients (enabled or not) */
 /* B1L-0432: the row pitch the pixels really have. macOS WindowServer's '&BGA' frames carry a surface bytesPerRow of
  * width*4 but one plane padded wider (5888 for 1440), which the GPU writes at (guacamole macos27/0017 sweet_fb_bpr). */
@@ -909,7 +910,18 @@ static uint32_t b2l_zc_src_size, b2l_zc_shown_bpr, b2l_zc_panel_bpr;   /* B1L-00
 static unsigned b2l_zc_flips;
 static unsigned b2l_zc_late;
 /* B1L-0484 (diagnostic): why triple buffering did not show in 0483 -- one line every 10 s */
-static struct { uint64_t since, wait_abs; unsigned flips, async, waited, panel, distinct; uint64_t phys[8]; } b2l_zc_diag;
+static struct { uint64_t since, wait_abs; unsigned flips, async, waited, panel, distinct; uint64_t phys[8];
+	unsigned sw_calls, sw_waits, sw_deferred; uint64_t sw_abs; } b2l_zc_diag;   /* sw_*: B1L-0488 */
+/* B1L-0488: THE PANEL WAIT MOVES FROM SwapEnd TO SwapWait, as Apple's IOMobileFramebuffer has it. 0487: 450 flips in
+ * 10 s waited 4834 ms in the swap, on backboardd's display thread. QuartzCore calls SwapWait (selector 6) itself, in
+ * IOMFBDisplay::can_update_ -> swap_wait, before it starts the next frame -- this kernel answered it at once. Now a
+ * flip writes the address and returns; the next SwapWait waits for the panel to take it, so the work between the end
+ * of one frame and the start of the next runs meanwhile, and nothing draws into the surface still on screen. If a
+ * SwapEnd comes while a flip is still owed to SwapWait (QuartzCore did not ask), the swap waits again, for good.
+ * Boot-arg b2l_zc_swapwait=0: off. */
+static int b2l_zc_swapwait = 1;
+static volatile bool b2l_zc_sw_pending;
+static bool b2l_zc_sw_off;
 /* B1L-0483: with three scan-out surfaces or more, a flip does not wait for the panel to take it: the surfaces on
  * screen and pending are held "in use" (b2l_zc_hold) so backboardd draws into the third. Boot-arg b2l_zc_async=0: off. */
 static int b2l_zc_async = 1;   /* B1L-0487: back to 1 (three surfaces); 2 = also with two buffers, the Metal driver waiting (0486: icons blinked) */
@@ -985,6 +997,7 @@ b2l_zc_init(uint64_t panel)
 	uint32_t want = 1;
 	PE_parse_boot_argn("b2l_fb_zc", &want, sizeof(want));
 	PE_parse_boot_argn("b2l_zc_async", &b2l_zc_async, sizeof(b2l_zc_async));   /* B1L-0483 */
+	PE_parse_boot_argn("b2l_zc_swapwait", &b2l_zc_swapwait, sizeof(b2l_zc_swapwait));   /* B1L-0488 */
 	b2l_zc_panel = panel;
 	b2l_zc_decon = b2l_zc_map(B2L_DECON_PA, 0x10000, &b2l_zc_decon_map);
 	b2l_zc_dma = b2l_zc_map(B2L_DMA_PA, 0x8000, &b2l_zc_dma_map);
@@ -1090,6 +1103,14 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 	}
 	uint64_t t0 = mach_absolute_time();
 	uint32_t req;
+	if (b2l_zc_sw_pending) {   /* B1L-0488: no SwapWait since the last flip: back to waiting in the swap */
+		b2l_zc_sw_pending = false;
+		if (!b2l_zc_sw_off) {
+			b2l_zc_sw_off = true;
+			IOLog("B2L ZC: B1L-0488 a swap came before SwapWait took the last flip (%u flips): the swap waits again\n",
+			    b2l_zc_flips);
+		}
+	}
 	/* B1L-0110: ONE FRAME AHEAD, as Android's and Metal's swap chains are. A flip no longer waits for the panel to
 	 * take it: the address is written, the update asked for, and the caller goes on drawing the next frame. What is
 	 * waited for is the PREVIOUS flip, if the panel has not taken it yet, before writing over its registers -- so at
@@ -1115,6 +1136,10 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 				    b2l_zc_async_flips, b2l_surface_scanout_surfaces());
 			}
 			b2l_zc_diag.async++;
+			req = 0;
+		} else if (b2l_zc_swapwait && !b2l_zc_sw_off && b2l_zc_flips >= 8) {
+			b2l_zc_sw_pending = true;   /* B1L-0488: SwapWait waits for it */
+			b2l_zc_diag.sw_deferred++;
 			req = 0;
 		} else {
 			uint64_t w0 = mach_absolute_time();
@@ -1166,12 +1191,16 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 		absolutetime_to_nanoseconds(now - b2l_zc_diag.since, &ns);
 		if (ns >= 10ull * NSEC_PER_SEC) {
 			absolutetime_to_nanoseconds(b2l_zc_diag.wait_abs, &wait_ns);
+			uint64_t sw_ns;
+			absolutetime_to_nanoseconds(b2l_zc_diag.sw_abs, &sw_ns);
 			IOLog("B2L ZC: B1L-0484 10 s: %u flips (%u without waiting, %u waited %llu ms in all, %u to the panel "
 			    "memory), %u distinct addresses, %d scan-out surfaces, async %s, %u vsync notes; busy reads %u "
-			    "(still shown %u)\n",
+			    "(still shown %u); B1L-0488 SwapWait %u calls, %u waited %llu ms, %u flips left to it%s\n",
 			    b2l_zc_diag.flips, b2l_zc_diag.async, b2l_zc_diag.waited, (unsigned long long)(wait_ns / 1000000),
 			    b2l_zc_diag.panel, b2l_zc_diag.distinct, b2l_surface_scanout_surfaces(),
-			    b2l_zc_async_now() ? "on" : "off", b2l_fb_vsync_notes, b2l_zc_busy_reads, b2l_zc_busy_hits);
+			    b2l_zc_async_now() ? "on" : "off", b2l_fb_vsync_notes, b2l_zc_busy_reads, b2l_zc_busy_hits,
+			    b2l_zc_diag.sw_calls, b2l_zc_diag.sw_waits, (unsigned long long)(sw_ns / 1000000), b2l_zc_diag.sw_deferred,
+			    b2l_zc_sw_off ? " (off)" : "");
 			b2l_zc_busy_reads = b2l_zc_busy_hits = 0;
 			memset(&b2l_zc_diag, 0, sizeof(b2l_zc_diag));
 			b2l_zc_diag.since = now;
@@ -1397,6 +1426,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		break;
 	case kB2LFBSwapWait:
+		b2l_zc_swap_wait();   /* B1L-0488 */
 		break;
     default:
 #if XNU_TARGET_OS_OSX
@@ -1453,4 +1483,21 @@ b2l_fb_zc_busy(void)   /* kern.hakios.zc_busy, b2l_mali_core.c */
 		b2l_zc_busy_hits++;
 	}
 	return v;
+}
+
+/* B1L-0488: see b2l_zc_swapwait. Waits (20 ms at most, as the swap did) for the panel to take the flip left to it. */
+static void
+b2l_zc_swap_wait(void)
+{
+	b2l_zc_diag.sw_calls++;
+	if (!b2l_zc_sw_pending || b2l_zc_decon == NULL) {
+		return;
+	}
+	uint64_t w0 = mach_absolute_time();
+	for (int i = 0; (b2l_zc_decon[B2L_DECON_UPDATE_REQ] & B2L_DECON_UPDATE_BITS) != 0 && i < 80; i++) {
+		delay_for_interval(250, NSEC_PER_USEC);
+	}
+	b2l_zc_sw_pending = false;
+	b2l_zc_diag.sw_waits++;
+	b2l_zc_diag.sw_abs += mach_absolute_time() - w0;
 }

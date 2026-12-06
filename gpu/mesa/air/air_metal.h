@@ -1307,6 +1307,8 @@ struct rwa_draw {
 	/* B2L (B1L-0129): appended */
 	const float *b2l_clear_colors; /* NULL, or 8 x 4 floats: each colour attachment's clear colour */
 	unsigned b2l_clear_mask;       /* the colour attachments whose load action is Clear */
+	/* B2L (B1L-0485): appended -- load action DontCare: colour attachments in bits 0-7, depth bit 8, stencil bit 9 */
+	unsigned b2l_dontcare_mask;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

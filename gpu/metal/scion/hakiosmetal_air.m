@@ -322,6 +322,7 @@ struct rwa_draw {
 	/* B2L (B1L-0129): appended -- Metal's load action is per colour attachment */
 	const float *b2l_clear_colors; /* NULL, or 8 x 4 floats */
 	unsigned b2l_clear_mask;       /* the attachments to clear, one bit each */
+	unsigned b2l_dontcare_mask;    /* B2L (B1L-0485): appended -- DontCare loads: colour 0-7, depth 8, stencil 9 */
 };
 
 /*
@@ -1263,6 +1264,7 @@ struct gem_close { uint32_t handle, pad; };
 	BOOL clears;
 	float clearColors[8][4];   /* B2L (B1L-0129): each colour attachment's own clear colour */
 	unsigned clearMask;        /* the colour attachments whose load action is Clear */
+	unsigned b2lDontCare;      /* B2L (B1L-0485): load action DontCare, as rwa_draw's b2l_dontcare_mask */
 	/* the depth/stencil attachment of the pass, its two load actions and the state
 	 * bound when the draw was encoded. Separate flags per aspect because Metal keeps
 	 * two attachment descriptors over one texture and a pass that clears the depth and
@@ -6623,6 +6625,7 @@ done:
 		.clear_color = work->clears ? work->clearColor : NULL,
 		.b2l_clear_colors = &work->clearColors[0][0],   /* B2L (B1L-0129) */
 		.b2l_clear_mask = work->clears ? work->clearMask : 0,
+		.b2l_dontcare_mask = work->b2lDontCare,   /* B2L (B1L-0485) */
 		.depth = [work->depth mesaTexture],
 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
@@ -6731,6 +6734,7 @@ done:
 		.clear_color = work->clears ? work->clearColor : NULL,
 		.b2l_clear_colors = &work->clearColors[0][0],   /* B2L (B1L-0129) */
 		.b2l_clear_mask = work->clears ? work->clearMask : 0,
+		.b2l_dontcare_mask = work->b2lDontCare,   /* B2L (B1L-0485) */
 		/* The depth attachment, its two load actions, the state that was bound and
 		 * the depth range of the viewport -- which is where the quad's own depth
 		 * comes from, the generated vertex stage putting every corner at clip z = 0
@@ -7121,6 +7125,7 @@ done:
 	BOOL _clears;
 	float _clearColors[8][4];   /* B2L (B1L-0129) */
 	unsigned _clearMask;
+	unsigned _b2lDontCare;      /* B2L (B1L-0485) */
 	id _depth;
 	id _depthStencilState;
 	float _clearDepth;
@@ -7245,6 +7250,9 @@ done:
 			}
 			b2l_txl_stale_cleared++;
 		}
+		if (!b2l_stale && [attachment loadAction] == MTLLoadActionDontCare) {
+			_b2lDontCare |= 1u << i;   /* B2L (B1L-0485): nothing to read in */
+		}
 		/* B2L (B1L-0129): every attachment's load action, not attachment 0's for all of them -- QuartzCore's
 		 * path passes keep the picture (Load) and clear the coverage attachment (Clear) */
 		if ([attachment loadAction] == MTLLoadActionClear) {
@@ -7299,6 +7307,12 @@ done:
 				_clearStencil = 0;
 				_clearsStencil = YES;
 			}
+		}
+		if (ztex != nil && [za loadAction] == MTLLoadActionDontCare) {
+			_b2lDontCare |= 1u << 8;   /* B2L (B1L-0485) */
+		}
+		if (stex != nil && [sa loadAction] == MTLLoadActionDontCare) {
+			_b2lDontCare |= 1u << 9;
 		}
 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
 			_clearDepth = (float)[za clearDepth];
@@ -7641,6 +7655,7 @@ done:
 		work->clearColor[i] = _clearColor[i];
 	}
 	work->clearMask = _clearMask;   /* B2L (B1L-0129) */
+	work->b2lDontCare = _b2lDontCare;   /* B2L (B1L-0485) */
 	memcpy(work->clearColors, _clearColors, sizeof(_clearColors));
 	work->depth = _depth;
 	work->depthStencilState = _depthStencilState;
@@ -7691,6 +7706,7 @@ done:
 	 * carry them, so every draw of a pass cleared what the draws before it had drawn. */
 	_drew = YES;
 	_clears = _clearsDepth = _clearsStencil = NO;
+	_b2lDontCare = 0;   /* B2L (B1L-0485): the first draw only, as the clears */
 }
 
 - (void)drawPrimitives:(NSUInteger)primitive
@@ -8682,6 +8698,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			work->clearColor[i] = _clearColor[i];
 		}
 		work->clearMask = _clearMask;   /* B2L (B1L-0129) */
+		work->b2lDontCare = _b2lDontCare;   /* B2L (B1L-0485) */
 		memcpy(work->clearColors, _clearColors, sizeof(_clearColors));
 		work->depth = _depth;
 		work->clearDepth = _clearDepth;
@@ -8691,6 +8708,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[_commandBuffer recordWork:work];
 		[work release];
 		_clears = _clearsDepth = _clearsStencil = NO;
+		_b2lDontCare = 0;   /* B2L (B1L-0485): the first draw only, as the clears */
 	}
 	for (unsigned i = 0; i < _colorCount && i < 8; i++) {   /* B2L (B1L-0245): the multisample resolves */
 		if (_b2lResolve[i] == nil || _color[i] == nil) {

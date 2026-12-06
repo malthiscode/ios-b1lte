@@ -5,7 +5,7 @@
 # metal_drv_test as a library (main renamed), run by our test in tzinit (libb2l-metal-test, gpu/metal/b2l_metal_test.m).
 # /redwood/lib/ becomes /usr/local/lib/$V/. Output: ~/Developer/s10-port/build-metal/$V.
 set -euo pipefail
-V=${V:-b2l-metal-v176}
+V=${V:-b2l-metal-v177}
 R=$(cd "$(dirname "$0")/.." && pwd)
 O=~/Developer/s10-port/build-metal/$V
 T=$O.src

@@ -687,7 +687,7 @@ index db6aa20..9b36d1b 100644
     struct mali_invocation_packed invocation;
     if (info->instance_count > 1) {
 diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
-index 9437f56..98096ce 100644
+index 9437f56..bc15988 100644
 --- a/src/gallium/drivers/panfrost/pan_job.c
 +++ b/src/gallium/drivers/panfrost/pan_job.c
 @@ -25,6 +25,11 @@
@@ -714,7 +714,7 @@ index 9437f56..98096ce 100644
  
     batch->minx = batch->miny = ~0;
     batch->maxx = batch->maxy = 0;
-@@ -149,15 +157,25 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+@@ -149,15 +157,28 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
  
     util_unreference_framebuffer_state(&batch->key);
  
@@ -737,11 +737,14 @@ index 9437f56..98096ce 100644
 +static enum b2l_why b2l_why;
 +static uint64_t b2l_why_n[B2L_WHY_N], b2l_why_empty, b2l_why_since;
 +#define B2L_WHY(w) (b2l_why = (w))
++/* B2L (B1L-0485): what the passes cost in memory traffic -- tiles read in (preload) and written out -- and how many
++ * DontCare loads became free clears */
++static uint64_t b2l_pre_n, b2l_pre_px, b2l_wb_n, b2l_wb_px, b2l_dontcare_n;
 +
  static struct panfrost_batch *
  panfrost_get_batch(struct panfrost_context *ctx,
                     const struct pipe_framebuffer_state *key)
-@@ -183,6 +201,7 @@ panfrost_get_batch(struct panfrost_context *ctx,
+@@ -183,6 +204,7 @@ panfrost_get_batch(struct panfrost_context *ctx,
     /* The selected slot is used, we need to flush the batch */
     if (batch->seqnum) {
        perf_debug(ctx, "Flushing batch due to seqnum overflow");
@@ -749,7 +752,7 @@ index 9437f56..98096ce 100644
        panfrost_batch_submit(ctx, batch);
     }
  
-@@ -241,6 +260,7 @@ panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
+@@ -241,6 +263,7 @@ panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
  
     if (batch->draw_count + batch->compute_count > 0) {
        perf_debug(ctx, "Flushing the current FBO due to: %s", reason);
@@ -757,7 +760,7 @@ index 9437f56..98096ce 100644
        panfrost_batch_submit(ctx, batch);
        batch = panfrost_get_batch(ctx, &ctx->pipe_framebuffer);
     }
-@@ -273,8 +293,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+@@ -273,8 +296,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
     struct panfrost_batch *writer = entry ? entry->data : NULL;
  
     /* Both reads and writes flush the existing writer */
@@ -769,7 +772,7 @@ index 9437f56..98096ce 100644
  
     /* Writes (only) flush readers too */
     if (writes) {
-@@ -287,8 +309,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
+@@ -287,8 +312,10 @@ panfrost_batch_update_access(struct panfrost_batch *batch,
              continue;
  
           /* Submit if it's a user */
@@ -781,7 +784,22 @@ index 9437f56..98096ce 100644
        }
     }
  }
-@@ -654,8 +678,32 @@ panfrost_batch_submit(struct panfrost_context *ctx,
+@@ -546,6 +573,14 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
+            ((batch->draws & mask) &&
+             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
+          fb->rts[i].preload = true;
++      if (fb->rts[i].preload) {   /* B2L (B1L-0485) */
++         b2l_pre_n++;
++         b2l_pre_px += (uint64_t)fb->width * fb->height;
++      }
++      if (!fb->rts[i].discard) {
++         b2l_wb_n++;
++         b2l_wb_px += (uint64_t)fb->width * fb->height;
++      }
+    }
+ 
+    const struct pan_image_view *s_view = NULL, *z_view = NULL;
+@@ -654,8 +689,37 @@ panfrost_batch_submit(struct panfrost_context *ctx,
     int ret;
  
     /* Nothing to do! */
@@ -798,24 +816,29 @@ index 9437f56..98096ce 100644
 +      if (b2l_why_since == 0) {
 +         b2l_why_since = now;
 +      } else if (now - b2l_why_since >= 10000000000ull) {
-+         char line[256];
++         char line[400];
 +         int n = snprintf(line, sizeof(line), "B2L PASSES: %s 10 s: commit %llu, slots full %llu, fresh %llu, "
 +                          "read of a pending target %llu, write over a pending one %llu, CPU access %llu, "
-+                          "barrier %llu; %llu empty skipped", getprogname(),
++                          "barrier %llu; %llu empty skipped; colour tiles read in %llu (%llu Mpx), written out %llu (%llu Mpx), "
++                          "DontCare loads cleared %llu", getprogname(),
 +                          (unsigned long long)b2l_why_n[B2L_WHY_FLUSH], (unsigned long long)b2l_why_n[B2L_WHY_SLOTS],
 +                          (unsigned long long)b2l_why_n[B2L_WHY_FRESH], (unsigned long long)b2l_why_n[B2L_WHY_READ_DEP],
 +                          (unsigned long long)b2l_why_n[B2L_WHY_WRITE_DEP], (unsigned long long)b2l_why_n[B2L_WHY_CPU],
-+                          (unsigned long long)b2l_why_n[B2L_WHY_BARRIER], (unsigned long long)b2l_why_empty);
++                          (unsigned long long)b2l_why_n[B2L_WHY_BARRIER], (unsigned long long)b2l_why_empty,
++                          (unsigned long long)b2l_pre_n, (unsigned long long)(b2l_pre_px >> 20),
++                          (unsigned long long)b2l_wb_n, (unsigned long long)(b2l_wb_px >> 20),
++                          (unsigned long long)b2l_dontcare_n);
 +         (void)sysctlbyname("kern.hakios.say", NULL, NULL, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
 +         memset(b2l_why_n, 0, sizeof(b2l_why_n));
 +         b2l_why_empty = 0;
++         b2l_pre_n = b2l_pre_px = b2l_wb_n = b2l_wb_px = b2l_dontcare_n = 0;
 +         b2l_why_since = now;
 +      }
 +   }
  
     if (batch->key.zsbuf && has_frag) {
        struct pipe_surface *surf = batch->key.zsbuf;
-@@ -723,11 +771,14 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+@@ -723,11 +787,14 @@ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
     if (!batch)
        return;
  
@@ -831,7 +854,7 @@ index 9437f56..98096ce 100644
     }
  }
  
-@@ -739,6 +790,7 @@ panfrost_flush_writer(struct panfrost_context *ctx,
+@@ -739,6 +806,7 @@ panfrost_flush_writer(struct panfrost_context *ctx,
  
     if (entry) {
        perf_debug(ctx, "Flushing writer due to: %s", reason);
@@ -839,7 +862,7 @@ index 9437f56..98096ce 100644
        panfrost_batch_submit(ctx, entry->data);
     }
  }
-@@ -756,6 +808,7 @@ panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
+@@ -756,6 +824,7 @@ panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
           continue;
  
        perf_debug(ctx, "Flushing user due to: %s", reason);
@@ -847,6 +870,30 @@ index 9437f56..98096ce 100644
        panfrost_batch_submit(ctx, batch);
     }
  }
+@@ -866,3 +935,23 @@ panfrost_batch_skip_rasterization(struct panfrost_batch *batch)
+    return (rast->rasterizer_discard || batch->scissor_culls_everything ||
+            !batch->rsd[PIPE_SHADER_VERTEX]);
+ }
++
++/* B2L (B1L-0485): Metal's MTLLoadActionDontCare. A batch that has drawn nothing yet starts by clearing what it does not
++ * need to keep -- free on a tiler, where a load reads every tile in from memory first. A batch that already drew keeps
++ * its contents (a Load is a valid DontCare), so passes merged into one batch never lose an earlier pass's pixels. */
++void panfrost_b2l_dontcare(struct pipe_context *pipe, unsigned buffers);
++void
++panfrost_b2l_dontcare(struct pipe_context *pipe, unsigned buffers)
++{
++   struct panfrost_context *ctx = pan_context(pipe);
++   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++
++   if (!batch || batch->draw_count || batch->compute_count)
++      return;
++   buffers &= ~batch->clear;
++   if (!buffers)
++      return;
++   union pipe_color_union zero = { 0 };
++   panfrost_batch_clear(batch, buffers, &zero, 0.0, 0);
++   b2l_dontcare_n++;
++}
 diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
 index a8b1bc0..6a8a489 100644
 --- a/src/gallium/drivers/panfrost/pan_job.h

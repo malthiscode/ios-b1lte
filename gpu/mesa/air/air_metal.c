@@ -50,6 +50,9 @@
 #endif
 #ifdef GALLIUM_PANFROST
 #include "panfrost/drm/panfrost_drm_public.h"
+/* B2L (B1L-0485): pan_job.c; weak so a Gallium driver without it simply loads DontCare as Load */
+struct pipe_context;
+void panfrost_b2l_dontcare(struct pipe_context *pipe, unsigned buffers) __attribute__((weak));
 #endif
 /* for rwa_texture_from_surface: a resource over memory somebody else allocated is a
  * winsys_handle, and the one modifier an IOSurface of this port's kernel can carry is
@@ -7770,6 +7773,18 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * mask, and a mask of nothing means no clear at all -- which is three load actions
     * of Load and the case where this does nothing.
     */
+   if (draw->b2l_dontcare_mask && panfrost_b2l_dontcare) {   /* B2L (B1L-0485) */
+      unsigned dc = 0;
+      for (unsigned i = 0; i < draw->color_count && i < 8; i++)
+         if (((draw->b2l_dontcare_mask >> i) & 1) && draw->color[i])
+            dc |= PIPE_CLEAR_COLOR0 << i;
+      if (draw->depth && (draw->b2l_dontcare_mask & (1u << 8)) && format_has_depth(draw->depth->res->format))
+         dc |= PIPE_CLEAR_DEPTH;
+      if (draw->depth && (draw->b2l_dontcare_mask & (1u << 9)) && format_has_stencil(draw->depth->res->format))
+         dc |= PIPE_CLEAR_STENCIL;
+      if (dc)
+         panfrost_b2l_dontcare(pipe, dc);
+   }
    {
       union pipe_color_union clear;
       unsigned mask = 0;

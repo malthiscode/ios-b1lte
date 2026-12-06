@@ -4,6 +4,6 @@
  */
 #ifndef _PEXPERT_ARM64_B2L_METAL_SET_H
 #define _PEXPERT_ARM64_B2L_METAL_SET_H
-#define B2L_METAL_SET     "b2l-metal-v176"   /* its SYSTEM directory, and /usr/local/lib/<set> on iOS */
-#define B2L_METAL_PLUGIN  "B2LMetalv176"     /* MetalPluginName, /System/Library/Extensions/<plugin>.bundle */
+#define B2L_METAL_SET     "b2l-metal-v177"   /* its SYSTEM directory, and /usr/local/lib/<set> on iOS */
+#define B2L_METAL_PLUGIN  "B2LMetalv177"     /* MetalPluginName, /System/Library/Extensions/<plugin>.bundle */
 #endif

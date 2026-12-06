@@ -152,8 +152,16 @@ struct sample_slot {uint64_t tid,last;unsigned count,window;};
 static struct sample_slot slots[4][16];
 /* Current thread only, before potentially blocking native calls. A thread
  * which never returns still leaves its entry PC/stack in the persistent log. */
+#ifndef B2L_DIAG_HOST_TEST
+static bool b2l_sc_mine(void);
+static void b2l_sc_syscall(uint64_t code,uint64_t x0,uint64_t x1);
+static void b2l_sc_count(bool mach,int32_t num,uint32_t e0,uint32_t e1);
+#endif
 void b2l_diag_wait(const char *kind,uint64_t a,uint64_t b,uint64_t c)
 {
+#ifndef B2L_DIAG_HOST_TEST
+    if(kind[0]=='s'&&kind[1]=='y'&&b2l_sc_mine())b2l_sc_syscall(a,b,c);   /* B1L-0383 census */
+#endif
     int pr=progress_role();
     progress_note(pr,!strcmp(kind,"syscall")?1:2,a,b,c,0);
     int r=pr<4?pr:-1;if(r<0)return;
@@ -295,6 +303,9 @@ static int gui_window(void)
 void b2l_diag_ipc(int rx,uint64_t addr,uint32_t n,uint32_t bits,int32_t id,
     uint32_t remote,uint32_t local,uint32_t count)
 {
+#ifndef B2L_DIAG_HOST_TEST
+    if(rx==0&&b2l_sc_mine())b2l_sc_count(true,id,0,0);   /* B1L-0383 census: a message sent */
+#endif
     tcc_ipc(rx,addr,n,bits,id,remote,local,count);
     int r=role();if(r<0||rx<0||rx>1||n<24||!addr||addr>UINT64_MAX-n)return;
     uint32_t h[7]={0};
@@ -573,3 +584,186 @@ void b2l_diag_service(const char *className,const char *matchName,uint64_t timeo
         proc_selfpid(),thread_tid(current_thread()),className?className:"-",matchName?matchName:"-",timeout);
     b2l_diag_wait("iokit-wait",timeout,0,0);
 }
+
+#ifndef B2L_DIAG_HOST_TEST
+/*
+ * B1L-0383: a census of backboardd's calls into the kernel, to see why its display thread spends half its time there
+ * (docs/gpu/ui-perf.md). Off by default; kern.redwood.b2l_sc=1 clears and starts it, =0 stops it and prints the table.
+ * B2L Diag's UI perf sets it around each phase (b2ldiag://uiperf?sc). Each Unix syscall and each Mach message sent by
+ * backboardd is counted by its number (syscall or msgh_id), the thread kind (display thread or not) and the first five
+ * user return addresses; sysctl adds the MIB's first ints, write its fd. Counting only: nothing is changed or delayed
+ * but by the cost of one user backtrace (in the calling thread, before any lock).
+ *   B2L SC: N s, unix U, mach M, kept K, lost L
+ *   B2L SC TOP: n unix|mach NUM display|other x 0x.. 0x.. f 0x.. 0x.. 0x.. 0x.. 0x..
+ */
+#include <sys/sysctl.h>
+#include <kern/locks.h>
+#include <kern/task.h>
+
+extern task_t volatile b2l_prof_task;   /* osfmk/arm64/b2l_prof.c: backboardd while it lives */
+
+#define B2L_SC_SLOTS  1024
+#define B2L_SC_FRAMES 5
+struct b2l_sc_slot {
+    uint64_t f[B2L_SC_FRAMES];
+    uint32_t extra[2];
+    int32_t num;
+    uint8_t mach, display, used;
+    uint32_t n;
+};
+static struct b2l_sc_slot b2l_sc_table[B2L_SC_SLOTS];
+static volatile int b2l_sc_on;
+static uint64_t b2l_sc_since, b2l_sc_unix, b2l_sc_mach, b2l_sc_lost;
+static LCK_GRP_DECLARE(b2l_sc_grp, "b2l_sc");
+static LCK_SPIN_DECLARE(b2l_sc_lock, &b2l_sc_grp);
+
+static bool
+b2l_sc_display_thread(void)
+{
+    char name[MAXTHREADNAMESIZE] = "";
+
+    thread_get_thread_name(current_thread(), name);
+    return strncmp(name, "com.apple.coreanimation.display", 31) == 0;
+}
+
+static void
+b2l_sc_count(bool mach, int32_t num, uint32_t e0, uint32_t e1)
+{
+    uintptr_t bt[B2L_SC_FRAMES + 1] = { 0 };
+    struct backtrace_user_info bi = BTUINFO_INIT;
+    struct b2l_sc_slot key = { .num = num, .mach = mach, .extra = { e0, e1 } };
+
+    backtrace_user(bt, B2L_SC_FRAMES + 1, NULL, &bi);   /* bt[0]: the trap's own pc (the stub); then the callers */
+    for (unsigned i = 0; i < B2L_SC_FRAMES; i++) {
+        key.f[i] = bt[i + 1];
+    }
+    key.display = b2l_sc_display_thread();
+    uint64_t h = (uint64_t)num * 0x9e3779b97f4a7c15ULL ^ e0 ^ ((uint64_t)e1 << 32) ^ key.display ^ ((uint64_t)mach << 8);
+    for (unsigned i = 0; i < B2L_SC_FRAMES; i++) {
+        h = (h ^ key.f[i]) * 0x100000001b3ULL;
+    }
+    lck_spin_lock(&b2l_sc_lock);
+    if (!b2l_sc_on) {
+        lck_spin_unlock(&b2l_sc_lock);
+        return;
+    }
+    if (mach) {
+        b2l_sc_mach++;
+    } else {
+        b2l_sc_unix++;
+    }
+    for (unsigned probe = 0; probe < 16; probe++) {
+        struct b2l_sc_slot *s = &b2l_sc_table[(h + probe) % B2L_SC_SLOTS];
+        if (!s->used) {
+            *s = key;
+            s->used = 1;
+            s->n = 1;
+            lck_spin_unlock(&b2l_sc_lock);
+            return;
+        }
+        if (s->num == num && s->mach == mach && s->display == key.display && s->extra[0] == e0 && s->extra[1] == e1 &&
+            memcmp(s->f, key.f, sizeof(key.f)) == 0) {
+            s->n++;
+            lck_spin_unlock(&b2l_sc_lock);
+            return;
+        }
+    }
+    b2l_sc_lost++;
+    lck_spin_unlock(&b2l_sc_lock);
+}
+
+static inline bool
+b2l_sc_mine(void)
+{
+    return b2l_sc_on && b2l_prof_task != TASK_NULL && current_task() == b2l_prof_task;
+}
+
+/* from b2l_diag_wait("syscall", code, x0, x1): before the syscall runs */
+static void
+b2l_sc_syscall(uint64_t code, uint64_t x0, uint64_t x1)
+{
+    uint32_t e0 = 0, e1 = 0;
+
+    if (code == SYS_sysctl && x1 >= 2) {   /* the MIB's first two ints say which sysctl */
+        int mib[2] = { 0, 0 };
+        if (copyin((user_addr_t)x0, mib, sizeof(mib)) == 0) {
+            e0 = (uint32_t)mib[0];
+            e1 = (uint32_t)mib[1];
+        }
+    } else if (code == SYS_write || code == SYS_write_nocancel || code == SYS_madvise) {
+        arm_saved_state_t *regs = get_user_regs(current_thread());
+        e0 = code == SYS_madvise ? 0 : (uint32_t)x0;                       /* write: the fd */
+        e1 = regs ? (uint32_t)get_saved_state_reg(regs, 2) : 0;            /* write: bytes; madvise: the advice */
+        if (code == SYS_madvise) {
+            e0 = (uint32_t)(x1 >> 12);                                     /* madvise: pages */
+        }
+    }
+    b2l_sc_count(false, (int32_t)code, e0, e1);
+}
+
+static void
+b2l_sc_print(void)
+{
+    static struct b2l_sc_slot top[48];
+    unsigned ntop = 0;
+    uint64_t ns = 0;
+
+    absolutetime_to_nanoseconds(mach_absolute_time() - b2l_sc_since, &ns);
+    lck_spin_lock(&b2l_sc_lock);
+    for (unsigned i = 0; i < B2L_SC_SLOTS; i++) {
+        struct b2l_sc_slot *s = &b2l_sc_table[i];
+        if (!s->used) {
+            continue;
+        }
+        unsigned at;
+        if (ntop < 48) {
+            at = ntop++;
+        } else if (top[47].n >= s->n) {
+            continue;
+        } else {
+            at = 47;
+        }
+        top[at] = *s;
+        while (at > 0 && top[at - 1].n < top[at].n) {   /* kept sorted, largest first */
+            struct b2l_sc_slot t = top[at - 1];
+            top[at - 1] = top[at];
+            top[at] = t;
+            at--;
+        }
+    }
+    uint64_t u = b2l_sc_unix, m = b2l_sc_mach, lost = b2l_sc_lost;
+    lck_spin_unlock(&b2l_sc_lock);
+    printf("B2L SC: %llu ms, unix %llu, mach %llu, kept %u, lost %llu\n", ns / 1000000, u, m, ntop, lost);
+    for (unsigned i = 0; i < ntop; i++) {
+        struct b2l_sc_slot *s = &top[i];
+        printf("B2L SC TOP: %u %s %d %s x 0x%x 0x%x f 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n", s->n, s->mach ? "mach" : "unix",
+            s->num, s->display ? "display" : "other", s->extra[0], s->extra[1], s->f[0], s->f[1], s->f[2], s->f[3], s->f[4]);
+    }
+}
+
+static int
+b2l_sc_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    int v = b2l_sc_on, error = sysctl_handle_int(oidp, &v, 0, req);
+
+    if (error || req->newptr == USER_ADDR_NULL) {
+        return error;
+    }
+    if (v && !b2l_sc_on) {
+        lck_spin_lock(&b2l_sc_lock);
+        bzero(b2l_sc_table, sizeof(b2l_sc_table));
+        b2l_sc_unix = b2l_sc_mach = b2l_sc_lost = 0;
+        b2l_sc_since = mach_absolute_time();
+        b2l_sc_on = 1;
+        lck_spin_unlock(&b2l_sc_lock);
+    } else if (!v && b2l_sc_on) {
+        b2l_sc_on = 0;
+        b2l_sc_print();
+    }
+    return 0;
+}
+SYSCTL_DECL(_kern_redwood);
+SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_sc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_KERN | CTLFLAG_LOCKED,
+    NULL, 0, b2l_sc_sysctl, "I", "B1L-0383: 1 counts backboardd's syscalls and Mach messages, 0 prints them");
+#endif /* B2L_DIAG_HOST_TEST */

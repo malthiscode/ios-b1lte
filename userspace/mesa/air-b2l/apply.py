@@ -4337,3 +4337,74 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned gpu_id)
         u = u.replace(a, b)
     open(q, 'w').write(u)
 print('air-b2l: flat 16-bit varyings are loaded in 32 bits (B1L-0353)')
+
+# B1L-0384: what backboardd's display thread spent in the kernel for nothing (docs/gpu/ui-perf.md, B1L-0383's census)
+#  - b2l_chain_failures (B1L-0093) read the kernel's whole failure table with sysctlbyname at every chain submitted
+#    (~6000 a second, a name lookup and a read each): now at most every 100 ms, the MIB looked up once
+#  - each batch's bos array (one byte per buffer handle, ~16 KiB) was freed at its cleanup and grown again by the next
+#    batch in that slot, and libmalloc gave the pages back each time (~2500 madvise a second): now kept in the slot,
+#    emptied, and freed with the context
+u = open(P + 'pan_jm.c').read()
+if 'B1L-0384' not in u:
+    for what, a, b in [
+        ('the sysctl include', '#include <sys/sysctl.h>\n', '#include <sys/sysctl.h>\n#include <time.h>   /* B2L (B1L-0384): clock_gettime_nsec_np */\n'),
+        ('b2l_chain_failures head', '''   struct b2l_mali_failures f;
+   size_t len = sizeof(f);
+   if (sysctlbyname("kern.hakios.mali_failures", &f, &len, NULL, 0) != 0 || len != sizeof(f))
+      return;''', '''   struct b2l_mali_failures f;
+   size_t len = sizeof(f);
+   static uint64_t b2l_next;   /* B2L (B1L-0384): every 100 ms at most, not at every chain submitted */
+   static int b2l_mib[CTL_MAXNAME];
+   static size_t b2l_miblen;
+   uint64_t b2l_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+   if (b2l_now < __atomic_load_n(&b2l_next, __ATOMIC_RELAXED))
+      return;
+   __atomic_store_n(&b2l_next, b2l_now + 100000000ull, __ATOMIC_RELAXED);
+   if (__atomic_load_n(&b2l_miblen, __ATOMIC_ACQUIRE) == 0) {
+      size_t n = CTL_MAXNAME;
+      if (sysctlnametomib("kern.hakios.mali_failures", b2l_mib, &n) != 0)
+         return;
+      __atomic_store_n(&b2l_miblen, n, __ATOMIC_RELEASE);
+   }
+   if (sysctl(b2l_mib, (u_int)b2l_miblen, &f, &len, NULL, 0) != 0 || len != sizeof(f))
+      return;'''),
+    ]:
+        if u.count(a) != 1:
+            sys.exit('air-b2l: pan_jm.c %s is not as expected (B1L-0384)' % what)
+        u = u.replace(a, b)
+    open(P + 'pan_jm.c', 'w').write(u)
+
+u = open(P + 'pan_job.c').read()
+if 'B1L-0384' not in u:
+    for what, a, b in [
+        ('the batch init', '''   util_dynarray_init(&batch->bos, NULL);
+''', '''   if (batch->bos.data == NULL)
+      util_dynarray_init(&batch->bos, NULL);
+   else
+      batch->bos.size = 0;   /* B2L (B1L-0384): the slot's array kept from its last batch, emptied */
+'''),
+        ('the batch cleanup', '''   util_dynarray_fini(&batch->bos);
+
+   memset(batch, 0, sizeof(*batch));''', '''   struct util_dynarray b2l_bos = batch->bos;   /* B2L (B1L-0384): kept for the slot's next batch */
+   b2l_bos.size = 0;
+
+   memset(batch, 0, sizeof(*batch));
+   batch->bos = b2l_bos;'''),
+    ]:
+        if u.count(a) != 1:
+            sys.exit('air-b2l: pan_job.c %s is not as expected (B1L-0384)' % what)
+        u = u.replace(a, b)
+    open(P + 'pan_job.c', 'w').write(u)
+
+u = open(P + 'pan_context.c').read()
+if 'B1L-0384' not in u:
+    a = '''   drmSyncobjDestroy(panfrost_device_fd(dev), panfrost->syncobj);
+   ralloc_free(pipe);'''
+    if u.count(a) != 1:
+        sys.exit('air-b2l: pan_context.c panfrost_destroy is not as expected (B1L-0384)')
+    u = u.replace(a, '''   drmSyncobjDestroy(panfrost_device_fd(dev), panfrost->syncobj);
+   for (unsigned i = 0; i < PAN_MAX_BATCHES; i++)
+      util_dynarray_fini(&panfrost->batches.slots[i].bos);   /* B2L (B1L-0384): the arrays the slots kept */
+   ralloc_free(pipe);''')
+    open(P + 'pan_context.c', 'w').write(u)
+print('air-b2l: chain failures read every 100 ms, batch bos arrays kept (B1L-0384)')

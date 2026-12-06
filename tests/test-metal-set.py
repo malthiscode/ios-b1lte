@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """The Metal set is named once (gpu/kernel/b2l_metal_set.h): its set and plug-in numbers agree, no kernel source
-spells the current set out, and the macOS build script's default is the same set."""
+spells the current set out, and the iOS and macOS build scripts' defaults are the same set."""
 import pathlib, re, sys
 R = pathlib.Path(__file__).resolve().parents[1]
 h = (R / 'gpu/kernel/b2l_metal_set.h').read_text()
@@ -19,4 +19,6 @@ for top in ('gpu/kernel', 'kernel/overlay', 'drivers', 'platform'):
 assert not bad, 'spells the set out (use B2L_METAL_SET / B2L_METAL_PLUGIN): ' + ', '.join(bad)
 m = re.search(r'V=\$\{V:-b2l-metal-v(\d+)\}', (R / 'scripts/build-metal-macos.sh').read_text())
 assert m and m.group(1) == s, 'scripts/build-metal-macos.sh builds another set'
+m = re.search(r'V=\$\{V:-b2l-metal-v(\d+)\}', (R / 'scripts/build-metal-scion.sh').read_text())
+assert m and m.group(1) == s, 'scripts/build-metal-scion.sh builds another set'
 print(f'Metal set v{s}, named once')

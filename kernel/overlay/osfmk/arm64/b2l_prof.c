@@ -28,6 +28,8 @@
 #include <mach/arm/thread_status.h>
 #include <libkern/OSAtomic.h>
 #include <kern/counter.h>
+#include <kern/recount.h>
+#include <pexpert/pexpert.h>
 
 extern char *proc_name_address(void *p);
 extern void *get_bsdtask_info(task_t t);
@@ -527,8 +529,70 @@ b2l_prof_start(void)
 	static int started;
 	thread_t th;
 	if (!OSCompareAndSwap(0, 1, &started)) return;
+	/* B1L-0490: off by default. Every 2 ms it took backboardd's task lock and copied in up to 8 frames for each of its
+	 * ~60 threads, all the time, in kernel_task (16 % of a core idle in 0489). Boot-arg b2l_prof=1 turns it on. */
+	int on = 0;
+	PE_parse_boot_argn("b2l_prof", &on, sizeof(on));
+	if (!on) return;
 	if (kernel_thread_start(b2l_prof_thread_main, NULL, &th) == KERN_SUCCESS) {
 		thread_set_thread_name(th, "b2l.prof");
 		thread_deallocate(th);
 	}
+}
+
+/*
+ * B1L-0490: kernel_task's threads for the console's top (drivers/usb/redwood_dwc3.c): the CPU time each one used since
+ * the last call, the 12 that used most, with name, id and continuation (unslid: look it up in the dSYM).
+ * shortcut: 512 threads remembered; past that the rest count from their start.
+ */
+#define B2L_KTOP_MAX 512
+static struct b2l_ktop_seen { uint64_t tid, t; } b2l_ktop_prev[B2L_KTOP_MAX], b2l_ktop_now[B2L_KTOP_MAX];
+static unsigned b2l_ktop_prev_n;
+static struct b2l_ktop_best { uint64_t tid, d, cont; } b2l_ktop_best[12];
+void b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns);
+void
+b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns)
+{
+	unsigned n = 0, nbest = 0;
+	thread_t th;
+	task_t kt = kernel_task;
+
+	task_lock(kt);
+	queue_iterate(&kt->threads, th, thread_t, task_threads) {
+		if (n >= B2L_KTOP_MAX) break;
+		struct recount_times_mach tm = recount_thread_times(th);
+		uint64_t t = tm.rtm_user + tm.rtm_system, d = t;
+		b2l_ktop_now[n].tid = th->thread_id;
+		b2l_ktop_now[n].t = t;
+		n++;
+		for (unsigned k = 0; k < b2l_ktop_prev_n; k++) {
+			if (b2l_ktop_prev[k].tid == th->thread_id && b2l_ktop_prev[k].t <= t) { d = t - b2l_ktop_prev[k].t; break; }
+		}
+		unsigned at = nbest;
+		while (at > 0 && b2l_ktop_best[at - 1].d < d) at--;
+		if (at < 12) {
+			for (unsigned k = (nbest < 12 ? nbest : 11); k > at; k--) b2l_ktop_best[k] = b2l_ktop_best[k - 1];
+			b2l_ktop_best[at].tid = th->thread_id;
+			b2l_ktop_best[at].d = d;
+			b2l_ktop_best[at].cont = (uint64_t)VM_KERNEL_STRIP_PTR(th->continuation);
+			if (nbest < 12) nbest++;
+		}
+	}
+	task_unlock(kt);
+	memcpy(b2l_ktop_prev, b2l_ktop_now, sizeof(b2l_ktop_now[0]) * n);
+	b2l_ktop_prev_n = n;
+	for (unsigned k = 0; k < nbest; k++) {
+		char nm[64] = { 0 };   /* MAXTHREADNAMESIZE */
+		task_lock(kt);
+		queue_iterate(&kt->threads, th, thread_t, task_threads) {
+			if (th->thread_id == b2l_ktop_best[k].tid) { thread_get_thread_name(th, nm); break; }
+		}
+		task_unlock(kt);
+		uint64_t ns, c = b2l_ktop_best[k].cont;
+		absolutetime_to_nanoseconds(b2l_ktop_best[k].d, &ns);
+		out("usb: ktop %-20s tid 0x%llx cont 0x%llx %6llu ms %3llu%% of a core\n", nm[0] ? nm : "-",
+		    b2l_ktop_best[k].tid, c ? c - (uint64_t)vm_kernel_slide : 0, ns / NSEC_PER_MSEC,
+		    span_ns ? ns * 100 / span_ns : 0);
+	}
+	out("usb: ktop: %u kernel threads\n", n);
 }

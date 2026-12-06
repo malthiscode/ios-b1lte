@@ -2128,6 +2128,8 @@ console_top(void)
 		con("usb: top %6d %-24s user %6llu ms  kernel %6llu ms  %3llu%% of a core\n", best[k].pid, name,
 		    u_ns / NSEC_PER_MSEC, s_ns / NSEC_PER_MSEC, span_ns ? (u_ns + s_ns) * 100 / span_ns : 0);
 	}
+	extern void b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns);   /* B1L-0490: osfmk/arm64/b2l_prof.c */
+	b2l_ktop(con, top_prev_at ? span_ns : 0);
 	memcpy(top_prev, top_now, sizeof(top_now[0]) * top_now_n);
 	top_prev_n = top_now_n;
 	top_prev_at = now;

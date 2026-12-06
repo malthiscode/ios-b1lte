@@ -90,6 +90,7 @@ uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;
 static uint64_t gMaliLiveBytes;
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 extern "C" uint32_t memorystatus_get_available_page_count(void);   /* B1L-0302: bsd/sys/kern_memorystatus_xnu.h */
+extern "C" int memorystatus_set_memlimits(proc_t p, int32_t active_limit, int32_t inactive_limit, uint8_t options);   /* B1L-0477 */
 extern "C" uint64_t b2l_surface_wired_bytes(void);
 /* the first buffers ever made, for matching a GPU fault's address to one of them */
 struct mali_made { uint64_t address, size; uint32_t asked, flags; };
@@ -202,6 +203,9 @@ struct mali_buffer {
 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
 	uint32_t dontneed;                      /* B1L-0247: Mesa's cache marked it purgeable (PANFROST_MADV_DONTNEED) */
 	uint32_t purged;                        /* B1L-0258: its memory was taken back; the handle waits for GEM_CLOSE */
+	bool snap;                              /* B1L-0477: `memory` is a copy of the surface's pixels (snapRefresh) */
+	uint32_t snapWrites;                    /* the surface's `writes` and `maliSeq` when copied */
+	uint64_t snapMali;
 };
 
 static IOLock * gMaliLock;
@@ -288,6 +292,8 @@ b2l_mali_purge(uint64_t want)
  */
 static uint32_t gMaliFlush = 1;
 static uint32_t gMaliFlushLazy = 1;     /* B1L-0351: boot-arg b2l_flush_lazy=0: before every job, as until 0350 */
+static uint32_t gMaliSnap = 1;          /* B1L-0477: boot-arg b2l_snap=0: the window server reads the surfaces themselves */
+static uint32_t gMaliSnapsMade, gMaliSnapsRefreshed, gMaliSnapsKept;
 
 static void flushSurface(MiniIOSurface * s);
 
@@ -350,6 +356,46 @@ flushSurface(MiniIOSurface * s)
 		FlushPoC_DcacheRegion((vm_offset_t) k, s->allocSize);
 		b2l_perf_note(B2L_PERF_FLUSH, mach_absolute_time() - t0, s->allocSize);
 	}
+}
+
+/*
+ * B1L-0477, after HakiOS's gpu_client_snapshot (BoardGPU.cpp) and "keep the last snapshot while its maker writes the
+ * next one" (02f5fc1e): an icon or widget surface another program draws, read by the window server from a copy taken
+ * when its writer had let go, not from the pixels themselves. iconservicesagent and SpringBoard draw the next picture
+ * into the same surfaces while backboardd's job may still be on its way: icons came out striped, rows of two pictures.
+ * Copied again before a job only once a new picture is whole (a write lock let go of, or the writer's GPU job done);
+ * while it is being drawn the last copy stays. With the lock held. True if the copy is up to date or kept.
+ */
+static bool
+snapRefresh(struct mali_buffer * b)
+{
+	MiniIOSurface * s = b->surface;
+	uint64_t ms = __atomic_load_n(&s->maliSeq, __ATOMIC_ACQUIRE);
+	uint32_t writes = __atomic_load_n(&s->writes, __ATOMIC_ACQUIRE);
+
+	if (b->snapWrites == writes && b->snapMali == ms) {
+		return true;
+	}
+	/* shortcut: a writer that dies holding its lock leaves `writers` up and the copy is never redone; reboot if seen */
+	if (__atomic_load_n(&s->writers, __ATOMIC_ACQUIRE) > 0 || ms == MALI_SEQ_PENDING || (ms != 0 && !hakios_mali_wait(ms, 0))) {
+		gMaliSnapsKept++;
+		return true;
+	}
+	uintptr_t k = s->kernelAddress();
+	IOBufferMemoryDescriptor * copy = OSDynamicCast(IOBufferMemoryDescriptor, b->memory);
+	if (k == 0 || copy == NULL) {
+		return false;
+	}
+	if (ms != 0) {
+		flushSurface(s);        /* what the GPU drew, not lines a processor read before it */
+	}
+	size_t n = (size_t) (s->allocSize < b->size ? s->allocSize : b->size);
+	memcpy(copy->getBytesNoCopy(), (const void *) k, n);
+	FlushPoC_DcacheRegion((vm_offset_t) copy->getBytesNoCopy(), n);    /* the GPU reads memory, not this cache */
+	b->snapWrites = writes;
+	b->snapMali = ms;
+	gMaliSnapsRefreshed++;
+	return true;
 }
 
 bool
@@ -415,6 +461,7 @@ HakiosMaliStart(void)
 	gMaliLock = IOLockAlloc();
 	(void)PE_parse_boot_argn("mali_flush", &gMaliFlush, sizeof(gMaliFlush));
 	(void)PE_parse_boot_argn("b2l_flush_lazy", &gMaliFlushLazy, sizeof(gMaliFlushLazy));
+	(void)PE_parse_boot_argn("b2l_snap", &gMaliSnap, sizeof(gMaliSnap));
 	IOLog("B2L MALI: B1L-0351 surfaces cleaned %s\n", gMaliFlushLazy ? "after the processor's use" : "before every job");
 	gpu = OSTypeAlloc(HakiosMali);
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
@@ -468,6 +515,20 @@ HakiosMaliUserClient::start(IOService * provider)
 	}
 	IOLog("HakiosMali: a client opened the GPU\n");
 	OSIncrementAtomic((SInt32 *) &gMaliClients);
+	{
+		/*
+		 * B1L-0477: the daemons that draw icons and live icons were given limits of a few tens of MB for an iPhone's
+		 * GPU; the Mali buffers mapped into them count in their footprint (Mesa's caches, ~20 MB more). 0476:
+		 * iconservicesagent killed at its limit (jetsam reason 7) in the middle of the icons -- the clear icons came out
+		 * empty, two or three drawn. Raised, still fatal, only for them: a lower limit is never set here.
+		 */
+		char who[32];
+		proc_selfname(who, sizeof(who));
+		if (strcmp(who, "iconservicesagent") == 0 || strcmp(who, "chronod") == 0) {
+			int err = memorystatus_set_memlimits(current_proc(), 384, 384, 0x01 | 0x02);
+			IOLog("B2L MALI: B1L-0477 memory limit of %s raised to 384 MB -> %d\n", who, err);
+		}
+	}
 	fBuffers = IONewZero(struct mali_buffer, MALI_BUFFERS);
 	for (int i = 0; fBuffers != NULL && i < B2L_SCAN_CLIENTS; i++) {   /* B1L-0128 */
 		if (OSCompareAndSwapPtr(NULL, fBuffers, (void * volatile *) &b2l_scan_tables[i])) {
@@ -746,6 +807,29 @@ HakiosMaliUserClient::surfaceBuffer(struct mali_surface * request)
 		MiniIOSurfaceDrop(s);
 		return kIOReturnSuccess;
 	}
+	char reader[32];
+	proc_selfname(reader, sizeof(reader));
+	if (gMaliSnap && s->snapSource && strcmp(reader, "backboardd") == 0) {
+		/* B1L-0477: the window server reads a copy (snapRefresh) */
+		IOBufferMemoryDescriptor * copy = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
+
+		if (copy != NULL && (b = newBuffer(copy, 0, size, &request->handle, PANFROST_BO_NOEXEC)) != NULL) {
+			memory->release();
+			b->memory = copy;
+			b->surface = s;
+			b->snap = true;
+			b->snapWrites = ~0u;    /* (copied before its first job) */
+			if (gMaliSnapsMade++ < 24 || gMaliSnapsMade % 200 == 0) {
+				IOLog("B2L MALI: B1L-0477 surface %u (%ux%u fmt 0x%x) read by backboardd from a copy: %u made, "
+				    "%u copies, %u kept while drawn\n", s->id, s->width, s->height, s->pixelFormat, gMaliSnapsMade,
+				    gMaliSnapsRefreshed, gMaliSnapsKept);
+			}
+			hakios_mali_tag(b->address, 2, s->width, s->height, s->bytesPerRow, s->pixelFormat, (uint32_t) s->offset);
+			return kIOReturnSuccess;
+		}
+		OSSafeReleaseNULL(copy);
+	}
 	b = newBuffer(s->memory, 0, size, &request->handle, PANFROST_BO_NOEXEC);   /* B2L */
 	if (b == NULL) {
 		memory->release();
@@ -920,7 +1004,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		gMaliSubmits++;
 		uint64_t b2l_t0 = mach_absolute_time();   /* B1L-0095: the submit's own processor time */
 		/* first what the processors wrote into the surfaces it names, out to memory (flushSurface) */
-		for (uint32_t i = 0; gMaliFlush && r.submit.jc != 0 && i < r.submit.bo_handle_count && i < 4096; i += 64) {
+		for (uint32_t i = 0; r.submit.jc != 0 && i < r.submit.bo_handle_count && i < 4096; i += 64) {
 			uint32_t handles[64];
 			uint32_t n = r.submit.bo_handle_count - i < 64 ? r.submit.bo_handle_count - i : 64;
 
@@ -929,7 +1013,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			}
 			for (uint32_t k = 0; k < n; k++) {
 				b = buffer(handles[k]);
-				if (b != NULL && b->surface != NULL) {
+				if (b != NULL && b->snap) {
+					(void) snapRefresh(b);          /* B1L-0477 */
+				} else if (gMaliFlush && b != NULL && b->surface != NULL) {
 					flushBeforeJob(b->surface);
 				}
 			}
@@ -949,7 +1035,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				b = buffer(handles[k]);
 				if (b != NULL) {
 					b->last_seq = seq;
-					if (b->surface != NULL) {
+					if (b->surface != NULL && !b->snap) {   /* (B1L-0477: a copy's reader does not draw the surface) */
 						b->surface->maliSeq = seq;      /* (HakiosMaliDrawn) */
 					}
 				}

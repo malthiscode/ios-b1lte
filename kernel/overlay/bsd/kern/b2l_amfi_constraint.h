@@ -67,6 +67,10 @@ b2l_amfi_constraint_syscall(struct proc *process, int operation, user_addr_t arg
             (b2l_btd_dyld_pid < 0 || me != b2l_btd_dyld_pid) &&
             (b2l_glapp_dyld_pid < 0 || me != b2l_glapp_dyld_pid)) {
             if (!dev) return ENOTSUP;
+            /* B1L-0490: with an answer dyld no longer takes its no-AMFI defaults, so AT_PATH (bit 0) must be in it:
+             * without it every app loading its own frameworks by @rpath died at launch while the USB host had the
+             * port open ("security policy does not allow @ path expansion", Podcasts in 0489). */
+            dev |= 1ull << 0;
             int derr = copyin(argument, &dargs, sizeof(dargs));
             return derr ? derr : copyout(&dev, (user_addr_t)dargs.out, sizeof(dev));
         }

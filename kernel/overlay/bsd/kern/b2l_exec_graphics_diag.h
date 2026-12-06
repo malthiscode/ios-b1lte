@@ -139,7 +139,7 @@ static int
 b2l_exec_app_inject(struct image_params *imgp, int pointer_size)
 {
 	static const char setting[] = "DYLD_INSERT_LIBRARIES=" B2L_APP_LIB;
-	int enabled = 1;   /* B1L-0264: on again (owner: full Metal test in Voice Memos); boot-arg b2l_metal_app=0 turns it off */
+	int enabled = 0;   /* B1L-0490: off by default (it crashed Voice Memos for the owner); boot-arg b2l_metal_app=1 turns it on */
 	PE_parse_boot_argn("b2l_metal_app", &enabled, sizeof(enabled));
 	if (!enabled || (pointer_size != 4 && pointer_size != 8)) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);

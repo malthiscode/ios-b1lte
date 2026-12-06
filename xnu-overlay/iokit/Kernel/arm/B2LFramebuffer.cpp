@@ -59,6 +59,12 @@ enum {
 #define B2L_FB_VSYNC_US               16667
 #define B2L_FB_DOT_PITCH              522     /* S10+ panel; geometry still comes from GOP */
 #define B2L_FB_FORMAT_BGRA            0x42475241
+/* B1L-0429: macOS WindowServer's surface is '&BGA' (0x26424741, guacamole 0010): plain linear BGRA here */
+#if XNU_TARGET_OS_OSX
+#define B2L_FB_IS_BGRA(f)             ((f) == B2L_FB_FORMAT_BGRA || (f) == 0x26424741u)
+#else
+#define B2L_FB_IS_BGRA(f)             ((f) == B2L_FB_FORMAT_BGRA)
+#endif
 
 class IOMobileFramebuffer : public IOService {
 	OSDeclareDefaultStructors(IOMobileFramebuffer);
@@ -146,9 +152,29 @@ public:
 
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
 
+static uint32_t b2l_fb_shown_id;   /* B1L-0455 */
+#if XNU_TARGET_OS_OSX
+#include <sys/sysctl.h>
+/* B1L-0472: draw the pointer layer over layer 0 (off by default; console: sysctl kern.b2l_fb_cursor=1) */
+static unsigned int gB2LFbCursor = 0;
+SYSCTL_UINT(_kern, OID_AUTO, b2l_fb_cursor, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &gB2LFbCursor, 0,
+    "B1L-0472: 1 compose the pointer layer over layer 0");
+#endif
 /* B1L-0096: the zero-copy display, below */
 static void b2l_zc_init(uint64_t panel);
 static bool b2l_zc_show(uint64_t phys, uint32_t bytesPerRow);
+/* B1L-0432: the row pitch the pixels really have. macOS WindowServer's '&BGA' frames carry a surface bytesPerRow of
+ * width*4 but one plane padded wider (5888 for 1440), which the GPU writes at (guacamole macos27/0017 sweet_fb_bpr). */
+static inline uint32_t
+b2l_fb_bpr(const B2LSurface *s)
+{
+#if XNU_TARGET_OS_OSX
+	if (s->planeCount == 1 && s->planes[0].bytesPerRow >= s->width * s->bytesPerElement) {
+		return s->planes[0].bytesPerRow;
+	}
+#endif
+	return s->bytesPerRow;
+}
 static bool b2l_zc_active(void);
 bool HakiosMaliDrawn(B2LSurface *surface, uint64_t milliseconds);
 
@@ -290,7 +316,69 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
+#if XNU_TARGET_OS_OSX
+	/* B1L-0431: macOS CoreDisplay takes the display's modes from TimingElements/ColorElements and its clock from
+	 * IOMFBDisplayRefresh (2^-32 s units); without them WindowServer composes nothing (Language Chooser up, no
+	 * swap). One fixed 60 Hz mode at the logical size; from hakios MiniIOMobileFramebuffer publishRefresh/publishModes
+	 * as written in guacamole xnu/patches/0154. */
+	{
+		const uint32_t hz = 60;
+		uint64_t ticks = 0;
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &ticks);
+		const uint64_t interval = (1ULL << 32) / hz;
+		OSDictionary *refresh = OSDictionary::withCapacity(4), *timing = OSDictionary::withCapacity(8);
+		OSDictionary *horiz = OSDictionary::withCapacity(4), *vert = OSDictionary::withCapacity(4);
+		OSDictionary *color = OSDictionary::withCapacity(8);
+		OSArray *timings = OSArray::withCapacity(1), *colors = OSArray::withCapacity(1);
+		if (refresh && timing && horiz && vert && color && timings && colors) {
+			auto num = [](OSDictionary *d, const char *k, uint64_t v) {
+				OSNumber *n = OSNumber::withNumber(v, 64);
+				if (n) { d->setObject(k, n); n->release(); }
+			};
+			num(refresh, "displayMinRefreshInterval", interval);
+			num(refresh, "displayMaxRefreshInterval", interval);
+			num(refresh, "displayRefreshStep", interval);
+			num(refresh, "displayRefreshStepMachTime", ticks);
+			setProperty("IOMFBDisplayRefresh", refresh);
+			num(color, "ID", 1); num(color, "PixelEncoding", 0); num(color, "Depth", 8);
+			num(color, "Colorimetry", 1); num(color, "EOTF", 1); num(color, "DynamicRange", 0); num(color, "Score", 1);
+			color->setObject("IsVirtual", kOSBooleanFalse);
+			colors->setObject(color);
+			num(horiz, "Active", fLogicalW); num(horiz, "Total", fLogicalW);
+			num(horiz, "SyncRate", (uint64_t)hz << 16); num(horiz, "PreciseSyncRate", (uint64_t)hz << 16);
+			num(vert, "Active", fLogicalH); num(vert, "Total", fLogicalH);
+			num(vert, "SyncRate", (uint64_t)hz << 16); num(vert, "PreciseSyncRate", (uint64_t)hz << 16);
+			num(timing, "ID", 1); num(timing, "Score", 1);
+			timing->setObject("IsVirtual", kOSBooleanFalse);
+			timing->setObject("IsOverscanned", kOSBooleanFalse);
+			timing->setObject("HorizontalAttributes", horiz);
+			timing->setObject("VerticalAttributes", vert);
+			timing->setObject("ColorModes", colors);
+			timings->setObject(timing);
+			setProperty("TimingElements", timings);
+			setProperty("ColorElements", colors);
+			IOLog("B2L FB: B1L-0431 IOMFBDisplayRefresh %u Hz, one %ux%u mode\n", hz, fLogicalW, fLogicalH);
+		}
+		OSSafeReleaseNULL(refresh); OSSafeReleaseNULL(timing); OSSafeReleaseNULL(horiz); OSSafeReleaseNULL(vert);
+		OSSafeReleaseNULL(color); OSSafeReleaseNULL(timings); OSSafeReleaseNULL(colors);
+	}
+#endif
+#if XNU_TARGET_OS_OSX
+	/* B1L-0432: VideoToolbox reads these as dictionaries (guacamole 0256: a number aborts mediaserverd per video) */
+	{
+		OSDictionary *align = OSDictionary::withCapacity(1), *stride = OSDictionary::withCapacity(1);
+		OSNumber *n64 = OSNumber::withNumber(64ULL, 32);
+		if (align != NULL && stride != NULL && n64 != NULL) {
+			align->setObject("PlaneBaseAlignmentLinear", n64);
+			stride->setObject("StrideLinearHorizontal", n64);
+			setProperty("DisplayPipePlaneBaseAlignment", align);
+			setProperty("DisplayPipeStrideRequirements", stride);
+		}
+		OSSafeReleaseNULL(align); OSSafeReleaseNULL(stride); OSSafeReleaseNULL(n64);
+	}
+#else
 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+#endif
 	{
 		/* B1L-0363: iOS 26's QuartzCore matches the display by backlight-control (0361: a separate AppleARMBacklight
 		 * crashed backboardd). Boot-arg b2l_clcd_backlight=0 leaves it out. */
@@ -449,6 +537,99 @@ AppleCLCD::swap(const uint8_t *rec)
 	for (uint32_t i = 0; i < B2L_FB_LAYERS; i++) {
 		ids[i] = get32(rec, 0x9c + 4 * i);
 	}
+#if XNU_TARGET_OS_OSX
+	/* B1L-0471: macOS WindowServer shows the pointer as layer 1 (a 128x128 surface) and then only swaps the layer
+	 * that changed. A frame of layer 0 went to the display zero-copy and the pointer, copied once into the panel
+	 * memory, was never seen again. While a layer above 0 is shown, the frame is composed in the panel memory:
+	 * layer 0 copied, then the upper layers drawn over it with their alpha.
+	 * B1L-0472: 0471 did this from boot and the phone froze ~3 min in (surface lookups and GPU waits under fLock).
+	 * Now the surfaces are taken and waited for before fLock, as the old path does, and the whole thing is off
+	 * unless sysctl kern.b2l_fb_cursor=1 (console), so a mistake costs a reboot, not a boot.
+	 * shortcut: no zero-copy while the pointer is shown (a full copy of layer 0 per frame). */
+	{
+		static uint32_t lid[B2L_FB_LAYERS];
+		static int32_t lr[B2L_FB_LAYERS][6];      /* sx, sy, dx, dy, w, h */
+		static bool composing;
+		static unsigned said;
+		bool upper = false;
+
+		for (uint32_t i = 0; i < B2L_FB_LAYERS; i++) {
+			const uint8_t *a = rec + 0xac + 16 * i, *b = rec + 0x10c + 16 * i;
+			if (disabled & (1u << i)) {
+				lid[i] = 0;
+			} else if ((mask & (1u << i)) && ids[i] != 0) {
+				lid[i] = ids[i];
+				lr[i][0] = (int32_t)get32(a, 0); lr[i][1] = (int32_t)get32(a, 4);
+				lr[i][2] = (int32_t)get32(b, 0); lr[i][3] = (int32_t)get32(b, 4);
+				lr[i][4] = (int32_t)get32(b, 8); lr[i][5] = (int32_t)get32(b, 12);
+			}
+			if (i > 0 && lid[i] != 0) {
+				upper = true;
+			}
+		}
+		if (!gB2LFbCursor || fScaled) {
+			upper = false;
+		}
+		B2LSurface *sf[B2L_FB_LAYERS] = {};
+		if ((upper || composing) && lid[0] != 0) {
+			for (uint32_t i = 0; i < B2L_FB_LAYERS; i++) {
+				if (lid[i] != 0 && (i == 0 || upper)) {
+					sf[i] = b2l_surface_copy(lid[i]);
+					if (sf[i] != NULL && !(sf[i]->kernelAddress() && sf[i]->memory && sf[i]->bytesPerElement == 4 &&
+					    B2L_FB_IS_BGRA(sf[i]->pixelFormat))) {
+						OSSafeReleaseNULL(sf[i]);
+					}
+					if (sf[i] != NULL) {
+						(void)HakiosMaliDrawn(sf[i], 100);
+					}
+				}
+			}
+		}
+		if (sf[0] != NULL) {
+			B2LSurface *base = sf[0];
+			int32_t w0 = lr[0][4] > 0 ? lr[0][4] : (int32_t)base->width, h0 = lr[0][5] > 0 ? lr[0][5] : (int32_t)base->height;
+			int ok0 = 0;
+
+			(void)b2l_zc_show(fPhys, fRowBytes);
+			IOLockLock(fLock);
+			uint64_t pbytes = (uint64_t)fRowBytes * fHeight;
+			ok0 = b2l_blit((void *)fPixels, pbytes, fWidth, fHeight, fRowBytes, (const void *)base->kernelAddress(),
+			    base->memory->getLength(), base->width, base->height, b2l_fb_bpr(base), base->offset,
+			    lr[0][0], lr[0][1], lr[0][2], lr[0][3], w0, h0);
+			for (uint32_t i = 1; i < B2L_FB_LAYERS; i++) {
+				B2LSurface *o = sf[i];
+				if (o == NULL) {
+					continue;
+				}
+				int32_t w = lr[i][4] > 0 ? lr[i][4] : (int32_t)o->width, h = lr[i][5] > 0 ? lr[i][5] : (int32_t)o->height;
+				int ok = b2l_blend((void *)fPixels, pbytes, fWidth, fHeight, fRowBytes, (const void *)o->kernelAddress(),
+				    o->memory->getLength(), o->width, o->height, b2l_fb_bpr(o), o->offset, lr[i][0], lr[i][1],
+				    lr[i][2], lr[i][3], w, h);
+				if (said < 12) {
+					said++;
+					IOLog("B2L FB: B1L-0472 layer 0 %s, layer %u surface %u %ux%u drawn at %d,%d %dx%d%s\n",
+					    ok0 ? "copied" : "REFUSED", i, lid[i], o->width, o->height, lr[i][2], lr[i][3], w, h,
+					    ok ? "" : " (refused)");
+				}
+			}
+			__asm__ volatile("dsb sy":::"memory");
+			IOLockUnlock(fLock);
+			for (uint32_t i = 0; i < B2L_FB_LAYERS; i++) {
+				if (sf[i] != NULL) {
+					sf[i]->cpuUsed();
+					sf[i]->release();
+				}
+			}
+			b2l_fb_shown_id = lid[0];
+			composing = upper;
+			return;
+		}
+		for (uint32_t i = 0; i < B2L_FB_LAYERS; i++) {
+			OSSafeReleaseNULL(sf[i]);
+		}
+		composing = false;
+	}
+#endif
 	int top = b2l_top_layer(mask, disabled, ids, B2L_FB_LAYERS);
 	bool covered = false;
 	B2LSurface *last = top >= 0 && !fScaled ? b2l_surface_copy(ids[top]) : NULL;
@@ -456,9 +637,9 @@ AppleCLCD::swap(const uint8_t *rec)
 		const uint8_t *a = rec + 0xac + 16 * top, *b = rec + 0x10c + 16 * top;
 		uint64_t phys = last == fSurface ? fPhys : last->scanoutPhys;
 
-		covered = last->pixelFormat == B2L_FB_FORMAT_BGRA && last->bytesPerElement == 4 &&
+		covered = B2L_FB_IS_BGRA(last->pixelFormat) && last->bytesPerElement == 4 &&
 		    last->elementWidth == 1 && last->elementHeight == 1 &&   /* (what the copy below takes) */
-		    b2l_covers(fWidth, fHeight, fRowBytes, last->width, last->height, last->bytesPerRow,
+		    b2l_covers(fWidth, fHeight, fRowBytes, last->width, last->height, b2l_fb_bpr(last),
 		    (int32_t)get32(a, 0), (int32_t)get32(a, 4), (int32_t)get32(b, 0), (int32_t)get32(b, 4),
 		    (int32_t)get32(b, 8), (int32_t)get32(b, 12));
 		static unsigned copied;
@@ -467,7 +648,7 @@ AppleCLCD::swap(const uint8_t *rec)
 			if (n < 8 || (n & 255) == 0) {
 				IOLog("B2L FB: B1L-0348 copy %u: updated %#x disabled %#x ids %u,%u,%u,%u top %d %ux%u bpr %u "
 				    "phys %#llx a %d,%d %ux%u b %d,%d %dx%d\n", n, mask, disabled, ids[0], ids[1], ids[2], ids[3],
-				    top, last->width, last->height, last->bytesPerRow, (unsigned long long)phys,
+				    top, last->width, last->height, b2l_fb_bpr(last), (unsigned long long)phys,
 				    (int32_t)get32(a, 0), (int32_t)get32(a, 4), get32(a, 8), get32(a, 12),
 				    (int32_t)get32(b, 0), (int32_t)get32(b, 4), (int32_t)get32(b, 8), (int32_t)get32(b, 12));
 			}
@@ -488,6 +669,14 @@ AppleCLCD::swap(const uint8_t *rec)
 		if (!(mask & (1u << layer)) || (disabled & (1u << layer)) || id == 0) {
 			continue;
 		}
+#if XNU_TARGET_OS_OSX
+		/* B1L-0443: macOS puts its 128x128 cursor in layer 1 at x=10; memcpy to the panel (device memory) at that
+		 * unaligned place panicked (Unaligned kernel data abort, 0442). shortcut: no cursor drawn, until the blit
+		 * copies device memory aligned. */
+		if (layer != 0) {
+			continue;
+		}
+#endif
 		B2LSurface *s = b2l_surface_copy(id);
 		if (b2l_fb_swaps_logged < 16) {
 			b2l_fb_swaps_logged++;
@@ -499,12 +688,15 @@ AppleCLCD::swap(const uint8_t *rec)
 		if (s == NULL) {
 			continue;
 		}
+		if ((int)layer == top) {
+			b2l_fb_shown_id = id;   /* B1L-0455: the USB console's "shot" takes this surface (cached), not the panel */
+		}
 		/* B1L-0096: what the GPU draws into it, finished before it is shown (nothing waited for it until now:
 		 * frames were shown half drawn) */
 		(void)HakiosMaliDrawn(s, 100);
 		{
 			uint64_t phys = s == fSurface ? fPhys : s->scanoutPhys;
-			if (phys != 0 && covered && (int)layer == top && b2l_zc_show(phys, s->bytesPerRow)) {
+			if (phys != 0 && covered && (int)layer == top && b2l_zc_show(phys, b2l_fb_bpr(s))) {
 				if (!fConsolePaused) {
 					b2l_early_gui_present();
 					fConsolePaused = true;
@@ -521,16 +713,16 @@ AppleCLCD::swap(const uint8_t *rec)
 		(void)b2l_zc_show(fPhys, fRowBytes);   /* a copy goes to the panel memory: the display reads that again */
 		uintptr_t src = s->kernelAddress();
         if(src && s->memory && s->bytesPerElement==4 && s->elementWidth==1 && s->elementHeight==1 &&
-            s->pixelFormat==B2L_FB_FORMAT_BGRA) {
+            B2L_FB_IS_BGRA(s->pixelFormat)) {
             if(w<=0||h<=0){w=(int32_t)s->width;h=(int32_t)s->height;}
             IOLockLock(fLock);
             uint64_t b2l_t0 = mach_absolute_time();   /* B1L-0095: what the copy to the panel costs */
             int shown=fScaled?
                 b2l_blit_scaled((void*)fPixels,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,
-                (const void*)src,s->memory->getLength(),s->width,s->height,s->bytesPerRow,s->offset,
+                (const void*)src,s->memory->getLength(),s->width,s->height,b2l_fb_bpr(s),s->offset,
                 fLogicalW,fLogicalH,sx,sy,dx,dy,w,h):
                 b2l_blit((void*)fPixels,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,
-                (const void*)src,s->memory->getLength(),s->width,s->height,s->bytesPerRow,s->offset,
+                (const void*)src,s->memory->getLength(),s->width,s->height,b2l_fb_bpr(s),s->offset,
                 sx,sy,dx,dy,w,h);
             if(shown&&!fConsolePaused){b2l_early_gui_present();fConsolePaused=true;IOLog("B2L FB: first IOSurface frame copied to physical scanout\n");}
             __asm__ volatile("dsb sy":::"memory");
@@ -541,6 +733,27 @@ AppleCLCD::swap(const uint8_t *rec)
 
 		s->release();
 	}
+}
+
+/* B1L-0444: the console's "sshot ID" (redwood_dwc3.c). shortcut: the surface's reference is kept (never released) so
+ * its memory stays while the shot is sent; diagnostic only. */
+extern "C" int
+b2l_surface_shot_info(uint32_t id, uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes)
+{
+	B2LSurface *s = b2l_surface_copy(id);
+	if (s == NULL) {
+		return 0;
+	}
+	uintptr_t a = s->kernelAddress();
+	if (a == 0 || s->bytesPerElement != 4) {
+		s->release();
+		return 0;
+	}
+	*base = a + s->offset;
+	*width = s->width;
+	*height = s->height;
+	*rowbytes = b2l_fb_bpr(s);
+	return 1;
 }
 
 /* B1L-0095: B2LPerf.h */
@@ -756,6 +969,28 @@ static bool
 b2l_zc_active(void)
 {
 	return b2l_zc_on;
+}
+
+/* B1L-0378: what the display reads now -- its DMA channel's base address and row length (IDMA_SRC_SIZE's width, in
+ * pixels of 4 bytes) -- for the USB console's screenshot (bsd/dev/b2l_usb_tools.c). 0 when zero-copy was never set up. */
+/* B1L-0455: the surface last put on top, for the USB console's "shot"; 0 before the first */
+extern "C" uint32_t b2l_fb_shown_surface(void);
+extern "C" uint32_t
+b2l_fb_shown_surface(void)
+{
+	return b2l_fb_shown_id;
+}
+
+extern "C" int b2l_fb_scanout(uint64_t *pa, uint32_t *bytes_per_row);
+extern "C" int
+b2l_fb_scanout(uint64_t *pa, uint32_t *bytes_per_row)
+{
+	if (b2l_zc_base == NULL) {
+		return 0;
+	}
+	*pa = *b2l_zc_base;
+	*bytes_per_row = (b2l_zc_base[(0x10 - 0x40) / 4] & 0xffffu) * 4;
+	return *pa != 0;
 }
 
 /* the display reads `phys` from the next frame on; false (and zero-copy off for good) when DECON did not take it */
@@ -982,7 +1217,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kB2LFBSwapEnd: {
 		uint8_t rec[B2L_FB_SWAP_REC_SIZE];
 		if (args->structureInputDescriptor != NULL ||
+#if XNU_TARGET_OS_OSX
+		    /* B1L-0442: macOS 27's record is 0x6e0 bytes (kern_SwapBegin bzero), refused until now (no swap at all);
+		     * its first 0x588 bytes are laid out as iOS's (kern_SwapSetLayer: ids +0x9c, rects +0xac, masks +0x14c) */
+		    args->structureInput == NULL || args->structureInputSize < B2L_FB_SWAP_REC_SIZE) {
+#else
 		    args->structureInput == NULL || args->structureInputSize != B2L_FB_SWAP_REC_SIZE) {
+#endif
 			ret = kIOReturnBadArgument;
 			break;
 		}
@@ -1023,7 +1264,24 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		break;
 	case kB2LFBSwapWait:
 		break;
-    default: ret=kIOReturnUnsupported;break;
+    default:
+#if XNU_TARGET_OS_OSX
+	/* B1L-0419: macOS WindowServer stops its display setup when selectors 15, 22, 29, 33, 57, 83 are refused and
+	 * never swaps. Same idea as ios-guacamole's IOHIDSystem stand-in: accept, zero the outputs, log (below). */
+	{
+		for (uint32_t i = 0; args->scalarOutput != NULL && i < args->scalarOutputCount; i++) {
+			args->scalarOutput[i] = 0;
+		}
+		if (args->structureOutput != NULL && args->structureOutputSize != 0) {
+			bzero(args->structureOutput, args->structureOutputSize);
+		}
+		outCount = args->scalarOutputCount < 2 ? args->scalarOutputCount : 2;
+		ret = kIOReturnSuccess;
+	}
+#else
+	ret = kIOReturnUnsupported;
+#endif
+	break;
 	}
 
     if(outCount && (args->scalarOutputCount<outCount || !args->scalarOutput))return kIOReturnNoSpace;

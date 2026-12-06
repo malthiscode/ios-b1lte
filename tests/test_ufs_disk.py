@@ -45,6 +45,7 @@ def main():
 #include <sys/fcntl.h>
 #include "b2l_ufs_core.h"
 #include "b2l_ufs_transport.h"
+#include "b2l_ufs_aux.h"
 #ifndef FWRITE
 #define FWRITE 2
 #endif
@@ -85,9 +86,13 @@ static struct b2l_ufs_reader b2l_reader;
 static struct b2l_gpt b2l_partitions;
 static unsigned b2l_root_index, b2l_aux_cache_index;
 static uint64_t b2l_aux_cache_size;
+static uint64_t b2l_root_slice_off, b2l_root_slice_len;
+static uint32_t boot_off_gib, boot_len_gib;
 static int b2l_block_major = 42, b2l_char_major = 43;
 static const char *boot_rd;
-static int PE_parse_boot_argn(const char*name,void*out,size_t n){assert(!strcmp(name,"rd"));if(!boot_rd)return 0;assert(n);size_t len=strlen(boot_rd);if(len>=n)len=n-1;memcpy(out,boot_rd,len);((char*)out)[len]=0;return 1;}
+static int PE_parse_boot_argn(const char*name,void*out,size_t n){
+ if(!strcmp(name,"b2l_root_off_gib")||!strcmp(name,"b2l_root_gib")){uint32_t v=name[9]=='o'?boot_off_gib:boot_len_gib;assert(n==sizeof(v));if(!v)return 0;memcpy(out,&v,sizeof(v));return 1;}
+ assert(!strcmp(name,"rd"));if(!boot_rd)return 0;assert(n);size_t len=strlen(boot_rd);if(len>=n)len=n-1;memcpy(out,boot_rd,len);((char*)out)[len]=0;return 1;}
 #define DEVFS_BLOCK 1
 #define DEVFS_CHAR 2
 #define UID_ROOT 0
@@ -378,6 +383,14 @@ static void userdata_selector_tests(void){
  strcpy(b2l_partitions.partitions[1].name,"userdata");strcpy(b2l_partitions.partitions[0].name,"USERDATA");before=read_calls;b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before);
  strcpy(b2l_partitions.partitions[0].name,"SYSTEM");image[32*bs+1024]='x';b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size);
  hfs_header(32,5);be32(image+32*bs+1024+44,UINT32_MAX);b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size);
+ /* Root slice: 0/0 keeps the whole partition; a half or out-of-partition slice gives no root and reads nothing. */
+ hfs_header(32,5);boot_off_gib=boot_len_gib=0;b2l_probe_selected();assert(b2l_root_index==2&&!b2l_root_slice_len&&b2l_reader.writable_base==32*bs);
+ boot_off_gib=1;before=read_calls;b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before&&strstr(last_log,"slice"));
+ boot_len_gib=1;before=read_calls;b2l_probe_selected();assert(!b2l_root_index&&!b2l_reader.writable_size&&read_calls==before&&!b2l_root_slice_len);
+ boot_off_gib=0;before=read_calls;b2l_probe_selected();assert(!b2l_root_index&&read_calls==before);
+ boot_off_gib=boot_len_gib=0;boot_rd="b2l-system";b2l_probe_selected();assert(b2l_root_index==1);
+ boot_off_gib=boot_len_gib=1;b2l_probe_selected();assert(b2l_root_index==1&&!b2l_root_slice_len); /* slice applies to USERDATA only */
+ boot_off_gib=boot_len_gib=0;boot_rd=NULL;
 }
 static void auxiliary_view_test(void){
  fixture(4096);b2l_root_index=2;b2l_aux_cache_index=1;b2l_aux_cache_size=4096;
@@ -397,7 +410,7 @@ int main(void){auxiliary_view_test();gpt_tests();read_tests();write_view_tests()
                        "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-g", "-O1",
                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                        "-I" + str(dev_root), str(cfile),
-                       str(dev_root / "b2l_ufs_core.c"), "-o", str(binary)], check=True)
+                       str(dev_root / "b2l_ufs_core.c"), str(dev_root / "b2l_ufs_aux.c"), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
 

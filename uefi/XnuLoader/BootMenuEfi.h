@@ -2,7 +2,7 @@
 #ifndef B2L_BOOT_MENU_EFI_H
 #define B2L_BOOT_MENU_EFI_H
 
-typedef enum { B2L_CHOICE_BOOT } B2L_BOOT_CHOICE;
+typedef enum { B2L_CHOICE_BOOT, B2L_CHOICE_BOOT_MACOS } B2L_BOOT_CHOICE;
 
 /* Shows the menu and returns only to boot: hold, recovery and reboot are carried out inside. Note (may be NULL) is
  * shown under the menu; NoCountdown after a failed boot so a broken kernel is never retried in a loop.

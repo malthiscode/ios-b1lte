@@ -13,6 +13,10 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include <TargetConditionals.h>
+#include <dlfcn.h>
+#include <objc/runtime.h>
 
 @interface HakiosMetalDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
@@ -50,6 +54,32 @@ psay(const char *format, ...)
 	    "SBRendererService",   /* B1L-0337: PosterBoard and MercuryPosterExtension get the Mali, to draw Apple's wallpaper */
 	    "com.apple.WebKit.GPU" };   /* B1L-0294: Safari's pages came out white with it on the Mali (0292/0293) */
 	const char *me = getprogname();
+#if TARGET_OS_OSX
+	/* B1L-0422, macOS: every process gets a device, WindowServer first (it waits for one before its first frame:
+	 * "Metal device initially absent"). Without the Mali (no HakiosMali service) Mesa falls back to softpipe. */
+	setenv("RWA_CPU_FALLBACK", "1", 0);
+	psay("%s (pid %d) asks for a device (macOS)", me, getpid());
+	self = [super initWithAcceleratorPort:port];
+	psay("device %s", self != nil ? "made" : "NOT made");
+	/* B1L-0436: who asked (QuartzCore's CAMetalContextCreate goes through MTLCopyAllDevices and falls back to its
+	 * software renderer when that list is empty), then what Metal's two discovery calls answer 8 s later. */
+	NSArray<NSString *> *st = [NSThread callStackSymbols];
+	for (NSUInteger i = 1; i < st.count && i < 14; i++)
+		psay("%s asked from #%lu %s", me, (unsigned long)i, [[st objectAtIndex:i] UTF8String] + 4);
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+			id (*all)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
+			id (*def)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+			NSArray *list = all != NULL ? all() : nil;
+			id d = def != NULL ? def() : nil;
+			psay("%s: MTLCopyAllDevices -> %lu device(s)%s%s; MTLCreateSystemDefaultDevice -> %s", getprogname(),
+			    (unsigned long)list.count, list.count ? ", first " : "",
+			    list.count ? object_getClassName([list objectAtIndex:0]) : "", d != nil ? object_getClassName(d) : "nil");
+		});
+	});
+	return self;
+#endif
 	char args[1024] = "";
 	size_t len = sizeof(args) - 1;
 	(void)sysctlbyname("kern.bootargs", args, &len, NULL, 0);
@@ -72,4 +102,18 @@ psay(const char *format, ...)
 	psay("device %s", self != nil ? "made" : "NOT made");
 	return self;
 }
+#if TARGET_OS_OSX
+/* B1L-0424: macOS Metal hands each plug-in device its accelerator service after making it (WindowServer aborted on
+ * "-_setAcceleratorService:" not answered). shortcut: kept unretained and unused; retain it if Metal reads it back later. */
+static void *b2l_accel_service;
+- (void)_setAcceleratorService:(void *)service
+{
+	b2l_accel_service = service;
+	psay("%s: accelerator service %p", getprogname(), service);
+}
+- (void *)acceleratorService
+{
+	return b2l_accel_service;
+}
+#endif
 @end

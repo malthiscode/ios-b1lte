@@ -43,3 +43,16 @@ int b2l_ufs_aux_hfs(const unsigned char*primary,const unsigned char*alternate,ui
  if(aux_hfs_one(primary,expected)||aux_hfs_one(alternate,expected))return EINVAL;
  return memcmp(primary,alternate,4)||memcmp(primary+40,alternate+40,8)?EINVAL:0;
 }
+
+int b2l_ufs_root_slice(uint64_t part_size,uint32_t block_size,uint64_t off_gib,uint64_t size_gib,uint64_t *off,uint64_t *len)
+{
+ if(!off||!len||!block_size||(block_size&(block_size-1)))return EINVAL;
+ *off=0;*len=0;
+ if(!off_gib&&!size_gib){*len=part_size;return 0;}
+ if(!off_gib||!size_gib)return EINVAL;
+ uint64_t max_gib=part_size>>30;
+ if(off_gib>max_gib||size_gib>max_gib-off_gib)return EINVAL;
+ uint64_t o=off_gib<<30,l=size_gib<<30;
+ if(o%block_size||l%block_size)return EINVAL;
+ *off=o;*len=l;return 0;
+}

@@ -31,11 +31,11 @@ STATIC UINT64 Le64(CONST UINT8 *P) {
   return (UINT64)Le32(P) | (UINT64)Le32(P + 4) << 32;
 }
 
-EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_BOOT_SEED_SIZE], UINT8 WifiMac[6]) {
+EFI_STATUS B2lLoadBootPayload(UINTN Which, VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_BOOT_SEED_SIZE], UINT8 WifiMac[6]) {
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
   EFI_STATUS Status;
-  if (Kernel == NULL || KernelSize == NULL || Seed == NULL || WifiMac == NULL) return EFI_INVALID_PARAMETER;
+  if (Kernel == NULL || KernelSize == NULL || Seed == NULL || WifiMac == NULL || Which > 1) return EFI_INVALID_PARAMETER;
   ZeroMem(WifiMac, B2L_WIFI_MAC_BYTES);
   *Kernel = NULL;
   *KernelSize = 0;
@@ -82,11 +82,24 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
     if (CompareMem(Payload, "B2LXNU02", 8) != 0) continue;
     // Once our magic is present, corruption must not silently select another OS.
     Status = EFI_COMPROMISED_DATA;
-    KernelOffset = Le64(Payload + 24);
-    Length = Le64(Payload + 16);
-    if (Le32(Payload + 8) != 2 || Le32(Payload + 12) != PAYLOAD_HEADER_SIZE ||
-        KernelOffset != PAYLOAD_HEADER_SIZE || Length < 4096 || Length > PAYLOAD_LIMIT ||
-        KernelOffset > Capacity - Offset || Length > Capacity - Offset - KernelOffset) break;
+    BOOLEAN Bad = FALSE;
+    for (UINTN Hop = 0;; Hop++) {
+      KernelOffset = Le64(Payload + 24);
+      Length = Le64(Payload + 16);
+      if (Le32(Payload + 8) != 2 || Le32(Payload + 12) != PAYLOAD_HEADER_SIZE ||
+          KernelOffset != PAYLOAD_HEADER_SIZE || Length < 4096 || Length > PAYLOAD_LIMIT ||
+          KernelOffset > Capacity - Offset || Length > Capacity - Offset - KernelOffset) { Bad = TRUE; break; }
+      if (Hop == Which) break;
+      // The macOS payload follows the first kernel, page aligned (scripts/package-boot.py --kernel-macos).
+      Offset += KernelOffset + ((Length + Page - 1) & ~((UINT64)Page - 1));
+      if (Offset > Capacity || sizeof(Payload) > Capacity - Offset ||
+          EFI_ERROR(Disk->ReadDisk(Disk, MediaId, Offset, sizeof(Payload), Payload)) ||
+          CompareMem(Payload, "B2LXNU02", 8) != 0) {
+        Print(L"B2L: no macOS payload in this BOOT image\r\n");
+        Status = EFI_NOT_FOUND; Bad = TRUE; break;
+      }
+    }
+    if (Bad) break;
     // Decode only after recognizing and bounding our complete BOOT header.
     UINT8 CandidateMac[B2L_WIFI_MAC_BYTES];
     if (b2l_boot_wifi_decode(Payload + 32 + B2L_BOOT_SEED_SIZE, CandidateMac) < 0) break;
@@ -114,4 +127,33 @@ EFI_STATUS B2lLoadBootPayload(VOID **Kernel, UINTN *KernelSize, UINT8 Seed[B2L_B
   }
   FreePool(Handles);
   return Status;
+}
+
+BOOLEAN B2lBootDefaultMacos(VOID) {
+  STATIC CONST CHAR8 Key[] = "b2l_default_os=macos";
+  EFI_HANDLE *Handles = NULL;
+  UINTN Count = 0;
+  BOOLEAN Macos = FALSE;
+  if (EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) return FALSE;
+  for (UINTN Index = 0; Index < Count; Index++) {
+    EFI_BLOCK_IO_PROTOCOL *Block;
+    EFI_DISK_IO_PROTOCOL *Disk;
+    EFI_PARTITION_INFO_PROTOCOL *Partition;
+    UINT8 Header[64 + sizeof(Key)];
+    if (EFI_ERROR(gBS->HandleProtocol(Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Block)) ||
+        !Block->Media->MediaPresent || !Block->Media->LogicalPartition ||
+        EFI_ERROR(gBS->HandleProtocol(Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&Disk)) ||
+        EFI_ERROR(gBS->HandleProtocol(Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Partition)) ||
+        Partition->Type != PARTITION_TYPE_GPT ||
+        (CompareMem(Partition->Info.Gpt.PartitionName, L"BOOT", sizeof(L"BOOT")) != 0 &&
+         CompareMem(Partition->Info.Gpt.PartitionName, L"boot", sizeof(L"boot")) != 0)) continue;
+    if (EFI_ERROR(Disk->ReadDisk(Disk, Block->Media->MediaId, 0, sizeof(Header), Header)) ||
+        CompareMem(Header, "ANDROID!", 8) != 0) continue;
+    /* Android v1 cmdline at offset 64; the key must end there or be followed by a space. */
+    Macos = CompareMem(Header + 64, Key, sizeof(Key) - 1) == 0 &&
+            (Header[64 + sizeof(Key) - 1] == 0 || Header[64 + sizeof(Key) - 1] == ' ');
+    break;
+  }
+  FreePool(Handles);
+  return Macos;
 }

@@ -18,5 +18,16 @@ int main(void){
   memset(&out,0xa5,sizeof(out));assert(b2l_ufs_aux_layout(&q,31,4096,capacity,&out)==EINVAL&&!out.log_size);
  }
  assert(b2l_ufs_aux_layout(NULL,31,4096,capacity,&out)==EINVAL);assert(b2l_ufs_aux_layout(&g,31,768,capacity,&out)==EINVAL);assert(b2l_ufs_aux_layout(&g,31,4096,capacity,NULL)==EINVAL);
+ /* Root slice (macOS on USERDATA): whole partition, a valid slice, then every refusal. */
+ uint64_t o=1,l=1,part=465ULL<<30;
+ assert(!b2l_ufs_root_slice(part,4096,0,0,&o,&l)&&o==0&&l==part);
+ assert(!b2l_ufs_root_slice(part,4096,64,64,&o,&l)&&o==64ULL<<30&&l==64ULL<<30);
+ assert(!b2l_ufs_root_slice(part,4096,401,64,&o,&l)&&o+l==part);
+ o=l=7;assert(b2l_ufs_root_slice(part,4096,402,64,&o,&l)==EINVAL&&!o&&!l);
+ assert(b2l_ufs_root_slice(part,4096,64,0,&o,&l)==EINVAL&&!l);assert(b2l_ufs_root_slice(part,4096,0,64,&o,&l)==EINVAL&&!l);
+ assert(b2l_ufs_root_slice(part,4096,UINT64_MAX,1,&o,&l)==EINVAL);assert(b2l_ufs_root_slice(part,4096,1,UINT64_MAX,&o,&l)==EINVAL);
+ assert(b2l_ufs_root_slice(part,4096,466,1,&o,&l)==EINVAL);assert(b2l_ufs_root_slice((1ULL<<30)-1,4096,0,1,&o,&l)==EINVAL);
+ assert(b2l_ufs_root_slice(part,3000,1,1,&o,&l)==EINVAL);assert(b2l_ufs_root_slice(part,0,1,1,&o,&l)==EINVAL);
+ assert(b2l_ufs_root_slice(part,4096,1,1,NULL,&l)==EINVAL);assert(b2l_ufs_root_slice(part,4096,1,1,&o,NULL)==EINVAL);
  return 0;
 }

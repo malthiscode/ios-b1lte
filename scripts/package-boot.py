@@ -146,8 +146,23 @@ def check_boot(path):
         raise ValueError("legacy BOOT trailer provides only 64 seed bytes; repackage v2 with 256 seed bytes")
     if (magic, payload_version, header_size, offset) != (MAGIC, PAYLOAD_VERSION, HEADER_SIZE, HEADER_SIZE):
         raise ValueError("invalid BOOT trailer header")
-    if size < 4096 or size > 128 * 1024 * 1024 or trailer + offset + size != len(data):
+    end = trailer + offset + size
+    if size < 4096 or size > 128 * 1024 * 1024 or end > len(data):
         raise ValueError("invalid BOOT trailer size")
+    macos = None
+    if end != len(data):
+        # Optional second payload (macOS), page aligned after the first kernel, ending the image exactly.
+        second = trailer + offset + align(size)
+        if second + HEADER_SIZE > len(data) or any(data[end:second]):
+            raise ValueError("invalid data after the first BOOT payload")
+        m2, v2, h2, size2, off2 = struct.unpack_from("<8sIIQQ", data, second)
+        if (m2, v2, h2, off2) != (MAGIC, PAYLOAD_VERSION, HEADER_SIZE, HEADER_SIZE) or size2 < 4096 or \
+                size2 > 128 * 1024 * 1024 or second + off2 + size2 != len(data):
+            raise ValueError("invalid second (macOS) BOOT payload")
+        check_wifi_metadata(data[second + 288:second + 320])
+        if struct.unpack_from("<III", data, second + off2) != (0xfeedfacf, 0x0100000c, 0):
+            raise ValueError("macOS XNU must be a thin, plain ARM64 Mach-O image")
+        macos = {"file_offset": second, "xnu_bytes": size2}
     wifi_present = check_wifi_metadata(data[trailer + 288:trailer + 320])
     macho = trailer + offset
     if struct.unpack_from("<III", data, macho) != (0xfeedfacf, 0x0100000c, 0):
@@ -155,7 +170,7 @@ def check_boot(path):
     return {"android_kernel_bytes": kernel_size, "trailer_file_offset": trailer,
             "xnu_bytes": size, "boot_bytes": len(data), "ramdisk_bytes": 0,
             "payload_version": PAYLOAD_VERSION, "seed_bytes": SEED_SIZE,
-            "wifi_mac_present": wifi_present}
+            "wifi_mac_present": wifi_present, "macos_payload": macos}
 
 
 def main():
@@ -163,6 +178,9 @@ def main():
     p.add_argument("--mu", type=Path, help="Disposable external Mu-Silicium build tree")
     p.add_argument("--firmware", type=Path, help="4 MiB FD rebuilt with XnuLoader embedded")
     p.add_argument("--kernel", type=Path, help="Plain ARM64 mach.development.b2l")
+    p.add_argument("--kernel-macos", type=Path, help="Optional macOS-platform B2L kernel, second payload for the menu")
+    p.add_argument("--default-os", choices=("ios", "macos"), default="ios",
+                   help="B1L-0395: OS the menu countdown boots (BOOT header cmdline b2l_default_os=...)")
     p.add_argument("--loader", type=Path, help="XnuLoader.efi embedded in that FD")
     p.add_argument("--output-dir", type=Path)
     p.add_argument("--wifi-mac-file", type=Path, help="Private local six-octet WiFi MAC; keep file and personalized image outside Git")
@@ -215,6 +233,7 @@ def main():
     subprocess.run([sys.executable, str(a.mu / "Resources/Scripts/mkbootimg.py"),
                     "--kernel", str(android_kernel), "--ramdisk", str(empty_ramdisk),
                     "--header_version", "1", "--pagesize", str(PAGE), "--board", board,
+                    "--cmdline", f"b2l_default_os={a.default_os}",
                     "--output", str(image)], check=True)
     boot = image.read_bytes()
     expected_trailer = PAGE + align(len(shim) + len(fd) + len(dtb))
@@ -222,7 +241,16 @@ def main():
         p.error("unexpected Android BOOT component padding")
     wifi_mac = read_wifi_mac(a.wifi_mac_file) if a.wifi_mac_file else None
     header = make_payload_header(len(kernel), wifi_mac)
-    final_size = len(boot) + len(header) + len(kernel)
+    tail = b""
+    if a.default_os == "macos" and not a.kernel_macos:
+        p.error("--default-os macos needs --kernel-macos")
+    if a.kernel_macos:
+        kmac = a.kernel_macos.read_bytes()
+        if len(kmac) < 4096 or struct.unpack_from("<III", kmac) != (0xfeedfacf, 0x0100000c, 0):
+            p.error("--kernel-macos must be a thin plain ARM64 Mach-O image")
+        # Own seed per payload; the Wi-Fi MAC field is shared.
+        tail = bytes(align(len(kernel)) - len(kernel)) + make_payload_header(len(kmac), wifi_mac) + kmac
+    final_size = len(boot) + len(header) + len(kernel) + len(tail)
     limit = min(a.max_image_bytes, a.boot_partition_bytes or a.max_image_bytes)
     if final_size > limit:
         image.unlink()
@@ -230,6 +258,7 @@ def main():
     with image.open("ab") as out:
         out.write(header)
         out.write(kernel)
+        out.write(tail)
     layout = check_boot(image)
     manifest = {
         "format": "beyond2lte-xnu-boot-v2", "device": board, "model": b2l_board.model(board),
@@ -238,6 +267,8 @@ def main():
         "confirmed_target_boot_partition_bytes": a.boot_partition_bytes,
         "offline_size_ceiling_bytes": a.max_image_bytes,
         "boot_sha256": sha256(image), "kernel_sha256": sha256(a.kernel),
+        "default_os": a.default_os,
+        "kernel_macos_sha256": sha256(a.kernel_macos) if a.kernel_macos else None,
         "firmware_sha256": sha256(a.firmware), "loader_sha256": sha256(a.loader),
         "embedded_loader_verified": True,
         "storage_writes_performed": False,

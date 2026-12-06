@@ -17,6 +17,7 @@
 #include <Protocol/GraphicsOutput.h>
 #include "BootMenu.h"
 #include "BootMenuEfi.h"
+#include "BootPayload.h"
 #include "BootMenuDraw.h"
 
 #ifndef B2L_MENU_TIMEOUT_S
@@ -41,7 +42,7 @@
 
 STATIC EFI_GUID mB2lMenuGuid = { 0x78da37fb, 0x7929, 0x467d, { 0xbc, 0xd8, 0xd3, 0x44, 0x2c, 0x84, 0x3d, 0x39 } };
 STATIC CONST CHAR16 *mItems[B2L_MENU_COUNT] = {
-    L"Boot iOS", L"Stay here (don't boot)", L"Reboot to recovery (untested)", L"Reboot",
+    L"Boot iOS", L"Boot macOS 27 (test)", L"Stay here (don't boot)", L"Reboot to recovery (untested)", L"Reboot",
 };
 STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL *mGop;
 STATIC UINT32 *mPixels;     /* back buffer, one GOP mode in size, kept for the loader's lifetime */
@@ -171,6 +172,8 @@ B2lBootMenu(CONST CHAR8 *Note, BOOLEAN NoCountdown)
 
     enum b2l_menu_start Start = NoCountdown ? B2L_START_FORCE_MENU : ProbeStart(Timer);
     b2l_menu_init(&Menu, Remembered(), B2L_MENU_TIMEOUT_S * 1000u, Start, NowMs());
+    Menu.default_macos = B2lBootDefaultMacos();
+    if (Menu.default_macos && Start == B2L_START_NORMAL) Menu.selected = B2L_MENU_BOOT_MACOS;
     Draw(&Menu, NowMs(), Note, NULL);
     for (;;) {
         enum b2l_menu_key Key = WaitKey(Timer, 100);
@@ -180,6 +183,7 @@ B2lBootMenu(CONST CHAR8 *Note, BOOLEAN NoCountdown)
         if (Action == B2L_ACT_REDRAW) { Draw(&Menu, Now, Note, NULL); continue; }
         Remember((UINT8)Menu.selected);
         if (Action == B2L_ACT_BOOT) { Choice = B2L_CHOICE_BOOT; break; }
+        if (Action == B2L_ACT_BOOT_MACOS) { Choice = B2L_CHOICE_BOOT_MACOS; break; }
         if (Action == B2L_ACT_HOLD) {
             Draw(&Menu, Now, Note, "Not booting. Press any key for the menu.");
             while (WaitKey(Timer, 1000) == B2L_KEY_NONE) {}

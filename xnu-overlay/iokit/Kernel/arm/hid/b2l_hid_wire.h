@@ -17,6 +17,15 @@ struct b2l_digitizer_wire {
 static_assert(sizeof(b2l_digitizer_wire) == 160, "iOS26 digitizer length");
 static_assert(__builtin_offsetof(b2l_digitizer_wire, generation) == 0x90, "native getter +4104");
 static_assert(__builtin_offsetof(b2l_digitizer_wire, orientation) == 0x60, "native orientation ABI");
+/* B1L-0470: pointer record of iOS26/macOS27 IOKit (measured on macOS 26: size 0x30, x/y/z double, button mask +40).
+ * WindowServer reads the queue without conversion, so the old 0x20 IOFixed record was dropped: no cursor, no click. */
+struct b2l_pointer_wire {
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    uint64_t x, y, z;
+    uint32_t button_mask, pad;
+};
+static_assert(sizeof(b2l_pointer_wire) == 0x30, "iOS26 pointer length");
 static uint64_t b2l_fixed_double(int32_t value)
 {
     if (value == INT32_MIN) return UINT64_C(0x7ff8000000000000); /* IOFixedNaN */
@@ -39,12 +48,22 @@ static int32_t b2l_double_fixed(uint64_t bits)
 }
 static size_t b2l_hid_wire_size(const IOHIDEventData *data)
 {
+    if (data->type == kIOHIDEventTypePointer) return sizeof(b2l_pointer_wire);
     return data->type == kIOHIDEventTypeDigitizer ? sizeof(b2l_digitizer_wire) : data->size;
 }
 static size_t b2l_hid_wire_write(const IOHIDEventData *data, void *out, size_t capacity)
 {
     size_t size = b2l_hid_wire_size(data);
     if (capacity < size) return 0;
+    if (data->type == kIOHIDEventTypePointer) {
+        if (data->size != sizeof(IOHIDPointerEventData)) return 0;
+        const IOHIDPointerEventData *p = (const IOHIDPointerEventData *)data;
+        b2l_pointer_wire w = {};
+        w.size = sizeof(w); w.type = data->type; w.options = p->options; w.depth = p->depth;
+        w.x = b2l_fixed_double(p->position.x); w.y = b2l_fixed_double(p->position.y); w.z = b2l_fixed_double(p->position.z);
+        w.button_mask = p->button.mask;
+        memcpy(out, &w, sizeof(w)); return sizeof(w);
+    }
     if (data->type != kIOHIDEventTypeDigitizer) { memcpy(out, data, size); return size; }
     if (data->size != sizeof(IOHIDDigitizerEventData)) return 0;
     const IOHIDDigitizerEventData *v = (const IOHIDDigitizerEventData *)data;

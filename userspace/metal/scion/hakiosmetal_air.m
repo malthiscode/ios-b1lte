@@ -108,6 +108,10 @@
 #include <mach/mach.h>   /* B2L (B1L-0238): vm_region_64 */
 #include <libkern/OSCacheControl.h>   /* B2L (B1L-0345): sys_icache_invalidate */
 #include <unistd.h>
+#include <sys/stat.h>   /* B1L-0456 */
+#include <errno.h>      /* B1L-0466 */
+#include <setjmp.h>     /* B1L-0470 */
+#include <signal.h>     /* B1L-0470 */
 
 /* The contract with Mesa's side, copied here rather than included: this file is built by
  * userland/build.sh, which knows nothing of Mesa's tree, and the declarations are few.
@@ -705,6 +709,18 @@ mesa_available(void)
 		return mesa.handle != NULL;
 	}
 	tried = true;
+#if TARGET_OS_OSX
+	{   /* B2L (B1L-0466): macOS's /b2l-dump is root's 0700, so WindowServer (uid 88) and the user's apps had no shader
+	     * cache ("Failed to create /b2l-dump/mesa-cache") and WindowServer compiled 25 s of shaders at every boot. One
+	     * directory per user in /private/var/tmp (1777, kept across boots); set before the library's constructor,
+	     * which only sets it when unset. */
+		char dir[64];
+		snprintf(dir, sizeof(dir), "/private/var/tmp/b2l-mesa-cache-%u", (unsigned)geteuid());
+		if (mkdir(dir, 0700) == 0 || errno == EEXIST) {
+			setenv("MESA_SHADER_CACHE_DIR", dir, 0);
+		}
+	}
+#endif
 	mesa.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());
@@ -1527,6 +1543,9 @@ b2l_live_fill(IOSurfaceRef io, size_t plane, unsigned width, unsigned height,
 
 static char b2l_heap_charge_key;
 
+/* B2L (B1L-0466): the heap a resource came from (Guacamole answers -heap with it), nil for the device's own. */
+static id b2l_heap_of(id resource);
+
 @implementation HakiosMetalHeap {
 	id _device;
 	NSString *_label;
@@ -1582,9 +1601,16 @@ static char b2l_heap_charge_key;
 			_used += bytes;
 		}
 	}
-	if (full) {   /* B2L (B1L-0259): released outside the heap's lock, its dealloc takes the Gallium one */
-		[resource release];
-		return nil;
+	if (full) {
+		/* B2L (B1L-0466, as Guacamole 0211): MPS sizes its heaps counting on -makeAliasable to free each temporary
+		 * image for the next, and makeAliasable is a no-op here, so a full automatic heap refused MPS's textures
+		 * (nil images, black blurs). The resource is the device's anyway: it stays, uncounted, tied to this heap. */
+		static unsigned said;
+		if (said++ < 3) {
+			rw_print("B2L heap: full (%lu of %lu), resource of %lu bytes made outside it (B1L-0466)\n",
+			    (unsigned long)_used, (unsigned long)_size, (unsigned long)bytes);
+		}
+		bytes = 0;
 	}
 	HakiosMetalHeapCharge *charge = [[HakiosMetalHeapCharge alloc] init];
 	charge->_heap = [self retain];
@@ -1608,12 +1634,32 @@ static char b2l_heap_charge_key;
 	(void)descriptor; (void)offset;
 	return nil;   /* placement only, and this heap is automatic */
 }
+/* B2L (B1L-0466, from Guacamole's NBHeap): the SPI forms; offset UINT64_MAX means "anywhere" (automatic). */
+- (id)textureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(uint64_t)offset
+{
+	return offset == UINT64_MAX ? [self newTextureWithDescriptor:descriptor] : nil;
+}
+- (id)bufferWithLength:(NSUInteger)length options:(NSUInteger)options offset:(uint64_t)offset
+{
+	return offset == UINT64_MAX ? [self newBufferWithLength:length options:options] : nil;
+}
+/* B2L (B1L-0466): MPSCore compares it across its cached heaps (WindowServer: "-[HakiosMetalHeap protectionOptions]:
+ * unrecognized selector" from MPSAutoCache::GetTempTexture, 0465). Nothing is protected here. */
+- (uint64_t)protectionOptions               { return 0; }
+- (uint64_t)globalTraceObjectID             { return (uint64_t)(uintptr_t)self; }
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options offset:(NSUInteger)offset
 {
 	(void)length; (void)options; (void)offset;
 	return nil;
 }
 @end
+
+static id
+b2l_heap_of(id resource)
+{
+	HakiosMetalHeapCharge *charge = objc_getAssociatedObject(resource, &b2l_heap_charge_key);
+	return charge != nil ? charge->_heap : nil;
+}
 
 /* Bytes per texel of the formats this driver is likely to be asked for (public MTLPixelFormat values); 4 for the rest. */
 static NSUInteger
@@ -1774,6 +1820,26 @@ b2l_heap_texel_bytes(NSUInteger format)
 	}
 	return profile;
 }
+
+#if TARGET_OS_OSX
+/* B2L (B1L-0464): macOS's MPSDevice::GetMPSDevice asks -supportsFamily: from Apple11 (1011) down to Apple5 (1005) only,
+ * never Apple2, so with profile 1 it got no MPSDevice and MPSAutoCache read through NULL (+0x228): WindowServer died in
+ * SkyLight desktop_window_effects_update right after the login. Apple5 is said yes to MPSCore alone (by the caller's
+ * image), so CoreAnimation and the rest still see profile 1's families. */
+- (BOOL)supportsFamily:(NSInteger)family
+{
+	if (family == 1005) {
+		Dl_info info;
+
+		if (dladdr(__builtin_return_address(0), &info) != 0 && info.dli_fname != NULL &&
+		    strstr(info.dli_fname, "/MPSCore") != NULL) {
+			RW_ONCE("B2L MPS: Apple5 (1005) said yes to MPSCore, for its MPSDevice (B1L-0464)\n");
+			return YES;
+		}
+	}
+	return [super supportsFamily:family];
+}
+#endif
 
 /* A placeholder, and named as one: nothing has yet measured what the kernel's gemNew will
  * give in one allocation. It only has to be non-zero for initLimits to accept it. */
@@ -2084,6 +2150,42 @@ b2l_describe_function(id fn, const char *stage)
 	if (fragment_air == nil || [fragment_air length] == 0) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
 	}
+	{   /* B2L (B1L-0450, diagnostic): macOS's white screen. Each pipeline's attachments: format, blending, mask */
+		static int shapes;
+		if (shapes < 120) {
+			shapes++;
+			for (unsigned i = 0; i < 8; i++) {
+				MTLRenderPipelineColorAttachmentDescriptor *a = [descriptor colorAttachments][i];
+				if ([a pixelFormat] == MTLPixelFormatInvalid)
+					continue;
+				b2l_say("B2L PIPESHAPE: %s %s c%u format %lu blend %d mask %lx rgb %lu/%lu op %lu alpha %lu/%lu op %lu",
+				        getprogname(), [[fragment name] UTF8String] ?: "?", i, (unsigned long)[a pixelFormat],
+				        (int)[a isBlendingEnabled], (unsigned long)[a writeMask],
+				        (unsigned long)[a sourceRGBBlendFactor], (unsigned long)[a destinationRGBBlendFactor],
+				        (unsigned long)[a rgbBlendOperation], (unsigned long)[a sourceAlphaBlendFactor],
+				        (unsigned long)[a destinationAlphaBlendFactor], (unsigned long)[a alphaBlendOperation]);
+			}
+		}
+	}
+	{   /* B2L (B1L-0449, diagnostic): macOS's white screen. The colour passes' AIR, to read on the Mac (air2nir --ll) */
+		const char *fn = [[fragment name] UTF8String] ?: "";
+		if (strncmp(fn, "Tc3x", 4) == 0 || strstr(fn, "c3m") != NULL || strncmp(fn, "SimpleTexture", 13) == 0 ||
+		    strcmp(fn, "TimgA2Xh_Isrc") == 0 || strcmp(fn, "A2Xh") == 0) {   /* B1L-0452: + Timg, A2Xh, vertex */
+			for (int st = 0; st < 2; st++) {
+				NSData *air = st ? vertex_air : fragment_air;
+				const char *nm = st ? ([[vertex name] UTF8String] ?: "vertex") : fn;
+				char path[256];
+				if (air == nil)
+					continue;
+				snprintf(path, sizeof(path), "/private/tmp/b2l-air-%.120s-%s.bc", nm, getprogname());
+				if (access(path, F_OK) != 0) {
+					BOOL ok = [air writeToFile:[NSString stringWithUTF8String:path] atomically:NO];
+					b2l_say("B2L AIRDUMP: %s (for %s) %lu bytes -> %s", path, fn, (unsigned long)[air length],
+					        ok ? "written" : "failed");
+				}
+			}
+		}
+	}
 
 	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount] };
 
@@ -2233,6 +2335,26 @@ b2l_describe_function(id fn, const char *stage)
 			shape.vertex_layout[k].stride = (unsigned)[l stride];
 			shape.vertex_layout[k].step_function = (unsigned)[l stepFunction];
 			shape.vertex_layout[k].step_rate = (unsigned)[l stepRate];
+		}
+		{   /* B1L-0456 (diagnostic): the whole vertex descriptor of WindowServer's first pipelines */
+			static int vd_said;
+			if (vd_said < 60 && strcmp(getprogname(), "WindowServer") == 0) {
+				char l[400];
+				size_t o = 0;
+				vd_said++;
+				for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES && o + 40 < sizeof(l); i++)
+					if (shape.vertex_attribute[i].format != 0)
+						o += (size_t)snprintf(l + o, sizeof(l) - o, " a%u fmt %u off %u buf %u", i,
+						                      shape.vertex_attribute[i].format, shape.vertex_attribute[i].offset,
+						                      shape.vertex_attribute[i].buffer_index);
+				for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS && o + 40 < sizeof(l); k++)
+					if (shape.vertex_layout[k].stride != 0)
+						o += (size_t)snprintf(l + o, sizeof(l) - o, " L%u stride %u step %u", k,
+						                      shape.vertex_layout[k].stride, shape.vertex_layout[k].step_function);
+				l[o] = 0;
+				rw_print("B2L VDESC: %s + %s:%s\n", [[[descriptor vertexFunction] name] UTF8String],
+				         [[[descriptor fragmentFunction] name] UTF8String], l);
+			}
 		}
 		if (configured > 0) {
 			if (!B2L_QUIET) rw_print("this pipeline's vertex descriptor configures %u "
@@ -2775,6 +2897,14 @@ b2l_txl_say(uint64_t now)
 		.lod_min = [descriptor lodMinClamp],
 		.lod_max = [descriptor lodMaxClamp],
 	};
+	/* B2L (B1L-0466): macOS 27's Dock and iconservicesagent ask for min/mag filter 2 (a filter past nearest/linear,
+	 * bicubic), which the compiler library refused: RenderBox then aborted ("unable to allocate sampler state"), and
+	 * the Dock never came up. Linear is the nearest picture the Mali gives. */
+	if (state.min_filter > MTLSamplerMinMagFilterLinear || state.mag_filter > MTLSamplerMinMagFilterLinear) {
+		RW_ONCE("B2L SAMPLER: min/mag filter %u/%u drawn as linear (B1L-0466)\n", state.min_filter, state.mag_filter);
+		state.min_filter = state.min_filter > MTLSamplerMinMagFilterLinear ? MTLSamplerMinMagFilterLinear : state.min_filter;
+		state.mag_filter = state.mag_filter > MTLSamplerMinMagFilterLinear ? MTLSamplerMinMagFilterLinear : state.mag_filter;
+	}
 	struct rwa_sampler *sampler = mesa.sampler_create(_mesa, &state, why, sizeof(why));
 
 	if (sampler == NULL) {
@@ -3240,6 +3370,16 @@ b2l_txl_say(uint64_t now)
 - (NSUInteger)maxThreadgroupMemoryLength { return 16384; }
 
 - (BOOL)hasUnifiedMemory { return YES; }   /* one memory on this SoC, shared with the CPU */
+#if TARGET_OS_OSX
+/* B1L-0433: macOS-only device questions. CMPhoto (Language Chooser's HEIC decode) asked -location while holding its codec
+ * session pool mutex; the exception was caught above it, the mutex stayed locked and the next decode waited forever. */
+- (MTLDeviceLocation)location   { return MTLDeviceLocationBuiltIn; }
+- (NSUInteger)locationNumber    { return 0; }
+- (uint64_t)maxTransferRate     { return 0; }
+- (uint64_t)peerGroupID         { return 0; }
+- (uint32_t)peerIndex           { return 0; }
+- (uint32_t)peerCount           { return 0; }
+#endif
 
 /* Nothing here tracks allocation yet, and two of these are read by applications deciding how
  * much to allocate, so they answer a figure that is plausible for this phone rather than 0,
@@ -3916,7 +4056,7 @@ b2l_txl_say(uint64_t now)
  * a path that then believes the resource was purged: see -addPurgedResource: on the command
  * buffer.) */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                      { return nil; }
+- (id)heap                      { return b2l_heap_of(self); }
 - (NSUInteger)heapOffset        { return 0; }
 - (BOOL)isAliasable             { return NO; }
 - (void)makeAliasable           { }
@@ -4155,11 +4295,57 @@ static void b2l_note_pass(HakiosMetalWork *work);
 	_liveCopy = YES;
 }
 
+/* B1L-0460: QuartzCore's CA::OGL::MetalContext::update_image sends this after writing a texture's pixels with the CPU
+ * (macOS); unanswered, WindowServer aborted once per boot and the first loginwindow (the one that auto-logs in) died
+ * with it. A texture over an IOSurface already shares the bytes; a live copy is brought up to date. */
+- (void)didModifyData
+{
+	[self hakiosRefreshLiveCopy];
+}
+
 /* A view over a live copy samples the same bytes, so it brings the copy itself up to date. */
 - (void)hakiosInheritLiveCopyFrom:(HakiosMetalTexture *)source
 {
 	_liveCopy = YES;
 	_liveSource = source->_liveSource != nil ? source->_liveSource : source;
+}
+
+/*
+ * B1L-0470: a fault while writing a live copy is caught. WindowServer (macOS) died twice with SIGBUS inside
+ * rwa_texture_write -> util_copy_rect: the store went to a page of the texture's map that was gone (translation fault,
+ * ESR 0x92000047) while moving windows (shadows over buffers). Cause not found yet; the copy is dropped, the texture is
+ * no longer refreshed, the facts are logged, and the compositor lives.
+ * shortcut: the faulting transfer is never unmapped (a small leak per fault); fix the map's lifetime and remove this.
+ */
+static __thread sigjmp_buf *b2l_live_jb;
+static struct sigaction b2l_live_old_bus, b2l_live_old_segv;
+static void
+b2l_live_fault(int sig, siginfo_t *info, void *uap)
+{
+	if (b2l_live_jb != NULL) {
+		sigjmp_buf *jb = b2l_live_jb;
+		b2l_live_jb = NULL;
+		siglongjmp(*jb, 1);
+	}
+	struct sigaction *old = sig == SIGBUS ? &b2l_live_old_bus : &b2l_live_old_segv;
+	if (old->sa_flags & SA_SIGINFO) {
+		old->sa_sigaction(sig, info, uap);
+	} else if (old->sa_handler != SIG_IGN && old->sa_handler != SIG_DFL) {
+		old->sa_handler(sig);
+	} else {
+		signal(sig, SIG_DFL);   /* returning re-runs the faulting store: the usual crash and report */
+	}
+}
+static void
+b2l_live_fault_install(void)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = b2l_live_fault;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGBUS, &sa, &b2l_live_old_bus);
+	sigaction(SIGSEGV, &sa, &b2l_live_old_segv);
 }
 
 /*
@@ -4198,9 +4384,42 @@ static void b2l_note_pass(HakiosMetalWork *work);
 		}
 		[_liveBuffer hakiosSyncIn];   /* B2L (B1L-0236): the caller's bytes, if the buffer was a no-copy one */
 		unsigned be[3] = { (unsigned)_shape.width, (unsigned)_shape.height, 1 };
+		/* B1L-0470: copy only the rows the buffer really holds. WindowServer died with SIGBUS (window shadow, macOS)
+		 * reading past the end of a buffer shorter than height x bytesPerRow from its offset. */
+		NSUInteger blen = [_liveBuffer length];
+		if (_liveBytesPerRow == 0 || _liveOffset >= blen) {
+			return;
+		}
+		if ((blen - _liveOffset) / _liveBytesPerRow < be[1]) {
+			RW_ONCE("B2L LIVE: texture %ux%u over a buffer of %lu bytes (offset %lu, %lu a row): only %lu rows copied (B1L-0470)\n",
+				be[0], be[1], (unsigned long)blen, (unsigned long)_liveOffset, (unsigned long)_liveBytesPerRow,
+				(unsigned long)((blen - _liveOffset) / _liveBytesPerRow));
+			be[1] = (unsigned)((blen - _liveOffset) / _liveBytesPerRow);
+			if (be[1] == 0) {
+				return;
+			}
+		}
 
-		if (mesa.texture_write(_texture, 0, 0, bo, be, (char *)[_liveBuffer contents] + _liveOffset,
-				       _liveBytesPerRow, why, sizeof(why)) != 0) {
+		static pthread_once_t once = PTHREAD_ONCE_INIT;
+		pthread_once(&once, b2l_live_fault_install);
+		sigjmp_buf jb;
+		if (sigsetjmp(jb, 1) != 0) {
+			static unsigned said;
+			_liveCopy = NO;   /* not refreshed again: it keeps what it last held */
+			if (said++ < 20) {
+				rw_print("B2L LIVE: fault writing texture %ux%u format %u (usage %#x) from a buffer of %lu bytes at "
+					 "offset %lu, %lu a row, refresh %u: copy dropped, no more refreshes (B1L-0470)\n",
+					 be[0], be[1], (unsigned)_shape.pixel_format, (unsigned)_shape.usage,
+					 (unsigned long)blen, (unsigned long)_liveOffset, (unsigned long)_liveBytesPerRow,
+					 _liveRefreshes);
+			}
+			return;
+		}
+		b2l_live_jb = &jb;
+		int wr = mesa.texture_write(_texture, 0, 0, bo, be, (char *)[_liveBuffer contents] + _liveOffset,
+					    _liveBytesPerRow, why, sizeof(why));
+		b2l_live_jb = NULL;
+		if (wr != 0) {
 			RW_AGAIN("B2L LIVE: refreshing a texture over a buffer failed: %s\n", why);
 		}
 		_liveRefreshes++;
@@ -4212,6 +4431,9 @@ static void b2l_note_pass(HakiosMetalWork *work);
 	extent[0] = (unsigned)_shape.width;
 	extent[1] = (unsigned)_shape.height;
 	extent[2] = 1;
+	if (extent[1] > IOSurfaceGetHeightOfPlane(io, _iosurfacePlane)) {   /* B1L-0470: never read past the surface */
+		extent[1] = (unsigned)IOSurfaceGetHeightOfPlane(io, _iosurfacePlane);
+	}
 	if (extent[0] == 0 || extent[1] == 0) {
 		return;
 	}
@@ -4353,7 +4575,7 @@ static void b2l_note_pass(HakiosMetalWork *work);
  * the compiler library's is held until it is destroyed, so there is no volatile state to
  * report and zero was not a state at all. */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                         { return nil; }
+- (id)heap                         { return b2l_heap_of(self); }
 - (NSUInteger)heapOffset           { return 0; }
 - (BOOL)isAliasable                { return NO; }
 - (void)makeAliasable              { }
@@ -5486,6 +5708,12 @@ b2l_note_pass(HakiosMetalWork *work)
 		return;
 	}
 	b2l_lg_count(work);   /* B2L (B1L-0298) */
+	if (B2L_QUIET) {
+		/* B2L (B1L-0384): not at every draw any more. Its snprintf, Objective-C calls and up to 256 strcmp ran in
+		 * backboardd's display thread for each of ~5000 draws a second, and once its 256 kinds were seen, each
+		 * new one was a printf + fflush to a stdout nobody reads (~2000 write calls a second, docs/gpu/ui-perf.md) */
+		return;
+	}
 	line[0] = '\0';
 	off += (size_t)snprintf(line + off, sizeof(line) - off, "B2L PASS: %s",
 				[work->render b2lFragmentName]);
@@ -5533,6 +5761,19 @@ b2l_note_pass(HakiosMetalWork *work)
 	BOOL _b2lHeld;                  /* B2L (B1L-0106): this driver holds a reference until the handlers are delivered */
 	NSMutableArray *_b2lWriteBack;  /* B2L (B1L-0236): textures over buffers this buffer draws into */
 	NSMutableArray *_b2lSignals;    /* B2L (B1L-0246): { event, value } set when this buffer completes */
+}
+
+/* B2L (B1L-0465): -[MPSCommandBufferImageCache initWithCommandBuffer:] returns nil unless the buffer
+ * conformsToProtocol:@protocol(MTLCommandBuffer) (Guacamole NOTES 2026-11-09, their 0206), and MPSAutoCache then reads
+ * through nil: WindowServer died in SkyLight desktop_window_effects_update after the macOS login. @protocol() and not
+ * objc_getProtocol, which finds a protocol only once some loaded image registered it. */
++ (void)load
+{
+	Protocol *p = @protocol(MTLCommandBuffer);
+
+	if (!class_conformsToProtocol(self, p) && !class_addProtocol(self, p)) {
+		rw_print("class_addProtocol(MTLCommandBuffer) refused\n");
+	}
 }
 
 /*
@@ -5850,11 +6091,250 @@ b2l_note_pass(HakiosMetalWork *work)
 			}
 			continue;
 		}
+		/* B1L-0456 (diagnostic): a solid fill (A2Xh, A2Xghc) on a big target -- the pixel at the middle of its first
+		 * 4 vertices (vb1, 48 bytes each, float4 position at 0, half4 colour at 32) before and after the draw */
+		uint32_t b2l_fill_pre = 0;
+		unsigned b2l_fill_xy[2] = { 0, 0 };
+		BOOL b2l_fill = NO;
+		if (work->render != nil && work->colorCount && [work->color[0] pixelFormat] == 80 &&
+		    [work->color[0] width] >= 1000 && work->vertexBufferCount > 1 &&
+		    [work->vertexBuffers[1] respondsToSelector:@selector(contents)] && [work->vertexBuffers[1] contents] != NULL &&
+		    [work->color[0] respondsToSelector:@selector(mesaTexture)] && [work->color[0] mesaTexture] != NULL &&
+		    strcmp(getprogname(), "WindowServer") == 0) {
+			static int fills;
+			const char *fn = [work->render b2lFragmentName];
+			if (fills < 40 && (strcmp(fn, "A2Xh") == 0 || strcmp(fn, "A2Xghc") == 0)) {
+				const uint8_t *v = (const uint8_t *)[work->vertexBuffers[1] contents] + work->vertexBufferOffsets[1];
+				float cx = 0, cy = 0;
+				for (int k = 0; k < 4; k++) {
+					const float *p = (const float *)(v + 48 * k);
+					cx += p[0] / 4;
+					cy += p[1] / 4;
+				}
+				unsigned w = (unsigned)[work->color[0] width], h = (unsigned)[work->color[0] height];
+				if (cx >= 0 && cy >= 0 && cx < w && cy < h) {
+					unsigned org[3] = { (unsigned)cx, (unsigned)cy, 0 }, sz[3] = { 1, 1, 1 };
+					char pw[64];
+					fills++;
+					b2l_fill = YES;
+					b2l_fill_xy[0] = org[0];
+					b2l_fill_xy[1] = org[1];
+					mesa.texture_read([work->color[0] mesaTexture], 0, 0, org, sz, &b2l_fill_pre, 4, pw, sizeof(pw));
+					const uint16_t *c = (const uint16_t *)(v + 32);
+					b2l_say("B2L FILL: %s on %p %ux%u, v0 %g,%g v2 %g,%g colour halves %04x %04x %04x %04x, "
+					        "pixel %u,%u before %08x", fn, work->color[0], w, h, ((const float *)v)[0],
+					        ((const float *)v)[1], ((const float *)(v + 96))[0], ((const float *)(v + 96))[1],
+					        c[0], c[1], c[2], c[3], org[0], org[1], b2l_fill_pre);
+				}
+			}
+		}
 		if (work->render != nil) {
 			BOOL ok = [self runDraw:work why:why size:sizeof(why)];
+			if (b2l_fill) {   /* B1L-0456 */
+				uint32_t px = 0;
+				unsigned org[3] = { b2l_fill_xy[0], b2l_fill_xy[1], 0 }, sz[3] = { 1, 1, 1 };
+				char pw[64];
+				mesa.texture_read([work->color[0] mesaTexture], 0, 0, org, sz, &px, 4, pw, sizeof(pw));
+				b2l_say("B2L FILL: after %08x", px);
+			}
 			b2l_ct_add(B2L_CT_DRAW, b2l_ct1);
 			if (!ok) {
 				goto done;
+			}
+			{   /* B2L (B1L-0448, diagnostic): macOS's white screen. After a colour pass, 5 pixels of each texture it
+			     * reads (t) and of each target (c): white before the pass, or made by it? 6 times each kind */
+				const char *fn = [work->render b2lFragmentName];
+				{   /* B1L-0452: the geometry of the wallpaper's draw (TimgA2Xh_Isrc) and of the fills (A2Xh) */
+					static int geo[2];
+					int g = strcmp(fn, "TimgA2Xh_Isrc") == 0 ? 0 : strcmp(fn, "A2Xh") == 0 ? 1 : -1;
+					if (g >= 0 && geo[g] < 8 && strcmp(getprogname(), "WindowServer") == 0) {
+						geo[g]++;
+						b2l_say("B2L GEO: %s + %s prim %u start %u count %u index %s off %zu type %u base %d inst %u "
+						        "viewport %d %.1f %.1f %.1f %.1f scissor %d %d %d %d %d c0 %ux%u",
+						        [work->render b2lVertexName], fn, work->primitive, work->vertexStart, work->vertexCount,
+						        work->indexBuffer ? "yes" : "no", work->indexBufferOffset, work->indexType,
+						        work->baseVertex, work->instanceCount, (int)work->hasViewport, work->viewport[0],
+						        work->viewport[1], work->viewport[2], work->viewport[3], (int)work->hasScissor,
+						        work->scissor[0], work->scissor[1], work->scissor[2], work->scissor[3],
+						        work->colorCount ? (unsigned)[work->color[0] width] : 0,
+						        work->colorCount ? (unsigned)[work->color[0] height] : 0);
+						for (unsigned i = 0; i < work->vertexBufferCount && i < RW_MAX_BUFFERS; i++) {
+							id vb = work->vertexBuffers[i];
+							b2l_say("B2L GEOVB: %s vb%u %s len %lu off %lu contents %p", fn, i,
+							        vb ? object_getClassName(vb) : "nil",
+							        vb && [vb respondsToSelector:@selector(length)] ? (unsigned long)[vb length] : 0,
+							        (unsigned long)work->vertexBufferOffsets[i],
+							        vb && [vb respondsToSelector:@selector(contents)] ? [vb contents] : NULL);   /* B1L-0453 */
+							if (vb == nil || ![vb respondsToSelector:@selector(contents)] || [vb contents] == NULL)
+								continue;
+							NSUInteger off = work->vertexBufferOffsets[i], len = [vb length];
+							NSUInteger nb = len > off ? MIN(len - off, (NSUInteger)128) : 0;
+							const uint8_t *p = (const uint8_t *)[vb contents] + off;
+							char hx[260];
+							size_t o = 0;
+							for (NSUInteger k = 0; k < nb && o + 3 < sizeof(hx); k++)
+								o += (size_t)snprintf(hx + o, sizeof(hx) - o, "%02x", p[k]);
+							hx[o] = 0;
+							b2l_say("B2L GEOBUF: %s vb%u len %lu off %lu: %s", fn, i, (unsigned long)len,
+							        (unsigned long)off, hx);
+						}
+						for (unsigned i = 0; i < work->samplerCount && i < RW_MAX_BUFFERS; i++)   /* B1L-0453 */
+							if (work->samplers[i] != nil)
+								b2l_say("B2L GEOSAMP: %s s%u %.400s", fn, i,
+								        [[[work->samplers[i] description] stringByReplacingOccurrencesOfString:@"\n"
+								                                                                    withString:@" "] UTF8String]);
+						for (unsigned i = 0; i < work->count && i < RW_MAX_BUFFERS; i++) {   /* B1L-0453: fragment side */
+							id fb = work->buffers[i];
+							if (fb == nil || ![fb respondsToSelector:@selector(contents)] || [fb contents] == NULL)
+								continue;
+							const float *f = (const float *)((const uint8_t *)[fb contents] + work->bufferOffsets[i]);
+							b2l_say("B2L GEOFB: %s fb%u off %lu: %g %g %g %g", fn, i, (unsigned long)work->bufferOffsets[i],
+							        f[0], f[1], f[2], f[3]);
+						}
+						if (work->indexBuffer != nil && [work->indexBuffer respondsToSelector:@selector(contents)] &&
+						    [work->indexBuffer contents] != NULL) {
+							const uint8_t *p = (const uint8_t *)[work->indexBuffer contents] + work->indexBufferOffset;
+							char hx[80];
+							size_t o = 0;
+							for (unsigned k = 0; k < 24 && o + 3 < sizeof(hx); k++)
+								o += (size_t)snprintf(hx + o, sizeof(hx) - o, "%02x", p[k]);
+							b2l_say("B2L GEOIDX: %s %s", fn, hx);
+						}
+					}
+				}
+				if (strcmp(getprogname(), "WindowServer") == 0) {
+					/* B1L-0455: on demand (/private/tmp/b2l-dump-now, looked for every 100 draws), the target of each of
+					 * the next 60 draws, a quarter size (whole below 512), as /private/tmp/b2l-d-NNN.ppm */
+					static unsigned draws, left, seq;
+					static struct stat last;   /* B1L-0456: a root-owned file cannot be unlinked here; once per file */
+					struct stat now;
+					if (left == 0 && ++draws % 100 == 0 && stat("/private/tmp/b2l-dump-now", &now) == 0 &&
+					    (now.st_ino != last.st_ino || now.st_mtimespec.tv_sec != last.st_mtimespec.tv_sec)) {
+						last = now;
+						unlink("/private/tmp/b2l-dump-now");
+						left = 60;
+						b2l_say("B2L DRAWDUMP: armed at draw %u", draws);
+					}
+					id t = left && work->colorCount ? work->color[0] : nil;
+					if (t != nil && [t respondsToSelector:@selector(mesaTexture)] && [t mesaTexture] != NULL &&
+					    [t pixelFormat] == 80) {
+						unsigned w = (unsigned)[t width], h = (unsigned)[t height], k = w > 512 || h > 512 ? 4 : 1;
+						uint8_t *all = malloc((size_t)w * h * 4), *out = malloc((size_t)(w / k) * (h / k) * 3);
+						unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
+						char pw[128] = { 0 }, path[128];
+						left--;
+						seq++;
+						if (all != NULL && out != NULL &&
+						    mesa.texture_read([t mesaTexture], 0, 0, org, sz, all, w * 4, pw, sizeof(pw)) == 0) {
+							for (unsigned y = 0; y < h / k; y++)
+								for (unsigned x = 0; x < w / k; x++) {
+									const uint8_t *q = all + ((size_t)y * k * w + x * k) * 4;
+									uint8_t *o = out + ((size_t)y * (w / k) + x) * 3;
+									o[0] = q[2]; o[1] = q[1]; o[2] = q[0];
+								}
+							snprintf(path, sizeof(path), "/private/tmp/b2l-d-%03u.ppm", seq);
+							FILE *f = fopen(path, "wb");
+							if (f) {
+								fprintf(f, "P6\n%u %u\n255\n", w / k, h / k);
+								fwrite(out, 1, (size_t)(w / k) * (h / k) * 3, f);
+								fclose(f);
+							}
+							b2l_say("B2L DRAWDUMP: %03u %s c0 %p %ux%u t3 %p t0 %p -> %s", seq, fn, t, w, h,
+							        work->textures[3], work->textures[0], f ? path : "failed");
+						}
+						free(all);
+						free(out);
+					}
+				}
+				if (strncmp(fn, "SimpleTexture", 13) == 0 && strcmp(getprogname(), "WindowServer") == 0) {
+					/* B1L-0454: the whole picture the last pass puts on the panel (t0) and what it made (c0), a quarter
+					 * size, as PPM files in /private/tmp, at a few of its calls */
+					static int calls;
+					calls++;
+					if (calls == 1 || calls == 3 || calls == 10 || calls == 40 || calls == 150 || calls == 400) {
+						for (int which = 0; which < 2; which++) {
+							id t = which == 0 ? work->textures[0] : (work->colorCount ? work->color[0] : nil);
+							if (t == nil || ![t respondsToSelector:@selector(mesaTexture)] || [t mesaTexture] == NULL ||
+							    [t pixelFormat] != 80)
+								continue;
+							unsigned w = (unsigned)[t width], h = (unsigned)[t height];
+							uint8_t *all = malloc((size_t)w * h * 4), *out = malloc((size_t)(w / 4) * (h / 4) * 3);
+							unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
+							char pw[128] = { 0 }, path[128];
+							if (all != NULL && out != NULL &&
+							    mesa.texture_read([t mesaTexture], 0, 0, org, sz, all, w * 4, pw, sizeof(pw)) == 0) {
+								for (unsigned y = 0; y < h / 4; y++)
+									for (unsigned x = 0; x < w / 4; x++) {
+										const uint8_t *q = all + ((size_t)y * 4 * w + x * 4) * 4;
+										uint8_t *o = out + ((size_t)y * (w / 4) + x) * 3;
+										o[0] = q[2]; o[1] = q[1]; o[2] = q[0];   /* BGRA -> RGB */
+									}
+								snprintf(path, sizeof(path), "/private/tmp/b2l-%s-%03d.ppm", which ? "c0" : "t0", calls);
+								FILE *f = fopen(path, "wb");
+								if (f) {
+									fprintf(f, "P6\n%u %u\n255\n", w / 4, h / 4);
+									fwrite(out, 1, (size_t)(w / 4) * (h / 4) * 3, f);
+									fclose(f);
+								}
+								b2l_say("B2L PICDUMP: %s %ux%u -> %s %s", which ? "c0" : "t0", w, h, path, f ? "written" : "failed");
+							} else {
+								b2l_say("B2L PICDUMP: %s %ux%u read failed: %s", which ? "c0" : "t0", w, h, pw);
+							}
+							free(all);
+							free(out);
+						}
+					}
+				}
+				static int probed, seen;
+				if (strcmp(getprogname(), "WindowServer") == 0 && probed < 60 && seen < 4000) {
+					/* B1L-0451: only the draws where some pixel is neither black nor transparent */
+					char lines[RW_MAX_BUFFERS + 8][240];
+					unsigned nl = 0;
+					BOOL odd = NO;
+					seen++;
+					for (unsigned k = 0; k < RW_MAX_BUFFERS + 8; k++) {
+						BOOL tgt = k >= RW_MAX_BUFFERS;
+						unsigned ix = tgt ? k - RW_MAX_BUFFERS : k;
+						id t = tgt ? (ix < work->colorCount ? work->color[ix] : nil) : work->textures[ix];
+						if (t == nil || ![t respondsToSelector:@selector(mesaTexture)] || [t mesaTexture] == NULL)
+							continue;
+						unsigned w = (unsigned)[t width], h = (unsigned)[t height];
+						unsigned pts[5][2] = { { w / 2, h / 2 }, { w / 4, h / 4 }, { 3 * w / 4, h / 4 },
+						                       { w / 4, 3 * h / 4 }, { 3 * w / 4, 3 * h / 4 } };
+						char hx[200];
+						size_t o = 0;
+						unsigned bpp = [t pixelFormat] == 115 ? 8 : 4;
+						for (unsigned q = 0; q < 5; q++) {
+							uint8_t px[16] = { 0 };
+							unsigned org[3] = { pts[q][0], pts[q][1], 0 }, sz[3] = { 1, 1, 1 };
+							char pw[128] = { 0 };
+							if (mesa.texture_read([t mesaTexture], 0, 0, org, sz, px, 16, pw, sizeof(pw)) != 0) {
+								o += (size_t)snprintf(hx + o, sizeof(hx) - o, " ?");
+								continue;
+							}
+							for (unsigned b = 0; b < bpp; b++) {
+								/* black: all 0 but the alpha, 0 or 1.0 (ff, or 3c00 as a half) */
+								BOOL alpha = bpp == 4 ? b == 3 : b >= 6;
+								if (px[b] != 0 && !(alpha && (px[b] == 0xff || px[b] == 0x3c)))
+									odd = YES;
+							}
+							o += (size_t)snprintf(hx + o, sizeof(hx) - o, " ");
+							for (unsigned b = 0; b < bpp && o + 3 < sizeof(hx); b++)
+								o += (size_t)snprintf(hx + o, sizeof(hx) - o, "%02x", px[b]);
+						}
+						if (nl < RW_MAX_BUFFERS + 8)
+							snprintf(lines[nl++], sizeof(lines[0]), "%c%u %p %ux%u format %lu:%s", tgt ? 'c' : 't',
+							         ix, t, w, h, (unsigned long)[t pixelFormat], hx);
+					}
+					if (odd) {
+						probed++;
+						b2l_say("B2L COLORDRAW: draw %d (logged %d) %s clears %d mask %x c0clear %.3f %.3f %.3f %.3f",
+						        seen, probed, fn, (int)work->clears, work->clearMask, work->clearColors[0][0],
+						        work->clearColors[0][1], work->clearColors[0][2], work->clearColors[0][3]);
+						for (unsigned i = 0; i < nl; i++)
+							b2l_say("B2L COLORPIX: %d %s %s", seen, fn, lines[i]);
+					}
+				}
 			}
 			continue;
 		}
@@ -6907,6 +7387,45 @@ done:
 				 (unsigned long)instances, (unsigned long)baseInstance);
 		}
 		pthread_mutex_unlock(&mu);
+	}
+	{   /* B2L (B1L-0445, diagnostic): macOS's white screen. The colour passes (CA's Tc3x/Tcim...c3m..., SkyLight's
+	     * SimpleTextureFragment): their fragment buffers and textures, 6 times each kind */
+		const char *fn = [_pipeline b2lFragmentName];
+		static int said[3];
+		int kind = strstr(fn, "c3m") != NULL ? 0 : strncmp(fn, "Tc3x", 4) == 0 ? 1 :
+		           strncmp(fn, "SimpleTexture", 13) == 0 ? 2 : -1;
+		if (kind >= 0 && said[kind] < 6) {
+			said[kind]++;
+			for (unsigned bi = 0; bi < _fragmentBufferCount && bi < RW_MAX_BUFFERS; bi++) {
+				id fb = _fragmentBuffers[bi];
+				if (fb == nil || ![fb respondsToSelector:@selector(contents)] || [fb contents] == NULL)
+					continue;
+				NSUInteger off = _fragmentBufferOffsets[bi], len = [fb length];
+				NSUInteger nb = len > off ? MIN(len - off, (NSUInteger)160) : 0;
+				const uint8_t *p = (const uint8_t *)[fb contents] + off;
+				char hx[330];
+				size_t o = 0;
+				for (NSUInteger k = 0; k < nb && o + 3 < sizeof(hx); k++)
+					o += (size_t)snprintf(hx + o, sizeof(hx) - o, "%02x", p[k]);
+				hx[o] = 0;
+				b2l_say("B2L COLORBUF: %s %s b%u len %lu off %lu: %s", getprogname(), fn, bi, (unsigned long)len,
+				        (unsigned long)off, hx);
+			}
+			for (unsigned ti = 0; ti < _fragmentTextureCount && ti < RW_MAX_BUFFERS; ti++) {
+				id t = _fragmentTextures[ti];
+				if (t == nil)
+					continue;
+				b2l_say("B2L COLORTEX: %s %s t%u %lux%lux%lu type %lu format %lu", getprogname(), fn, ti,
+				        (unsigned long)[t width], (unsigned long)[t height], (unsigned long)[t depth],
+				        (unsigned long)[t textureType], (unsigned long)[t pixelFormat]);
+			}
+			for (unsigned ci = 0; ci < _colorCount && ci < 8; ci++) {
+				id ct = _color[ci];
+				if (ct != nil)
+					b2l_say("B2L COLORTGT: %s %s c%u %lux%lu format %lu", getprogname(), fn, ci,
+					        (unsigned long)[ct width], (unsigned long)[ct height], (unsigned long)[ct pixelFormat]);
+			}
+		}
 	}
 	if (strncmp([_pipeline b2lFragmentName], "glass_background", 16) == 0) {   /* B2L (B1L-0326, diagnostic) */
 		static int dumped;
@@ -9112,6 +9631,9 @@ static void b2l_nop_qq(id self, SEL _cmd, NSUInteger a, NSUInteger b) { (void)se
 static BOOL b2l_no(id self, SEL _cmd) { (void)self; B2L_ONCE_NOTE(sel_getName(_cmd)); return NO; }
 static NSUInteger b2l_zero(id self, SEL _cmd) { (void)self; B2L_ONCE_NOTE(sel_getName(_cmd)); return 0; }
 static uint64_t b2l_self_id(id self, SEL _cmd) { B2L_ONCE_NOTE(sel_getName(_cmd)); return (uint64_t)(uintptr_t)self; }
+/* B1L-0466: memory owner transfer, refused as Guacamole does (KERN_NOT_SUPPORTED) */
+static int b2l_not_supported1(id self, SEL _cmd, unsigned a) { (void)self; (void)a; B2L_ONCE_NOTE(sel_getName(_cmd)); return 46; }
+static void b2l_nop_qpq(id self, SEL _cmd, uint64_t a, const void *b, NSUInteger c) { (void)self; (void)a; (void)b; (void)c; B2L_ONCE_NOTE(sel_getName(_cmd)); }
 static id
 b2l_texture_iosurface_slice(id self, SEL _cmd, id d, void *s, NSUInteger plane, NSUInteger slice)
 {
@@ -9223,6 +9745,16 @@ b2l_answer_abstract_stubs(void)
 	b2l_answer("HakiosMetalDepthStencilState", "gpuResourceID", (IMP)b2l_self_id);
 	b2l_answer("HakiosMetalDepthStencilState", "uniqueIdentifier", (IMP)b2l_self_id);
 	b2l_answer("HakiosMetalDepthStencilState", "resourceIndex", (IMP)b2l_zero);
+	/* B2L (B1L-0466): from a comparison with Guacamole's NativeBridgeMetalFrontend.mm */
+	static const char *const traced[] = { "HakiosMetalBuffer", "HakiosMetalTexture", "HakiosMetalRenderPipeline",
+	    "HakiosMetalComputePipeline", "HakiosMetalSampler", "HakiosMetalDepthStencilState", "HakiosMetalSharedEvent" };
+	for (unsigned i = 0; i < sizeof(traced) / sizeof(traced[0]); i++) {
+		b2l_answer(traced[i], "globalTraceObjectID", (IMP)b2l_self_id);
+	}
+	b2l_answer("HakiosMetalBuffer", "setOwnerWithIdentity:", (IMP)b2l_not_supported1);
+	b2l_answer("HakiosMetalTexture", "setOwnerWithIdentity:", (IMP)b2l_not_supported1);
+	b2l_answer("HakiosMetalCommandBuffer", "encodeCacheHintTag:resourceGroups:count:", (IMP)b2l_nop_qpq);
+	b2l_answer("HakiosMetalCommandBuffer", "encodeCacheHintFinalize:resourceGroups:count:", (IMP)b2l_nop_qpq);
 }
 
 /* B2L (B1L-0105): which message one of this driver's objects did not answer, said before the abort that follows (a
@@ -9246,3 +9778,7 @@ B2L_SAY_UNANSWERED(HakiosMetalBlitEncoder)   /* B2L (B1L-0122) */
 B2L_SAY_UNANSWERED(HakiosMetalRenderPipeline)
 B2L_SAY_UNANSWERED(HakiosMetalComputePipeline)
 B2L_SAY_UNANSWERED(HakiosMetalSampler)
+B2L_SAY_UNANSWERED(HakiosMetalHeap)              /* B2L (B1L-0466) */
+B2L_SAY_UNANSWERED(HakiosMetalSharedEvent)
+B2L_SAY_UNANSWERED(HakiosMetalDepthStencilState)
+B2L_SAY_UNANSWERED(HakiosMetalArgumentEncoder)

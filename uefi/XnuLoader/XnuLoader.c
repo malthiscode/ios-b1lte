@@ -271,7 +271,7 @@ static EFI_STATUS ClaimExtraRam(VOID *Map,struct b2l_dt_config *Dt)
  return b2l_ram_validate(Dt->ram,Dt->ram_count,Dt->memory_base,Dt->memory_size)?EFI_COMPROMISED_DATA:EFI_SUCCESS;
 }
 
-STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle)
+STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
 {
     EFI_STATUS Status;
     EFI_FILE_PROTOCOL *Root = NULL;
@@ -293,7 +293,8 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle)
         Print(L"Unsupported CurrentEL: EL1 is required.\r\n");
         return EFI_UNSUPPORTED;
     }
-    Status = B2lLoadBootPayload(&Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac);
+    if (Macos) Print(L"B2L: macOS 27 test boot (second BOOT payload, USERDATA slice)\r\n");
+    Status = B2lLoadBootPayload(Macos ? 1 : 0, &Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac);
     if (!EFI_ERROR(Status)) {
         PayloadSeed = TRUE;
         Dt.has_wifi_mac = b2l_wifi_mac_valid(Dt.wifi_mac);
@@ -301,7 +302,7 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle)
         if (!EFI_ERROR(B2lGetBootUfsLun(&Dt.boot_ufs_lun))) Dt.has_boot_ufs_lun = 1;
         else Print(L"B2L: BOOT UFS device path unrecognized; native storage will remain unavailable.\r\n");
     }
-    else if (Status == EFI_NOT_FOUND || Status == EFI_UNSUPPORTED) {
+    else if (!Macos && (Status == EFI_NOT_FOUND || Status == EFI_UNSUPPORTED)) {
         Status = OpenRoot(ImageHandle, &Root);
         if (!EFI_ERROR(Status))
             Status = ReadFile(Root, L"\\EFI\\B2L\\kernel", B2L_MAX_KERNEL, &Kernel, &KernelSize);
@@ -376,6 +377,13 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle)
     CopyMem(&Args->video, &Dt.video, sizeof(Dt.video));
     /* Bit zero requests a physical framebuffer mapping even after VM init. */
     Args->video.base |= 1;
+    if (Macos)
+        /* macOS: its own HFS slice of USERDATA (docs/macos/dual-boot.md); no iOS native cache, no iOS bootstrap. */
+        AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
+                "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
+                "rd=b2l-userdata b2l_root_off_gib=64 b2l_root_gib=64 b2l_root_rw=1 ignition_level=0 b2l_unsealed_root=1 b2l_arm64e_compat=1 "
+                "b2l_pacga_siphash=1 b2l_pacga_pair=1 cs_enforcement_disable=1 b2l_system_log=1 b2l_diag=1 exception_log_max_pid=4096");
+    else
     AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
                 "rd=b2l-userdata b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_siphash=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
@@ -454,8 +462,8 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     BOOLEAN Failed = FALSE;
     (VOID)SystemTable;
     for (;;) {
-        (VOID)B2lBootMenu(Note, Failed);
-        EFI_STATUS Status = B2lBootXnu(ImageHandle);    /* returns only on a failure before ExitBootServices */
+        B2L_BOOT_CHOICE Choice = B2lBootMenu(Note, Failed);
+        EFI_STATUS Status = B2lBootXnu(ImageHandle, Choice == B2L_CHOICE_BOOT_MACOS);    /* returns only on a failure before ExitBootServices */
         B2lBootFailed(Status);
         if (gST->ConIn == NULL) return Status;          /* no keypad: hand back to the firmware as before */
         Note = "The last boot failed (see the message shown before this menu). Automatic boot is off.";

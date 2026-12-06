@@ -164,6 +164,7 @@ SYSCTL_UINT(_kern, OID_AUTO, b2l_fb_cursor, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_
 static void b2l_zc_init(uint64_t panel);
 static bool b2l_zc_show(uint64_t phys, uint32_t bytesPerRow);
 static void b2l_zc_hold(B2LSurface *s);   /* B1L-0483 */
+static void b2l_zc_note_shown(uint32_t id);   /* B1L-0486 */
 static unsigned b2l_fb_vsync_notes;   /* B1L-0484: vsync notifications handed to clients (enabled or not) */
 /* B1L-0432: the row pitch the pixels really have. macOS WindowServer's '&BGA' frames carry a surface bytesPerRow of
  * width*4 but one plane padded wider (5888 for 1440), which the GPU writes at (guacamole macos27/0017 sweet_fb_bpr). */
@@ -614,6 +615,7 @@ AppleCLCD::swap(const uint8_t *rec)
 
 			if (b2l_zc_show(fPhys, fRowBytes)) {
 				b2l_zc_hold(NULL);   /* B1L-0483 */
+				b2l_zc_note_shown(0);   /* B1L-0486: the panel memory: copies, nothing busy */
 			}
 			IOLockLock(fLock);
 			uint64_t pbytes = (uint64_t)fRowBytes * fHeight;
@@ -726,6 +728,7 @@ AppleCLCD::swap(const uint8_t *rec)
 			uint64_t phys = s == fSurface ? fPhys : s->scanoutPhys;
 			if (phys != 0 && covered && (int)layer == top && b2l_zc_show(phys, b2l_fb_bpr(s))) {
 				b2l_zc_hold(s == fSurface ? NULL : s);   /* B1L-0483 */
+				b2l_zc_note_shown(s->id);   /* B1L-0486 */
 				if (!fConsolePaused) {
 					b2l_early_gui_present();
 					fConsolePaused = true;
@@ -741,6 +744,7 @@ AppleCLCD::swap(const uint8_t *rec)
 		}
 		if (b2l_zc_show(fPhys, fRowBytes)) {   /* a copy goes to the panel memory: the display reads that again */
 			b2l_zc_hold(NULL);
+			b2l_zc_note_shown(0);   /* B1L-0486: the panel memory: copies, nothing busy */
 		}
 		uintptr_t src = s->kernelAddress();
         if(src && s->memory && s->bytesPerElement==4 && s->elementWidth==1 && s->elementHeight==1 &&
@@ -908,7 +912,7 @@ static unsigned b2l_zc_late;
 static struct { uint64_t since, wait_abs; unsigned flips, async, waited, panel, distinct; uint64_t phys[8]; } b2l_zc_diag;
 /* B1L-0483: with three scan-out surfaces or more, a flip does not wait for the panel to take it: the surfaces on
  * screen and pending are held "in use" (b2l_zc_hold) so backboardd draws into the third. Boot-arg b2l_zc_async=0: off. */
-static int b2l_zc_async = 1;
+static int b2l_zc_async = 2;   /* B1L-0486: 2 = also with two buffers, the Metal driver waiting (kern.hakios.zc_busy) */
 static B2LSurface *b2l_zc_held[2];   /* [0] on screen (or leaving it), [1] the last flip; NULL: the panel's memory */
 static unsigned b2l_zc_async_flips;
 static void
@@ -932,8 +936,25 @@ b2l_zc_hold(B2LSurface *s)
 static bool
 b2l_zc_async_now(void)
 {
-	return b2l_zc_async && b2l_zc_flips >= 8 && b2l_surface_scanout_surfaces() >= 3;
-}   /* B1L-0479: flips the panel took more than 20 ms to take */
+	return b2l_zc_async && b2l_zc_flips >= 8 && (b2l_surface_scanout_surfaces() >= 3 || b2l_zc_async == 2);
+}
+/* B1L-0486: WITH TWO BUFFERS, THE WAIT MOVES TO THE GPU. backboardd has one scan-out surface of its own and the
+ * panel's (0484): it draws the next frame into the one leaving the screen. A flip no longer waits for the panel to
+ * take it; instead the surface it replaces is "busy" until DECON has taken the new address, and the Metal driver waits
+ * for that at -commit, before any GPU work into that surface is submitted -- so backboardd encodes the next frame
+ * meanwhile instead of sleeping in the swap. kern.hakios.zc_busy reads the busy surface's id, 0 once the panel took it. */
+static volatile uint32_t b2l_zc_busy_id, b2l_zc_shown_id;
+static unsigned b2l_zc_busy_reads, b2l_zc_busy_hits;
+static void
+b2l_zc_note_shown(uint32_t id)
+{
+	if (id == b2l_zc_shown_id) {
+		return;
+	}
+	b2l_zc_busy_id = (id != 0 && b2l_zc_async_now()) ? b2l_zc_shown_id : 0;
+	b2l_zc_shown_id = id;
+}
+/* B1L-0479: flips the panel took more than 20 ms to take */
 /* B1L-0113: read by the backboardd sampler (osfmk/arm64/b2l_prof.c) */
 static unsigned b2l_fb_swaps;
 extern "C" unsigned b2l_fb_swap_count(void) { return __atomic_load_n(&b2l_fb_swaps, __ATOMIC_RELAXED); }
@@ -1146,10 +1167,12 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 		if (ns >= 10ull * NSEC_PER_SEC) {
 			absolutetime_to_nanoseconds(b2l_zc_diag.wait_abs, &wait_ns);
 			IOLog("B2L ZC: B1L-0484 10 s: %u flips (%u without waiting, %u waited %llu ms in all, %u to the panel "
-			    "memory), %u distinct addresses, %d scan-out surfaces, async %s, %u vsync notes\n",
+			    "memory), %u distinct addresses, %d scan-out surfaces, async %s, %u vsync notes; busy reads %u "
+			    "(still shown %u)\n",
 			    b2l_zc_diag.flips, b2l_zc_diag.async, b2l_zc_diag.waited, (unsigned long long)(wait_ns / 1000000),
 			    b2l_zc_diag.panel, b2l_zc_diag.distinct, b2l_surface_scanout_surfaces(),
-			    b2l_zc_async_now() ? "on" : "off", b2l_fb_vsync_notes);
+			    b2l_zc_async_now() ? "on" : "off", b2l_fb_vsync_notes, b2l_zc_busy_reads, b2l_zc_busy_hits);
+			b2l_zc_busy_reads = b2l_zc_busy_hits = 0;
 			memset(&b2l_zc_diag, 0, sizeof(b2l_zc_diag));
 			b2l_zc_diag.since = now;
 			b2l_fb_vsync_notes = 0;
@@ -1415,3 +1438,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	return ret;
 }
 #endif /* B2L */
+
+/* B1L-0486: see b2l_zc_note_shown */
+extern "C" uint32_t
+b2l_fb_zc_busy(void)   /* kern.hakios.zc_busy, b2l_mali_core.c */
+{
+	uint32_t v = b2l_zc_busy_id;
+	b2l_zc_busy_reads++;
+	if (v != 0 && (b2l_zc_decon == NULL || (b2l_zc_decon[B2L_DECON_UPDATE_REQ] & B2L_DECON_UPDATE_BITS) == 0)) {
+		b2l_zc_busy_id = 0;   /* the panel took the newer frame: the old surface is free */
+		v = 0;
+	}
+	if (v != 0) {
+		b2l_zc_busy_hits++;
+	}
+	return v;
+}

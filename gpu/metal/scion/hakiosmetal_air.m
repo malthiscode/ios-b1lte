@@ -5818,6 +5818,73 @@ b2l_note_pass(HakiosMetalWork *work)
  * is ~120 timer wakeups and worker threads a second in backboardd, whose CPU time 0483 found two thirds in the kernel
  * (workq_kernreturn, mach_msg2). Both now go on one list swept once a second from one serial queue. The list holds a
  * reference to each entry, so a buffer is still let go no earlier than before (2 s / 30 s, rounded up to the sweep). */
+static unsigned b2l_disp_waits, b2l_disp_late;   /* B2L (B1L-0486) */
+static uint64_t b2l_disp_wait_ns;
+/* B2L (B1L-0486): before any GPU work of this command buffer is submitted, wait until the panel no longer shows a
+ * surface it draws into (kern.hakios.zc_busy, B2LFramebuffer.cpp). The flip itself no longer waits, so the caller has been
+ * encoding this frame while the panel took the last one. 20 ms at most: a late panel tears rather than hangs. */
+static void
+b2l_wait_display(NSArray *works)
+{
+	static int mib[4];
+	static size_t miblen;
+	static int have = -1;
+	uint32_t ids[16];
+	unsigned nids = 0;
+
+	if (have == 0) {
+		return;
+	}
+	for (HakiosMetalWork *w in works) {
+		for (unsigned i = 0; i <= w->colorCount && i < 9 && nids < 16; i++) {
+			id t = i < w->colorCount ? w->color[i] : w->blitDst;
+			if (t == nil || ![t isKindOfClass:[HakiosMetalTexture class]]) {
+				continue;
+			}
+			id io = [t iosurface];
+			if (io != nil) {
+				ids[nids++] = IOSurfaceGetID((IOSurfaceRef)io);
+			}
+		}
+	}
+	if (nids == 0) {
+		return;
+	}
+	if (have < 0) {
+		miblen = 4;
+		have = sysctlnametomib("kern.hakios.zc_busy", mib, &miblen) == 0;
+		if (!have) {
+			return;   /* an older kernel: its flips still wait for the panel */
+		}
+	}
+	uint64_t t0 = 0;
+	for (int k = 0; k < 80; k++) {
+		uint32_t busy = 0;
+		size_t len = sizeof(busy);
+		if (sysctl(mib, (u_int)miblen, &busy, &len, NULL, 0) != 0 || busy == 0) {
+			break;
+		}
+		BOOL hit = NO;
+		for (unsigned i = 0; i < nids; i++) {
+			hit |= ids[i] == busy;
+		}
+		if (!hit) {
+			break;
+		}
+		if (t0 == 0) {
+			t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			b2l_disp_waits++;
+		}
+		if (k == 79) {
+			b2l_disp_late++;
+		}
+		usleep(250);
+	}
+	if (t0 != 0) {
+		b2l_disp_wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+	}
+}
+
 @interface HakiosMetalCommandBuffer (B2LSweep)
 - (void)hakiosReturnSlot;
 - (void)hakiosUnhold;
@@ -5841,14 +5908,18 @@ b2l_wake_say(uint64_t now)
 	}
 	if (now - b2l_wake_said < 10ull * NSEC_PER_SEC)
 		return;
-	char line[220];
+	char line[320];
 	int n = snprintf(line, sizeof(line), "hakiosmetal[%s %d]: B2L WAKE: B1L-0484 10 s: %u commits, %u fence waits on "
-			 "the completion queue, %u handler deliveries, %u sweeps, %u buffers let go, %u on the list",
+			 "the completion queue, %u handler deliveries, %u sweeps, %u buffers let go, %u on the list; "
+			 "B1L-0486 waits for the panel %u (%llu ms, %u over 20 ms)",
 			 getprogname(), getpid(), b2l_wake_commits, b2l_wake_waits, b2l_wake_delivers, b2l_wake_sweeps,
-			 b2l_wake_released, b2l_sweep_n);
+			 b2l_wake_released, b2l_sweep_n, b2l_disp_waits, (unsigned long long)(b2l_disp_wait_ns / 1000000),
+			 b2l_disp_late);
 	if (n > 0)
 		(void)sysctlbyname("kern.hakios.say", NULL, NULL, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
 	b2l_wake_commits = b2l_wake_waits = b2l_wake_delivers = b2l_wake_sweeps = b2l_wake_released = 0;
+	b2l_disp_waits = b2l_disp_late = 0;
+	b2l_disp_wait_ns = 0;
 	b2l_wake_said = now;
 }
 static void
@@ -6222,6 +6293,7 @@ b2l_sweep_add(id obj, uint64_t after_ns, int kind)
 	char why[512] = { 0 };
 
 	b2l_wake_commits++;   /* B1L-0484 diagnostic */
+	b2l_wait_display(_work);   /* B2L (B1L-0486) */
 	_status = RW_CB_COMMITTED;
 	for (HakiosMetalWork *work in _work) {   /* B2L (B1L-0236): the targets that live over a buffer */
 		/* B2L (B1L-0243): and no-copy buffers a copy or a fill writes into, so the caller's own bytes get it too.
@@ -6797,7 +6869,9 @@ done:
 	uint64_t b2l_md0 = b2l_ct_now();   /* B2L (B1L-0303) */
 	int b2l_md_rc = mesa.render_draw([work->render render], &draw, why, size);
 	b2l_ct_add(B2L_CT_MESA_DRAW, b2l_md0);
-	if (0 && b2l_md_rc == 0 && mesa.texture_discard != NULL && (work->b2lDiscardMask || work->b2lDiscardDepth)) {   /* B2L (B1L-0329) */ /* B1L-0334: off, coins jaunes encore en 0333 */
+	/* B2L (B1L-0329; off from 0334 for yellow corners; back in 0486 with panfrost_b2l_discard keeping the stores of a
+	 * batch that holds an earlier pass too -- B1L-0332's case) */
+	if (b2l_md_rc == 0 && mesa.texture_discard != NULL && (work->b2lDiscardMask || work->b2lDiscardDepth)) {
 		for (unsigned i = 0; i < work->colorCount && i < 8; i++)
 			if ((work->b2lDiscardMask & (1u << i)) && [work->color[i] isKindOfClass:[HakiosMetalTexture class]])
 				b2l_txl_discarded += (uint64_t)mesa.texture_discard([(HakiosMetalTexture *)work->color[i] mesaTexture]);
@@ -7227,9 +7301,9 @@ done:
 		/* B2L (B1L-0329, 0333): memoryless only. panfrost keeps the passes drawn into the same framebuffer in ONE batch,
 		 * so invalidating a DontCare attachment also dropped what an earlier pass had stored there (0332: yellow
 		 * corners around glass and text); a memoryless texture holds nothing that outlives any pass. */
-		(void)store;
-		if ([texture isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)texture hakiosMemoryless])
-			_b2lDiscardMask |= 1u << i;
+		if ([texture isKindOfClass:[HakiosMetalTexture class]] &&
+		    ([(HakiosMetalTexture *)texture hakiosMemoryless] || store == MTLStoreActionDontCare))
+			_b2lDiscardMask |= 1u << i;   /* B1L-0486: DontCare too, guarded in panfrost_b2l_discard */
 
 		/* B2L (B1L-0245): resolved now, by a copy recorded at -endEncoding (Gallium's blit resolves). shortcut:
 		 * level 0, slice 0 of the resolve texture and the attachment's whole size; resolveLevel/Slice when asked. */
@@ -7282,6 +7356,7 @@ done:
 	 * (MTLRenderPassAttachmentDescriptorPrivate) and a pass that clears the depth and
 	 * loads the stencil is an ordinary pass.
 	 */
+	_b2lDontCare |= 1u << 16;   /* B2L (B1L-0486): the first draw of this pass, for panfrost_b2l_pass_start */
 	MTLRenderPassDepthAttachmentDescriptor *za = [descriptor depthAttachment];
 	MTLRenderPassStencilAttachmentDescriptor *sa = [descriptor stencilAttachment];
 	id ztex = [za texture];
@@ -7289,7 +7364,9 @@ done:
 	{   /* B2L (B1L-0329): the depth/stencil texture is dropped after the pass only when neither aspect is kept */
 		id zs = ztex != nil ? ztex : stex;
 		BOOL ml = [zs isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)zs hakiosMemoryless];
-		_b2lDiscardDepth = zs != nil && ml;   /* B1L-0333: memoryless only, as the colour attachments */
+		BOOL dc = (ztex == nil || [za storeAction] == MTLStoreActionDontCare) &&
+			  (stex == nil || [sa storeAction] == MTLStoreActionDontCare);   /* B1L-0486: both aspects dropped */
+		_b2lDiscardDepth = zs != nil && (ml || dc);
 	}
 
 	if (ztex != nil && stex != nil && ztex != stex) {

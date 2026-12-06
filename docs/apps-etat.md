@@ -13,13 +13,13 @@ Les causes viennent des rapports `.ips` du téléphone (`/private/var/containers
 | Bourse | charge à l'infini | pas encore étudié | — |
 | Localiser | plante | rapport à relever | — |
 | Maison | tout blanc | — | — |
-| Podcasts | plante | rapport à relever | — |
+| Podcasts | plante | dyld : « security policy does not allow @ path expansion » pour `@rpath/PodcastsPlaybackUI.framework` (le fichier est présent). Pendant une capture USB, notre réponse AMFI à dyld ne contenait que le bit 8 (variables de développement), sans `AT_PATH`. Toute app qui charge ses propres frameworks par `@rpath` mourait donc au lancement, mais seulement pendant les captures. | 0490 : bit 0 (`AT_PATH`) ajouté à cette réponse. À retester (Localiser, Livres, Forme, iTunes Store ont peut-être la même cause). |
 | Livres | plante | rapport à relever | — |
 | Forme | écran noir | — | — |
 | Aperçu | marche mal | — | — |
 | iTunes Store | écran noir | — | — |
 | Plans | interface là, rien ne charge | — | — |
-| Dictaphone | pas de micro | entrée audio pas faite | — |
+| Dictaphone | pas de micro, plante | Plantage : le test Metal injecté (`libb2l-metal-app.dylib`, B1L-0242) appelait `waitUntilCompleted` avec un périphérique Mesa nul, d'où `rwa_finish` qui lit l'adresse 0x8 (SIGSEGV). Micro : l'entrée audio n'est pas faite. | 0490 : injection coupée par défaut (`b2l_metal_app=1` pour la remettre). Garde « périphérique nul » dans `waitUntilCompleted` : à faire au prochain set Metal. Micro : à faire. |
 | Safari | marche, rendu au CPU | demande : rendu au GPU | — |
 
 ## Processus qui coûtent du CPU (journal 0488)
@@ -27,3 +27,10 @@ Les causes viennent des rapports `.ips` du téléphone (`/private/var/containers
 - Gros cœurs à 70–77 °C, bridés à 1,46 GHz.
 - backboardd : contention sur le verrou des workqueues GCD du noyau (`workq_unpark_continue`, `workq_park_and_unlock`).
 - Le copiage des os_log vers le Mac (`OS_ACTIVITY_DT_MODE`) ne vaut que pour les programmes démarrés port ouvert. Il gonfle nos mesures, pas l'usage sans câble.
+
+## CPU (0490)
+- Au repos (0489, 33 s mesurées avec `top`), tout le téléphone n'utilise que 2 % des 8 cœurs. `kernel_task` représente 16 % d'un cœur et backboardd 3 %.
+- Dans `kernel_task`, le profileur `b2l_prof` (B1L-0113) tournait toujours. Toutes les 2 ms, il prenait le verrou de la tâche backboardd et recopiait jusqu'à 8 cadres de pile de chacun de ses fils. 0490 l'éteint par défaut (boot-arg `b2l_prof=1` pour le rallumer). Gain à mesurer avec `top` après le flash.
+- `top` donne maintenant aussi les 12 fils de `kernel_task` qui coûtent le plus (lignes `usb: ktop`, adresse de continuation non glissée, à lire dans le dSYM).
+- Relances (lignes `B2L EXIT`) : `xpcproxy` statut 78 (64 fois et plus), `wifip2pd` statut 1, `fairplayd.H2` et `watchdogd` statut 0 (fin normale à la demande). La ligne `B2L SPAWNFAIL` de 0490 dira quel service `xpcproxy` ne peut pas lancer.
+- La valeur `mhz=26` de la ligne `B2L PWR` est fausse : `CMU_G3D` n'est pas mappé sur le 9820. Le GPU est réglé à 650 MHz par l'ACPM (`B2L GPU DVFS: request 650000 kHz ret=0`).

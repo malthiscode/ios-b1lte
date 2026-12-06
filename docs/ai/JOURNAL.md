@@ -281,3 +281,14 @@
   - Risque de clignotement, à confirmer à l'œil.
   - Verrou Mesa : 1067 ms d'attente sur 5 s dans cette fenêtre.
 - **Capture :** pas de jaune, et la même image qu'en 0487.
+
+## B1L-0489 et 0490 — apps et CPU (2026-12-06)
+- 0489 (flashé) : lignes `B2L EXIT` (fin de chaque processus : signal, statut, raison), commande `top` sur la console USB, réponse « sandboxé » aux services BlastDoor de Messages.
+- Mesure au repos sous 0489 : 2 % des 8 cœurs, dont `kernel_task` à 16 % d'un cœur.
+- 0490 (compilé, pas flashé) :
+  - profileur `b2l_prof` éteint par défaut (`b2l_prof=1`) ;
+  - fils de `kernel_task` ajoutés à `top` (`usb: ktop`) ;
+  - bit `AT_PATH` dans la réponse AMFI à dyld pendant les captures USB (cause du plantage de Podcasts) ;
+  - test Metal injecté dans Dictaphone coupé (`b2l_metal_app=1`) ;
+  - ligne `B2L SPAWNFAIL` pour les lancements refusés.
+- Détails : `docs/apps-etat.md`.

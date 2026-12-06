@@ -34,3 +34,6 @@ Les causes viennent des rapports `.ips` du téléphone (`/private/var/containers
 - `top` donne maintenant aussi les 12 fils de `kernel_task` qui coûtent le plus (lignes `usb: ktop`, adresse de continuation non glissée, à lire dans le dSYM).
 - Relances (lignes `B2L EXIT`) : `xpcproxy` statut 78 (64 fois et plus), `wifip2pd` statut 1, `fairplayd.H2` et `watchdogd` statut 0 (fin normale à la demande). La ligne `B2L SPAWNFAIL` de 0490 dira quel service `xpcproxy` ne peut pas lancer.
 - La valeur `mhz=26` de la ligne `B2L PWR` est fausse : `CMU_G3D` n'est pas mappé sur le 9820. Le GPU est réglé à 650 MHz par l'ACPM (`B2L GPU DVFS: request 650000 kHz ret=0`).
+- Mesure 0490 (flashé), 33 s au repos peu après le démarrage : `kernel_task` est à 10 % d'un cœur (16 % en 0489). Le reste vient presque tout du fil « thread call kernel-high » (9 %) : c'est le relevé de la console USB (`tick`, `redwood_dwc3.c`), toutes les 2 ms tant que le journal sort par le câble. Sans câble, il passe à 20 ms (écran allumé) ou 250 ms. La mesure gonfle donc ce poste.
+- `top` compte aussi les fils `idle #N` de `kernel_task` (cœurs au repos) : ils ne sont pas du travail.
+- `parsecd` a pris 55 % d'un cœur pendant 30 s juste après le démarrage, puis a disparu de la mesure suivante.

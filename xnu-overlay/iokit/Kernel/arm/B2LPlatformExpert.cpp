@@ -144,6 +144,32 @@ B2LPlatformExpert::start(IOService *provider)
         IOLog("B2L AUDIO: device tree /product/audio acoustic-id=8017 %s (nodes made %u)\n",on?(parent?"set":"FAILED"):"off (b2l_audio_adt=0)",made);
         if(parent)parent->release();
     }
+    /* B1L-0357: MobileGestalt's DeviceSupportsClosedLoopHaptics reads /product/haptics (DeviceTree.d94ap 23G90:
+     * closed-loop 1, supports-3rd-party-haptics 1); without it iOS plays no haptics (ios-pipa). Kill switch: b2l_haptic_adt=0. */
+    {
+        int on=1;PE_parse_boot_argn("b2l_haptic_adt",&on,sizeof(on));
+        IORegistryEntry *prod=on?IORegistryEntry::fromPath("/product",gIODTPlane):nullptr;
+        IORegistryEntry *h=prod?IORegistryEntry::fromPath("/product/haptics",gIODTPlane):nullptr;
+        if(prod&&!h){
+            h=new IORegistryEntry;
+            if(h&&!h->init()){h->release();h=nullptr;}
+            if(h){
+                h->setName("haptics");
+                OSData *n=OSData::withBytes("haptics",8);if(n){h->setProperty("name",n);n->release();}
+                if(!h->attachToParent(prod,gIODTPlane)){h->release();h=nullptr;}
+            }
+        }
+        if(h){
+            /* B1L-0360: the whole node of DeviceTree.d94ap, as ios-pipa copies it (0359: two properties, iOS sent nothing) */
+            static const uint32_t vals[3]={1,1,2};
+            static const char *const keys[3]={"closed-loop","supports-3rd-party-haptics","power-control-features"};
+            for(unsigned k=0;k<3;k++)if(!h->getProperty(keys[k])){OSData *v=OSData::withBytes(&vals[k],4);if(v){h->setProperty(keys[k],v);v->release();}}
+            if(!h->getProperty("controller-coeff-cal")){OSData *v=OSData::withBytes("syscfg/CLCL",12);if(v){h->setProperty("controller-coeff-cal",v);v->release();}}
+        }
+        IOLog("B2L HAPTIC: device tree /product/haptics %s\n",!on?"off (b2l_haptic_adt=0)":h?"set":"FAILED");
+        if(h)h->release();
+        if(prod)prod->release();
+    }
     uint32_t sleepDisabled=0;
     if(PE_get_default("sleep-disabled",&sleepDisabled,sizeof(sleepDisabled)) && sleepDisabled)
         IOLog("B2L PM: system sleep disabled until CPU suspend/resume support is available\n");

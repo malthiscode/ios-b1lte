@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-# B1L-0354/0355: B2LBattery.h's own I2C core against a simulated MAX77705, with a line held at every possible access.
+# B1L-0354: B2LBattery.h's own I2C core against a simulated MAX77705, with a line held at every possible access.
 # A register write (a data byte after the register number) must be impossible, whatever fails.
 import pathlib, subprocess, tempfile
 
@@ -18,6 +18,7 @@ static void b2l_batt_delay(unsigned);
 enum { IDLE, DEV, REG, DATA, SEND };
 static uint32_t mem[0x200];                 // the pin registers
 static uint32_t offs[2], pins[2], other;    // the bus under test; other: the bank's other pins at the start
+static b2l_batt_bus bus;
 static uint32_t nib(int l) { return (mem[offs[l]] >> (4 * pins[l])) & 0xf; }
 static int st, bits, byte_, ackPhase, pull, wasC, wasD, index_, reg_, addr_, writes, nackAt, acked, badRead;
 static long op, faultAt, faultLen;
@@ -53,7 +54,7 @@ static void step()
 			if (st == DEV) {
 				if (byte_ & 1) {
 					bool listed = false;
-					for (auto &r : b2l_batt_regs) listed |= r.addr == addr_ && r.reg == reg_;
+					for (unsigned i = 0; i < bus.count; ++i) listed |= bus.regs[i].addr == addr_ && bus.regs[i].reg == reg_; if (0) for (auto &r : b2l_batt_regs) listed |= r.addr == addr_ && r.reg == reg_;
 					badRead |= !listed;
 					st = SEND; index_ = 0; sendBit();
 				} else st = REG;
@@ -104,7 +105,7 @@ static int run(uint16_t *v, uint32_t boot, int nack = 0, long at = -1, long len 
 	for (int l = 0; l < 2; ++l) { start[offs[l]] = mem[offs[l]]; start[offs[l] + 4] = mem[offs[l] + 4]; }
 	st = IDLE; bits = byte_ = ackPhase = pull = writes = badRead = acked = 0;
 	nackAt = nack; op = 0; faultAt = at; faultLen = len; faultLine = which; wasC = wasD = 1;
-	b2l_batt_bus b = {};
+	b2l_batt_bus b = bus;
 	unsigned bad;
 	int e = b2l_batt_round(&b, v, &bad);
 	if (writes) { if (len > worst) worst = len; ++wrote; }
@@ -120,14 +121,14 @@ static void suite(long &cases)
 	uint16_t v[32];
 	for (uint32_t boot : { 0u, 2u, 1u, 0x32u }) {
 		assert(run(v, boot) == BATT_OK && !badRead);
-		for (unsigned i = 0; i < BATT_COUNT; ++i) {
-			addr_ = b2l_batt_regs[i].addr; reg_ = b2l_batt_regs[i].reg;
-			assert(v[i] == (b2l_batt_regs[i].len == 2 ? value(0) | value(1) << 8 : value(0)));
+		for (unsigned i = 0; i < bus.count; ++i) {
+			addr_ = bus.regs[i].addr; reg_ = bus.regs[i].reg;
+			assert(v[i] == (bus.regs[i].len == 2 ? value(0) | value(1) << 8 : value(0)));
 		}
 	}
 	run(v, 2);
 	long total = op;
-	for (int n = 1; n <= 3 * (int)BATT_COUNT; ++n) {
+	for (int n = 1; n <= 3 * (int)bus.count; ++n) {
 		uint16_t keep[32] = { 0x1234 };
 		assert(run(keep, 2, n) == BATT_NACK && keep[0] == 0x1234 && !badRead);
 	}
@@ -138,9 +139,49 @@ static void suite(long &cases)
 int main()
 {
 	long cases = 0;
-	offs[0] = B2L_BATT_SCL; offs[1] = B2L_BATT_SDA; pins[0] = pins[1] = 0; other = 0x22222220;
+	bus.off[0] = offs[0] = B2L_BATT_SCL; bus.off[1] = offs[1] = B2L_BATT_SDA; bus.pin[0] = pins[0] = bus.pin[1] = pins[1] = 0;
+	bus.regs = b2l_batt_regs; bus.count = BATT_COUNT; other = 0x22222220;
 	suite(cases);
+	// the torch bus: gpp6-0 SCL, gpp6-1 SDA, one bank, pins 2 and 3 in use by someone else
+	bus.off[0] = bus.off[1] = offs[0] = offs[1] = 0x40; bus.pin[0] = pins[0] = 0; bus.pin[1] = pins[1] = 1;
+	bus.regs = b2l_torch_regs; bus.count = TORCH_COUNT; other = 0x00001100 | 0x8;
+	suite(cases);
+	// B1L-0356: the torch's write, the only one: listed registers only, one data byte, never another register
+	{
+		uint16_t v[32];
+		run(v, 2);
+		long before = op;
+		b2l_batt_bus b = bus;
+		assert(b2l_torch_write(&b, 0x13, 0xff) == BATT_NACK && op == before);   // refused without touching the bus
+		writes = 0; wreg = wval = -1;
+		assert(b2l_torch_write(&b, 0x12, 0xc0) == BATT_OK && writes == 1 && wreg == 0x12 && wval == 0xc0);
+		for (int l = 0; l < 2; ++l) assert(mem[offs[l]] == start[offs[l]]);
+		long wcases = 0;
+		for (long at = 0; at <= 2000; ++at)
+			for (long len : { 1L, 3L, 5L, 8L, 40L, 1L << 30 })
+				for (int l = 0; l < 2; ++l, ++wcases) {
+					run(v, 2);
+					st = IDLE; bits = byte_ = ackPhase = pull = writes = 0; wreg = wval = -1;
+					op = 0; faultAt = at; faultLen = len; faultLine = l; wasC = wasD = 1;
+					b2l_batt_bus w = bus;
+					b2l_torch_write(&w, 0x14, 0x01);
+					assert(writes <= 1 && (writes == 0 || wreg == 0x14));
+				}
+		// B1L-0357: the vibrator's MCONFIG is the only other register writable; 0x66 0x02 (BIASEN) is not
+		before = op;
+		assert(b2l_i2c_write(&b, 0x66, 0x02, 0x00) == BATT_NACK && b2l_i2c_write(&b, 0x69, 0x10, 0) == BATT_NACK && op == before);
+		writes = 0; wreg = wval = -1;
+		assert(b2l_i2c_write(&b, 0x66, 0x10, 0xc2) == BATT_OK && writes == 1 && wreg == 0x10 && wval == 0xc2);
+		printf("torch write: ok, %ld held-line cases, never another register\n", wcases);
+	}
 
+	{   // B1L-0357: duty 50..75 %, never more (B2LHaptic.h's formula, copied here)
+		auto cmp = [](uint32_t cnt, uint32_t peak) { if (peak > 32767) peak = 32767; return cnt - (cnt / 2 + (uint32_t)((uint64_t)(cnt / 4) * peak / 32767)) - 1; };
+		for (uint32_t cnt : { 20u, 1269u, 65535u }) for (uint32_t p = 0; p < 70000; p += 7) {
+			uint32_t duty = cnt - cmp(cnt, p) - 1;
+			assert(duty * 100 >= cnt * 49 && duty * 100 <= cnt * 75 && cmp(cnt, p) < cnt);
+		}
+	}
 	uint16_t s[BATT_COUNT] = {};
 	assert(b2l_batt_ma(0xffff) == 0 && b2l_batt_ma(0xfd60) == -210 && b2l_batt_ma(672) == 210);
 	assert(b2l_batt_mv(55411) == 4328 && b2l_batt_centi(0x6400) == 10000 && b2l_batt_centi(0x3280) == 5050);

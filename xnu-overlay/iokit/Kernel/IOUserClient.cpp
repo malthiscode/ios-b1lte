@@ -2774,13 +2774,27 @@ static void
 b2l_iokit_trace_match(const char *what, OSDictionary *dict, bool found)
 {
 	char who[32];
-	if (!dict || !b2l_iokit_trace_wanted(who, sizeof(who))) {
+	/* B1L-0361 (haptics): any process's look-up of a haptics / AOP / SPU service, 200 lines at most, to find what
+	 * iOS 26 wants for its vibrations (0360: the plug-in's Actuator never started). */
+	static unsigned b2l_hap_lines, b2l_hap_calls;
+	bool hap = dict && b2l_hap_lines < 200 && b2l_hap_calls++ < 200000;
+	bool wanted = dict && b2l_iokit_trace_wanted(who, sizeof(who));
+	if (!dict || (!wanted && !hap)) {
 		return;
 	}
+	proc_selfname(who, sizeof(who));
 	OSSerialize *s = OSSerialize::withCapacity(512);
 	if (s && dict->serialize(s)) {
 		char text[300];
 		strlcpy(text, s->text(), sizeof(text));
+		if (!wanted) {
+			if (!strnstr(text, "aptic", sizeof(text)) && !strnstr(text, "AOP", sizeof(text)) && !strnstr(text, "SPU", sizeof(text)) &&
+			    !strnstr(text, "ctuator", sizeof(text)) && !strnstr(text, "Vibrat", sizeof(text))) {
+				OSSafeReleaseNULL(s);
+				return;
+			}
+			b2l_hap_lines++;
+		}
 		for (char *c = text; *c; c++) {
 			if (*c == '\n' || *c == '\t') {
 				*c = ' ';

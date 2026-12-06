@@ -41,3 +41,6 @@ vendor-audio/
 # Apple binaries extracted from the IPSW
 dyld_shared_cache*
 *.dylib
+
+# Private wallpaper of the old layout
+/userspace/wallpaper/

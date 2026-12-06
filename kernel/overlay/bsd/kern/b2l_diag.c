@@ -766,4 +766,45 @@ b2l_sc_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_DECL(_kern_redwood);
 SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_sc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_KERN | CTLFLAG_LOCKED,
     NULL, 0, b2l_sc_sysctl, "I", "B1L-0383: 1 counts backboardd's syscalls and Mach messages, 0 prints them");
+
+/* B1L-0489: EVERY USER PROCESS'S END, said in the kernel's log: name, pid, signal, exit status, the exit reason
+ * (namespace and code, as a crash report has them), how long it lived and who ended it. 0488's log showed three
+ * daemons started again 169 times each and nothing said why. A name seen often is said at its 1st, 2nd, 3rd, 4th, 8th,
+ * 16th... end. Called from exit_with_reason (bsd/kern/kern_exit.c). shortcut: 64 names counted, later ones always said. */
+#include <sys/reason.h>
+#include <sys/wait.h>
+static LCK_GRP_DECLARE(b2l_exit_grp, "b2l_exit");
+static LCK_MTX_DECLARE(b2l_exit_mu, &b2l_exit_grp);
+static struct { char name[MAXCOMLEN + 1]; unsigned n; } b2l_exit_seen[64];
+void b2l_exit_note(proc_t p, int rv, struct os_reason *reason);
+void
+b2l_exit_note(proc_t p, int rv, struct os_reason *reason)
+{
+    char name[MAXCOMLEN + 1];
+    unsigned n = 1;
+    struct timeval now, start = p->p_start;
+    proc_t by = current_proc();
+
+    strlcpy(name, proc_best_name(p), sizeof(name));
+    lck_mtx_lock(&b2l_exit_mu);
+    for (unsigned i = 0; i < 64; i++) {
+        if (b2l_exit_seen[i].n == 0) {
+            strlcpy(b2l_exit_seen[i].name, name, sizeof(b2l_exit_seen[i].name));
+        }
+        if (strcmp(b2l_exit_seen[i].name, name) == 0) {
+            n = ++b2l_exit_seen[i].n;
+            break;
+        }
+    }
+    lck_mtx_unlock(&b2l_exit_mu);
+    if (n > 4 && (n & (n - 1)) != 0) {
+        return;
+    }
+    microtime(&now);
+    int64_t ms = ((int64_t)now.tv_sec - start.tv_sec) * 1000 + ((int64_t)now.tv_usec - start.tv_usec) / 1000;
+    printf("B2L EXIT: %s[%d] signal %d status %d reason ns %u code 0x%llx after %lld ms, ended by %s[%d] (end %u of this name)\n",
+        name, proc_pid(p), WTERMSIG(rv), WEXITSTATUS(rv), reason != OS_REASON_NULL ? reason->osr_namespace : 0,
+        reason != OS_REASON_NULL ? (unsigned long long)reason->osr_code : 0ULL, ms, by != PROC_NULL ? proc_best_name(by) : "?",
+        by != PROC_NULL ? proc_pid(by) : -1, n);
+}
 #endif /* B2L_DIAG_HOST_TEST */

@@ -148,6 +148,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/proc_internal.h>   /* B1L-0377: proc_iterate (ps, pkill) */
+#include <sys/bsdtask_info.h>   /* B1L-0489: fill_taskprocinfo (top) */
 #include <sys/signalvar.h>     /* psignal */
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>   /* B1L-0376: kmem_alloc_contig, KMA_* (as b2l_ufs_transport.c) */
@@ -2050,6 +2051,87 @@ console_wchan_line(const char *line)
 {
 	con("%s", line);
 }
+/*
+ * B1L-0489: top -- the CPU time each process used since the last top (or since it started, the first time), the 15 that
+ * used most, and the total. Times come from the task's own counters (fill_taskprocinfo, as proc_pidinfo), not sampling.
+ * shortcut: 512 processes remembered; past that the rest count from their start.
+ */
+#define TOP_MAX 512
+static struct top_seen { int pid; uint64_t user, sys; } top_prev[TOP_MAX], top_now[TOP_MAX];
+static unsigned top_prev_n, top_now_n;
+static uint64_t top_prev_at;
+static int
+top_one(proc_t p, void *arg)
+{
+	(void)arg;
+	task_t t = proc_task(p);
+	struct proc_taskinfo_internal pti;
+
+	if (t == TASK_NULL || top_now_n >= TOP_MAX) {
+		return PROC_RETURNED;
+	}
+	bzero(&pti, sizeof(pti));
+	fill_taskprocinfo(t, &pti);
+	top_now[top_now_n].pid = proc_pid(p);
+	top_now[top_now_n].user = pti.pti_total_user;
+	top_now[top_now_n].sys = pti.pti_total_system;
+	top_now_n++;
+	return PROC_RETURNED;
+}
+static void
+console_top(void)
+{
+	uint64_t now = mach_absolute_time(), span_ns, all = 0;
+	static struct { int pid; uint64_t user, sys; } best[15];
+	unsigned nbest = 0;
+
+	top_now_n = 0;
+	proc_iterate(PROC_ALLPROCLIST, top_one, NULL, NULL, NULL);
+	for (unsigned i = 0; i < top_now_n; i++) {
+		uint64_t u = top_now[i].user, s = top_now[i].sys;
+		for (unsigned k = 0; k < top_prev_n; k++) {
+			if (top_prev[k].pid == top_now[i].pid && top_prev[k].user <= u && top_prev[k].sys <= s) {
+				u -= top_prev[k].user;
+				s -= top_prev[k].sys;
+				break;
+			}
+		}
+		all += u + s;
+		unsigned at = nbest;
+		while (at > 0 && best[at - 1].user + best[at - 1].sys < u + s) {
+			at--;
+		}
+		if (at < 15) {
+			for (unsigned k = (nbest < 15 ? nbest : 14); k > at; k--) {
+				best[k] = best[k - 1];
+			}
+			best[at].pid = top_now[i].pid;
+			best[at].user = u;
+			best[at].sys = s;
+			if (nbest < 15) {
+				nbest++;
+			}
+		}
+	}
+	absolutetime_to_nanoseconds(now - (top_prev_at ? top_prev_at : 0), &span_ns);
+	uint64_t all_ns;
+	absolutetime_to_nanoseconds(all, &all_ns);
+	con("usb: top: %u processes, %llu ms of CPU in %llu ms%s (8 cores: %llu%% of all)\n", top_now_n,
+	    all_ns / NSEC_PER_MSEC, span_ns / NSEC_PER_MSEC, top_prev_at ? "" : " (since boot: first top)",
+	    span_ns ? all_ns * 100 / 8 / span_ns : 0);
+	for (unsigned k = 0; k < nbest; k++) {
+		char name[64];
+		uint64_t u_ns, s_ns;
+		absolutetime_to_nanoseconds(best[k].user, &u_ns);
+		absolutetime_to_nanoseconds(best[k].sys, &s_ns);
+		proc_name(best[k].pid, name, sizeof(name));
+		con("usb: top %6d %-24s user %6llu ms  kernel %6llu ms  %3llu%% of a core\n", best[k].pid, name,
+		    u_ns / NSEC_PER_MSEC, s_ns / NSEC_PER_MSEC, span_ns ? (u_ns + s_ns) * 100 / span_ns : 0);
+	}
+	memcpy(top_prev, top_now, sizeof(top_now[0]) * top_now_n);
+	top_prev_n = top_now_n;
+	top_prev_at = now;
+}
 static void
 console_procs(const char *cmd, char *arg)
 {
@@ -2287,7 +2369,7 @@ console(char *line)
 		    "and TCP counts), wifi names [off] (DNS questions and answers, TCP connections, as they come), touch X Y "
 		    "[X2 Y2 [MS]] (a tap or a swipe, in thousandths of the screen), button lock|home|up|down (a press), usb [restart | "
 		    "drop MS | unplug MS | muic MS | vbus MS | watch on|off] (the link and the cable), return (end the run), "
-		    "ps, kill PID [SIG], pkill NAME [SIG] (9 by default; a daemon started again mirrors its os_log here), "
+		    "ps, top (CPU per process since the last top), kill PID [SIG], pkill NAME [SIG] (9 by default; a daemon started again mirrors its os_log here), "
 		    "ls|stat|mkdir|rm|rmdir PATH, mv FROM TO, get PATH, put PATH SIZE [MODE], "
 		    "sb launch ID|open URL|apps (SpringBoard's agent), lsreset [sb], reboot "
 		    "(B1L-0378; b1l-tools/b2l-usb.py does all of it)\n");
@@ -2297,6 +2379,8 @@ console(char *line)
 		    ring_dropped, n_events, n_shots, n_restarts);
 	} else if (strcmp(line, "ps") == 0 || strcmp(line, "kill") == 0 || strcmp(line, "pkill") == 0 || strcmp(line, "wchan") == 0) {
 		console_procs(line, arg);   /* B1L-0377 */
+	} else if (strcmp(line, "top") == 0) {
+		console_top();   /* B1L-0489 */
 	} else if (strcmp(line, "usb") == 0) {
 		console_usb(arg);
 	} else if (strcmp(line, "uptime") == 0) {

@@ -108,7 +108,7 @@ index a7b2742..9c7286f 100644
  	case SIOCGKEVFILT:
  		ev_pcb = (struct kern_event_pcb *) so->so_pcb;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index b5633e4..697dcbe 100644
+index b5633e4..1db08b1 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -77,6 +77,10 @@
@@ -122,7 +122,7 @@ index b5633e4..697dcbe 100644
  #include <sys/systm.h>
  #include <sys/ioctl.h>
  #include <sys/proc_internal.h>
-@@ -1647,6 +1651,24 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1647,6 +1651,32 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -144,10 +144,18 @@ index b5633e4..697dcbe 100644
 +	}
 +#endif
 +
++#if defined(ARM64_BOARD_CONFIG_B2L) && !XNU_TARGET_OS_OSX
++	/* B1L-0489: every user process's end in the kernel's log (bsd/kern/b2l_diag.c) */
++	if (proc_pid(p) > 1) {
++		extern void b2l_exit_note(proc_t p, int rv, struct os_reason *reason);
++		b2l_exit_note(p, rv, exit_reason);
++	}
++#endif
++
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1979,6 +2001,13 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1979,6 +2009,13 @@ proc_handle_critical_exit(proc_t p, int rv)
  
  	char *exit_reason_desc = exit_reason_get_string_desc(p->p_exit_reason);
  
@@ -161,7 +169,7 @@ index b5633e4..697dcbe 100644
  	if (p->p_exit_reason == OS_REASON_NULL) {
  		printf("pid %d exited -- no exit reason available -- (signal %d, exit %d)\n",
  		    proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv));
-@@ -2021,6 +2050,66 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -2021,6 +2058,66 @@ proc_handle_critical_exit(proc_t p, int rv)
  	}
  }
  
@@ -228,7 +236,7 @@ index b5633e4..697dcbe 100644
  void
  proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  {
-@@ -2036,7 +2125,21 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2036,7 +2133,21 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  	bool corpse_source = false;
  	task_t task = proc_task(p);
  

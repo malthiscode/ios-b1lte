@@ -2761,10 +2761,28 @@ b2l_txl_say(uint64_t now)
 	b2l_txl_since = now;
 }
 
+/* B2L (B1L-0476): a channel order other than RGBA is not applied by this driver (no swizzle in the compiler
+ * library yet); say who asks for one, with what, so the next step knows whether glyph masks depend on it. */
+static void
+b2l_swizzle_note(const char *where, MTLTextureSwizzleChannels sw, NSUInteger format, NSUInteger w, NSUInteger h)
+{
+	static unsigned said;
+
+	if ((sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue &&
+	     sw.alpha == MTLTextureSwizzleAlpha) || said >= 24) {
+		return;
+	}
+	said++;
+	rw_print("B2L SWIZZLE: %s asks r=%u g=%u b=%u a=%u for format %lu %lux%lu, drawn unswizzled\n", where,
+		 sw.red, sw.green, sw.blue, sw.alpha, (unsigned long)format, (unsigned long)w, (unsigned long)h);
+}
+
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
 	B2L_MESA_SCOPE();   /* B2L (B1L-0259) */
 	char why[256] = { 0 };
+
+	b2l_swizzle_note("texture", [descriptor swizzle], [descriptor pixelFormat], [descriptor width], [descriptor height]);
 
 	if (_mesa == NULL) {
 		rw_print("a texture needs the compiler library\n");
@@ -3510,6 +3528,7 @@ b2l_txl_say(uint64_t now)
  */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
+	b2l_swizzle_note("IOSurface texture", [d swizzle], [d pixelFormat], [d width], [d height]);
 	/* B2L (B1L-0135): how many imports this boot asked for and how many ended in nil --
 	 * the count is what says whether a missing image ever reached this path at all, which
 	 * the distinct-shape B2L IMPORT lines cannot say on their own. */
@@ -4849,7 +4868,7 @@ b2l_live_fault_install(void)
 			     slices:(NSRange)slices
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-	(void)swizzle;
+	b2l_swizzle_note("texture view", swizzle, format, [self width], [self height]);
 	return [self newTextureViewWithPixelFormat:format textureType:type levels:levels
 					    slices:slices];
 }

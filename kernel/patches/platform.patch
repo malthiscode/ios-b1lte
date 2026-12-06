@@ -1,0 +1,1880 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 559a9db..2090cfa 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -32,8 +32,66 @@
+  * Version 2.0.
+  */
+ 
++#include <pexpert/arm64/board_config.h>
++
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(B2L)
++    "   {"
++    "     'IOClass' = B2LPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch' = 'samsung,beyond2lte';"
++    "     'IOProbeScore' = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass' = B2LCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch' = 'b2l,boot-cpu';"
++    "   },"
++    "   {"
++    "     'IOClass' = AppleKeyStore;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleKeyStore;"
++    "   },"
++    "   {"
++    "     'IOClass' = IOCoreSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
++    "   },"
++    "   {"
++    "     'IOClass' = AppleCLCD;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch' = 'samsung,beyond2lte-display';"
++    "   },"
++    "   {"
++    "     'IOClass' = B2LHIDButtons;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = B2LHIDButtons;"
++    "   },"
++#if XNU_TARGET_OS_OSX
++    "   {'IOClass'=IOHIDSystem;'IOProviderClass'=IOResources;'IOMatchCategory'=IOHIDSystem;},"
++    "   {'IOClass'=B2LHIDPointer;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LHIDPointer;},"   /* B1L-0467 */
++    "   {'IOClass'=AppleM2ScalerCSCDriver;'IOProviderClass'=IOResources;'IOMatchCategory'=AppleM2ScalerCSCDriver;},"
++#endif
++    "   {"
++    "     'IOClass' = B2LHIDTouch;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = B2LHIDTouch;"
++    "   },"
++    "   {"
++    "     'IOClass' = IOWatchdog;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOWatchdog;"
++    "   },"
++    "   {'IOClass'=B2LInput;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LInput;},"
++    "   {'IOClass'=B2LWifi;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LWifi;},"
++    "   {'IOClass'=B2LBluetooth;'IOProviderClass'=IOResources;'IOMatchCategory'=B2LBluetooth;},"
++    "   {"
++    "     'IOClass' = AppleMobileFileIntegrity;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleMobileFileIntegrity;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6690846..eafdb97 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -77,6 +77,7 @@
+ #include <pexpert/pexpert.h>
+ 
+ #include <console/serial_protos.h>
++#include <arm64/b2l_early.h>
+ 
+ #if CONFIG_TELEMETRY
+ #include <kern/telemetry.h>
+@@ -356,8 +357,15 @@ arm_init(
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++#if defined(B2L)
++	b2l_early_init(args);
++	b2l_early_mark(1, "rebasing kernel");
++#endif
+ 	arm_slide_rebase_and_sign_image();
+ 
++#if defined(B2L)
++	b2l_early_mark(2, "static branch initialization");
++#endif
+ 	arm_static_if_init(args);
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+@@ -375,7 +383,13 @@ arm_init(
+ 	BootCpuData.jop_key = ml_default_jop_pid();
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
++#if defined(B2L)
++	b2l_early_mark(3, "platform initialization");
++#endif
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++#if defined(B2L)
++	b2l_early_mark(4, "platform initialized");
++#endif
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -458,6 +472,9 @@ arm_init(
+ 	}
+ #endif
+ 
++#if defined(B2L)
++	b2l_early_mark(5, "CPU topology");
++#endif
+ 	ml_parse_cpu_topology();
+ 
+ 
+@@ -494,6 +511,9 @@ arm_init(
+ 	rtclock_early_init();
+ 
+ 	kernel_debug_string_early("kernel_startup_bootstrap");
++#if defined(B2L)
++	b2l_early_mark(6, "kernel startup bootstrap");
++#endif
+ 	kernel_startup_bootstrap();
+ 
+ 	/*
+@@ -569,7 +589,14 @@ arm_init(
+ 	gDramSize = *dram_size;
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
++#if defined(B2L)
++	b2l_early_mark(7, "entering arm_vm_init");
++#endif
+ 	arm_vm_init(xmaxmem, args);
++#if defined(B2L)
++	b2l_early_mark(15, "arm_vm_init returned");
++	PE_init_printf(FALSE);
++#endif
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+@@ -582,7 +609,18 @@ arm_init(
+ 	PE_consistent_debug_inherit();
+ 
+ 	/* Setup debugging output. */
++#if defined(B2L)
++	b2l_early_mark(16, "initializing framebuffer serial sink");
++#endif
+ 	const unsigned int serial_exists = serial_init();
++#if defined(B2L)
++	b2l_early_mark(17, "framebuffer serial initialized");
++	if (serial_exists) {
++		serial_console_enabled = true;
++		(void)switch_to_serial_console();
++		disableConsoleOutput = FALSE;
++	}
++#endif
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 	kprintf("kprintf initialized\n");
+ 
+@@ -624,10 +662,12 @@ arm_init(
+ 		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
+ 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
+ 	}
++#if !defined(B2L)
+ 	PE_create_console();
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
++#endif
+ 
+ #if __arm64__
+ #if DEBUG
+@@ -701,6 +741,10 @@ arm_init_cpu(
+ 	cpu_data_t      *cpu_data_ptr,
+ 	uint64_t __unused hib_header_phys)
+ {
++#if defined(B2L)
++    extern void b2l_smp_checkpoint(unsigned, uintptr_t);
++    b2l_smp_checkpoint(9, (uintptr_t)cpu_data_ptr);
++#endif
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
+@@ -719,6 +763,9 @@ arm_init_cpu(
+ 
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++#if defined(B2L)
++    b2l_smp_checkpoint(10, (uintptr_t)cpu_data_ptr->cpu_active_thread);
++#endif
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs(false);
+@@ -755,8 +802,14 @@ arm_init_cpu(
+ #endif
+ 
+ 	cpu_machine_idle_init(FALSE);
++#if defined(B2L)
++    b2l_smp_checkpoint(11, (uintptr_t)cpu_data_ptr);
++#endif
+ 
+ 	cpu_init();
++#if defined(B2L)
++    b2l_smp_checkpoint(12, (uintptr_t)cpu_data_ptr);
++#endif
+ 
+ #ifdef  APPLETYPHOON
+ 	if ((cpus_defeatures & (0xF << 4 * cpu_data_ptr->cpu_number)) != 0) {
+@@ -767,6 +820,9 @@ arm_init_cpu(
+ 	 * drivers use mach_absolute_time() to implement rate control
+ 	 */
+ 	cpu_timebase_init(FALSE);
++#if defined(B2L)
++    b2l_smp_checkpoint(13, (uintptr_t)cpu_data_ptr);
++#endif
+ 
+ #if KPERF
+ 	/* kptimer_curcpu_up() must be called after cpu_timebase_init */
+@@ -786,6 +842,9 @@ arm_init_cpu(
+ 		commpage_update_timebase();
+ 	}
+ 	PE_init_cpu();
++#if defined(B2L)
++    b2l_smp_checkpoint(14, (uintptr_t)cpu_data_ptr);
++#endif
+ #if __arm64__
+ 	apt_msg_init_cpu();
+ #endif
+@@ -793,6 +852,9 @@ arm_init_cpu(
+ 	fiq_context_init(TRUE);
+ 	cpu_data_ptr->rtcPop = EndOfAllTime;
+ 	timer_resync_deadlines();
++#if defined(B2L)
++    b2l_smp_checkpoint(15, (uintptr_t)cpu_data_ptr);
++#endif
+ 
+ 	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr);
+ 	bool should_kprintf = processor_should_kprintf(processor, true);
+@@ -834,6 +896,10 @@ arm_init_cpu(
+ 	}
+ #endif
+ 
++
++#if defined(B2L)
++    b2l_smp_checkpoint(16, (uintptr_t)cpu_data_ptr);
++#endif
+ 	secondary_cpu_main(NULL);
+ }
+ 
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 53f9ce5..2d3877b 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -49,6 +49,9 @@
+ #include <arm/machine_cpu.h>
+ #include <arm/rtclock.h>
+ #include <arm64/proc_reg.h>
++#if defined(B2L)
++#include <arm64/b2l_cpu_affinity.h>
++#endif
+ #include <mach/processor_info.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+@@ -1311,3 +1314,90 @@ sleep_token_buffer_init(void)
+ 	}
+ }
+ #endif
++
++#if defined(B2L)
++/* CPU-private reset inputs for the board IOCPU provider. This function only
++ * publishes already-allocated XNU state; it never allocates firmware memory. */
++extern boot_args const_boot_args;
++bool
++b2l_prepare_cpu_start(unsigned cpu)
++{
++    if (cpu == 0 || cpu >= MAX_CPUS) return false;
++    cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++    if (!cdp || !ResetHandlerData.cpu_data_entries || !cdp->cpu_reset_handler)
++        return false;
++    CleanPoC_DcacheRegion((vm_offset_t)&const_boot_args, sizeof(const_boot_args));
++    CleanPoC_DcacheRegion((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++    CleanPoC_DcacheRegion((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++    CleanPoC_DcacheRegion((vm_offset_t)&CpuDataEntries[cpu], sizeof(CpuDataEntries[cpu]));
++    CleanPoC_DcacheRegion((vm_offset_t)cdp, sizeof(*cdp));
++    extern uint64_t b2l_smp_mailbox[MAX_CPUS][16];
++    CleanPoC_DcacheRegion((vm_offset_t)b2l_smp_mailbox[cpu], sizeof(b2l_smp_mailbox[cpu]));
++    __builtin_arm_dsb(DSB_SY);
++    return true;
++}
++
++bool
++b2l_cpu_signal_ready(unsigned cpu)
++{
++    if (cpu >= MAX_CPUS) return false;
++    cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++    return cdp && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
++}
++#endif
++
++#if defined(B2L)
++processor_t
++b2l_bind_cpu(processor_t processor)
++{
++    return thread_bind(processor);
++}
++#endif
++
++#if defined(B2L)
++uint64_t b2l_smp_mailbox[MAX_CPUS][16] __attribute__((aligned(128)));
++uint64_t b2l_smp_progress(unsigned cpu)
++{
++    if (cpu == 0 || cpu >= MAX_CPUS) return 0;
++    /* Each secondary writes its own dedicated line; CPU0 never dirties it. */
++    __asm__ volatile("dc ivac, %0; dsb sy" :: "r"(b2l_smp_mailbox[cpu]) : "memory");
++    return *(volatile uint64_t *)b2l_smp_mailbox[cpu];
++}
++#endif
++
++#if defined(B2L)
++/* Per-CPU diagnostic record, with no allocation, mutex or thread dependency. */
++void b2l_smp_checkpoint(unsigned stage, uintptr_t arg)
++{
++    int cpu = b2l_cpu_from_identity(__builtin_arm_rsr64("MPIDR_EL1"),__builtin_arm_rsr64("MIDR_EL1"));
++    if (cpu <= 0) return;
++    extern uint64_t b2l_smp_mailbox[MAX_CPUS][16];
++    uint64_t *m = b2l_smp_mailbox[cpu];
++    uintptr_t sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
++    m[1] = (uintptr_t)__builtin_return_address(0); m[2] = arg; m[3] = sp;
++    __atomic_store_n(&m[0], stage, __ATOMIC_RELEASE);
++    CleanPoC_DcacheRegion((vm_offset_t)m, 128);
++    __builtin_arm_dsb(DSB_SY);
++}
++bool b2l_smp_rejected(void)
++{
++    extern uint64_t b2l_smp_mailbox[MAX_CPUS][16];
++    __asm__ volatile("dc ivac, %0; dsb sy" :: "r"(&b2l_smp_mailbox[0][8]) : "memory");
++    return __atomic_load_n(&b2l_smp_mailbox[0][10], __ATOMIC_ACQUIRE) == 254;
++}
++void b2l_smp_dump(void)
++{
++    extern uint64_t b2l_smp_mailbox[MAX_CPUS][16];
++    extern void b2l_early_trace(const char *, ...);
++    if (b2l_smp_rejected())
++        b2l_early_trace("B2L REJECT: MPIDR=0x%llx MIDR=0x%llx\n",
++            b2l_smp_mailbox[0][8], b2l_smp_mailbox[0][9]);
++    for (unsigned cpu = 1; cpu < MAX_CPUS; ++cpu) {
++        uint64_t stage = b2l_smp_progress(cpu);
++        if (!stage) continue;
++        volatile uint64_t *m = b2l_smp_mailbox[cpu];
++        b2l_early_trace("B2L FIRST: cpu=%u stage=%llu lr=0x%llx\n arg=0x%llx sp=0x%llx\n",
++            cpu, stage, m[1], m[2], m[3]);
++    }
++}
++#endif
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+index a191eb3..526bd68 100644
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -317,6 +317,24 @@ LEXT(machine_load_context)
+ 	load_general_registers 	x1, 2
+ 	set_process_dependent_keys_and_sync_context	x0, x1, x2, x3, w4
+ 	mov		x0, #0								// Clear argument to thread_continue
++#if defined(B2L)
++    adrp x16, EXT(b2l_smp_mailbox)@page
++    add x16, x16, EXT(b2l_smp_mailbox)@pageoff
++    mrs x17, MPIDR_EL1
++    ubfx x17, x17, #8, #8
++    cmp x17, #6
++    b.hs Lb2l_context_record_done
++    add x16, x16, x17, lsl #7
++    str lr, [x16, #8]
++    str x0, [x16, #16]
++    mov x17, sp
++    str x17, [x16, #24]
++    mov x17, #18
++    str x17, [x16]
++    dc civac, x16
++    dsb sy
++Lb2l_context_record_done:
++#endif
+ 	cswitch_epilogue
+ 
+ /*
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 07143d5..70f0754 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -63,6 +63,9 @@
+ #include <kern/coalition.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/board_config.h>
++#if defined(B2L)
++#include <arm64/b2l_cpu_affinity.h>
++#endif
+ #include <kern/smr.h>
+ 
+ #include <IOKit/IOPlatformExpert.h>
+@@ -1248,7 +1251,11 @@ ml_parse_cpu_topology(void)
+ 		 * on the value provided by EDT. Instead, use the MPIDR value to see if we have
+ 		 * seen this exact cluster before. If so, then reuse that cluster ID for this CPU.
+ 		 */
+-#if HAS_CLUSTER
++#if defined(B2L)
++        /* Firmware CPU_ON IDs overlap across core microarchitectures.
++         * Scheduler clusters come from the validated board DT, not AFF1. */
++        uint32_t phys_cluster_id = (uint32_t)ml_readprop(child, "cluster-id", ML_READPROP_MANDATORY);
++#elif HAS_CLUSTER
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
+ #else
+ 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
+@@ -1446,6 +1453,11 @@ ml_get_cpu_number_local(void)
+ 
+ 	/* We identify the CPU based on the constant bits of MPIDR_EL1. */
+ 	MRS(mpidr_el1_value, "MPIDR_EL1");
++#if defined(B2L)
++    int target = b2l_cpu_from_identity(mpidr_el1_value,__builtin_arm_rsr64("MIDR_EL1"));
++    if (target < 0) panic("B2L CPU: unsupported local affinity 0x%llx", mpidr_el1_value);
++    mpidr_el1_value = (uint32_t)b2l_cpu_firmware_id((unsigned)target);
++#endif
+ 	cpu_id = ml_get_cpu_number((uint32_t)mpidr_el1_value);
+ 
+ 	assert(cpu_id <= (unsigned int)ml_get_max_cpu_number());
+@@ -1461,6 +1473,11 @@ ml_get_cluster_number_local()
+ 
+ 	/* We identify the cluster based on the constant bits of MPIDR_EL1. */
+ 	MRS(mpidr_el1_value, "MPIDR_EL1");
++#if defined(B2L)
++    int target = b2l_cpu_from_identity(mpidr_el1_value,__builtin_arm_rsr64("MIDR_EL1"));
++    if (target < 0) panic("B2L CPU: unsupported local affinity 0x%llx", mpidr_el1_value);
++    mpidr_el1_value = (uint32_t)b2l_cpu_firmware_id((unsigned)target);
++#endif
+ 	cluster_id = ml_get_cluster_number((uint32_t)mpidr_el1_value);
+ 
+ 	assert(cluster_id <= (unsigned int)ml_get_max_cluster_number());
+@@ -1650,6 +1667,10 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+     processor_t *processor_out, ipi_handler_t *ipi_handler_out,
+     perfmon_interrupt_handler_func *pmi_handler_out)
+ {
++#if defined(B2L)
++    extern void b2l_early_trace(const char *, ...);
++    b2l_early_trace("B2L REG: cpu=%u enter current=%d preempt=%d irq=%d\n", in_processor_info->log_id, cpu_number(), get_preemption_level(), ml_get_interrupts_enabled());
++#endif
+ 	cpu_data_t *this_cpu_datap = cpu_datap(in_processor_info->log_id);
+ 	assert3u(this_cpu_datap->cpu_number, ==, in_processor_info->log_id); /* from ml_bootstrap_processors() */
+ 
+@@ -1706,7 +1727,13 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
+ 	*processor_out = processor;
+ 	if (!is_boot_cpu) {
++#if defined(B2L)
++        b2l_early_trace("B2L REG: cpu=%u smr begin current=%d preempt=%d irq=%d\n", in_processor_info->log_id, cpu_number(), get_preemption_level(), ml_get_interrupts_enabled());
++#endif
+ 		smr_cpu_init(*processor_out);
++#if defined(B2L)
++        b2l_early_trace("B2L REG: cpu=%u smr done current=%d preempt=%d irq=%d\n", in_processor_info->log_id, cpu_number(), get_preemption_level(), ml_get_interrupts_enabled());
++#endif
+ 	}
+ 	*ipi_handler_out = cpu_signal_handler;
+ #if CONFIG_CPU_COUNTERS
+@@ -1751,7 +1778,13 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ #endif
+ 
+ 	if (!is_boot_cpu) {
++#if defined(B2L)
++        b2l_early_trace("B2L REG: cpu=%u random begin current=%d preempt=%d irq=%d\n", in_processor_info->log_id, cpu_number(), get_preemption_level(), ml_get_interrupts_enabled());
++#endif
+ 		random_cpu_init(this_cpu_datap->cpu_number);
++#if defined(B2L)
++        b2l_early_trace("B2L REG: cpu=%u random done current=%d preempt=%d irq=%d\n", in_processor_info->log_id, cpu_number(), get_preemption_level(), ml_get_interrupts_enabled());
++#endif
+ 		// now let next CPU register itself
+ 		OSIncrementAtomic((SInt32*)&real_ncpus);
+ 	}
+@@ -1766,7 +1799,13 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	 * It needs to be booted here for the boot processor to finish the
+ 	 * subsequent registerInterrupt operations and unblock the other cores.
+ 	 */
++#if defined(B2L)
++    b2l_early_trace("B2L REG: cpu=%u processor_boot begin current=%d preempt=%d irq=%d\n", in_processor_info->log_id, cpu_number(), get_preemption_level(), ml_get_interrupts_enabled());
++#endif
+ 	processor_boot(processor);
++#if defined(B2L)
++    b2l_early_trace("B2L REG: cpu=%u processor_boot done current=%d preempt=%d irq=%d\n", in_processor_info->log_id, cpu_number(), get_preemption_level(), ml_get_interrupts_enabled());
++#endif
+ #endif /* !USE_APPLEARMSMP */
+ 
+ 	return KERN_SUCCESS;
+@@ -3406,3 +3445,12 @@ ml_unsafe_kernel_text(void)
+ 	return false;
+ }
+ #endif /* DEVELOPMENT || DEBUG || CONFIG_DTRACE || CONFIG_CSR_FROM_DT */
++
++#if defined(B2L)
++boolean_t
++ml_device_is_prod_fused(void)
++{
++        /* This research target has no Apple production-fuse policy source. */
++        return FALSE;
++}
++#endif
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 6aa6fe4..0695f52 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -29,11 +29,18 @@
+ #include <arm64/asm.h>
+ #include <arm64/proc_reg.h>
+ #include <arm64/machine_machdep.h>
++#include <arm64/b2l_cpu_affinity.h>
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <mach_assert.h>
+ #include <machine/asm.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Exynos does not implement Apple's SoC-specific implementation registers. */
++.macro APPLY_TUNABLES midr, tmp1, tmp2
++.endmacro
++#else
+ #include <arm64/tunables/tunables.s>
++#endif
+ #include <arm64/exception_asm.h>
+ 
+ #if __ARM_KERNEL_PROTECT__
+@@ -42,6 +49,73 @@
+ 
+ 
+ 
++
++#if defined(B2L)
++/* Stackless bitmap text. PC-relative iso_font addressing works while executing
++ * at physical addresses and again through the identity bootstrap map. */
++.macro B2L_BOOT_TEXT text, ypos
++	ldr x9, [x20, #40]
++	and x9, x9, #~3
++	cbz x9, .Lb2l_text_end\@
++	ldr x10, [x20, #56]
++	ldr x11, [x20, #64]
++	cmp x11, #800
++	b.lo .Lb2l_text_end\@
++	ldr x4, [x20, #72]
++	cmp x4, #(\ypos + 48)
++	b.lo .Lb2l_text_end\@
++	mov x15, #2
++	cmp x11, #1200
++	b.lo .Lb2l_scale_ready\@
++	mov x15, #3
++.Lb2l_scale_ready\@:
++	mov x4, #\ypos
++	madd x14, x4, x10, x9
++	add x14, x14, #96
++	adrp x12, EXT(iso_font)@page
++	add x12, x12, EXT(iso_font)@pageoff
++	adr x13, .Lb2l_text_string\@
++.Lb2l_text_char\@:
++	ldrb w11, [x13], #1
++	cbz w11, .Lb2l_text_finished\@
++	add x11, x12, x11, lsl #4
++	mov x16, #16
++	mov x4, x14
++.Lb2l_text_glyph_row\@:
++	ldrb w17, [x11], #1
++	mov x5, x15
++.Lb2l_text_scale_y\@:
++	mov x6, x4
++	mov x18, #0
++.Lb2l_text_glyph_col\@:
++	lsr x8, x17, x18
++	and w8, w8, #1
++	neg w8, w8
++	mov x7, x15
++.Lb2l_text_scale_x\@:
++	str w8, [x6], #4
++	subs x7, x7, #1
++	b.ne .Lb2l_text_scale_x\@
++	add x18, x18, #1
++	cmp x18, #8
++	b.lo .Lb2l_text_glyph_col\@
++	add x4, x4, x10
++	subs x5, x5, #1
++	b.ne .Lb2l_text_scale_y\@
++	subs x16, x16, #1
++	b.ne .Lb2l_text_glyph_row\@
++	add x14, x14, x15, lsl #5
++	b .Lb2l_text_char\@
++.Lb2l_text_finished\@:
++	dsb sy
++	b .Lb2l_text_end\@
++.Lb2l_text_string\@:
++	.asciz "\text"
++	.p2align 2
++.Lb2l_text_end\@:
++.endmacro
++#endif
++
+ .macro MSR_VBAR_EL1_X0
+ #if defined(KERNEL_INTEGRITY_KTRR)
+ 	mov	x1, lr
+@@ -98,6 +172,70 @@
+  *	x20 - Boot args pointer
+  *	x21 - CPU data pointer
+  */
++#if defined(B2L)
++.macro B2L_CPU_INDEX logical, scratch, reject
++    mrs \scratch, MIDR_EL1
++    ubfx \scratch, \scratch, #24, #8
++    cmp \scratch, #0x53
++    b.eq .Lb2l_index_m4\@
++    cmp \scratch, #0x41
++    b.ne \reject
++    mrs \logical, MPIDR_EL1
++    ubfx \scratch, \logical, #16, #8
++    cbnz \scratch, \reject
++    ubfx \scratch, \logical, #32, #8
++    cbnz \scratch, \reject
++    tst \logical, #0xff
++    b.ne \reject
++    ubfx \logical, \logical, #8, #8
++    cmp \logical, #6
++    b.hs \reject
++    mrs \scratch, MIDR_EL1
++    ubfx \scratch, \scratch, #4, #12
++    cmp \logical, #4
++    b.hs .Lb2l_index_a75\@
++    cmp \scratch, #B2L_A55_PART
++    b.ne \reject
++    b .Lb2l_index_done\@
++.Lb2l_index_a75\@:
++    cmp \scratch, #B2L_A75_PART
++    b.ne \reject
++    b .Lb2l_index_done\@
++.Lb2l_index_m4\@:
++    mrs \logical, MPIDR_EL1
++    ubfx \scratch, \logical, #16, #8
++    cbnz \scratch, \reject
++    ubfx \scratch, \logical, #32, #8
++    cbnz \scratch, \reject
++    and \logical, \logical, #0xffff
++    sub \logical, \logical, #0x100
++    cmp \logical, #2
++    b.hs \reject
++    add \logical, \logical, #6
++    mrs \scratch, MIDR_EL1
++    ubfx \scratch, \scratch, #4, #12
++    cmp \scratch, #B2L_M4_PART
++    b.ne \reject
++.Lb2l_index_done\@:
++.endmacro
++
++.macro B2L_SMP_STAGE value
++    B2L_CPU_INDEX x17, x16, .Lb2l_stage_done\@
++    adrp x16, EXT(b2l_smp_mailbox)@page
++    add x16, x16, EXT(b2l_smp_mailbox)@pageoff
++    add x16, x16, x17, lsl #7
++    str lr, [x16, #8]
++    str x0, [x16, #16]
++    mov x17, sp
++    str x17, [x16, #24]
++    mov x17, #\value
++    str x17, [x16]
++    dc civac, x16
++    dsb sy
++.Lb2l_stage_done\@:
++.endmacro
++#endif
++
+ 	.text
+ 	.align 12
+ 	.globl EXT(LowResetVectorBase)
+@@ -127,7 +265,9 @@ LEXT(LowResetVectorBase)
+ LEXT(reset_vector)
+ 	// Preserve x0 for start_first_cpu, if called
+ 	// Unlock the core for debugging
++#if !defined(B2L)
+ 	msr		OSLAR_EL1, xzr
++#endif
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+ 
+ #if !(defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR))
+@@ -139,11 +279,21 @@ LEXT(reset_vector)
+ 
+ 
+ 
++#if defined(B2L)
++    B2L_SMP_STAGE 3
++#endif
+ 	// Process reset handlers
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
++#if defined(B2L)
++    /* MIDR distinguishes ARM raw0x100 from M4 raw0x100. */
++    B2L_CPU_INDEX x0, x15, Lb2l_secondary_bad_affinity
++    cmp x0, #6
++    b.lo Lb2l_reset_id_ready
++    add x0, x0, #250 /* logical6/7 -> firmware0x100/0x101 */
++Lb2l_reset_id_ready:
++#elif HAS_CLUSTER
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+@@ -162,6 +312,9 @@ Lnext_cpu_data_entry:
+ 	b.eq	Lskip_cpu_reset_handler				// Not found
+ 	b		Lcheck_cpu_data_entry	// loop
+ Lfound_cpu_data_entry:
++#if defined(B2L)
++    B2L_SMP_STAGE 4
++#endif
+ 
+ #ifdef APPLEEVEREST
+ 	/*
+@@ -289,6 +442,51 @@ LEXT(LowExceptionVectorBase)
+ LEXT(bootstrap_instructions)
+ 
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
++#if defined(B2L)
++/* Legacy PSCI CPU_ON physical entry: x0 is context, not boot_args.
++ * The proven S-Boot conduit enters secondaries at EL1. Do not reconfigure
++ * EL2 or firmware traps: unexpected entry levels stop before touching state.
++ * LowResetVectorBase resolves physical CPU data using MPIDR and XNU's
++ * already-published ResetHandlerData and cpu_reset_handler.
++ */
++	.align 2
++	.globl EXT(b2l_secondary_entry)
++LEXT(b2l_secondary_entry)
++	msr DAIFSet, #0xf
++	mrs x1, CurrentEL
++	cmp x1, #4
++	b.ne Lb2l_secondary_bad_el
++    /* Explicit EL1 affinity and MIDR gate, before CPU-data lookup.
++     * ARM and M4 expose different affinity layouts; raw0x100 overlaps. */
++    B2L_CPU_INDEX x1, x17, Lb2l_secondary_bad_affinity
++    cbz x1, Lb2l_secondary_bad_affinity
++Lb2l_part_accepted:
++    B2L_SMP_STAGE 1
++	msr SPSel, #1
++	B2L_SMP_STAGE 2
++	b EXT(LowResetVectorBase)
++Lb2l_secondary_bad_affinity:
++    adrp x16, EXT(b2l_smp_mailbox)@page
++    add x16, x16, EXT(b2l_smp_mailbox)@pageoff
++    mrs x17, MPIDR_EL1
++    and x17, x17, #0xffff
++    str x17, [x16, #64]
++    mrs x17, MIDR_EL1
++    str x17, [x16, #72]
++    mov x17, #254
++    str x17, [x16, #80]
++    add x17, x16, #64 /* identity/reject live in the second64-byte line */
++    dc civac, x17
++    dsb sy
++Lb2l_affinity_park:
++    wfe
++    b Lb2l_affinity_park
++Lb2l_secondary_bad_el:
++	B2L_SMP_STAGE 255
++	wfe
++	b Lb2l_secondary_bad_el
++#endif
++
+ 	.align 2
+ 	.globl EXT(resume_idle_cpu)
+ LEXT(resume_idle_cpu)
+@@ -299,6 +497,9 @@ LEXT(resume_idle_cpu)
+ 	.align 2
+ 	.globl EXT(start_cpu)
+ LEXT(start_cpu)
++#if defined(B2L)
++    B2L_SMP_STAGE 5
++#endif
+ 	adrp	lr, EXT(arm_init_cpu)@page
+ 	add		lr, lr, EXT(arm_init_cpu)@pageoff
+ 	b		start_cpu
+@@ -467,13 +668,45 @@ start_cpu:
+ 	.globl EXT(start_first_cpu)
+ LEXT(start_first_cpu)
+ 
+-	// Unlock the core for debugging
+-	msr		OSLAR_EL1, xzr
+-	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+-
+ 	mov		x20, x0
+ 	mov		x21, #0
+ 
++#if defined(B2L)
++	// First proof is before ANY system-register access.  Exynos security
++	// firmware may trap optional debug-register writes (including OSLAR).
++	// A large green rectangle appears near the bottom, outside the EFI log.
++	// x9..x14 are scratch; boot_args.Video starts at byte 40 in ABI v2.
++	ldr		x9, [x20, #40]
++	and		x9, x9, #~3
++	cbz		x9, Lb2l_entry_marker_done
++	ldr		x10, [x20, #56]
++	ldr		x11, [x20, #72]           // framebuffer height
++	sub		x11, x11, #96
++	mul		x11, x11, x10
++	add		x9, x9, x11
++	add		x9, x9, #32               // x=8, 32bpp
++	mov		w11, #0xff00              // green 128x64 entry marker
++	mov		x12, #64
++Lb2l_entry_marker_row:
++	mov		x13, #128
++Lb2l_entry_marker_pixel:
++	str		w11, [x9], #4
++	subs	x13, x13, #1
++	b.ne	Lb2l_entry_marker_pixel
++	sub		x9, x9, #512
++	add		x9, x9, x10
++	subs	x12, x12, #1
++	b.ne	Lb2l_entry_marker_row
++	dsb		sy
++Lb2l_entry_marker_done:
++	B2L_BOOT_TEXT "XNU ENTRY", 336
++#else
++	// Optional debug unlock on Apple platforms only.  There is no debug
++	// hardware dependency in the B2L first-boot path.
++	msr		OSLAR_EL1, xzr
++#endif
++	msr		DAIFSet, #(DAIFSC_ALL)     // Disable all interrupts
++
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+@@ -536,7 +769,11 @@ LEXT(start_first_cpu)
+ 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+ 	mov		x1, x25								// Start at V=P pagetable root
+ 	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
++#if defined(B2L)
++	mov x2, #(TTE_PGENTRIES * B2L_BOOTSTRAP_TABLE_PAGES)
++#else
+ 	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++#endif
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+@@ -620,6 +857,67 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++
++#if defined(B2L)
++	/* Map only the firmware-provided GOP scanout as device memory in TTBR0.
++	 * This does not expose its reserved pages as normal/allocatable RAM.
++	 * At most two additional L2 tables are needed for a <=32 MiB span. */
++	ldr x0, [x20, #40]
++	and x0, x0, #~3
++	cbz x0, Lb2l_fb_map_done
++	ldr x4, [x20, #56]
++	ldr x5, [x20, #72]
++	mul x4, x4, x5
++	cbz x4, Lb2l_fb_map_done
++	adds x4, x4, x0
++	b.cs Lb2l_fb_map_done
++	MOV64 x6, (ARM_TT_L2_SIZE - 1)
++	adds x4, x4, x6
++	b.cs Lb2l_fb_map_done
++	and x4, x4, #ARM_TTE_BLOCK_L2_MASK
++	and x0, x0, #ARM_TTE_BLOCK_L2_MASK
++	// Rounded blocks must remain inside the original DisplayReserved guard.
++	MOV64 x6, B2L_FB_RESERVED_BASE
++	cmp x0, x6
++	b.lo Lb2l_fb_map_done
++	MOV64 x6, (B2L_FB_RESERVED_BASE + B2L_FB_RESERVED_SIZE)
++	cmp x4, x6
++	b.hi Lb2l_fb_map_done
++	sub x5, x4, x0
++	MOV64 x6, (32 * 1024 * 1024)
++	cmp x5, x6
++	b.hi Lb2l_fb_map_done
++	lsr x6, x4, #39
++	cbnz x6, Lb2l_fb_map_done
++Lb2l_fb_map_block:
++	lsr x6, x0, #ARM_TT_L1_SHIFT
++	and x6, x6, #(TTE_PGENTRIES - 1)
++	add x6, x1, x6, lsl #TTE_SHIFT
++	ldr x7, [x6]
++	cbnz x7, Lb2l_fb_l2_exists
++	add x2, x2, PGBYTES
++	MOV64 x12, (PGBYTES * B2L_BOOTSTRAP_TABLE_PAGES)
++	add x12, x12, x25
++	cmp x2, x12
++	b.hs Lb2l_fb_map_done
++	orr x7, x2, #(ARM_TTE_TYPE_TABLE | ARM_TTE_VALID)
++	str x7, [x6]
++Lb2l_fb_l2_exists:
++	and x8, x7, #ARM_TTE_TABLE_MASK
++	and x9, x0, #ARM_TT_L2_INDEX_MASK
++	lsr x9, x9, #ARM_TT_L2_SHIFT
++	add x9, x8, x9, lsl #TTE_SHIFT
++	MOV64 x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr x11, x11, x0
++	str x11, [x9]
++	MOV64 x11, ARM_TT_L2_SIZE
++	add x0, x0, x11
++	cmp x0, x4
++	b.lo Lb2l_fb_map_block
++Lb2l_fb_map_done:
++	B2L_BOOT_TEXT "MMU PREP", 384
++#endif
++
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -752,6 +1050,13 @@ common_start:
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
++#if defined(B2L)
++	B2L_SMP_STAGE 6
++	cbnz x21, Lb2l_secondary_mmu_text_done
++	B2L_BOOT_TEXT "MMU ON", 432
++Lb2l_secondary_mmu_text_done:
++#endif
++
+ #if !VMAPPLE
+ 	MOV64	x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+@@ -813,6 +1118,9 @@ common_start:
+ 	mov	lr, x21
+ #endif
+ 
++#if defined(B2L)
++	B2L_BOOT_TEXT "ENTER C", 480
++#endif
+ 	// Return to arm_init()
+ 	ret
+ 
+@@ -834,6 +1142,9 @@ Ltrampoline:
+ 	.align 2
+ arm_init_tramp:
+ 	ARM64_JUMP_TARGET
++#if defined(B2L)
++	B2L_SMP_STAGE 7
++#endif
+ 	/* On a warm boot, the full kernel translation table is initialized in
+ 	 * addition to the bootstrap tables. The layout is as follows:
+ 	 *
+@@ -870,6 +1181,9 @@ arm_init_tramp:
+ 	bl		EXT(phystokv)
+ 
+ 	mov		lr, x19
++#if defined(B2L)
++	B2L_SMP_STAGE 8
++#endif
+ 
+ 	/* Return to arm_init() */
+ 	ret
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 648cb70..1fed4fc 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -102,6 +102,9 @@
+ 
+ #include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <arm64/b2l_early.h>
++#endif
+ 
+ #include "iso_font.c"
+ #if defined(XNU_TARGET_OS_OSX)
+@@ -150,7 +153,13 @@ static uint32_t gc_buffer_size;
+ 
+ 
+ LCK_GRP_DECLARE(vconsole_lck_grp, "vconsole");
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Early serial output does not attach the graphical console. Control paths
++ * still need real locks before IOKit can release or pause the display. */
++static LCK_TICKET_DECLARE(vcputc_lock, &vconsole_lck_grp);
++#else
+ static lck_ticket_t vcputc_lock;
++#endif
+ 
+ 
+ #define VCPUTC_LOCK_INIT()                              \
+@@ -472,8 +481,10 @@ static void
+ gc_initialize(struct vc_info * info)
+ {
+ 	if (gc_initialized == FALSE) {
+-		/* Init our lock */
++		/* B2L initializes this lock once at the standard LOCKS startup. */
++#if !defined(ARM64_BOARD_CONFIG_B2L)
+ 		VCPUTC_LOCK_INIT();
++#endif
+ 
+ 		gc_initialized = TRUE;
+ 	}
+@@ -1293,6 +1304,19 @@ static int vc_rendered_char_size = 0;
+ #define REN_MAX_DEPTH   32
+ static unsigned char vc_rendered_char[ISO_CHAR_HEIGHT * ((REN_MAX_DEPTH / 8) * ISO_CHAR_WIDTH)];
+ 
++/* XNU's built-in font is 8x16 regardless of the boot video UI scale.
++ * Expand actual glyph pixels and ALL cell geometry for B2L high-DPI panels.
++ * Non-B2L platforms retain their original dimensions and rendering paths. */
++#if defined(ARM64_BOARD_CONFIG_B2L)
++static unsigned int vc_b2l_text_scale = 1;
++#define VC_CHAR_WIDTH (ISO_CHAR_WIDTH * vc_b2l_text_scale)
++#define VC_CHAR_HEIGHT (ISO_CHAR_HEIGHT * vc_b2l_text_scale)
++#else
++#define VC_CHAR_WIDTH ISO_CHAR_WIDTH
++#define VC_CHAR_HEIGHT ISO_CHAR_HEIGHT
++#endif
++
++
+ #if defined(XNU_TARGET_OS_OSX)
+ #define CONFIG_VC_PROGRESS_METER_SUPPORT        1
+ #endif /* XNU_TARGET_OS_OSX */
+@@ -1336,7 +1360,7 @@ vc_clear_screen(unsigned int xx, unsigned int yy, unsigned int scrreg_top,
+ 		return;
+ 	}
+ 
+-	linelongs = vinfo.v_rowbytes * (ISO_CHAR_HEIGHT >> 2);
++	linelongs = vinfo.v_rowbytes * (VC_CHAR_HEIGHT >> 2);
+ 	rowline = vinfo.v_rowscanbytes >> 2;
+ 	rowlongs = vinfo.v_rowbytes >> 2;
+ 
+@@ -1611,6 +1635,39 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++static void
++vc_b2l_paint_char_scaled(unsigned int xx, unsigned int yy, unsigned char ch, int attrs)
++{
++	/* Render from the original bitmap so early boot works before the
++	 * optional rendered-font allocation. Replicate every pixel in X/Y. */
++	const unsigned char *glyph = iso_font + ch * ISO_CHAR_HEIGHT;
++	for (unsigned int y = 0; y < ISO_CHAR_HEIGHT; ++y) {
++		unsigned int bits = glyph[y];
++		if (attrs & ATTR_BOLD) {
++			bits |= bits << 1;
++		}
++		if ((attrs & ATTR_UNDER) && y == ISO_CHAR_HEIGHT - 1) {
++			bits = 0xff;
++		}
++		if (attrs & ATTR_REVERSE) {
++			bits ^= 0xff;
++		}
++		for (unsigned int dy = 0; dy < vc_b2l_text_scale; ++dy) {
++			uint32_t *row = (uint32_t *)(vinfo.v_baseaddr +
++			    (yy * VC_CHAR_HEIGHT + y * vc_b2l_text_scale + dy) * vinfo.v_rowbytes +
++			    xx * VC_CHAR_WIDTH * sizeof(uint32_t));
++			for (unsigned int x = 0; x < ISO_CHAR_WIDTH; ++x) {
++				uint32_t color = (bits & (1U << x)) ? vc_color_fore : vc_color_back;
++				for (unsigned int dx = 0; dx < vc_b2l_text_scale; ++dx) {
++					*row++ = color;
++				}
++			}
++		}
++	}
++}
++#endif
++
+ static void
+ vc_paint_char(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+     unsigned char ch_previous, int attrs_previous)
+@@ -1618,6 +1675,12 @@ vc_paint_char(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+ 	if (!vinfo.v_depth) {
+ 		return;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (vinfo.v_depth == 32 && vc_b2l_text_scale > 1) {
++		vc_b2l_paint_char_scaled(xx, yy, ch, attrs);
++		return;
++	}
++#endif
+ 
+ 	switch (vinfo.v_depth) {
+ 	case 8:
+@@ -1701,16 +1764,16 @@ static void
+ vc_reverse_cursor(unsigned int xx, unsigned int yy)
+ {
+ 	uint32_t *where;
+-	int line, col;
++	unsigned int line, col;
+ 
+ 	if (!vinfo.v_depth) {
+ 		return;
+ 	}
+ 
+ 	where = (uint32_t*)(vinfo.v_baseaddr +
+-	    (yy * ISO_CHAR_HEIGHT * vinfo.v_rowbytes) +
+-	    (xx /** ISO_CHAR_WIDTH*/ * vinfo.v_depth));
+-	for (line = 0; line < ISO_CHAR_HEIGHT; line++) {
++	    (yy * VC_CHAR_HEIGHT * vinfo.v_rowbytes) +
++	    (xx * VC_CHAR_WIDTH * ((vinfo.v_depth + 7) / 8)));
++	for (line = 0; line < VC_CHAR_HEIGHT; line++) {
+ 		switch (vinfo.v_depth) {
+ 		case 8:
+ 			where[0] = ~where[0];
+@@ -1722,7 +1785,7 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
+ 			}
+ 			break;
+ 		case 32:
+-			for (col = 0; col < 8; col++) {
++			for (col = 0; col < VC_CHAR_WIDTH; col++) {
+ 				where[col] = ~where[col];
+ 			}
+ 			break;
+@@ -1740,7 +1803,29 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ 		return;
+ 	}
+ 
+-	linelongs = vinfo.v_rowbytes * (ISO_CHAR_HEIGHT >> 2);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* The generic video_scroll helpers multiply a byte pointer difference
++	 * by four again. Use explicit physical-row byte counts on B2L; copying
++	 * bottom-to-top for downward scrolling preserves overlapping rows. */
++	if (vinfo.v_depth == 32) {
++		if (num <= 0 || scrreg_bottom <= scrreg_top ||
++		    scrreg_bottom > vinfo.v_rows || (unsigned int)num >= scrreg_bottom - scrreg_top) {
++			return;
++		}
++		unsigned int rows = (scrreg_bottom - scrreg_top - num) * VC_CHAR_HEIGHT;
++		unsigned int first = scrreg_top * VC_CHAR_HEIGHT;
++		unsigned int delta = num * VC_CHAR_HEIGHT;
++		for (unsigned int row = 0; row < rows; ++row) {
++			unsigned int y = first + rows - 1 - row;
++			void *src = (void *)(vinfo.v_baseaddr + y * vinfo.v_rowbytes);
++			void *dst = (void *)(vinfo.v_baseaddr + (y + delta) * vinfo.v_rowbytes);
++			memmove(dst, src, vinfo.v_rowscanbytes);
++		}
++		return;
++	}
++#endif
++
++	linelongs = vinfo.v_rowbytes * (VC_CHAR_HEIGHT >> 2);
+ 	rowline = vinfo.v_rowbytes >> 2;
+ 	rowscanline = vinfo.v_rowscanbytes >> 2;
+ 
+@@ -1751,7 +1836,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ 	i = (scrreg_bottom - scrreg_top) - num;
+ 
+ 	while (i-- > 0) {
+-		for (line = 0; line < ISO_CHAR_HEIGHT; line++) {
++		for (line = 0; line < VC_CHAR_HEIGHT; line++) {
+ 			/*
+ 			 * Only copy what is displayed
+ 			 */
+@@ -1774,7 +1859,29 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ 		return;
+ 	}
+ 
+-	linelongs = vinfo.v_rowbytes * (ISO_CHAR_HEIGHT >> 2);
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* The generic video_scroll helpers multiply a byte pointer difference
++	 * by four again. Use explicit physical-row byte counts on B2L; copying
++	 * bottom-to-top for downward scrolling preserves overlapping rows. */
++	if (vinfo.v_depth == 32) {
++		if (num <= 0 || scrreg_bottom <= scrreg_top ||
++		    scrreg_bottom > vinfo.v_rows || (unsigned int)num >= scrreg_bottom - scrreg_top) {
++			return;
++		}
++		unsigned int rows = (scrreg_bottom - scrreg_top - num) * VC_CHAR_HEIGHT;
++		unsigned int first = scrreg_top * VC_CHAR_HEIGHT;
++		unsigned int delta = num * VC_CHAR_HEIGHT;
++		for (unsigned int row = 0; row < rows; ++row) {
++			unsigned int y = first + row;
++			void *src = (void *)(vinfo.v_baseaddr + (y + delta) * vinfo.v_rowbytes);
++			void *dst = (void *)(vinfo.v_baseaddr + y * vinfo.v_rowbytes);
++			memmove(dst, src, vinfo.v_rowscanbytes);
++		}
++		return;
++	}
++#endif
++
++	linelongs = vinfo.v_rowbytes * (VC_CHAR_HEIGHT >> 2);
+ 	rowline = vinfo.v_rowbytes >> 2;
+ 	rowscanline = vinfo.v_rowscanbytes >> 2;
+ 
+@@ -1784,7 +1891,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ 	i = (scrreg_bottom - scrreg_top) - num;
+ 
+ 	while (i-- > 0) {
+-		for (line = 0; line < ISO_CHAR_HEIGHT; line++) {
++		for (line = 0; line < VC_CHAR_HEIGHT; line++) {
+ 			/*
+ 			 * Only copy what is displayed
+ 			 */
+@@ -1836,7 +1943,11 @@ static int8_t                   vc_uiscale = 1;
+ vc_progress_user_options        vc_progress_options;
+ vc_progress_user_options        vc_user_options;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++static SIMPLE_LOCK_DECLARE(vc_progress_lock, 0);
++#else
+ decl_simple_lock_data(, vc_progress_lock);
++#endif
+ 
+ #if defined(XNU_TARGET_OS_OSX)
+ static int                      vc_progress_withmeter = 3;
+@@ -2782,8 +2893,14 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
+ static void
+ vc_initialize(__unused struct vc_info * vinfo_p)
+ {
+-	vinfo.v_rows = vinfo.v_height / ISO_CHAR_HEIGHT;
+-	vinfo.v_columns = vinfo.v_width / ISO_CHAR_WIDTH;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* 1440-pixel beyond2lte GOP: 24x48 cells (60 columns).  A 1080/800
++	 * wide firmware mode uses 16x32 cells; tiny fallback modes stay 8x16. */
++	vc_b2l_text_scale = vinfo.v_depth != 32 ? 1 :
++	    (vinfo.v_width >= 1200 ? 3 : (vinfo.v_width >= 800 ? 2 : 1));
++#endif
++	vinfo.v_rows = vinfo.v_height / VC_CHAR_HEIGHT;
++	vinfo.v_columns = vinfo.v_width / VC_CHAR_WIDTH;
+ 	vinfo.v_rowscanbytes = ((vinfo.v_depth + 7) / 8) * vinfo.v_width;
+ 	vc_uiscale = vinfo.v_scale;
+ 	if (vc_uiscale > kMaxProgressData) {
+@@ -3057,6 +3174,25 @@ vcattach(void)
+ {
+ 	vm_initialized = TRUE;
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* Attach the real control/backend state without acquiring, clearing or
++	 * replaying the screen. The serial sink retains its early text history.
++	 * Reuse the bounded final mapping rather than map the GOP a second time. */
++	PE_Video early_video = PE_state.video;
++	early_video.v_baseAddr = b2l_early_virtual();
++	if (early_video.v_baseAddr == 0) {
++		panic("B2L console attach: early framebuffer unavailable");
++	}
++	early_video.v_offset = 0;
++	initialize_screen(&early_video, kPETextMode);
++	/* The early serial renderer already owns this scanout. Preserve it when
++	 * kernel_bootstrap_thread performs the initial acquire. A later explicit
++	 * release/acquire still follows the ordinary display-control lifecycle. */
++	gc_acquired = TRUE;
++	kprintf("B2L console: display controls attached; early history preserved\n");
++	return;
++#endif
++
+ #if defined(CONFIG_VC_PROGRESS_METER_SUPPORT)
+ 	const boot_args * bootargs  = (typeof(bootargs))PE_state.bootArgs;
+ 
+@@ -3077,7 +3213,10 @@ vcattach(void)
+ 	vc_progress_meter_end   = kProgressMeterEnd;
+ #endif /* defined(__x86_64__ */
+ #endif /* defined(CONFIG_VC_PROGRESS_METER_SUPPORT) */
++	/* B2L progress lock also belongs to standard LOCKS startup. */
++#if !defined(ARM64_BOARD_CONFIG_B2L)
+ 	simple_lock_init(&vc_progress_lock, 0);
++#endif
+ 
+ 	if (gc_graphics_boot == FALSE) {
+ 		long index;
+diff --git a/osfmk/kern/ast.c b/osfmk/kern/ast.c
+index 4bfc59a..29948f2 100644
+--- a/osfmk/kern/ast.c
++++ b/osfmk/kern/ast.c
+@@ -368,7 +368,9 @@ handle_user_asts_interrupts_enabled(ast_t reasons, thread_t thread, task_t task)
+ 		kpc_thread_ast_handler(thread);
+ #endif /* CONFIG_CPU_COUNTERS */
+ 		kperf_thread_ast_handler(thread);
++#if KPERF
+ 		thread->kperf_ast = 0;
++#endif
+ 	}
+ 
+ 	if (reasons & AST_RESET_PCS) {
+diff --git a/osfmk/kern/exclaves.c b/osfmk/kern/exclaves.c
+index 6247d29..5fafc02 100644
+--- a/osfmk/kern/exclaves.c
++++ b/osfmk/kern/exclaves.c
+@@ -73,7 +73,7 @@
+ /* External & generated headers */
+ #include <xrt_hosted_types/types.h>
+ 
+-#if __has_include(<Tightbeam/tightbeam.h>)
++#if __has_include(<Tightbeam/tightbeam.h>) && !defined(ARM64_BOARD_CONFIG_B2L)
+ #include <Tightbeam/tightbeam.h>
+ #include <Tightbeam/tightbeam_private.h>
+ #endif
+@@ -3328,7 +3328,7 @@ STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, exclaves_requirement_startup);
+ 
+ #endif /* CONFIG_EXCLAVES */
+ 
+-#if __has_include(<Tightbeam/tightbeam.h>)
++#if __has_include(<Tightbeam/tightbeam.h>) && !defined(ARM64_BOARD_CONFIG_B2L)
+ 
+ #include <Tightbeam/tightbeam.h>
+ 
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..07e89de 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -217,7 +217,9 @@ struct processor        PERCPU_DATA(processor);
+ static timer_call_func_t running_timer_funcs[] = {
+ 	[RUNNING_TIMER_QUANTUM] = thread_quantum_expire,
+ 	[RUNNING_TIMER_PREEMPT] = thread_preempt_expire,
++#if KPERF
+ 	[RUNNING_TIMER_KPERF] = kperf_timer_expire,
++#endif
+ 	[RUNNING_TIMER_PERFCONTROL] = perfcontrol_timer_expire,
+ };
+ static_assert(sizeof(running_timer_funcs) / sizeof(running_timer_funcs[0])
+@@ -1302,8 +1304,15 @@ void
+ processor_boot(
+ 	processor_t                     processor)
+ {
++#if defined(B2L)
++    extern void b2l_early_trace(const char *, ...);
++    b2l_early_trace("B2L BOOT: cpu=%d lock begin\n", processor->cpu_id);
++#endif
+ 	lck_mtx_lock(&cluster_powerdown_lock);
+ 	lck_mtx_lock(&processor_updown_lock);
++#if defined(B2L)
++    b2l_early_trace("B2L BOOT: cpu=%d locks held\n", processor->cpu_id);
++#endif
+ 
+ 	assert(!sched_is_in_sleep());
+ 	assert(!sched_is_cpu_init_completed());
+@@ -1322,11 +1331,23 @@ processor_boot(
+ 	 *	Create the idle processor thread.
+ 	 */
+ 	if (processor->idle_thread == THREAD_NULL) {
++#if defined(B2L)
++        b2l_early_trace("B2L BOOT: cpu=%d idle thread begin\n", processor->cpu_id);
++#endif
+ 		idle_thread_create(processor, processor_start_thread);
++#if defined(B2L)
++        b2l_early_trace("B2L BOOT: cpu=%d idle thread done\n", processor->cpu_id);
++#endif
+ 	}
+ 
+ 	if (processor->processor_self == IP_NULL) {
++#if defined(B2L)
++        b2l_early_trace("B2L BOOT: cpu=%d IPC begin\n", processor->cpu_id);
++#endif
+ 		ipc_processor_init(processor);
++#if defined(B2L)
++        b2l_early_trace("B2L BOOT: cpu=%d IPC done\n", processor->cpu_id);
++#endif
+ 	}
+ 
+ 	if (processor == master_processor) {
+@@ -1334,9 +1355,15 @@ processor_boot(
+ 
+ 		ml_cpu_power_enable(processor->cpu_id);
+ 
++#if defined(B2L)
++        b2l_early_trace("B2L BOOT: cpu=%d bind begin\n", processor->cpu_id);
++#endif
+ 		processor_t prev = thread_bind(processor);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 
++#if defined(B2L)
++        b2l_early_trace("B2L BOOT: cpu=%d cpu_start begin\n", processor->cpu_id);
++#endif
+ 		cpu_start(processor->cpu_id);
+ 
+ 		assert(processor->state == PROCESSOR_RUNNING);
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index c977c98..1c4bbd7 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -970,6 +970,11 @@ secondary_cpu_main(void *machine_param)
+ 
+ 	thread->parameter = machine_param;
+ 
++
++#if defined(B2L)
++    extern void b2l_smp_checkpoint(unsigned, uintptr_t);
++    b2l_smp_checkpoint(17, (uintptr_t)thread);
++#endif
+ 	load_context(thread);
+ 	/*NOTREACHED*/
+ }
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 504b3fa..d6438ff 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -279,6 +279,101 @@ early_random(void)
+ 	return result;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Register the real built-in HMAC-SHA256 DRBG before allocator initialization.
++ * This registers only the kernel PRNG, not unrelated corecrypto services.
++ * Boot entropy validation and entropy health tests remain unchanged. */
++#include <kern/startup.h>
++static LCK_GRP_DECLARE(b2l_prng_group, "b2l-prng");
++static LCK_MTX_DECLARE(b2l_prng_lock, &b2l_prng_group);
++static struct cckprng_ctx b2l_prng_ctx;
++static const struct ccdrbg_nisthmac_custom b2l_prng_custom = {
++	.di = &ccsha256_ltc_di, .strictFIPS = 0,
++};
++static cckprng_getentropy b2l_getentropy;
++static void *b2l_getentropy_arg;
++static unsigned b2l_max_ngens;
++static bool b2l_generators[MAX_CPUS];
++
++static struct ccdrbg_state *b2l_prng_state(struct cckprng_ctx *ctx)
++{
++	return (struct ccdrbg_state *)ctx->drbg_state;
++}
++static void b2l_prng_check(int result)
++{
++	if (result != CCDRBG_STATUS_OK) panic("B2L HMAC DRBG error %d", result);
++}
++static void
++b2l_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned max_ngens,
++    size_t seed_nbytes, const void *seed, size_t nonce_nbytes, const void *nonce,
++    cckprng_getentropy getentropy, void *getentropy_arg)
++{
++	assert(max_ngens > 0 && max_ngens <= MAX_CPUS);
++	ccdrbg_factory_nisthmac(&ctx->drbg_info, &b2l_prng_custom);
++	assert(ctx->drbg_info.size <= sizeof(ctx->drbg_state));
++	const char personalization[] = "xnu b2l kernel random";
++	b2l_prng_check(ccdrbg_init(&ctx->drbg_info, b2l_prng_state(ctx), seed_nbytes,
++	    seed, nonce_nbytes, nonce, sizeof(personalization) - 1, personalization));
++	b2l_getentropy = getentropy; b2l_getentropy_arg = getentropy_arg;
++	b2l_max_ngens = max_ngens;
++}
++static void
++b2l_prng_init(struct cckprng_ctx *ctx, size_t seed_nbytes, const void *seed,
++    size_t nonce_nbytes, const void *nonce, cckprng_getentropy getentropy, void *arg)
++{
++	b2l_prng_init_with_getentropy(ctx, MAX_CPUS, seed_nbytes, seed,
++	    nonce_nbytes, nonce, getentropy, arg);
++}
++static void b2l_prng_initgen(struct cckprng_ctx *ctx __unused, unsigned index)
++{
++	lck_mtx_lock(&b2l_prng_lock);
++	assert(index < b2l_max_ngens && !b2l_generators[index]);
++	b2l_generators[index] = true;
++	lck_mtx_unlock(&b2l_prng_lock);
++}
++static void b2l_prng_reseed(struct cckprng_ctx *ctx, size_t size, const void *seed)
++{
++	lck_mtx_lock(&b2l_prng_lock);
++	b2l_prng_check(ccdrbg_reseed(&ctx->drbg_info, b2l_prng_state(ctx), size, seed, 0, NULL));
++	lck_mtx_unlock(&b2l_prng_lock);
++}
++static void b2l_prng_refresh(struct cckprng_ctx *ctx)
++{
++	if (!lck_mtx_try_lock(&b2l_prng_lock)) return;
++	uint8_t entropy[CCKPRNG_ENTROPY_SIZE];
++	size_t size = sizeof(entropy);
++	int32_t samples = b2l_getentropy(&size, entropy, b2l_getentropy_arg);
++	if (samples < 0) panic("B2L PRNG entropy health test failed");
++	/* XNU 12377's SHA512 conditioner requires 512+64 accepted samples. */
++	if (samples >= 512 + 64) {
++		assert(size >= SEED_SIZE && size <= sizeof(entropy));
++		b2l_prng_check(ccdrbg_reseed(&ctx->drbg_info, b2l_prng_state(ctx), size, entropy, 0, NULL));
++	}
++	cc_clear(sizeof(entropy), entropy);
++	lck_mtx_unlock(&b2l_prng_lock);
++}
++static void b2l_prng_generate(struct cckprng_ctx *ctx, unsigned index, size_t size, void *out)
++{
++	assert(size <= CCKPRNG_GENERATE_MAX_NBYTES);
++	lck_mtx_lock(&b2l_prng_lock);
++	assert(index < b2l_max_ngens && b2l_generators[index]);
++	b2l_prng_check(ccdrbg_generate(&ctx->drbg_info, b2l_prng_state(ctx), size, out, 0, NULL));
++	lck_mtx_unlock(&b2l_prng_lock);
++}
++__startup_func static void b2l_prng_startup(void)
++{
++	(void)early_random(); /* Populate boot-derived seeds before registration. */
++	const struct cckprng_funcs funcs = {
++		.init = b2l_prng_init, .initgen = b2l_prng_initgen,
++		.reseed = b2l_prng_reseed, .refresh = b2l_prng_refresh,
++		.generate = b2l_prng_generate, .init_with_getentropy = b2l_prng_init_with_getentropy,
++	};
++	register_and_init_prng(&b2l_prng_ctx, &funcs);
++	kprintf("B2L PRNG: boot-seeded HMAC-SHA256 registered\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, b2l_prng_startup);
++#endif
++
+ static void
+ read_random_generate(uint8_t *buffer, size_t numbytes);
+ 
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 3ad743f..31854a7 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -12,7 +12,192 @@
+ #include <pexpert/arm64/board_config.h>
+ 
+ 
+-#if HAS_GIC_V3
++#if defined(B2L)
++#include <kern/cpu_number.h>
++extern bool b2l_cpu_signal_ready(unsigned cpu);
++#include "b2l_gic_target.h"
++/*
++ * Exynos 9820 exposes the GICv2 non-secure CPU interface.  The architected
++ * virtual timer is PPI 27 and is delivered as IRQ (Group 1), not Apple FIQ.
++ * Firmware retains the secure-world distributor configuration.
++ */
++static vm_offset_t b2l_gicd;
++static vm_offset_t b2l_gicc;
++static uint64_t b2l_timer_irqs[MAX_CPUS];
++static uint64_t b2l_signal_irqs[MAX_CPUS];
++static unsigned b2l_gic_targets[MAX_CPUS];
++
++static uint32_t
++b2l_gic_read(vm_offset_t base, unsigned offset)
++{
++	return *(volatile uint32_t *)(base + offset);
++}
++
++static void
++b2l_gic_write(vm_offset_t base, unsigned offset, uint32_t value)
++{
++	*(volatile uint32_t *)(base + offset) = value;
++}
++
++uint32_t
++b2l_irq_ack(void)
++{
++	return b2l_gic_read(b2l_gicc, 0x00c); /* GICC_IAR, preserve SGI source bits */
++}
++
++void
++b2l_irq_eoi(uint32_t iar)
++{
++	b2l_gic_write(b2l_gicc, 0x010, iar);
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++b2l_send_self_ipi(void)
++{
++	__builtin_arm_dsb(DSB_ISHST);
++	b2l_gic_write(b2l_gicd, 0xf00, (2U << 24) | 1U);
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++b2l_send_ipi(unsigned cpu)
++{
++    if (cpu >= MAX_CPUS) panic("B2L GIC: invalid IPI CPU");
++    unsigned target = __atomic_load_n(&b2l_gic_targets[cpu], __ATOMIC_ACQUIRE);
++    unsigned sgir = b2l_gic_sgir(target);
++    if (!sgir) panic("B2L GIC: target CPU has not initialized its interface");
++    __builtin_arm_dsb(DSB_ISHST);
++    b2l_gic_write(b2l_gicd, 0xf00, sgir);
++    __builtin_arm_dsb(DSB_SY);
++}
++
++void
++b2l_irq_record(unsigned intid)
++{
++    unsigned cpu = cpu_number();
++    if (cpu >= MAX_CPUS) panic("B2L GIC: interrupt on unexpected CPU");
++    if (intid == B2L_TIMER_INTID)
++        __atomic_add_fetch(&b2l_timer_irqs[cpu], 1, __ATOMIC_RELAXED);
++    else if (intid == 1)
++        __atomic_add_fetch(&b2l_signal_irqs[cpu], 1, __ATOMIC_RELAXED);
++}
++
++uint64_t
++b2l_cpu_irq_count(unsigned cpu, boolean_t timer)
++{
++    if (cpu >= MAX_CPUS) return 0;
++    return __atomic_load_n(timer ? &b2l_timer_irqs[cpu] : &b2l_signal_irqs[cpu], __ATOMIC_ACQUIRE);
++}
++
++bool
++b2l_cpu_ipi_ready(unsigned cpu)
++{
++    if (cpu >= MAX_CPUS || !b2l_cpu_irq_count(cpu, FALSE)) return false;
++    return b2l_cpu_signal_ready(cpu);
++}
++
++uint64_t
++b2l_irq_count(boolean_t timer)
++{
++    uint64_t total = 0;
++    for (unsigned i = 0; i < MAX_CPUS; ++i) total += b2l_cpu_irq_count(i, timer);
++    return total;
++}
++
++/* B1L-0385: one SPI on or off (GICv2 ISENABLER/ICENABLER), Group 1 like the timer, priority 0xa0, to CPU 0; its
++ * trigger (ICFGR) left as the boot set it. Only sleh_irq's known INTIDs may be turned on: others panic there. */
++bool
++b2l_gic_spi(unsigned intid, bool on)
++{
++    unsigned target = __atomic_load_n(&b2l_gic_targets[0], __ATOMIC_ACQUIRE);
++    if (b2l_gicd == 0 || intid < 32 || intid >= 1020 || !b2l_gic_valid_target(target, 0))
++        return false;
++    if (!on) {
++        b2l_gic_write(b2l_gicd, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
++        __builtin_arm_dsb(DSB_SY);
++        return true;
++    }
++    b2l_gic_write(b2l_gicd, 0x080 + (intid / 32) * 4, b2l_gic_read(b2l_gicd, 0x080 + (intid / 32) * 4) | (1U << (intid % 32)));
++    *(volatile uint8_t *)(b2l_gicd + 0x400 + intid) = 0xa0;
++    *(volatile uint8_t *)(b2l_gicd + 0x800 + intid) = (uint8_t)target;
++    __builtin_arm_dsb(DSB_SY);
++    b2l_gic_write(b2l_gicd, 0x100 + (intid / 32) * 4, 1U << (intid % 32));
++    __builtin_arm_dsb(DSB_SY);
++    return true;
++}
++
++void
++pe_init_fiq(void)
++{
++    unsigned cpu = cpu_number();
++    if (cpu >= MAX_CPUS) panic("B2L GIC: unsupported CPU topology");
++    if (b2l_gicd == 0 && cpu != 0)
++        panic("B2L GIC: CPU0 did not publish controller mappings");
++    if (b2l_gicd == 0) {
++        DTEntry entry;
++		const void *prop;
++		unsigned size;
++		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
++		    SecureDTGetProperty(entry, "reg", &prop, &size) != kSuccess ||
++		    size != 4 * sizeof(uint64_t)) {
++			panic("B2L GIC: missing GICv2 MMIO ranges");
++		}
++		const uint64_t *reg = prop;
++		uint64_t soc = pe_arm_get_soc_base_phys();
++		/* Refuse an unrelated firmware tree before touching controller MMIO. */
++		if (soc + reg[0] != B2L_GICD_PA || soc + reg[2] != B2L_GICC_PA ||
++		    reg[1] != 0x1000 || reg[3] != 0x1000) {
++			panic("B2L GIC: unexpected Exynos 9820 register ranges");
++		}
++		b2l_gicd = ml_io_map(soc + reg[0], reg[1]);
++		b2l_gicc = ml_io_map(soc + reg[2], reg[3]);
++		if (!b2l_gicd || !b2l_gicc) {
++			panic("B2L GIC: cannot map controller");
++		}
++		/* No peripheral drivers exist in the first-boot target.  Mask stale
++		 * non-secure firmware SPIs; secure interrupt bits are RAZ/WI here. */
++		unsigned banks = (b2l_gic_read(b2l_gicd, 0x004) & 31U) + 1;
++		for (unsigned bank = 1; bank < banks; ++bank) {
++			b2l_gic_write(b2l_gicd, 0x180 + bank * 4, UINT32_MAX);
++			b2l_gic_write(b2l_gicd, 0x280 + bank * 4, UINT32_MAX);
++		}
++	}
++    /* ITARGETSR0 is banked on GICv2 and reports this physical CPU's target
++     * bit. Firmware/SoC topology need not number these like MPIDR Aff0. */
++    /* Like Linux gic_get_cpumask, scan all banked SGI/PPI targets:
++     * an implementation may expose zero in the first ITARGETSR byte. */
++    unsigned target = 0, other = 0;
++    for (unsigned offset = 0; !target && offset < 32; offset += 4)
++        target = b2l_gic_target_word(b2l_gic_read(b2l_gicd, 0x800 + offset));
++    for (unsigned i = 0; i < MAX_CPUS; ++i)
++        if (i != cpu) other |= __atomic_load_n(&b2l_gic_targets[i], __ATOMIC_ACQUIRE);
++    if (!b2l_gic_valid_target(target, other))
++        panic("B2L GIC: cpu=%u invalid target=0x%x other=0x%x", cpu, target, other);
++    __atomic_store_n(&b2l_gic_targets[cpu], target, __ATOMIC_RELEASE);
++    const uint32_t sources = (1U << B2L_TIMER_INTID) | (1U << 1);
++	b2l_gic_write(b2l_gicd, 0x180, UINT32_MAX); /* banked PPI/SGI masks */
++	b2l_gic_write(b2l_gicd, 0x080,
++	    b2l_gic_read(b2l_gicd, 0x080) | sources); /* Group 1 */
++	b2l_gic_write(b2l_gicd, 0x280, sources);
++	/* Banked priorities: SGI1 and virtual timer PPI27. */
++	*(volatile uint8_t *)(b2l_gicd + 0x401) = 0x80;
++	*(volatile uint8_t *)(b2l_gicd + 0x400 + B2L_TIMER_INTID) = 0xa0;
++	b2l_gic_write(b2l_gicd, 0x100, sources);
++	b2l_gic_write(b2l_gicc, 0x004, 0xff); /* priority mask */
++	b2l_gic_write(b2l_gicc, 0x008, 0);    /* no priority grouping */
++	/* Non-secure bit0 is EnableGrp1; bit9 selects split EOI/deactivate.
++	 * Use combined EOI so GICC_EOIR deactivates as well as drops priority. */
++	b2l_gic_write(b2l_gicc, 0x000,
++	    (b2l_gic_read(b2l_gicc, 0x000) & ~(1U << 9)) | 1U);
++	b2l_gic_write(b2l_gicd, 0x000,
++	    b2l_gic_read(b2l_gicd, 0x000) | 1U);
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++	kprintf("B2L GIC: GICv2 IRQ ready, timer=%u, SGI=1, CNTFRQ=%llu Hz\n",
++	    B2L_TIMER_INTID, __builtin_arm_rsr64("CNTFRQ_EL0"));
++}
++#elif HAS_GIC_V3
+ #define GICR_WAKE_TIMEOUT_NS (1000000000ULL) // timeout for redistributor wakeup (default 1s)
+ MACHINE_TIMEOUT(gicr_wake_timeout_ns, "gicr-wake-timeout", GICR_WAKE_TIMEOUT_NS, MACHINE_TIMEOUT_UNIT_NSEC, NULL);
+ 
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 937ce42..36dc8da 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -49,6 +49,23 @@ pe_identify_machine(boot_args * bootArgs)
+ 	/* Clear the gPEClockFrequencyInfo struct */
+ 	bzero((void *)&gPEClockFrequencyInfo, sizeof(clock_frequency_info_t));
+ 
++#if defined(B2L)
++	/* The architected counter is independent of CPU and bus DVFS clocks.
++	 * No Samsung clock driver is present yet: leave those unknown (zero)
++	 * rather than publish CNTFRQ as a fictitious CPU/bus frequency.  ARM
++	 * timebase callbacks consume timebase_frequency_hz directly. */
++	uint64_t counter_hz = __builtin_arm_rsr64("CNTFRQ_EL0");
++	if (counter_hz == 0 || counter_hz > UINT32_MAX) {
++		panic("B2L clock: invalid architected counter frequency");
++	}
++	gPEClockFrequencyInfo.timebase_frequency_hz = (uint32_t)counter_hz;
++	gPEClockFrequencyInfo.dec_clock_rate_hz = (uint32_t)counter_hz;
++	gPEClockFrequencyInfo.bus_clock_rate_den = 1;
++	gPEClockFrequencyInfo.bus_to_cpu_rate_den = 1;
++	gPEClockFrequencyInfo.bus_to_dec_rate_den = 1;
++	return;
++#endif
++
+ 	/* Start with default values. */
+ 	gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;
+ 	gPEClockFrequencyInfo.bus_clock_rate_hz = 100000000;
+@@ -233,6 +250,7 @@ pe_arm_init_interrupts(void *args)
+ {
+ 	kprintf("pe_arm_init_interrupts: args: %p\n", args);
+ 
++#if !defined(B2L)
+ 	/* Set up mappings for interrupt controller and possibly timers (if they haven't been set up already) */
+ 	if (args != NULL) {
+ 		if (!pe_arm_map_interrupt_controller()) {
+@@ -240,6 +258,8 @@ pe_arm_init_interrupts(void *args)
+ 		}
+ 	}
+ 
++#endif
++	/* B2L uses CNTV_* architected registers; no MMIO timer block exists. */
+ 	return pe_arm_init_timer(args);
+ }
+ 
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index db1c4a0..1f6be57 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -552,11 +552,18 @@ PE_create_console(void)
+ 	 */
+ 	check_for_panic_log();
+ 
++#if defined(B2L)
++	/* Research target: preserve the inherited display controller mode and
++	 * use XNU's normal text renderer.  There is no AppleCLCD/GPU driver. */
++	PE_initialize_console(&PE_state.video, kPETextMode);
++	PE_initialize_console(NULL, kPEAcquireScreen);
++#else
+ 	if (PE_state.video.v_display) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 	}
++#endif
+ }
+ 
+ int
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 032d9e0..62f5ace 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -26,6 +26,7 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/b2l_early.h>
+ #include <pexpert/arm/protos.h>
+ #include <kern/sched_prim.h>
+ #ifdef PL011_UART
+@@ -872,12 +873,40 @@ get_serial_device_phandle(uint32_t * const phandle)
+ 	return serial_device_phandle_specified;
+ }
+ 
++#if defined(B2L)
++/* An output-only framebuffer sink; no fabricated UART or input interrupts. */
++static void b2l_fb_serial_init(void) { }
++static unsigned int b2l_fb_ready(void) { return 1; }
++static void b2l_fb_transmit(uint8_t c) { b2l_early_putc((char)c); }
++static unsigned int b2l_fb_receive_ready(void) { return 0; }
++static uint8_t b2l_fb_receive(void) { return 0; }
++static struct pe_serial_functions b2l_fb_serial_functions = {
++	.init = b2l_fb_serial_init,
++	.transmit_ready = b2l_fb_ready,
++	.transmit_data = b2l_fb_transmit,
++	.receive_ready = b2l_fb_receive_ready,
++	.receive_data = b2l_fb_receive,
++	.device = SERIAL_B2L_FBCON
++};
++#endif
++
+ int
+ serial_init(void)
+ {
+ 	vm_offset_t     soc_base;
+ 
+ 	struct pe_serial_functions *fns = gPESF;
++#if defined(B2L)
++	/* Register before SoC lookup and serial-device phandle early returns.
++	 * Firmware has a GOP, not an Apple-compatible UART node. */
++	if (b2l_early_available()) {
++		if (!uart_initted) {
++			register_serial_functions(&b2l_fb_serial_functions);
++			uart_initted = true;
++		}
++		return 1;
++	}
++#endif
+ 
+ 	/**
+ 	 * Even if the serial devices have already been initialized on cold boot,
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index f8fcbc2..d427625 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -47,7 +47,8 @@ typedef enum serial_device {
+ 	SERIAL_APPLE_UART=0x1,
+ 	SERIAL_DOCKCHANNEL=0x2,
+ 	SERIAL_PL011_UART=0x4,
+-	SERIAL_DCC_UART=0x8
++	SERIAL_DCC_UART=0x8,
++	SERIAL_B2L_FBCON=0x10
+ } serial_device_t;
+ 
+ kern_return_t serial_irq_enable(serial_device_t device);
+diff --git a/pexpert/pexpert/arm64/apple_arm64_cpu.h b/pexpert/pexpert/arm64/apple_arm64_cpu.h
+index e462ede..041e858 100644
+--- a/pexpert/pexpert/arm64/apple_arm64_cpu.h
++++ b/pexpert/pexpert/arm64/apple_arm64_cpu.h
+@@ -37,9 +37,16 @@
+  * Defines the core type of the executing CPU.
+  */
+ __enum_closed_decl(arm64_core_type_t, unsigned int, {
+-	E_CORE = MPIDR_CORETYPE_ACC_E,
+-	M_CORE = MPIDR_CORETYPE_ACC_M,
+-	P_CORE = MPIDR_CORETYPE_ACC_P,
++	#if defined(ARM64_BOARD_CONFIG_B2L)
++        E_CORE = 0,
++        M_CORE = 1,
++        P_CORE = 2,
++        SMP_CORE = 3,
++#else
++        E_CORE = MPIDR_CORETYPE_ACC_E,
++        M_CORE = MPIDR_CORETYPE_ACC_M,
++        P_CORE = MPIDR_CORETYPE_ACC_P,
++#endif
+ });
+ 
+ /*
+@@ -50,7 +57,10 @@ __enum_closed_decl(arm64_core_type_t, unsigned int, {
+ static inline arm64_core_type_t
+ arm64_core_type(void)
+ {
+-#ifdef __arm64__
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	/* Exynos MPIDR affinity fields do not encode Apple core types. */
++	return SMP_CORE;
++#elif defined(__arm64__)
+ 	return (arm64_core_type_t)((__builtin_arm_rsr64("MPIDR_EL1") >> MPIDR_CORETYPE_SHIFT) & MPIDR_CORETYPE_MASK);
+ #else
+ 	/**
+@@ -111,6 +121,10 @@ static inline const char *
+ arm64_core_type_to_string(arm64_core_type_t core_type)
+ {
+ 	switch (core_type) {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++        case SMP_CORE:
++                return "SMP-core";
++#endif
+ 	case E_CORE:
+ 		return "E-core";
+ 	case M_CORE:
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index 5a6cd33..fdba2e7 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -304,6 +304,14 @@
+ 
+ 
+ 
++#ifdef ARM64_BOARD_CONFIG_B2L
++#include <pexpert/arm64/B2L.h>
++#define MAX_L2_CLINE                   7
++#define MAX_CPUS                       8
++#define MAX_CPU_CLUSTERS               3
++#define NO_XNU_PLATFORM_ERROR_HANDLER  1
++#endif
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 

@@ -3,7 +3,7 @@
 """Compile and exercise the actual elastic B2L extension registry under ASan/UBSan."""
 import pathlib, tempfile, subprocess, shutil, os
 root=pathlib.Path(__file__).resolve().parents[1]
-header=root/'xnu-overlay/bsd/kern/b2l_sandbox_extensions.h'
+header=root/'kernel/overlay/bsd/kern/b2l_sandbox_extensions.h'
 body=r'''
 #include <assert.h>
 #include <stdint.h>

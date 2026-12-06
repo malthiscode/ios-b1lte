@@ -3,7 +3,7 @@
 """Compile the actual adapter functions with a bounded descriptor mock."""
 from pathlib import Path
 import subprocess,tempfile
-root=Path(__file__).resolve().parents[1]; arm=root/'xnu-overlay/iokit/Kernel/arm'
+root=Path(__file__).resolve().parents[1]; arm=root/'xnu/iokit/Kernel/arm'
 s=(arm/'B2LKeyStore.cpp').read_text();start=s.index('static IOReturn result_code(');end=s.index('IOReturn AppleKeyStoreUserClient::externalMethod',start)
 pre=r'''
 #include <cassert>
@@ -32,7 +32,7 @@ struct IOExternalMethodArguments {
  uint32_t structureOutputDescriptorSize=0;
 };
 '''
-pre+='\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(root/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
+pre+='\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(root/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'
 post=r'''
 static void empty(IOExternalMethodArguments&a){assert(!a.scalarOutputCount&&!a.structureOutputSize&&!a.structureOutputDescriptorSize);}
 int main(){

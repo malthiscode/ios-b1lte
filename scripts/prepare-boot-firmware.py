@@ -33,7 +33,7 @@ def xnu_memory_profile(source, board):
     if not any(x in source for x in expected):raise ValueError("unrecognized firmware memory profile")
     lines=[l for l in source.splitlines(True) if not any(x in l for x in expected)]
     source=''.join(lines)
-    evidence=Path(__file__).resolve().parents[1]/f"common/memory/{board}-8g-dt.json"
+    evidence=Path(__file__).resolve().parents[1]/f"platform/s10/memory/{board}-8g-dt.json"
     nodes=json.loads(evidence.read_text());entries=[]
     # Exact fixed reservations, except the existing separately named U-H row.
     for name,p in nodes.items():

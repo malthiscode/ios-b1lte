@@ -1,4 +1,4 @@
-/* Host test for xnu-overlay/bsd/kern/b2l_decmpfs_core.h: decode every HFS-compressed
+/* Host test for kernel/overlay/bsd/kern/b2l_decmpfs_core.h: decode every HFS-compressed
  * file listed on stdin from its raw xattr / resource fork and compare with what macOS
  * returns from a plain read. Also exercises unaligned sub-range fetches for type 4.
  *   cc -O2 -o test_decmpfs tests/test_decmpfs.c -lz && find ROOT -flags +compressed -type f | ./test_decmpfs
@@ -9,7 +9,7 @@
 #include <string.h>
 #include <sys/xattr.h>
 #include <zlib.h>
-#include "../xnu-overlay/bsd/kern/b2l_decmpfs_core.h"
+#include "../kernel/overlay/bsd/kern/b2l_decmpfs_core.h"
 
 static void *za(void *o, unsigned n, unsigned s) { (void)o; return calloc(n, s); }
 static void zf(void *o, void *p) { (void)o; free(p); }

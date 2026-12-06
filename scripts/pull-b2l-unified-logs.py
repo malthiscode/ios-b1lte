@@ -19,8 +19,8 @@ import time
 
 import b2l_board
 
-# The S10+ reference serial stays the default; other boards pass --serial.
-SERIAL = os.environ.get('B2L_SERIAL', 'R58M33609TR')
+# The phone's adb serial comes from config/local/env (config/local.env.example), never from the repository.
+SERIAL = os.environ.get('B2L_SERIAL', '')
 DEVICE = b2l_board.userdata()
 CHUNK = 8 * 1024 * 1024
 MAX_METADATA = 512 * 1024 * 1024
@@ -64,6 +64,8 @@ class ImageReader:
 
 class AdbReader:
     def __init__(self, adb):
+        if not SERIAL:
+            raise SystemExit('set B2L_SERIAL (config/local.env.example)')
         self.adb = [adb, '-s', SERIAL]
         require(self.call('get-state').strip() == b'recovery', 'target must be in recovery')
         board = b2l_board.board()

@@ -3,7 +3,7 @@
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 xnu="${1:?Pass the prepared pinned XNU source directory}"
-source_dir="$repo/xnu-overlay/osfmk/arm64"
+source_dir="$repo/xnu/osfmk/arm64"
 work="$(mktemp -d /private/tmp/b2l-arm64e-tests.XXXXXX)"
 trap 'rm -rf "$work"' EXIT INT TERM
 cc="${CLANG:-$(xcrun --find clang)}"

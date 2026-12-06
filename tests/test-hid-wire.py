@@ -2,8 +2,9 @@
 # iOS26 wire ABI regression against actual legacy struct and portable codec.
 from pathlib import Path
 import subprocess,tempfile
-r=Path(__file__).resolve().parents[1];d=r/'xnu-overlay/iokit/Kernel/arm/hid'
+r=Path(__file__).resolve().parents[1];d=r/'xnu/iokit/Kernel/arm/hid'
 s=(d/'IOHIDEventStructDefs.h').read_text();at=s.index('uint32_t transducerIndex;');a=s.rindex('typedef struct {',0,at);b=s.index('} IOHIDDigitizerEventData;',at)+len('} IOHIDDigitizerEventData;');digitizer=s[a:b]
+b=s.index('} IOHIDPointerEventData;')+len('} IOHIDPointerEventData;');pointer=s[s.rindex('typedef struct {',0,b):b]
 code=r'''
 #include <cstdint>
 #include <cstring>
@@ -11,9 +12,9 @@ code=r'''
 #include <cstdio>
 #include <cmath>
 using IOFixed=int32_t;using IOHIDEventType=uint32_t;
-const uint32_t kIOHIDEventTypeDigitizer=11;
+const uint32_t kIOHIDEventTypeDigitizer=11,kIOHIDEventTypePointer=17;
 struct IOHIDEventData{uint32_t size,type,options;uint8_t depth,reserved[3];};
-'''+digitizer+'\n#include "'+str(d/'b2l_hid_wire.h')+'"\n'+r'''
+'''+digitizer+'\n'+pointer+'\n#include "'+str(d/'b2l_hid_wire.h')+'"\n'+r'''
 int main(){
  static_assert(sizeof(IOHIDDigitizerEventData)==104,"legacy ABI reproduced");
  IOHIDDigitizerEventData v={};v.size=sizeof(v);v.type=11;v.depth=1;
@@ -36,6 +37,14 @@ int main(){
  assert(b2l_double_fixed(b2l_fixed_double(INT32_MIN))==INT32_MIN);
  IOHIDEventData keyboard={32,3,0,0,{}};uint8_t k[32]={};memcpy(k,&keyboard,sizeof(keyboard));uint8_t output[32];
  assert(b2l_hid_wire_write((IOHIDEventData*)k,output,32)==32&&!memcmp(k,output,32));
+ // B1L-0470: the pointer record is the iOS26/macOS27 0x30 layout, x/y/z as doubles, button mask at +40.
+ IOHIDPointerEventData m={};m.size=sizeof(m);m.type=17;m.options=4;m.depth=1;m.position.x=-32768;m.position.y=3*65536;m.button.mask=1;
+ uint8_t pw[0x30];memset(pw,0xa5,sizeof(pw));assert(!b2l_hid_wire_write((IOHIDEventData*)&m,pw,0x2f));
+ assert(b2l_hid_wire_size((IOHIDEventData*)&m)==0x30&&b2l_hid_wire_write((IOHIDEventData*)&m,pw,0x30)==0x30);
+ uint32_t head[3];memcpy(head,pw,12);assert(head[0]==0x30&&head[1]==17&&head[2]==4&&pw[12]==1);
+ memcpy(&x,pw+16,8);memcpy(&y,pw+24,8);memcpy(&z,pw+32,8);assert(x==-0.5&&y==3.0&&z==0.0);
+ uint32_t buttons;memcpy(&buttons,pw+40,4);assert(buttons==1);
+ m.size=0x20+1;assert(!b2l_hid_wire_write((IOHIDEventData*)&m,pw,0x30));
  puts("iOS26 digitizer: native 160-byte/0x90 ABI, IEEE754 coordinates, round-trip, guards and unchanged integer event bytes PASS");
 }
 '''

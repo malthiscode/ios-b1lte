@@ -13,22 +13,22 @@ NEW='  {"B2L EL2 early memory", 0x9FD800000ULL, 0x02800000ULL, AddMem, MEM_RES, 
 class Tests(unittest.TestCase):
     def test_exact_reservations_replace_budget_guards(self):
         original='  {"Samsung U-H EL2", 0x87000000, 0x200000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},\n  // DDR Regions\n'+OLD+'\n'
-        result=prep.xnu_memory_profile(original)
-        self.assertEqual(result,prep.xnu_memory_profile(result))
+        result=prep.xnu_memory_profile(original,'beyond2lte')
+        self.assertEqual(result,prep.xnu_memory_profile(result,'beyond2lte'))
         self.assertNotIn(OLD,result)
         self.assertIn('"B2L DT el2_earlymem", 0x9FD800000ULL, 0x2800000ULL',result)
         self.assertIn('"B2L DT sec_rdx_bootdev", 0x880000000ULL, 0xAD00000ULL',result)
         self.assertIn('"Samsung U-H EL2"',result)
         self.assertIn('"B2L absent DDR", 0xBAB00000ULL',result)
-        with self.assertRaises(ValueError):prep.xnu_memory_profile('unknown profile')
+        with self.assertRaises(ValueError):prep.xnu_memory_profile('unknown profile','beyond2lte')
     def test_real_external_source_if_supplied(self):
         source=os.environ.get('B2L_EXTERNAL_MEMORY_MAP')
         if not source:self.skipTest('optional external source audit')
-        result=prep.xnu_memory_profile(Path(source).read_text())
+        result=prep.xnu_memory_profile(Path(source).read_text(),'beyond2lte')
         self.assertIn('B2L discontiguous RAM profile v1',result)
         self.assertNotRegex(result,r'^\s*\{"(?:Lower dynamic guard|Upper bank guard)"')
     def test_bootstrap_worst_case(self):
-        board=(ROOT/'xnu-overlay/pexpert/pexpert/arm64/B2L.h').read_text()
+        board=(ROOT/'platform/s10/kernel/B2L.h').read_text()
         pages=int(re.search(r'B2L_BOOTSTRAP_TABLE_PAGES\s+(\d+)',board)[1])
         # start.s allocates2 roots, oneL2 per1GiB crossing in each mapping.
         # Its GOP mapping is20MiB and lies insideone1GiB slot (0xCA000000).

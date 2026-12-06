@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "../uefi/XnuLoader/Arena.h"
+#include "../boot/xnuloader/XnuLoader/Arena.h"
 static void desc(unsigned char *p,uint32_t type,uint64_t base,uint64_t size) {
     uint64_t pages=size/4096;memset(p,0,48);memcpy(p,&type,4);memcpy(p+8,&base,8);memcpy(p+24,&pages,8);
 }

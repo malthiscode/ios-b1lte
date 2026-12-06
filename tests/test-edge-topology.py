@@ -2,7 +2,7 @@
 """Feed the real EFI tree through the real XNU topology parser and Edge seed policy."""
 from pathlib import Path
 import subprocess,tempfile
-root=Path(__file__).resolve().parents[1];src=root/'out/build-env-0063/src/xnu'
+root=Path(__file__).resolve().parents[1];src=root/'xnu'
 s=(src/'osfmk/arm64/machine_routines.c').read_text();parser=s[s.index('void\nml_parse_cpu_topology(void)'):s.index('\nconst ml_topology_info_t *\nml_get_topology_info(void)')]
 parser=parser.replace('__builtin_arm_wsr64(', 'write_register(')
 s=(src/'osfmk/arm/cpu_topology.h').read_text();structs=s[s.index('typedef struct ml_topology_cpu {'):s.index('} ml_topology_info_t;')+len('} ml_topology_info_t;')]
@@ -11,7 +11,7 @@ s=(src/'osfmk/kern/sched_clutch.c').read_text();a=s.index('static pset_id_t\nb2l
 # may select the storage override; regressions in the wiring must fail too.
 assert 'b2l_sched_initial_preferred_pset(i, thread_group_id(tg) == THREAD_GROUP_IO_STORAGE)' in s
 assert 'thread_group_id(tg) == THREAD_GROUP_SYSTEM' not in s
-assert 'thread_group_join_io_storage();' in (root/'xnu-overlay/bsd/kern/b2l_native_cache.c').read_text()
+assert 'thread_group_join_io_storage();' in (root/'kernel/overlay/bsd/kern/b2l_native_cache.c').read_text()
 a=s.index('void\nsched_clutch_init_with_thread_group(');b=s.index('\n/*\n * sched_clutch_destroy()',a);group_init=s[a:b]
 a=s.index('\tsched_clutch_edge edge_config_defaults[MAX_PSET_TYPES][MAX_PSET_TYPES];',s.index('sched_edge_cpu_init_completed(void)'));defaults=s[a:s.index('\n\tspl_t s = splsched();',a)]
 a=s.index('\t\t\t\tsched_clutch_edge edge_config = edge_config_defaults',s.index('sched_edge_cpu_init_completed(void)'));edges=s[a:s.index('\n\t\t\t\tsched_edge_config_set',a)]
@@ -101,16 +101,17 @@ post=r'''
 }
 static void reset(){memset(cpus,0,sizeof(cpus));memset(clusters,0,sizeof(clusters));topology_info={};topology_info.cpus=cpus;topology_info.clusters=clusters;}
 int main(){
- uint8_t data[8192];b2l_dt_config c={};c.memory_base=0x900000000ULL;c.memory_size=512*1024*1024;c.counter_frequency=26000000;c.video.base=0xca000000;c.video.row_bytes=5760;c.video.width=1440;c.video.height=3040;
+ static uint8_t data[65536];b2l_dt_config c={};c.memory_base=0x900000000ULL;c.memory_size=512*1024*1024;c.counter_frequency=26000000;c.video.base=0xca000000;c.video.row_bytes=5760;c.video.width=1440;c.video.height=3040;
  size_t used=0;assert(!b2l_build_device_tree(data,sizeof(data),&c,&used));assert(decode(data,0)==used);
  reset();ml_parse_cpu_topology();assert(topology_info.num_clusters==3&&topology_info.num_cpus==8);
  assert(clusters[0].cpu_mask==15&&clusters[1].cpu_mask==48&&clusters[2].cpu_mask==192);
  assert(clusters[0].cluster_type==CLUSTER_TYPE_E&&clusters[1].cluster_type==CLUSTER_TYPE_M&&clusters[2].cluster_type==CLUSTER_TYPE_P);
  for(unsigned i=0;i<8;++i){assert(cpus[i].phys_id==(i<6?i:0x100+i-6));assert(cpus[i].cluster_id==(i<4?0:i<6?1:2));assert(cpus[i].cluster_core_id==(i<4?i:i<6?i-4:i-6));}
  for(unsigned i=0;i<3;++i){psets[i]={i==0?PSET_AMP_E:i==1?PSET_AMP_M:PSET_AMP_P,i,i};pset_array[i]=&psets[i];}sched_boot_pset=&psets[0];sched_num_psets=3;
+ // B1L-0319: default QoS joins utility on the A75s; M4 keeps UI, user-initiated and fixed priority.
  for(unsigned id: {0u,1u,4u,99u}) {thread_group tg{id};sched_clutch clutch{};sched_clutch_init_with_thread_group(&clutch,&tg);
-  assert(clutch.sc_tg==&tg);for(unsigned b=0;b<6;++b)assert(clutch.sc_clutch_groups[b].scbg_preferred_pset==(b==TH_BUCKET_SHARE_BG?0:(id==4||b==TH_BUCKET_SHARE_UT)?1:2));}
- for(unsigned b=0;b<TH_BUCKET_SCHED_MAX;++b){assert(b2l_sched_initial_preferred_pset(b,false)==(b==TH_BUCKET_SHARE_BG?0:b==TH_BUCKET_SHARE_UT?1:2));assert(b2l_sched_initial_preferred_pset(b,true)==(b==TH_BUCKET_SHARE_BG?0:1));}
+  assert(clutch.sc_tg==&tg);for(unsigned b=0;b<6;++b)assert(clutch.sc_clutch_groups[b].scbg_preferred_pset==(b==TH_BUCKET_SHARE_BG?0:(id==4||b==TH_BUCKET_SHARE_UT||b==TH_BUCKET_SHARE_DF)?1:2));}
+ for(unsigned b=0;b<TH_BUCKET_SCHED_MAX;++b){assert(b2l_sched_initial_preferred_pset(b,false)==(b==TH_BUCKET_SHARE_BG?0:(b==TH_BUCKET_SHARE_UT||b==TH_BUCKET_SHARE_DF)?1:2));assert(b2l_sched_initial_preferred_pset(b,true)==(b==TH_BUCKET_SHARE_BG?0:1));}
  for(unsigned b=0;b<6;++b){auto pm=get_edge(2,1,b),pe=get_edge(2,0,b),me=get_edge(1,0,b);assert(pm.sce_migration_allowed&&pe.sce_migration_allowed&&me.sce_migration_allowed);assert(pm.sce_migration_weight<pe.sce_migration_weight);assert(!get_edge(0,2,b).sce_migration_allowed&&!get_edge(0,1,b).sce_migration_allowed);}
  // Partial-CPU safe fallback never returns a missing pset.
  limit=4;reset();ml_parse_cpu_topology();assert(topology_info.num_cpus==4&&topology_info.num_clusters==1&&clusters[0].cpu_mask==15);sched_num_psets=1;
@@ -119,8 +120,8 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-edge-topology-') as td:
  p=Path(td);(p/'test.cpp').write_text(pre+structs+mid.split('static sched_clutch_edge get_edge')[0]+parser+policy+'\n'+group_init+'\nstatic sched_clutch_edge get_edge(unsigned src,unsigned dst,unsigned bucket){\n processor_set_t src_pset=pset_array[src],dst_pset=pset_array[dst];\n'+defaults+edges+post)
- flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'uefi/XnuLoader'),'-I'+str(root/'common/smp')]
- subprocess.run(['clang','-std=c11',*flags,'-c',str(root/'uefi/XnuLoader/DeviceTree.c'),'-o',str(p/'dt.o')],check=True)
+ flags=['-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(root/'boot/xnuloader/XnuLoader'),'-I'+str(root/'platform/s10/smp'),'-I'+str(root/'platform/s10/memory'),'-I'+str(root/'platform/s10/kernel')]
+ subprocess.run(['clang','-std=c11',*flags,'-c',str(root/'boot/xnuloader/XnuLoader/DeviceTree.c'),'-o',str(p/'dt.o')],check=True)
  subprocess.run(['clang++','-std=c++17',*flags,str(p/'test.cpp'),str(p/'dt.o'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
 print('Real EFI -> real XNU topology:3 clusters/0f,30,c0 masks/unchanged firmware IDs; Edge QoS defaults and M4->A75->A55 spill/fallback PASS')

@@ -1,0 +1,36 @@
+# Our files in the xnu tree: "repository path  tree path" (tools/srctree.py). A directory goes, with its subdirectories,
+# to the tree directory; a file line names one file (it then leaves its directory's line). New files in the tree go to
+# the first place whose tree path is ".". Topic directories are flat: this table says where each file lands in xnu.
+kernel/overlay                 .
+kernel/cache                   bsd/kern
+platform/s10/smp               iokit/Kernel/arm
+drivers/audio                  iokit/Kernel/arm
+drivers/battery                iokit/Kernel/arm
+drivers/bluetooth              iokit/Kernel/arm
+drivers/display                iokit/Kernel/arm
+drivers/haptic                 iokit/Kernel/arm
+drivers/input                  iokit/Kernel/arm
+drivers/input/redwood_input.h  bsd/sys/redwood_input.h
+drivers/keystore               iokit/Kernel/arm
+drivers/media                  iokit/Kernel/arm
+drivers/media/b2l_scaler.c     bsd/dev/b2l_scaler.c
+drivers/ufs                    bsd/dev
+drivers/usb                    bsd/dev
+drivers/usb/B2LUsb.h           iokit/Kernel/arm/B2LUsb.h
+drivers/wifi                   bsd/dev
+drivers/wifi/B2LHakiosWLAN.cpp iokit/Kernel/arm/B2LHakiosWLAN.cpp
+drivers/wifi/B2LWifi.cpp       iokit/Kernel/arm/B2LWifi.cpp
+drivers/wifi/b2l_wpa.h         bsd/sys/b2l_wpa.h
+drivers/wifi/hakios.net.h      bsd/sys/hakios.net.h
+drivers/wifi/hakios.sta.h      bsd/sys/hakios.sta.h
+gpu/kernel                     iokit/Kernel/arm
+gpu/kernel/b2l_mali_core.c     bsd/dev/b2l_mali_core.c
+gpu/kernel/hakios.mali_va.h    bsd/dev/hakios.mali_va.h
+platform/s10/kernel            iokit/Kernel/arm
+platform/s10/kernel/B2L.h      pexpert/pexpert/arm64/B2L.h
+platform/s10/kernel/b2l_cpu_affinity.h osfmk/arm64/b2l_cpu_affinity.h
+platform/s10/kernel/b2l_gic_target.h pexpert/arm/b2l_gic_target.h
+platform/s10/kernel/b2l_ram.h  pexpert/pexpert/arm64/b2l_ram.h
+platform/s10/memory/b2l_ram_ranges.h pexpert/pexpert/arm64/b2l_ram_ranges.h
+platform/s10/kernel/b2l_soc.h  pexpert/pexpert/arm64/b2l_soc.h
+gpu/kernel/b2l_metal_set.h     pexpert/pexpert/arm64/b2l_metal_set.h

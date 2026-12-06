@@ -1,0 +1,578 @@
+diff --git a/Platforms/Samsung/beyond1ltePkg/DeviceBuild.py b/Platforms/Samsung/beyond1ltePkg/DeviceBuild.py
+index f144b662..e2445dab 100644
+--- a/Platforms/Samsung/beyond1ltePkg/DeviceBuild.py
++++ b/Platforms/Samsung/beyond1ltePkg/DeviceBuild.py
+@@ -38,7 +38,7 @@ class CommonPlatform ():
+         "Silicon/Silicium",
+         "Silicium-ACPI",
+         "Silicium-ACPI/Platforms/Samsung",
+-        "Silicium-ACPI/Silicon/Samsung"
++        "Silicium-ACPI/SoCs/Samsung"
+     )
+ 
+ # ####################################################################################### #
+diff --git a/Platforms/Samsung/beyond1ltePkg/Include/APRIORI.inc b/Platforms/Samsung/beyond1ltePkg/Include/APRIORI.inc
+index 937ef6db..20f25e96 100644
+--- a/Platforms/Samsung/beyond1ltePkg/Include/APRIORI.inc
++++ b/Platforms/Samsung/beyond1ltePkg/Include/APRIORI.inc
+@@ -17,6 +17,14 @@ APRIORI DXE {
+   INF SamsungPkg/Drivers/HsI2cDxe/HsI2cDxe.inf
+   INF SamsungPkg/Drivers/PmicDxe/PmicDxe.inf
+ 
++  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
++  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
++
++  INF SamsungPkg/Drivers/UfsDxe/UfsDxe.inf
++
++  INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
++  INF FatPkg/EnhancedFatDxe/Fat.inf
++
+   INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+   INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+diff --git a/Platforms/Samsung/beyond1ltePkg/Include/DXE.inc b/Platforms/Samsung/beyond1ltePkg/Include/DXE.inc
+index 05506efd..e44a6bd1 100644
+--- a/Platforms/Samsung/beyond1ltePkg/Include/DXE.inc
++++ b/Platforms/Samsung/beyond1ltePkg/Include/DXE.inc
+@@ -22,13 +22,103 @@
+   INF ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf
+   INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+ 
++  #
++  # B2LEl2Dxe varsayilan derlemeden CIKARILDI. Kaynagi duruyor, normal
++  # Windows yoluna hic girmez.
++  #
++  # "bash yap.sh --psci-hvc" bu tek INF satirini Mu-Silicium kopyasinda
++  # acar. Yeni yuk HCR_EL2.TSC ile her SMC'yi tuzaklamaz; FADT'nin HVC
++  # konduitiyle gelen PSCI cagrilarini dar bir EL2 koprusunde isler.
++  #
++  # ESKI SMC TUZAGI NEDEN CIKTI: kendi "B2L2" imzasini hicbir zaman
++  # uretmedi, biz de "calismiyor, zarari yok" diye birakmistik. BU VARSAYIM
++  # YANLISTI. TrustZone'a EL2'de kod calistirmasini soylemek asla no-op degil:
++  #
++  #   - Yuk kabul edildiyse EL2'de YARIM CALISAN bir hipervizor oturuyordu.
++  #   - HCR_EL2.TSC acik demek EL1'den gelen HER SMC'nin vektore dusmesi.
++  #   - Vektorumuz beklenmedik bir durumda donerse sistem kilitleniyordu.
++  #
++  # OLCUM BUNU DESTEKLIYOR: eski denemede cihaz SIFIRLAMADI, DONDU. Bu yuzden
++  # HVC kopyasi da varsayilan degildir ve ilk turda yalnizca kaydini kanitlar.
++  #
++  # Bellek haritasindaki "B2L EL2" bolgesi YERINDE BIRAKILDI: kod
++  # yuklenmedigi icin calismiyor, ama ayrilmis RAM olarak duruyor ve
++  # Windows surucusunun olum sonrasi halka tamponu icin zaten oraya
++  # yazilacak (bkz. WINDOWS_SURUCU_PLANI.md, Faz 1b).
++  #
++  # INF beyond1ltePkg/Drivers/B2LEl2Dxe/B2LEl2Dxe.inf
++
++  #
++  # Calisma zamani servisi kancasi. GetTime ve GetVariable sarmalanip
++  # giris/cikis sayaci 0xCF040000'a yaziliyor. Gerekce B2LRtHookDxe.c
++  # basinda: memmap "MMIO: 0 Pages" gosteriyor, yani hicbir aygit bolgemiz
++  # RUNTIME isaretli degil ve SetVirtualAddressMap sonrasi MMIO'ya dokunan
++  # bir calisma zamani surucusu bosluga yaziyor.
++  #
++  #
++  # ================= ALETSIZ TABAN OLCUMU =================
++  #
++  # Uc tani surucusu de GECICI OLARAK cikarildi. Sebebi bir deney:
++  # aylardir her olcumu KENDI KODUMUZ ICERIDEYKEN aldik ve bunlarin
++  # sifirlamaya katkisi hic sinanmadi.
++  #
++  #   B2LRtHookDxe  - Windows'un cagirdigi GetVariable/SetVariable/GetTime/
++  #                   ResetSystem'i sarmaliyor, gRT tablosunu degistirip
++  #                   CRC'sini yeniden hesapliyor. Windows bu kancalardan
++  #                   365 kez geciyor.
++  #   B2LSehDxe     - EL3'e istisna isleyicisi kaydediyor, PSCI SMC'leri
++  #                   yapiyor, SetVirtualAddressMap'te yeniden kaydediyor.
++  #   B2LGicSusDxe  - devir aninda butun SPI'lari kapatiyor.
++  #
++  # Sayaclar saglikli gorunuyor ama saglikli gormek masum olmak degil.
++  # Ustelik ilk gozlem hicbir aracimiz yokken ~15 saniyeydi, simdi ~10 -
++  # aradaki farki hic aciklamadik.
++  #
++  # GERI ALMAK: asagidaki uc satirin basindaki # isaretlerini kaldir.
++  #
++  # INF beyond1ltePkg/Drivers/B2LRtHookDxe/B2LRtHookDxe.inf
++
++  #
++  # Samsung EL3 monitorunun Smart Exception Handler kancasi.
++  #
++  # EL3 beklenmedik bir istisna alinca cekirdegin kaydettigi adrese atliyor
++  # (SMC_CMD_SET_SEH_ADDRESS = -123). Kayitli degilse atlayacak yeri yok ve
++  # sifirliyor - sessizce. Windows bu SMC'yi asla yapmaz; biz yapiyoruz.
++  #
++  # Gerekce ve delil zinciri: EL3_SEH_PLANI.md
++  #
++  # INF beyond1ltePkg/Drivers/B2LSehDxe/B2LSehDxe.inf
++
++  #
++  # ExitBootServices aninda GIC'teki butun SPI'lari susturuyor.
++  #
++  # Cihazda olculdu: UEFI kesmeleri hic acmadigi halde sekiz SPI bekliyordu
++  # ve dordu ekran hattindan (decon/dsim/dpp) geliyordu. S-Boot o bloklari
++  # acilis logosu icin calisir birakiyor, UEFI susturmuyor, Windows'un ise
++  # surucusu yok. Gerekce B2LGicSusDxe.c basinda.
++  #
++  # INF beyond1ltePkg/Drivers/B2LGicSusDxe/B2LGicSusDxe.inf
++
+   INF SamsungPkg/Drivers/ChipInfoDxe/ChipInfoDxe.inf
+   INF SamsungPkg/Drivers/GpioDxe/GpioDxe.inf
+   INF SamsungPkg/Drivers/UsiDxe/UsiDxe.inf
+   INF SamsungPkg/Drivers/SpeedyDxe/SpeedyDxe.inf
+   INF SamsungPkg/Drivers/HsI2cDxe/HsI2cDxe.inf
++  # Optional sec_ts UEFI input. yap.sh --touch opens this only in the
++  # external Mu-Silicium tree; it is deliberately absent from APRIORI.
++  INF beyond1ltePkg/Drivers/B2LTouchDxe/B2LTouchDxe.inf
+   INF SamsungPkg/Drivers/PmicDxe/PmicDxe.inf
+ 
++  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
++  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
++
++  INF SamsungPkg/Drivers/UfsDxe/UfsDxe.inf
++
++  INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
++  INF FatPkg/EnhancedFatDxe/Fat.inf
++
++  INF ShellPkg/Application/Shell/Shell.inf
++
+ !if $(USE_CUSTOM_DISPLAY_DRIVER) == 0
+   INF SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+ !endif
+diff --git a/Platforms/Samsung/beyond1ltePkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Samsung/beyond1ltePkg/Library/MemoryMapLib/MemoryMapLib.c
+index 8868d9c8..d8b6dc19 100644
+--- a/Platforms/Samsung/beyond1ltePkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Samsung/beyond1ltePkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -5,12 +5,181 @@ EFI_MEMORY_REGION_DESCRIPTOR
+ gMemoryDescriptor[] = {
+   // Name, Address, Length, HobOption, ResourceType, ResourceAttribute, MemoryType, ArmAttribute
+ 
++// B2L discontiguous RAM profile v1
++  {"B2L DT sec_debug_magic", 0x80000000ULL, 0x1000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT sec_rdx_bootdev", 0x880000000ULL, 0xAD00000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT header", 0xFD900000ULL, 0x10000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_kernel", 0xFD910000ULL, 0x200000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_platform", 0xFDB10000ULL, 0x400000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_sfr", 0xFDF10000ULL, 0x100000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_s2d", 0xEB310000ULL, 0x1500000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_cachedump", 0xFE010000ULL, 0xA00000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_arraydump", 0xEC810000ULL, 0xA00000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_etm", 0xFEA10000ULL, 0x100000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_bcm", 0xFEB10000ULL, 0x400000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_llc", 0xFEF10000ULL, 0x400000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_dbgc", 0xFF310000ULL, 0xF0000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_pstore", 0xEB308000ULL, 0x8000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT log_kevents", 0xFF400000ULL, 0xC00000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT seclog_mem", 0xC0000000ULL, 0x80000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT modem_if", 0xF0000000ULL, 0xB900000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT cp_ram_logging", 0xFB900000ULL, 0x2000000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT modem_spare", 0xD0000000ULL, 0x1600000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT secure_camera", 0x96000000ULL, 0x2200000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT camera_contig", 0x98200000ULL, 0xE00000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT camera", 0x99000000ULL, 0x1B800000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT el2_earlymem", 0x9FD800000ULL, 0x2800000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L DT kaslr", 0x80001000ULL, 0x1000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L absent DDR", 0xBAB00000ULL, 0x5500000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"B2L absent DDR", 0xE0000000ULL, 0x1900000ULL, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
+   // DDR Regions
+-  {"EL2 Code",           0x87000000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, BsCode, WRITE_BACK},
+-  {"UEFI FD",            0xC9000000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+-  {"UEFI Stack",         0xC9200000, 0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+-  {"DXE Heap",           0xC9240000, 0x03C00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
++  //
++  // NOT: beyond1lte'de "DXE Heap" (0xC9240000 + 60 MB = 0xCCE40000) "Display
++  // Reserved" bolgesini (0xCA000000 - 0xCB400000) tamamen iceriyordu. DXE heap
++  // framebuffer'in uzerine tahsis yapar. Heap'i Display'in ardina tasidik.
++  // Sonraki DTB rezervi modem_spare 0xD0000000 -> 16 MB bosluk kaliyor.
++  //
++  //
++  // Samsung U-H / EL2 - S-Boot'un imzali U-H calisma alani.
++  //
++  // Stok G975FXXSGHWC1 BL, imzali UH bolumunu burada yukleyip
++  // x0=0xC2000400, x1=0x87001000, x2=0x2000, x3=1,
++  // x4=0x87000000, x5=0x100000 ile EL2'ye giriyor. UH ELF'i 0x87000000'a
++  // bagli; 0x8701b800'e VBAR_EL2 kuruyor, veri alanini ve 0x87046000'e
++  // kadar olan EL2 yigini kullaniyor. BOOT bolumune UEFI yazmak UH
++  // bolumunu degistirmez. U-H'nin custom BOOT yolunda etkin olup olmadigi
++  // S-Boot cagrı kosulu ve cihazdaki UHCFG ile ayri olarak dogrulanacak.
++  //
++  // BsCode yanlisti: ExitBootServices sonrasinda Windows bu sayfalari
++  // normal tahsis havuzuna geri katabilir. U-H'nin kodunu/verisini ezmek
++  // sessiz EL2 reseti icin sinanabilir bir adaydi. Koruma uygulaninca RAM
++  // 0x1F29'dan 0x1F27'ye indi ama Windows reseti surdu; yani bu ezilme ana
++  // neden degil. Buna ragmen etkinlesirse calisacak EL2 sayfalarini Windows'a
++  // vermek yanlis olacagindan rezerv korunur. Stok yukleyici x5'te 1 MiB
++  // ister; mevcut 2 MiB rezervi eksiksiz koruyoruz.
++  //
++  // KORUYUCU WinPE TESTI: Windows'a yalniz 0x900000000..0x980000000 banki
++  // birakilir (2 GiB). Stok DTB'nin secure video penceresi
++  // 0x40000000..0xF0000000, ABOX penceresi 0xC0000000..0xE0000000'dir; ikisi
++  // de dusuk banktadir. Stok Linux dmesg'i genel CMA'nin son ust bankta
++  // yerlesebildigini gosterir. Linux'un kendi ayirmasi S-Boot'tan sonra
++  // calisir; bu, o CMA alaninin UEFI'de mutlaka etkin oldugunun kaniti
++  // DEGILDIR. Yine de WinPE 2 GiB ile calisabildigi icin, belirsizligin
++  // riskini almamak adina UEFI'nin zorunlu parcalari disinda dusuk, ilk ust
++  // ve son ust banklar bu turda Reserved tutulur.
++  {"Samsung U-H EL2",    0x87000000, 0x00200000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
++  // BootShim, Resources/Configs/beyond2lte.toml'daki FD_SIZE kadar veriyi
++  // 0xC9000000'a kopyalar. FD_SIZE=4 MiB iken eski 2 MiB tanim ve
++  // 0xC9200000 stack'i FD'nin ikinci yarisini Windows'a vermis ve stack'i
++  // calisan firmware'in ustune koymustu. FD ve stack kesinlikle ayrik kalmali.
++  {"UEFI FD",            0xC9000000, 0x00400000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
++  {"UEFI Stack",         0xC9400000, 0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+   {"Display Reserved",   0xCA000000, 0x01400000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
++  {"DXE Heap",           0xCB400000, 0x03C00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
++
++  //
++  // B2L EL2 - EL2 yuku, yigin ve SMC kaydi. 256 KB.
++  //
++  // NEREDE: DXE Heap 0xCF000000'da bitiyor, DTB'nin bir sonraki rezervi
++  // modem_spare 0xD0000000'da basliyor. Aradaki 16 MB'lik boslugun basi;
++  // ne UEFI ne Android burayi kullaniyor.
++  //
++  // Reserv SART, RtData DEGIL: EL2'de MMU kapali, adresler fiziksel. Windows'un
++  // bu bolgeyi haritalamasina gerek yok - sadece DOKUNMAMASI gerekiyor.
++  //
++  // UNCACHED_UNBUFFERED SART: EL2 kodu onbellege ugramadan calisiyor ve
++  // kaydi sifirlamadan hemen once yaziyor; veri onbellekte kalirsa kaybolur.
++  //
++  // Ic yerlesim (B2LEl2Payload.S):
++  //   0xCF000000  istisna vektoru (VBAR_EL2, 2 KB hizali)
++  //   0xCF000800  init rutini
++  //   0xCF010000  yigin tepesi; cekirdek N -> +4096*N
++  //   0xCF020000  bu acilisin SMC kaydi
++  //   0xCF030000  onceki acilisin kaydi  <- Shell burayi okur
++  //
++  {"B2L EL2",            0xCF000000, 0x00040000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED},
++
++  //
++  // B2L RT LOG - CALISMA ZAMANI KANCASININ KAYDI
++  //
++  // "Reserv" DEGIL "RtData" OLMAK ZORUNDA, VE BU BIR BUGCHECK'E MAL OLDU.
++  //
++  // Ilk surumde kayit 0xCF040000'daydi ama bolge Reserv (EfiReservedMemoryType)
++  // isaretliydi. SetVirtualAddressMap'ten sonra Reserv bolgeler SANAL HARITAYA
++  // HIC GIRMIYOR; dolayisiyla EfiConvertPointer isaretciyi ceviremedi ve kanca
++  // ilk cagrida fiziksel adrese yazmaya calisti. Sonuc:
++  //
++  //     SYSTEM_THREAD_EXCEPTION_NOT_HANDLED (0x7E)
++  //
++  // RtData (EfiRuntimeServicesData) bolgeler sanal haritaya giriyor ve
++  // EfiConvertPointer onlari cevirebiliyor. EFI Shell tarafindan FIZIKSEL
++  // adresten okumak yine calisiyor - bellegin kendisi ayni yerde.
++  //
++  // WRITE_BACK yeterli: bu bolgeye EL2 kodu degil, normal cekirdek modu
++  // kodu yaziyor ve sicak sifirlamada icerik zaten kaliyor.
++  //
++  {"B2L RT Log",         0xCF040000, 0x00010000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK},
++
++  // 0x880000000..0x900000000, DTB'deki sec_rdx_bootdev'i de icerir.
++
++  // 0x900000000..0x980000000 Windows/WinPE icin birakilan tek DRAM bankidir.
++
++  // Koruyucu testte Windows'a verilmez; stok Linux'ta genel CMA burada goruldu.
++
++  //
++  // ==========================================================================
++  // STOCK DTB'DEKI reserved-memory BOLGELERI
++  // ==========================================================================
++  //
++  // NEDEN EKLENDI - AYLARDIR ARADIGIMIZ IMZAYA BIREBIR UYUYOR
++  //
++  // Windows cekirdegi ~10 saniye SAGLIKLI calisiyor (kalp atisi son ana kadar
++  // duzenli), sonra TEMIZ bir yazilim sifirlamasi geliyor. Bugcheck YOK
++  // (dogrulanmis geri cagri), kullanici moduna hic cikilmiyor, ve sure
++  // depolama hizindan, menu beklemesinden, startnet icerignden, watchdog'dan,
++  // LPS0'dan ve ErrorControl'den BAGIMSIZ.
++  //
++  // Cekirdek init'inde bir sey ters giderse Windows BUGCHECK verir. Sessiz,
++  // temiz bir sifirlama icin isletim sisteminin DISINDA birinin karar vermesi
++  // gerekiyor.
++  //
++  // Samsung SoC'lerinde tam olarak boyle bir mekanizma var: normal dunyadan
++  // KORUMALI bir bellek bolgesine erisim, guvenli monitorun cihazi
++  // sifirlamasiyla sonuclaniyor. Isletim sistemine haber verilmiyor.
++  //
++  // Zamanlama da uyuyor: Windows'un tahsis sirasi deterministik, yani o
++  // bolgeye ne zaman dokunacagi her acilista ayni - hep 9-10 saniye.
++  //
++  // Ve Linux'un neden calistigini acikliyor: DTB'deki reserved-memory
++  // dugumlerini okuyup bu bolgelerden uzak duruyor. Bizim haritamizda ise
++  // hicbiri yoktu, dolayisiyla Windows hepsini bos RAM saniyordu.
++  //
++  // BAS SUPHELI: "exynos,seclog" 0xC0000000. Adindan belli - GUVENLI GUNLUK,
++  // TrustZone'un. Ustelik dusuk bir adres, yani Windows erken tahsis ediyor.
++  //
++  // Kaynak: stock DTB, /reserved-memory dugumu
++  // (Resources/DTBs/beyond2lte.dts). Sabit "reg" adresi olan HER girdi
++  // burada EfiReservedMemoryType olarak bulunmali: Android/Linux bu dugumu
++  // kendisi okur, Windows ise okumaz. "ion,recyclable" kamera alani bile
++  // generic Windows ayiricisi icin kullanilabilir RAM degildir. Dusuk banki
++  // kaplayan Lower dynamic guard, bu listenin o banktaki tum girdilerini de
++  // kapsar; ayri descriptor koymak bindirmeye yol acar.
++  //
++  // "size"/"alloc-ranges" ile tanimlanan ion_video_stream ve abox-rmem
++  // sabit fiziksel adres tasimaz; fakat olasi pencerelerinin tamami dusuk
++  // guard tarafinda kalir. ion_crypto'nun alloc-ranges'i yoktur; bu nedenle
++  // onun yeri statik olarak kanitlanamaz. Ortadaki bankin ayri tutulmasi,
++  // kanitlanmis bir S-Boot rezervi degil, WinPE icin secilmis koruyucu
++  // bellek butcesidir.
++  // tools_reserved_memory_audit.py, sabit DTB listesi ile bu tablonun
++  // eksiksizligini derleme oncesi zorunlu olarak denetler.
++  //
++  //
++  // Ayrik DRAM banklari:
++  //   0x80000000    .. 0x100000000    (dusuk)
++  //   0x880000000   .. 0x900000000    (ilk ust)
++  //   0x900000000   .. 0x980000000    (Windows)
++  //   0x980000000   .. 0xA00000000    (son ust)
+ 
+   // iRAM Regions
+   {"IRAM",               0x02020000, 0x00018000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   DEVICE},
+@@ -18,11 +187,47 @@ gMemoryDescriptor[] = {
+ 
+   // Register Regions
+   {"Chip Info",          0x10000000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++
++  //
++  // DONANIM WATCHDOG'LARI - SADECE OKUMAK ICIN HARITALANIYOR
++  //
++  // Stock DTB'de iki tane var ve ikisini de hic incelemedik:
++  //     watchdog_cl0@10050000  samsung,exynos9-v1-wdt  timeout-sec = 30
++  //     watchdog_cl2@10060000  samsung,exynos9-v2-wdt  timeout-sec = 30
++  //
++  // Watchdog hipotezini daha once CIKARIMLA elemistik: EbsTest 60 saniye
++  // yasadi, ve EDK2'nin YAZILIM watchdog'unu etkisizlestirmek bir sey
++  // degistirmedi. Ama bunlar DONANIM watchdog'lari, kume basina birer tane,
++  // ve haritada olmadiklari icin ne UEFI ne Windows onlara dokunuyor.
++  //
++  // Cikarim muhtemelen dogru - acik olsalar UEFI de sifirlanirdi. Ama bu
++  // proje sunu ogretti: CIKARIMLA ELEME, OLCUMLE ELEME DEGILDIR. Ve okumak
++  // tek flas.
++  //
++  // Exynos WDT yazmaclari:
++  //     +0x00 WTCON   bit5 = watchdog enable, bit0 = reset enable
++  //     +0x04 WTDAT   yeniden yukleme degeri
++  //     +0x08 WTCNT   anlik sayac
++  //
++  // WTCON'da bit5 set ise watchdog CALISIYOR demektir ve eleme yanlisti.
++  //
++  {"WDT CL0",            0x10050000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++  {"WDT CL2",            0x10060000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"GICD",               0x10101000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"GICC",               0x10102000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"PMU",                0x15860000, 0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"Decon",              0x19030000, 0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+-  {"Clock Controller",   0x1A240000, 0x00008000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE}
++  {"Clock Controller",   0x1A240000, 0x00008000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++
++  // UFS bloklari. beyond1lte'de yoktu; eksikligi 0x13D6xxxx erisiminde
++  // "Data abort: Translation fault" veriyor.
++  //
++  // GPIO controller'lari BURAYA EKLENMEZ: GpioDxe onlari kendi
++  // MapMemoryRegion() ile map ediyor. Onceden eklersek cakisir ve
++  // "Failed to Map GPIO Controller / start failed: Access Denied" alirsin.
++  {"UFS UniPro",         0x13D50000, 0x00008000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++  {"UFS HCI",            0x13D60000, 0x00010000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++  {"UFS IO Coherency",   0x13C10000, 0x00001000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE}
+ };
+ 
+ VOID
+diff --git a/Platforms/Samsung/beyond1ltePkg/beyond1lte.dec b/Platforms/Samsung/beyond1ltePkg/beyond1lte.dec
+index e69de29b..6983d072 100644
+--- a/Platforms/Samsung/beyond1ltePkg/beyond1lte.dec
++++ b/Platforms/Samsung/beyond1ltePkg/beyond1lte.dec
+@@ -0,0 +1,11 @@
++[Defines]
++  DEC_SPECIFICATION              = 0x00010005
++  PACKAGE_NAME                   = beyond1ltePkg
++  PACKAGE_GUID                   = 77A1BDCE-7345-4B7D-AE53-D803AD66D1E8
++  PACKAGE_VERSION                = 1.0
++
++[Includes]
++  Include
++
++[Protocols]
++  gB2LTouchDiagnosticProtocolGuid = { 0x47c2c225, 0x58af, 0x47aa, { 0xb7, 0xf0, 0xbc, 0x15, 0xd4, 0x34, 0xfa, 0x94 } }
+diff --git a/Platforms/Samsung/beyond1ltePkg/beyond1lte.dsc b/Platforms/Samsung/beyond1ltePkg/beyond1lte.dsc
+index c91e1d37..1eaccdf2 100644
+--- a/Platforms/Samsung/beyond1ltePkg/beyond1lte.dsc
++++ b/Platforms/Samsung/beyond1ltePkg/beyond1lte.dsc
+@@ -33,10 +33,21 @@
+   #
+   gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
+ 
++  #
++  # PcdSystemMemorySize BURADA EZILMIYOR - DENENDI, ETKISI OLMADI.
++  #
++  # 0xC0000000 (3 GB) yazildi ve cihazda olculdu: harita hala 7977 MB
++  # gosteriyordu. Demek ki DRAM boyutu bu PCD'den degil platformun kendi
++  # tespitinden geliyor. Sinirlama MemoryMapLib'e tasindi; gerekce ve
++  # olcum orada.
++  #
++
+   #
+   # UEFI Stack
+   #
+-  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase|0xC9200000
++  # BootShim'in 4 MiB'lik FD kopyasi 0xC9000000..0xC9400000'i kaplar.
++  # Stack bu araligin icinde olamaz; MemoryMapLib ile birlikte tasinir.
++  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase|0xC9400000
+   gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x40000
+ 
+   #
+@@ -55,7 +66,49 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|3040
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
+ 
++  #
++  # Ekrandaki debug log'unun akis hizi (satir basina gecikme, mikrosaniye).
++  # SiliciumPkg varsayilani 10000 (10 ms). Fotograflayabilmek icin yavaslatildi.
++  # Fotograf cekmen bitince 10000'e geri al - yoksa boot cok uzun surer.
++  #
++  #
++  # 0 = her DEBUG satiri icin bekleme yok. Varsayilan 100000 (100 ms/satir)
++  # acilisi dakikalara cikariyor. Bu, geri alinan tek sey degil - bilerek
++  # korunuyor cunku Windows'un gordugu hicbir seyi degistirmiyor.
++  #
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0
++  #
++  # SiliciumPkg.dsc.inc DEBUG build'de 0x8007EE0F veriyor; bu maskede
++  # DEBUG_INFO (0x40) YOK. Bizim tani satirlarimiz ve UfsDxe'nin
++  # "UFS Well known lun[%d] %llu MB" kapasite satiri EFI_D_INFO seviyesinde,
++  # yani ekrana hic dusmuyordu. INFO bitini ekliyoruz.
++  #
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x8007EE4F
++
++
++  #
++  # BDS'in otomatik olusturdugu "Internal UEFI Shell" boot secenegi bu GUID'i
++  # ariyor (MsBootOptionsLib.c -> RegisterFvBootOption(PcdShellFile, ...)).
++  # Varsayilani C57AD6B7-... ; biz FV'ye ShellPkg'in kendi GUID'iyle koydugumuz
++  # icin PCD'yi ona esitliyoruz.
++  #
++  # 7C04A583-9E3E-4F1C-AD65-E05268D0B4D1 (gUefiShellFileGuid), little-endian bayt dizisi.
++  # {GUID("...")} sozdizimi bu EDK2 surumunde sessizce yanlis sonuc verebiliyor;
++  # PcBdsPkg.dec varsayilaniyla ayni formati kullaniyoruz.
++  gPcBdsPkgTokenSpaceGuid.PcdShellFile|{ 0x9E, 0x2D, 0x74, 0x92, 0x4F, 0x1A, 0xF8, 0x42, 0x9D, 0xC9, 0x53, 0x89, 0x52, 0x97, 0xB2, 0xF4 }
++
++
+ [LibraryClasses]
++  #
++  # UEFI Shell
++  #
++  ShellLib|ShellPkg/Library/UefiShellLib/UefiShellLib.inf
++  ShellCommandLib|ShellPkg/Library/UefiShellCommandLib/UefiShellCommandLib.inf
++  HandleParsingLib|ShellPkg/Library/UefiHandleParsingLib/UefiHandleParsingLib.inf
++  BcfgCommandLib|ShellPkg/Library/UefiShellBcfgCommandLib/UefiShellBcfgCommandLib.inf
++  AcpiViewCommandLib|ShellPkg/Library/UefiShellAcpiViewCommandLib/UefiShellAcpiViewCommandLib.inf
++  OrderedCollectionLib|MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/BaseOrderedCollectionRedBlackTreeLib.inf
++
+   #
+   # Memory Libraries
+   #
+@@ -68,12 +121,64 @@
+ 
+ [Components]
+   #
+-  # ACPI Tables
++  # UEFI Shell (firmware volume'a gomulu - USB ya da ESP gerektirmez)
++  #
++  ShellPkg/Application/Shell/Shell.inf {
++    <LibraryClasses>
++      NULL|ShellPkg/Library/UefiShellLevel1CommandsLib/UefiShellLevel1CommandsLib.inf
++      NULL|ShellPkg/Library/UefiShellLevel2CommandsLib/UefiShellLevel2CommandsLib.inf
++      NULL|ShellPkg/Library/UefiShellLevel3CommandsLib/UefiShellLevel3CommandsLib.inf
++      NULL|ShellPkg/Library/UefiShellDriver1CommandsLib/UefiShellDriver1CommandsLib.inf
++      NULL|ShellPkg/Library/UefiShellDebug1CommandsLib/UefiShellDebug1CommandsLib.inf
++      NULL|ShellPkg/Library/UefiShellInstall1CommandsLib/UefiShellInstall1CommandsLib.inf
++      # acpiview: ACPI tablolarini cihazda listeler ve spec'e karsi dogrular.
++      # Windows denemeden once tablolarimizi test etmenin en dogrudan yolu.
++      NULL|ShellPkg/Library/UefiShellAcpiViewCommandLib/UefiShellAcpiViewCommandLib.inf
++      HandleParsingLib|ShellPkg/Library/UefiHandleParsingLib/UefiHandleParsingLib.inf
++      PrintLib|MdePkg/Library/BasePrintLib/BasePrintLib.inf
++      BcfgCommandLib|ShellPkg/Library/UefiShellBcfgCommandLib/UefiShellBcfgCommandLib.inf
++    <PcdsFixedAtBuild>
++      gEfiShellPkgTokenSpaceGuid.PcdShellLibAutoInitialize|FALSE
++      gEfiMdePkgTokenSpaceGuid.PcdUefiLibMaxPrintBufferSize|8000
++  }
++
++  #
++  # EbsTest - ExitBootServices sonrasi kalp atisi.
++  #
++  # SADECE DERLENIYOR, FDF'ye EKLENMIYOR: firmware'e gomulmedigi icin
++  # normal acilis yolunu hic etkilemiyor. Uretilen .efi out/ altina
++  # kopyalaniyor; test etmek isteyince esp/ icine elle konuyor,
++  # startup.nsh varsa calistiriyor, yoksa Windows'a geciyor.
+   #
+-  #beyond1lte/AcpiTables.inf
++  beyond1ltePkg/Applications/EbsTest/EbsTest.inf
++  beyond1ltePkg/Applications/B2LTouchTest/B2LTouchTest.inf
++
++  #
++  # B2LGoster - tani kayitlarini buyuk harflerle cizer. EbsTest gibi FDF'ye
++  # girmiyor; out/ altina cikip esp/ icine elle konuyor.
++  #
++  beyond1ltePkg/Applications/B2LGoster/B2LGoster.inf
++  beyond1ltePkg/Drivers/B2LRtHookDxe/B2LRtHookDxe.inf
++  beyond1ltePkg/Drivers/B2LSehDxe/B2LSehDxe.inf
++  beyond1ltePkg/Drivers/B2LGicSusDxe/B2LGicSusDxe.inf
++
++  #
++  # Deneysel PSCI HVC koprusu (bkz. Drivers/B2LEl2Dxe/B2LEl2Payload.S)
++  #
++  # Varsayilan derlemede kapali. "bash yap.sh --psci-hvc" hem bu satiri hem
++  # DXE.inc'teki INF'i gecici Mu-Silicium kopyasinda acar; sonraki normal
++  # derleme overlay'i yeniden kopyalayip ikisini de kapatir.
++  #
++  # beyond1ltePkg/Drivers/B2LEl2Dxe/B2LEl2Dxe.inf
+ 
+   #
+   # Input
+   #
+   SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
+   SiliciumPkg/Drivers/KeypadDeviceDxe/KeypadDeviceDxe.inf
++  # Compiled for validation, but only embedded when yap.sh --touch opens the
++  # commented INF in Include/DXE.inc.
++  beyond1ltePkg/Drivers/B2LTouchDxe/B2LTouchDxe.inf
++
++[Components]
++  beyond1ltePkg/B2LXnuEmbedded/B2LXnuEmbedded.inf
+diff --git a/Platforms/Samsung/beyond1ltePkg/beyond1lte.fdf b/Platforms/Samsung/beyond1ltePkg/beyond1lte.fdf
+index b05813eb..ed21124e 100644
+--- a/Platforms/Samsung/beyond1ltePkg/beyond1lte.fdf
++++ b/Platforms/Samsung/beyond1ltePkg/beyond1lte.fdf
+@@ -90,9 +90,9 @@ READ_LOCK_STATUS   = TRUE
+   INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
+ 
+   # ACPI
+-  #INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+-  #INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf
+-  #INF RuleOverride = ACPITABLE beyond1lte/AcpiTables.inf
++  # B2L XNU profile omits ACPI
++  # B2L XNU profile omits ACPI
++  # B2L XNU profile omits ACPI
+ 
+   # Device Tree
+   #INF EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.inf
+@@ -103,6 +103,8 @@ READ_LOCK_STATUS   = TRUE
+ 
+   !include SamsungPkg/Extra.fdf.inc
+ 
++  INF beyond1ltePkg/B2LXnuEmbedded/B2LXnuEmbedded.inf
++
+ [FV.FVMAIN_COMPACT]
+ FvAlignment        = 8
+ ERASE_POLARITY     = 1
+diff --git a/Resources/Configs/beyond1lte.toml b/Resources/Configs/beyond1lte.toml
+index b2379b17..c23c5e5b 100755
+--- a/Resources/Configs/beyond1lte.toml
++++ b/Resources/Configs/beyond1lte.toml
+@@ -9,7 +9,7 @@ requires_kernel_header = true
+ #
+ [uefi_fd]
+ base = 0xC9000000
+-size = 0x200000
++size = 0x400000
+ 
+ #
+ # Android Boot Image Kernel Configs

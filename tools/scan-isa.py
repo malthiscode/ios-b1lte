@@ -14,8 +14,8 @@ import collections, glob, os, random, re, struct, subprocess, sys, time
 from array import array
 from itertools import compress
 
-DEFAULT = os.path.join(os.environ.get("S10_PORT", os.path.expanduser("~/Developer/s10-port")), "static-work/orig/dyld_shared_cache_arm64e")
-LLVM_MC = os.path.join(os.environ.get("PY_ENV", os.path.expanduser("~/Developer/tools/mamba/envs/s10")), "bin/llvm-mc")
+DEFAULT = os.environ.get("B2L_DSC", "dyld_shared_cache_arm64e")  # an extracted iOS cache: pass its path or set B2L_DSC
+LLVM_MC = os.environ.get("LLVM_MC", "llvm-mc")  # from PATH (the s10 mamba env has it)
 MATTR = "+v8.6a,+complxnum,+rcpc-immo,+jsconv,+flagm,+sb,+dit,+ssbs,+pauth,+fp16"
 
 # name -> list of (mask, value)

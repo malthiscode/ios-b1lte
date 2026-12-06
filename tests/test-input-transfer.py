@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
-s=(root/'xnu-overlay/iokit/Kernel/arm/B2LInput.cpp').read_text()
+s=(root/'drivers/input/B2LInput.cpp').read_text()
 body=s[s.index('    void noteTransfer('):s.index('    bool writeCommand(')]
 pre=r'''
 #include <cassert>

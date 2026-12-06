@@ -4,7 +4,7 @@
 # A register write (a data byte after the register number) must be impossible, whatever fails.
 import pathlib, subprocess, tempfile
 
-h = (pathlib.Path(__file__).resolve().parent.parent / 'xnu-overlay/iokit/Kernel/arm/B2LBattery.h').read_text()
+h = (pathlib.Path(__file__).resolve().parent.parent / 'drivers/battery/B2LBattery.h').read_text()
 core = h[h.index('/* B2L BATT CORE BEGIN'):h.index('/* B2L BATT CORE END */')]
 
 test = r'''#include <cassert>

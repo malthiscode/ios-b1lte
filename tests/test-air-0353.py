@@ -3,7 +3,7 @@
 # Needs a Mac with Metal, scripts/build-mesa.sh's tree and scripts/build-bicomp.sh.
 import os, subprocess, tempfile
 
-BICOMP = os.environ.get('MESA_BUILD', os.path.expanduser('~/Developer/s10-port/build-mesa')) + '/build-host-pan/b2l-bicomp'
+BICOMP = os.environ.get('MESA_BUILD', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'out', 'mesa')) + '/build-host-pan/b2l-bicomp'
 TOOL = r'''#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>

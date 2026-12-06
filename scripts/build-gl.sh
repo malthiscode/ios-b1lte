@@ -1,14 +1,14 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause
 # GPU G6: libb2l-gl.dylib = HakiOS's EAGL bridge (userland/src/eagl.c, gl_osmesa.c, MIT) + our window-server
-# hook (userspace/b2l_accel_gles.c), linked to Mesa's libOSMesa (scripts/build-mesa.sh). Output in
+# hook (gpu/gles/b2l_accel_gles.c), linked to Mesa's libOSMesa (scripts/build-mesa.sh). Output in
 # $O/$V: both dylibs with install names /usr/local/lib/$V/..., ad hoc signed, arm64e.
 #   V=b2l-gl-v2 bash scripts/build-gl.sh
 set -euo pipefail
 V=${V:-b2l-gl-v2}
 R=$(cd "$(dirname "$0")/.." && pwd)
 H=${HAKIOS:-$HOME/Developer/s10-port/ref-scion/hackios-xnu-kernel}/userland
-M=${MESA_OUT:-$HOME/Developer/s10-port/build-mesa/out}
+M=${MESA_OUT:-$(cd "$(dirname "$0")/.." && pwd)/out/mesa/out}
 O=${GL_BUILD:-$HOME/Developer/s10-port/build-gl}
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 mkdir -p "$O/src" "$O/$V"
@@ -44,7 +44,7 @@ xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot "$SDK" -O2 -dy
 	"$O/$V/libOSMesa.8.dylib" \
 	-framework CoreFoundation -framework IOKit -framework IOSurface -framework OpenGLES -lobjc \
 	-o "$O/$V/libb2l-gl.dylib" \
-	"$O/src/eagl.c" "$O/src/gl_osmesa.c" "$R/userspace/b2l_accel_gles.c"
+	"$O/src/eagl.c" "$O/src/gl_osmesa.c" "$R/gpu/gles/b2l_accel_gles.c"
 /usr/bin/codesign --force --sign - --identifier dev.b2l.gl "$O/$V/libb2l-gl.dylib"
 for f in "$O/$V"/*.dylib; do /usr/bin/codesign -v "$f"; done
 # B1L-0039: eagl.c's gl* calls must reach Mesa, never Apple's OpenGLES (whose glGetString answered NULL)

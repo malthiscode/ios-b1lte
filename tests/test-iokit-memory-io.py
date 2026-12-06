@@ -40,7 +40,7 @@ int main(){
 }
 """
 with tempfile.TemporaryDirectory(prefix='b2l-memory-io-') as td:
- p=Path(td);src=p/'test.cpp';src.write_text('#include <initializer_list>\n'+pre+(r/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+post)
+ p=Path(td);src=p/'test.cpp';src.write_text('#include <initializer_list>\n'+pre+(r/'platform/s10/kernel/B2LMemoryIO.h').read_text()+post)
  subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(src),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
 print('actual IOKit descriptor helpers: wire lifetime, nested prepare, failed prepare/complete, short copy, overflow/bounds PASS')

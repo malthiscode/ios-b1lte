@@ -1,0 +1,179 @@
+diff --git a/include/GL/osmesa.h b/include/GL/osmesa.h
+index 5d15f0b..e2913a1 100644
+--- a/include/GL/osmesa.h
++++ b/include/GL/osmesa.h
+@@ -106,6 +106,7 @@ extern "C" {
+ #define OSMESA_COMPAT_PROFILE        0x35
+ #define OSMESA_CONTEXT_MAJOR_VERSION 0x36
+ #define OSMESA_CONTEXT_MINOR_VERSION 0x37
++#define OSMESA_ES_PROFILE            0x38  /* an OpenGL ES 2 or 3 context, by the version asked for */
+ 
+ 
+ typedef struct osmesa_context *OSMesaContext;
+diff --git a/meson.build b/meson.build
+index 095aec5..20a514d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1716,7 +1716,16 @@ else
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
+ endif
+-if dep_libdrm.found()
++if host_machine.system() == 'darwin' and (with_gallium_freedreno or with_gallium_panfrost)
++  # No DRM on this system: freedreno's requests go to the kernel's driver through a stand-in
++  # for libdrm (src/hakios-drm, put there by Darwin on redwood's tools/mk-mesa.sh; its one
++  # source file is built with freedreno's drm layer, src/freedreno/drm, or, without freedreno,
++  # with panfrost's, src/panfrost/lib/kmod), and so do panfrost's, to the Mali's.
++  dep_libdrm = declare_dependency(
++    include_directories : include_directories('src/hakios-drm'),
++    link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'],
++  )
++elif dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+     with_gallium_drisw_kms = true
+diff --git a/src/compiler/meson.build b/src/compiler/meson.build
+index 9776320..63c826b 100644
+--- a/src/compiler/meson.build
++++ b/src/compiler/meson.build
+@@ -63,6 +63,8 @@ subdir('nir')
+ 
+ subdir('spirv')
+ 
++subdir('air')
++
+ if with_clc
+   subdir('clc')
+ endif
+diff --git a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
+index ffaf6c9..71d27b1 100644
+--- a/src/freedreno/drm/meson.build
++++ b/src/freedreno/drm/meson.build
+@@ -45,6 +45,9 @@ libfreedreno_drm_msm_files = files(
+   'msm/msm_ringbuffer_sp.c',
+ )
+ libfreedreno_drm_files += libfreedreno_drm_msm_files
++if host_machine.system() == 'darwin'
++  libfreedreno_drm_files += files('../../hakios-drm/hakios.drm.c')
++endif
+ 
+ libfreedreno_drm_virtio_files = files(
+   'virtio/virtio_bo.c',
+@@ -72,8 +75,7 @@ libfreedreno_drm = static_library(
+   c_args : [no_override_init_args, libfreedreno_drm_flags],
+   gnu_symbol_visibility : 'hidden',
+   dependencies : libfreedreno_drm_deps,
+-  # TODO
+-  link_with : [libvdrm],
++  link_with : freedreno_kmds.contains('virtio') ? [libvdrm] : [],
+   build_by_default : false,
+ )
+ 
+diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
+index 29e1bc4..29e780d 100644
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -22,7 +22,7 @@ subdir('ir2')
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm or host_machine.system() == 'darwin'
+   subdir('drm')
+ endif
+ 
+diff --git a/src/gallium/drivers/freedreno/meson.build b/src/gallium/drivers/freedreno/meson.build
+index 336163e..752312a 100644
+--- a/src/gallium/drivers/freedreno/meson.build
++++ b/src/gallium/drivers/freedreno/meson.build
+@@ -303,6 +303,7 @@ ir3_compiler = executable(
+   include_directories : freedreno_includes,
+   dependencies : [
+     idep_nir,
++    idep_air,
+     idep_vtn,
+     idep_mesautil,
+   ],
+@@ -318,6 +319,22 @@ ir3_compiler = executable(
+   install : false,
+ )
+ 
++# air_run: draw with a Metal shader and read the pixels back. It lives here,
++# beside ir3_compiler, because this is where libgallium exists; its source is
++# with the rest of the frontend in src/compiler/air.
++air_run = executable(
++  'air_run',
++  files('../../../compiler/air/air_run.c'),
++  include_directories : [inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium,
++                         inc_gallium_aux, inc_gallium_winsys_sw, inc_gallium_winsys,
++                         include_directories('../../drivers')],
++  dependencies : [dep_m, idep_air, idep_mesautil, driver_softpipe, driver_freedreno,
++                  dep_libdrm],
++  link_with : [libgallium, libgalliumvl_stub, libws_null, libfreedrenowinsys],
++  build_by_default : false,
++  install : false,
++)
++
+ gmemtool = executable(
+   'gmemtool',
+   [
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 68f19d0..878431d 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -272,3 +272,7 @@ if with_teflon
+   subdir('frontends/teflon')
+   subdir('targets/teflon')
+ endif
++
++# The Metal driver's compiler library (src/gallium/targets/hakiosair): last, because it takes
++# whichever GPU drivers were built above, freedreno's and panfrost's alike.
++subdir('targets/hakiosair')
+diff --git a/src/gallium/targets/osmesa/meson.build b/src/gallium/targets/osmesa/meson.build
+index 3c37161..0ffc14a 100644
+--- a/src/gallium/targets/osmesa/meson.build
++++ b/src/gallium/targets/osmesa/meson.build
+@@ -24,7 +24,7 @@ osmesa_def = custom_target(
+ 
+ libosmesa = shared_library(
+   osmesa_lib_name,
+-  'osmesa_target.c',
++  'osmesa_target.c', 'b2l_metal_core.c',
+   gnu_symbol_visibility : 'hidden',
+   link_args : [ld_args_gc_sections, osmesa_link_args],
+   vs_module_defs : osmesa_def,
+@@ -39,6 +39,7 @@ libosmesa = shared_library(
+   ],
+   dependencies : [
+     dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil,
++    driver_freedreno, driver_panfrost, idep_xmlconfig, dep_libdrm,
+   ],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],  # otherwise mingw will create libosmesa.dll
+   soversion : host_machine.system() == 'windows' ? '' : '8',
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 68b94cc..cf9d376 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -6,6 +6,10 @@ libpankmod_lib_files = files(
+   'panfrost_kmod.c',
+   'panthor_kmod.c',
+ )
++if host_machine.system() == 'darwin' and not with_gallium_freedreno
++  # the stand-in for libdrm (src/hakios-drm), which freedreno's drm layer carries when it is built
++  libpankmod_lib_files += files('../../../hakios-drm/hakios.drm.c')
++endif
+ 
+ libpankmod_lib = static_library(
+   'pankmod_lib',
+diff --git a/src/panfrost/meson.build b/src/panfrost/meson.build
+index 9020723..3990977 100644
+--- a/src/panfrost/meson.build
++++ b/src/panfrost/meson.build
+@@ -56,6 +56,6 @@ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+ endif
+ 
+-if with_tools.contains('panfrost')
++if with_tools.contains('panfrost') and (with_gallium_panfrost or with_panfrost_vk)   # B2L: the host build wants the compiler only
+    subdir('tools')
+ endif

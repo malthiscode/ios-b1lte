@@ -1,0 +1,240 @@
+diff --git a/src/panfrost/compiler/bi_lower_swizzle.c b/src/panfrost/compiler/bi_lower_swizzle.c
+index fc27930..583391e 100644
+--- a/src/panfrost/compiler/bi_lower_swizzle.c
++++ b/src/panfrost/compiler/bi_lower_swizzle.c
+@@ -118,6 +118,15 @@ lower_swizzle(bi_context *ctx, bi_instr *ins, unsigned src)
+    case BI_OPCODE_IADD_IMM_V4I8:
+       break;
+ 
++   case BI_OPCODE_IADD_V4S8:   /* B2L (B1L-0094b) */
++   case BI_OPCODE_IADD_V4U8:
++   case BI_OPCODE_ISUB_V4S8:
++   case BI_OPCODE_ISUB_V4U8:
++      if (src == 1 && (ins->src[src].swizzle == BI_SWIZZLE_H01 ||
++                       bi_swizzle_replicates_8(ins->src[src].swizzle)))
++         return;
++      break;
++
+    case BI_OPCODE_LSHIFT_AND_V4I8:
+    case BI_OPCODE_LSHIFT_OR_V4I8:
+    case BI_OPCODE_LSHIFT_XOR_V4I8:
+@@ -173,9 +182,9 @@ lower_swizzle(bi_context *ctx, bi_instr *ins, unsigned src)
+    /* Lower it away */
+    bi_builder b = bi_init_builder(ctx, bi_before_instr(ins));
+ 
+-   bool is_8 = (bi_opcode_props[ins->op].size == BI_SIZE_8) ||
+-               (bi_opcode_props[ins->op].size == BI_SIZE_32 &&
+-                ins->src[src].swizzle >= BI_SWIZZLE_B0000);
++   /* B2L (B1L-0094): which SWZ follows from the swizzle alone: a byte swizzle is SWZ.v4i8's (also on a 16-bit
++    * instruction), a halfword swizzle SWZ.v2i16's (also on an 8-bit one); each cannot encode the other kind */
++   bool is_8 = ins->src[src].swizzle >= BI_SWIZZLE_B0000;
+ 
+    bi_index orig = ins->src[src];
+    bi_index stripped = bi_replace_index(bi_null(), orig);
+diff --git a/src/panfrost/compiler/bifrost_compile.c b/src/panfrost/compiler/bifrost_compile.c
+index 4a2712c..4cd7070 100644
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -1972,10 +1972,12 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+       bi_emit_ld_tile(b, instr);
+       break;
+ 
++   case nir_intrinsic_demote_if:   /* B2L (B1L-0091): AIR's discard_fragment */
+    case nir_intrinsic_terminate_if:
+       bi_discard_b32(b, bi_src_index(&instr->src[0]));
+       break;
+ 
++   case nir_intrinsic_demote:      /* B2L (B1L-0091) */
+    case nir_intrinsic_terminate:
+       bi_discard_f32(b, bi_zero(), bi_zero(), BI_CMPF_EQ);
+       break;
+@@ -2025,6 +2027,10 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+       bi_mov_i32_to(b, dst, bi_vertex_id(b));
+       break;
+ 
++   case nir_intrinsic_load_raw_vertex_offset_pan:   /* B2L (B1L-0090): left behind by the sysval lowering */
++      bi_mov_i32_to(b, dst, bi_imm_u32(0));
++      break;
++
+    case nir_intrinsic_load_instance_id:
+       bi_mov_i32_to(b, dst, bi_instance_id(b));
+       break;
+@@ -5314,6 +5320,39 @@ bifrost_nir_lower_load_output(nir_shader *nir)
+       nir_metadata_control_flow, NULL);
+ }
+ 
++/* B2L (B1L-0090): a 16-bit varying store of a vertex shader, widened to 32 bits for Bifrost before v9 */
++static bool
++b2l_widen_vs_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   (void)data;
++   if (intr->intrinsic != nir_intrinsic_store_output || intr->src[0].ssa->bit_size != 16)
++      return false;
++   nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *v = intr->src[0].ssa;
++   nir_def *w = t == nir_type_float ? nir_f2f32(b, v) : t == nir_type_int ? nir_i2i32(b, v) : nir_u2u32(b, v);
++   nir_src_rewrite(&intr->src[0], w);
++   nir_intrinsic_set_src_type(intr, t | 32);
++   return true;
++}
++
++/* B2L (B1L-0353): a 16-bit flat varying load of a fragment shader, done in 32 bits and narrowed (before v9) */
++static bool
++b2l_widen_flat_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   (void)data;
++   if (intr->intrinsic != nir_intrinsic_load_input || intr->def.bit_size != 16)
++      return false;
++   nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
++   intr->def.bit_size = 32;
++   nir_intrinsic_set_dest_type(intr, t | 32);
++   b->cursor = nir_after_instr(&intr->instr);
++   nir_def *v = &intr->def;
++   nir_def *w = t == nir_type_float ? nir_f2f16(b, v) : t == nir_type_int ? nir_i2i16(b, v) : nir_u2u16(b, v);
++   nir_def_rewrite_uses_after(v, w, w->parent_instr);
++   return true;
++}
++
+ void
+ bifrost_preprocess_nir(nir_shader *nir, unsigned gpu_id)
+ {
+@@ -5374,6 +5413,9 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned gpu_id)
+       NIR_PASS(_, nir, nir_lower_mediump_io,
+                nir_var_shader_in | nir_var_shader_out,
+                ~bi_fp32_varying_mask(nir), false);
++      if (gpu_id < 0x9000)
++         NIR_PASS(_, nir, nir_shader_intrinsics_pass, b2l_widen_flat_input,
++                  nir_metadata_control_flow, NULL);   /* B2L (B1L-0353) */
+ 
+       NIR_PASS(_, nir, nir_shader_intrinsics_pass, bi_lower_sample_mask_writes,
+                nir_metadata_control_flow, NULL);
+@@ -5383,6 +5425,9 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned gpu_id)
+       if (gpu_id >= 0x9000) {
+          NIR_PASS(_, nir, nir_lower_mediump_io, nir_var_shader_out,
+                   BITFIELD64_BIT(VARYING_SLOT_PSIZ), false);
++      } else {
++         NIR_PASS(_, nir, nir_shader_intrinsics_pass, b2l_widen_vs_output,
++                  nir_metadata_control_flow, NULL);   /* B2L (B1L-0090) */
+       }
+ 
+       NIR_PASS(_, nir, pan_nir_lower_store_component);
+diff --git a/src/panfrost/lib/genxml/decode_jm.c b/src/panfrost/lib/genxml/decode_jm.c
+index 6730ce4..9f324c1 100644
+--- a/src/panfrost/lib/genxml/decode_jm.c
++++ b/src/panfrost/lib/genxml/decode_jm.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright (C) 2017-2019 Alyssa Rosenzweig
+  * Copyright (C) 2017-2019 Connor Abbott
+@@ -260,6 +261,8 @@ GENX(pandecode_dcd)(struct pandecode_context *ctx, const struct MALI_DRAW *p,
+ {
+ #if PAN_ARCH >= 5
+    struct pandecode_fbd fbd_info = {.rt_count = 1};
++   if (getenv("B2L_PANDECODE_RTS"))
++      fbd_info.rt_count = atoi(getenv("B2L_PANDECODE_RTS"));   /* B2L (B1L-0067) */
+ #endif
+ 
+    if (PAN_ARCH >= 6 || (PAN_ARCH == 5 && job_type != MALI_JOB_TYPE_TILER)) {
+diff --git a/src/panfrost/lib/genxml/pan_pack_helpers.h b/src/panfrost/lib/genxml/pan_pack_helpers.h
+index 6355420..bc71317 100644
+--- a/src/panfrost/lib/genxml/pan_pack_helpers.h
++++ b/src/panfrost/lib/genxml/pan_pack_helpers.h
+@@ -98,10 +98,10 @@ __gen_padded(uint32_t v, uint32_t start, uint32_t end)
+         }))
+ 
+ #define pan_cast_and_pack(dst, T, name)                                        \
+-   pan_pack((PREFIX2(T, PACKED_T) *)dst, T, name)
++   pan_pack((PREFIX2(T, PACKED_T) *)(dst), T, name)
+ 
+ #define pan_cast_and_pack_nodefaults(dst, T, name)                             \
+-   pan_pack_nodefaults((PREFIX2(T, PACKED_T) *)dst, T, name)
++   pan_pack_nodefaults((PREFIX2(T, PACKED_T) *)(dst), T, name)
+ 
+ #define pan_unpack(src, T, name)                                               \
+    UNUSED struct PREFIX1(T) name;                                              \
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index b69e2ef..08fdab5 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -176,7 +176,13 @@ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd, uint32_t flags)
+ 
+       p_atomic_inc(&bo->refcnt);
+    } else {
++#ifdef __APPLE__
++      /* (what comes in here is an IOSurface, and the "file descriptor" its ID) */
++      struct hakios_drm_surface surface = { .surface = fd };
++      size_t size = hakios_drm_surface(dev->fd, &surface) ? 0 : surface.size;
++#else
+       size_t size = lseek(fd, 0, SEEK_END);
++#endif
+       if (size == 0 || size == (size_t)-1) {
+          mesa_loge("invalid dmabuf size");
+          goto err_close_handle;
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 8b809d4..259a815 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -615,8 +615,16 @@ pan_kmod_bo_mmap(struct pan_kmod_bo *bo, off_t bo_offset, size_t size, int prot,
+    if (mmap_offset < 0)
+       return MAP_FAILED;
+ 
++#ifdef __APPLE__
++   /* no mmap() on a device here: the kernel's driver maps the buffer, all of
++    * it (src/hakios-drm), which is what panfrost asks for (pan_bo.c) */
++   host_addr = bo_offset == 0 && size == bo->size
++                  ? hakios_drm_map(bo->dev->fd, bo->handle, size)
++                  : MAP_FAILED;
++#else
+    host_addr = os_mmap(host_addr, size, prot, flags, bo->dev->fd,
+                        mmap_offset + bo_offset);
++#endif
+    if (host_addr == MAP_FAILED) {
+       mesa_loge("mmap(..., size=%zu, prot=%d, flags=0x%x) failed: %s",
+                 size, prot, flags, strerror(errno));
+diff --git a/src/panfrost/lib/pan_shader.c b/src/panfrost/lib/pan_shader.c
+index bd007de..7f1f7a0 100644
+--- a/src/panfrost/lib/pan_shader.c
++++ b/src/panfrost/lib/pan_shader.c
+@@ -208,6 +208,15 @@ GENX(pan_shader_compile)(nir_shader *s, struct panfrost_compile_inputs *inputs,
+ 
+    info->sampler_count = info->texture_count =
+       BITSET_LAST_BIT(s->info.textures_used);
++   nir_foreach_function_impl(b2l_impl, s) {   /* B2L (B1L-0230): samplers numbered apart from textures */
++      nir_foreach_block(b2l_block, b2l_impl) {
++         nir_foreach_instr(b2l_instr, b2l_block) {
++            if (b2l_instr->type == nir_instr_type_tex)
++               info->sampler_count = MAX2(info->sampler_count,
++                                          nir_instr_as_tex(b2l_instr)->sampler_index + 1);
++         }
++      }
++   }
+ 
+    unsigned execution_mode = s->info.float_controls_execution_mode;
+    info->ftz_fp16 = nir_is_denorm_flush_to_zero(execution_mode, 16);
+diff --git a/src/panfrost/util/pan_lower_noperspective.c b/src/panfrost/util/pan_lower_noperspective.c
+index 6cc0b49..f811902 100644
+--- a/src/panfrost/util/pan_lower_noperspective.c
++++ b/src/panfrost/util/pan_lower_noperspective.c
+@@ -182,7 +182,9 @@ lower_noperspective_vs(nir_builder *b, nir_intrinsic_instr *intrin,
+       is_noperspective_output(b, sem.location, state->noperspective_outputs);
+ 
+    nir_def *old_value = intrin->src[0].ssa;
+-   nir_def *noperspective_value = nir_fmul(b, old_value, state->pos_w);
++   /* B2L (B1L-0088): w at the varying's own size (a half varying times a float w was an invalid instruction) */
++   nir_def *noperspective_value =
++      nir_fmul(b, old_value, nir_f2fN(b, state->pos_w, old_value->bit_size));
+    nir_def *new_value =
+       nir_bcsel(b, is_noperspective, noperspective_value, old_value);
+ 
+@@ -206,7 +208,8 @@ lower_noperspective_fs(nir_builder *b, nir_intrinsic_instr *intrin,
+    nir_def *bary = intrin->src[0].ssa;
+    nir_def *fragcoord_w = nir_load_frag_coord_zw_pan(b, bary, .component = 3);
+ 
+-   nir_def *new_value = nir_fmul(b, &intrin->def, fragcoord_w);
++   /* B2L (B1L-0088): fragcoord.w at the varying's own size */
++   nir_def *new_value = nir_fmul(b, &intrin->def, nir_f2fN(b, fragcoord_w, intrin->def.bit_size));
+    nir_def_rewrite_uses_after(&intrin->def, new_value, new_value->parent_instr);
+ 
+    return true;

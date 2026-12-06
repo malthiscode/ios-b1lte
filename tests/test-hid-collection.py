@@ -2,12 +2,13 @@
 """Production collection writer/reader vs independent iOS26 nested-header walk."""
 from pathlib import Path
 import subprocess,tempfile
-r=Path(__file__).resolve().parents[1];d=r/'xnu-overlay/iokit/Kernel/arm/hid';src=(d/'IOHIDEvent.cpp').read_text()
+r=Path(__file__).resolve().parents[1];d=r/'xnu/iokit/Kernel/arm/hid';src=(d/'IOHIDEvent.cpp').read_text()
 def method(marker):
  a=src.index(marker);b=src.index('{',a);i=b+1;depth=1
  while depth:depth+=(src[i]=='{')-(src[i]=='}');i+=1
  return src[a:i]
 structs=(d/'IOHIDEventStructDefs.h').read_text();at=structs.index('uint32_t transducerIndex;');a=structs.rindex('typedef struct {',0,at);b=structs.index('} IOHIDDigitizerEventData;',at)+len('} IOHIDDigitizerEventData;')
+pb=structs.index('} IOHIDPointerEventData;')+len('} IOHIDPointerEventData;');pointer=structs[structs.rindex('typedef struct {',0,pb):pb]
 code=r'''
 #include <cstdint>
 #include <cstring>
@@ -17,10 +18,10 @@ code=r'''
 #include <vector>
 using UInt8=uint8_t;using UInt32=uint32_t;using UInt64=uint64_t;using IOByteCount=size_t;
 using IOFixed=int32_t;using IOHIDEventType=uint32_t;
-const uint32_t kIOHIDEventTypeDigitizer=11,kIOHIDEventTypeCount=44,kIOHIDEventOptionIsCollection=2;
+const uint32_t kIOHIDEventTypeDigitizer=11,kIOHIDEventTypePointer=17,kIOHIDEventTypeCount=44,kIOHIDEventOptionIsCollection=2;
 struct IOHIDEventData{uint32_t size,type,options;uint8_t depth,reserved[3];};
 struct __attribute__((packed,aligned(4))) IOHIDSystemQueueElement{uint64_t timeStamp,senderID;uint32_t options,attributeLength,eventCount;uint8_t payload[0];};
-''' + structs[a:b] + '\n#include "'+str(d/'b2l_hid_wire.h')+'"\n'+r'''
+''' + structs[a:b] + '\n' + pointer + '\n#include "'+str(d/'b2l_hid_wire.h')+'"\n'+r'''
 #define IOHIDEventGetSize(t,s) do{(s)=((t)==11?104:32);}while(0)
 class OSObject{public:unsigned refs=1;virtual ~OSObject(){};void retain(){refs++;}void release(){if(!--refs)delete this;}};
 class OSArray:public OSObject{public:std::vector<OSObject*> items;~OSArray(){for(auto*p:items)p->release();}static OSArray* withObjects(const OSObject**p,unsigned n){auto*a=new OSArray;for(unsigned i=0;i<n;i++)a->setObject(const_cast<OSObject*>(p[i]));return a;}bool setObject(OSObject*p){p->retain();items.push_back(p);return true;}unsigned getCount(){return items.size();}OSObject*getObject(unsigned i){return items[i];}};

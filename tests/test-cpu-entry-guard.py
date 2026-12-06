@@ -3,7 +3,12 @@
 from pathlib import Path
 import subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
-s=(r/'out/build-env-0063/src/xnu/osfmk/arm64/start.s').read_text()
+import os,shutil,sys
+# LLVM (clang, ld.lld, llvm-objcopy for bare AArch64) from $LLVM_BIN or PATH, and QEMU; exit 77 (skipped) without them
+LLVM=os.environ.get('LLVM_BIN') or os.path.dirname(shutil.which('ld.lld') or '')
+if not LLVM or not shutil.which('qemu-system-aarch64'):
+ print('SKIP: needs LLVM_BIN (clang, ld.lld, llvm-objcopy) and qemu-system-aarch64');sys.exit(77)
+s=(r/'xnu/osfmk/arm64/start.s').read_text()
 a=s.index('.macro B2L_CPU_INDEX');b=s.index('.macro B2L_SMP_STAGE',a)
 macro=s[a:b].replace(r'mrs \logical, MPIDR_EL1',r'mov \logical,x0').replace(r'mrs \scratch, MIDR_EL1',r'mov \scratch,x2')
 a=s.index('    /* Explicit EL1 affinity');b=s.index('Lb2l_part_accepted:',a)
@@ -64,6 +69,6 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-guard-') as td:
  p=Path(td);(p/'guard.S').write_text(asm);(p/'test.c').write_text(c)
- subprocess.run(['/opt/homebrew/opt/llvm/bin/clang','--target=aarch64-none-elf','--ld-path=/opt/homebrew/bin/ld.lld','-O2','-ffreestanding','-fno-stack-protector','-mgeneral-regs-only','-nostdlib','-I'+str(r/'xnu-overlay/osfmk/arm64'),'-Wl,-Ttext=0x40080000','-Wl,-e,_start',str(p/'guard.S'),str(p/'test.c'),'-o',str(p/'test.elf')],check=True)
+ subprocess.run([os.path.join(LLVM,'clang'),'--target=aarch64-none-elf','--ld-path='+os.path.join(LLVM,'ld.lld'),'-O2','-ffreestanding','-fno-stack-protector','-mgeneral-regs-only','-nostdlib','-I'+str(r/'xnu/osfmk/arm64'),'-Wl,-Ttext=0x40080000','-Wl,-e,_start',str(p/'guard.S'),str(p/'test.c'),'-o',str(p/'test.elf')],check=True)
  subprocess.run(['qemu-system-aarch64','-machine','virt','-cpu','cortex-a53','-m','128M','-nographic','-semihosting-config','enable=on,target=native','-kernel',str(p/'test.elf')],check=True,timeout=45)
 print('Actual identity macro, kernel entry and reset CPU-data key: 1310720 inputs x3 QEMU paths match C PASS')

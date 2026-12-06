@@ -1,0 +1,9 @@
+# Generated external binary module; do not commit the binary.
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = B2LXnuEmbedded
+  FILE_GUID = 92742d9e-1a4f-42f8-9dc9-53895297b2f4
+  MODULE_TYPE = UEFI_APPLICATION
+  VERSION_STRING = 0.1
+[Binaries.AARCH64]
+  PE32|XnuLoader.efi|*

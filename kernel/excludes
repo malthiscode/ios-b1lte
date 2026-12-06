@@ -1,0 +1,8 @@
+# Files the build stages or makes in the xnu tree (tools/srctree.py): never sources.
+bsd/b2l_hfs/upstream/            # scripts/stage-hfs.py (pinned Apple HFS)
+bsd/pthread/b2l_libpthread/      # scripts/stage-libpthread.py
+libkern/crypto/b2l_bearssl/      # scripts/stage-bearssl.py
+bsd/kern/b2l_userspace_payload.h # generated from the IPSW (scripts/build-userspace-bootstrap.py): Apple-derived
+bsd/kern/b2l-userspace-payload.json
+iokit/Kernel/arm/b2l_build_epoch.h   # written by each build
+bsd/kern/b2l_springboard_payload.h   # scripts/build-springboard-dylib.py (holds the private wallpaper)

@@ -4,7 +4,7 @@
 # and put back, and each of the three surfaces used in turn.
 import pathlib, subprocess, tempfile
 
-src = (pathlib.Path(__file__).resolve().parent.parent / 'userspace/b2l_eagl_app.m').read_text()
+src = (pathlib.Path(__file__).resolve().parent.parent / 'gpu/gles/b2l_eagl_app.m').read_text()
 blit = src[src.index('static void blit_turned_over'):src.index('static BOOL my_renderbufferStorage')]
 pick = src[src.index('\tint first = d->shown % SURFACES'):src.index('\tIOSurfaceRef surface = d->surfaces[k];')]
 

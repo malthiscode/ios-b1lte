@@ -56,7 +56,7 @@ static unsigned backtrace(uintptr_t *bt,unsigned n,void *ctl,void *info){(void)c
 #define SYS_fstatat64 470
 #define SYS_renameat 465
 #define SYS_renameatx_np 489
-#include "../xnu-overlay/bsd/kern/b2l_diag.c"
+#include "../kernel/overlay/bsd/kern/b2l_diag.c"
 static void clear(void){used=0;output[0]=0;memset(ipc_samples,0,sizeof(ipc_samples));memset(ipc_seen,0,sizeof(ipc_seen));memset(process_samples,0,sizeof(process_samples));memset(tcc_samples,0,sizeof(tcc_samples));raw_budget=4*1024*1024;memset(tcc_ipc_samples,0,sizeof(tcc_ipc_samples));tcc_raw_budget[0]=65536;tcc_raw_budget[1]=131072;memset(gui_bootstrap_ipc,0,sizeof(gui_bootstrap_ipc));}
 static unsigned progress_start,progress_done;
 static void *progress_writer(void *arg)

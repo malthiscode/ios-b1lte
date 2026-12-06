@@ -1,7 +1,7 @@
-/* Host test for xnu-overlay/iokit/Kernel/arm/B2LThermal.h.
+/* Host test for platform/s10/kernel/B2LThermal.h.
  *   cc -O1 -Wall -Wextra tests/test_thermal.c -o test_thermal && ./test_thermal */
 #include <stdio.h>
-#include "../xnu-overlay/iokit/Kernel/arm/B2LThermal.h"
+#include "../platform/s10/kernel/B2LThermal.h"
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 int main(void)

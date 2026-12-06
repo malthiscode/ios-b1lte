@@ -1,0 +1,4 @@
+# Our changes to Mu-Silicium's own files, one patch a topic (tools/srctree.py).
+platform.patch    Platforms/ Resources/Configs/ Resources/DTBs/
+silicon.patch     Silicon/
+build.patch       *

@@ -89,6 +89,9 @@ static kern_return_t adjust(void*,cs_blob*,const void*){adjustments++;return adj
 static kern_return_t adjust_old(void*,cs_blob*){adjustments++;return adjust_status;}
 static cs_blob blob={(void*)1};
 static cs_blob*ubc_cs_blob_get(vnode_t vnode,int,int,off_t){return vnode?&blob:nullptr;}
+// The B2L metadata fallback for blob-less vnodes (b2l_amfi.c) is not part of the unavailable-provider path.
+static bool b2l_amfi_active(){return false;}
+static int b2l_amfi_vnode_copy_dict(vnode_t,off_t,void**){assert(false);return EPERM;}
 class IOUserClient { public:static OSObject*copyClientEntitlement(task_t,const char*);static OSDictionary*copyClientEntitlementsVnode(vnode_t,off_t);static OSObject*copyClientEntitlementVnode(vnode_t,off_t,const char*); };
 '''
     body = function(kerncs, 'csblob_entitlements_dictionary_copy')

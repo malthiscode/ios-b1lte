@@ -7,7 +7,7 @@ controller takeover; holes, overflow and noncontiguous mappings must not.
 from pathlib import Path
 import subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
-s=(r/'xnu-overlay/bsd/dev/b2l_ufs_transport.c').read_text()
+s=(r/'drivers/ufs/b2l_ufs_transport.c').read_text()
 a=s.index('int b2l_ufs_transport_init(');b=s.index('\nint b2l_ufs_transport_read(',a)
 initializer=s[a:b]
 program=r'''
@@ -78,5 +78,5 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory() as d:
  p=Path(d);(p/'test.c').write_text(program)
- subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(r/'xnu-overlay/bsd/dev'),'-I'+str(r/'common/memory'),str(p/'test.c'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(r/'xnu/bsd/dev'),'-I'+str(r/'platform/s10/memory'),str(p/'test.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

@@ -3,7 +3,7 @@
 from pathlib import Path
 import re,subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
-s=(r/'out/build-env-0063/src/xnu/makedefs/MakeInc.def').read_text()
+s=(r/'xnu/makedefs/MakeInc.def').read_text()
 flags=re.search(r'^MACHINE_FLAGS_ARM64_B2L\s*=\s*(.+)$',s,re.M).group(1).split()
 clang='/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang'
 probe='''unsigned a32(const unsigned*p){return __atomic_load_n(p,__ATOMIC_ACQUIRE);}

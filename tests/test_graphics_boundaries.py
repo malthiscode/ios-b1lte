@@ -7,7 +7,7 @@ input hardware. Reply offsets are from the local iOS 26.6.2 client ABI.
 from pathlib import Path
 import re, subprocess, tempfile
 ROOT = Path(__file__).resolve().parents[1]
-SURFACE = ROOT / "xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp"
+SURFACE = ROOT / "gpu/kernel/B2LSurface.cpp"
 
 def function(source, name):
     start = source.index(name + "(")
@@ -17,13 +17,14 @@ def function(source, name):
 
 s = SURFACE.read_text()
 reply = "\n".join(function(s, n) for n in ("put32", "put64", "b2l_surface_fill_result"))
-struct_out = '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'+s[s.index("static IOReturn\nb2l_struct_out("):s.index("/* Map s for this client")]
+struct_out = '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'+s[s.index("static IOReturn\nb2l_struct_out("):s.index("/* Map s for this client")]
 limit_defines = "\n".join(re.findall(r"^#define B2L_SURFACE_(?:MAX_DIM|MAX_ALLOC).*", s, re.M))
 # Execute the exact case body too, catching an old limits ABI reply.
 limits = s.split("case kB2LSurfaceLimits: {", 1)[1].split("\n\t}", 1)[0]
-patch = (ROOT / "patches/0037-b2l-hfs-regular-file-swap.patch").read_text()
-added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-hfs = added[added.index("            if (_err == ENOTSUP"):added.rindex("#endif")]
+# B1L-0037's HFS regular-file swap, as it is in the assembled kernel tree (it was patches/0037-*.patch)
+kpi = (ROOT / "xnu/bsd/vfs/kpi_vfs.c").read_text()
+start = kpi.index("            if (_err == ENOTSUP")
+hfs = kpi[start:kpi.index("#endif", start)]
 code = r'''#include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -37,10 +38,13 @@ using IOReturn=int;
 enum{kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnNoSpace=2,kIOReturnVMError=3};
 struct Map { uint64_t a; uint64_t getAddress() { return a; } };
 struct B2LSurfaceRef { Map *data, *state; };
+#define B2L_SURFACE_MAX_PLANES 20
+struct b2l_surface_plane {uint32_t width,height,bytesPerRow,offset,size;uint16_t bytesPerElement;uint8_t elementWidth,elementHeight;};
 struct B2LSurface {
  uint32_t id,width,height,bytesPerRow,offset,pixelFormat,allocSize;
  uint16_t bytesPerElement; uint8_t elementWidth,elementHeight;
- uint32_t cacheMode,parentID;
+ uint32_t cacheMode,planeCount,parentID;
+ struct b2l_surface_plane planes[B2L_SURFACE_MAX_PLANES];
 };
 ''' + reply + r'''
 struct Descriptor { int prepare(int){return 0;} int complete(int){return 0;}
@@ -107,6 +111,13 @@ int main() {
  assert(u64(out,0x20)==surf.allocSize&&u64(out,0x28)==1080&&u64(out,0x30)==2400);
  assert(u64(out,0x38)==4352&&u64(out,0x40)==64&&out[0x58]==0);
  for(unsigned i=0x74;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
+ // Per-plane records at result+0x88+0x98*n; the count at +0x58 bounds them.
+ surf.planeCount=2;surf.planes[1]={540,1200,2176,0x200000,2611200,2,1,1};memset(out,0xa5,B2L_SURFACE_RESULT_SIZE);
+ b2l_surface_fill_result(&surf,&ref,out);
+ assert(out[0x58]==2&&u64(out,0x88+0x98)==540&&u64(out,0x88+0x98+8)==1200&&u64(out,0x88+0x98+0x18)==0x200000);
+ assert(u64(out,0x88+0x98+0x20)==2176&&u64(out,0x88+0x98+0x28)==2611200&&out[0x88+0x98+0x30]==2&&out[0x88+0x98+0x32]==1);
+ for(unsigned i=0x88+2*0x98;i<B2L_SURFACE_RESULT_SIZE;++i)assert(out[i]==0);
+ surf.planeCount=B2L_SURFACE_MAX_PLANES;b2l_surface_fill_result(&surf,&ref,out);  // capped by the reply size (ASan)
  free(out);
  uint8_t guarded[42];memset(guarded,0xa5,sizeof(guarded));
  IOExternalMethodArguments q;q.structureOutput=guarded+1;q.structureOutputSize=40;
@@ -162,6 +173,6 @@ int main() {
 with tempfile.TemporaryDirectory(prefix="b2l-boundaries-") as td:
     td=Path(td); src=td/"checks.cpp";src.write_text(code);binary=td/"checks"
     subprocess.run(["clang++","-std=c++17","-g","-O1","-fsanitize=address,undefined",
-        "-fno-omit-frame-pointer","-I",str(ROOT/"xnu-overlay/iokit/Kernel/arm"),str(src),"-o",str(binary)],check=True)
+        "-fno-omit-frame-pointer","-I",str(ROOT/"xnu/iokit/Kernel/arm"),str(src),"-o",str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
 print("PASS: actual blitter bounds, iOS 26 reply/limits ABI and HFS swap gates (ASan/UBSan)")

@@ -2,11 +2,11 @@
 """Execute production EFI and native page-iterator code over discontiguous RAM."""
 from pathlib import Path
 import os,re,subprocess,tempfile,importlib.util,json
-R=Path(__file__).resolve().parents[1];X=Path(os.environ.get('XNU_PATH',R/'out/build-env-0063/src/xnu'))
+R=Path(__file__).resolve().parents[1];X=Path(os.environ.get('XNU_PATH',R/'xnu'))
 s=(X/'osfmk/arm/pmap/pmap.c').read_text();a=s.index('static unsigned b2l_free_region;');z=s.index('\n#else',a);iterator=s[a:z]
 assert 'b2l_pai_to_pa(pai)' in s and 'vm_first_phys + (pmap_paddr_t)ptoa(pai)' not in s
-for path in ('common/memory/b2l_ram_ranges.h','xnu-overlay/pexpert/pexpert/arm64/b2l_ram_ranges.h'):
- assert (R/path).read_bytes()==(R/'common/memory/b2l_ram_ranges.h').read_bytes()
+for path in ('platform/s10/memory/b2l_ram_ranges.h',X/'pexpert/pexpert/arm64/b2l_ram_ranges.h'):  # one file, placed in xnu by kernel/places
+ assert (R/path).read_bytes()==(R/'platform/s10/memory/b2l_ram_ranges.h').read_bytes()
 assert '#define XNU_VM_HAS_LINEAR_PAGES_ARRAY   0' in (X/'osfmk/vm/vm_page.h').read_text()
 
 avm=(X/'osfmk/arm64/arm_vm_init.c').read_text()
@@ -94,15 +94,16 @@ int main(void){
 """
 with tempfile.TemporaryDirectory() as d:
  p=Path(d);(p/'test.c').write_text(program)
- subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(R/'common/memory'),'-I'+str(R/'common/smp'),'-I'+str(R/'uefi/XnuLoader'),str(p/'test.c'),str(R/'uefi/XnuLoader/Arena.c'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(R/'platform/s10/memory'),'-I'+str(R/'platform/s10/smp'),'-I'+str(R/'boot/xnuloader/XnuLoader'),str(p/'test.c'),str(R/'boot/xnuloader/XnuLoader/Arena.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)
 # Audit actual firmware profile, independently from the C allowlist.
 spec=importlib.util.spec_from_file_location('prep',R/'scripts/prepare-boot-firmware.py');prep=importlib.util.module_from_spec(spec);spec.loader.exec_module(prep)
-ref=Path('/Users/orhuntx/UEFI_beyond2lte/mu-silicium-overlay/Platforms/Samsung/beyond2ltePkg/Library/MemoryMapLib/MemoryMapLib.c').read_text()
-profile=prep.xnu_memory_profile(ref);assert prep.xnu_memory_profile(profile)==profile
+# The Mu tree assembled from boot/firmware/mu (python3 tools/srctree.py boot/firmware/mu assemble).
+ref=(R/'out/mu/Platforms/Samsung/beyond2ltePkg/Library/MemoryMapLib/MemoryMapLib.c').read_text()
+profile=prep.xnu_memory_profile(ref,'beyond2lte');assert prep.xnu_memory_profile(profile,'beyond2lte')==profile
 assert not re.search(r'^\s*\{"(?:Lower dynamic guard|Upper bank guard)"',profile,re.M)
 spans=[(int(a,16),int(b,16)) for a,b in re.findall(r'^\s*\{"[^"]+",\s*(0x[0-9a-fA-F]+)(?:ULL)?,\s*(0x[0-9a-fA-F]+)(?:ULL)?,.*?Reserv,',profile,re.M)]
-nodes=json.loads((R/'common/memory/beyond2lte-8g-dt.json').read_text());fixed=0
+nodes=json.loads((R/'platform/s10/memory/beyond2lte-8g-dt.json').read_text());fixed=0
 for name,node in nodes.items():
  if not name.startswith('/reserved-memory/') or 'reg' not in node:continue
  raw=bytes.fromhex(node['reg']);b=int.from_bytes(raw[:8],'big');n=int.from_bytes(raw[8:],'big');fixed+=1

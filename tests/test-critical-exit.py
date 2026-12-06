@@ -1,6 +1,6 @@
 from pathlib import Path
 import subprocess,tempfile
-r=Path(__file__).resolve().parents[1];s=(r/'xnu-overlay/osfmk/arm64/b2l_early.c').read_text();a=s.index('/* Capture typed values');b=s.index('\nvoid\nb2l_early_panic',a);actual=s[a:b]
+r=Path(__file__).resolve().parents[1];s=(r/'kernel/overlay/osfmk/arm64/b2l_early.c').read_text();a=s.index('/* Capture typed values');b=s.index('\nvoid\nb2l_early_panic',a);actual=s[a:b]
 code='#include <stdint.h>\n#include <assert.h>\n#include <string.h>\n#include <stddef.h>\n'+actual+r'''
 int main(void){
  char text[1024];memset(text,'Q',sizeof(text));text[1023]=0;

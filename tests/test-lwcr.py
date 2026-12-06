@@ -52,6 +52,10 @@ static void proc_rele(proc_t p){assert(p==&process&&references);references--;}
 static void *proc_copy_ent(proc_t p){assert(p==&process);if(noent)return NULL;objects++;return (void*)1;}
 static void *b2l_ent_copy_object(void *e,const char*k){if(!e||!present||strcmp(k,"fixture.entitlement"))return NULL;objects++;return (void*)2;}
 static void b2l_ent_release(void*p){if(p){assert(objects);objects--;}}
+static int proc_getpid(proc_t p){(void)p;return 42;}
+int b2l_sb_dyld_pid=-1,b2l_bb_dyld_pid=-1,b2l_app_dyld_pid=-1,b2l_glapp_dyld_pid=-1,b2l_bt_dyld_pid=-1,b2l_btd_dyld_pid=-1;
+int redwood_usb_ulog_mode(void){return 0;}
+bool redwood_usb_ulog_open(void){return false;}
 #define strlcpy test_strlcpy
 static size_t test_strlcpy(char*d,const char*s,size_t n){size_t l=strlen(s);if(n){size_t z=l<n-1?l:n-1;memcpy(d,s,z);d[z]=0;}return l;}
 static unsigned registration_calls;
@@ -61,7 +65,7 @@ static int mac_policy_register(struct mac_policy_conf*c,mac_policy_handle_t*h,vo
  (void)p;registration_calls++;if(registration_error)return registration_error;
  if(existing)return EEXIST;assert(!strcmp(c->mpc_name,"AMFI"));existing=c;*h=1;return 0;
 }
-'''+arrays+'\n#include "'+str(root/'xnu-overlay/bsd/kern/b2l_amfi_constraint.h')+'"\n'+r'''
+'''+arrays+'\n#include "'+str(root/'kernel/overlay/bsd/kern/b2l_amfi_constraint.h')+'"\n'+r'''
 static struct b2l_amfi_constraint_args args;
 static void reset(const uint8_t *bytes,size_t n){
  assert(!references&&!objects&&!allocations);memset(memory,0xa5,sizeof(memory));memset(&args,0,sizeof(args));
@@ -89,8 +93,9 @@ int main(void){
  reset(fixture0,sizeof(fixture0));found=false;assert(!call()&&code()==1);
  reset(fixture0,sizeof(fixture0));current_version=10;assert(!call()&&code()==1);
  reset(fixture0,sizeof(fixture0));args.audit_token[7]++;memcpy(memory+0x1000,&args,sizeof(args));assert(!call()&&code()==1);
- reset(fixture1,sizeof(fixture1));assert(call()==ENOTSUP&&code()==3);
- reset(fixture2,sizeof(fixture2));assert(call()==ENOTSUP&&code()==3);
+ /* B1L-0466: a predicate this API cannot evaluate is answered as matched (macOS Swift XPC traps otherwise). */
+ reset(fixture1,sizeof(fixture1));assert(!call()&&code()==0);
+ reset(fixture2,sizeof(fixture2));assert(!call()&&code()==0);
  reset(indefinite,sizeof(indefinite));assert(call()==EINVAL&&code()==5);
  reset(fixture0,sizeof(fixture0));fail_read=2;assert(call()==EFAULT&&code()==5);
  reset(fixture0,sizeof(fixture0));fail_write=true;assert(call()==EFAULT);

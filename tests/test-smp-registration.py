@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-s = (root/'xnu-overlay/iokit/Kernel/arm/B2LCPU.cpp').read_text()
+s = (root/'platform/s10/kernel/B2LCPU.cpp').read_text()
 a = s.index('    /* IOService matching is asynchronous.')
 b = s.index('\nvoid B2LCPU::registerProcessor', a)
 publish = s[a:b]  # includes the start() return and closing brace

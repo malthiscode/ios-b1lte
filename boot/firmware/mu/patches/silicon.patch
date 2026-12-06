@@ -1,0 +1,766 @@
+diff --git a/Silicon/Samsung/S5E9820Pkg/S5E9820Pkg.dsc.inc b/Silicon/Samsung/S5E9820Pkg/S5E9820Pkg.dsc.inc
+index 12cb34e5..5128ae7d 100644
+--- a/Silicon/Samsung/S5E9820Pkg/S5E9820Pkg.dsc.inc
++++ b/Silicon/Samsung/S5E9820Pkg/S5E9820Pkg.dsc.inc
+@@ -21,6 +21,9 @@
+ 
+ !include SamsungPkg/SamsungPkg.dsc.inc
+ 
++[LibraryClasses]
++  PlatformUfsLib|S5E9820Pkg/Library/PlatformUfsLib/PlatformUfsLib.inf
++
+ [BuildOptions]
+   *_*_AARCH64_CC_FLAGS = -march=armv8.2-a+crypto+rcpc
+ 
+@@ -65,6 +68,8 @@
+   #
+   GpioLib|S5E9820Pkg/Library/GpioLib/GpioLib.inf
+   SpeedyLib|S5E9820Pkg/Library/SpeedyLib/SpeedyLib.inf
++  # yap.sh --touch opens this only in the external Mu-Silicium tree.
++  HsI2cLib|S5E9820Pkg/Library/HsI2cLib/HsI2cLib.inf
+ 
+   #
+   # Power Management Libraries
+diff --git a/Silicon/Samsung/SamsungPkg/Drivers/UfsDxe/UfsDxe.inf b/Silicon/Samsung/SamsungPkg/Drivers/UfsDxe/UfsDxe.inf
+index 09d521ce..b6462cb8 100644
+--- a/Silicon/Samsung/SamsungPkg/Drivers/UfsDxe/UfsDxe.inf
++++ b/Silicon/Samsung/SamsungPkg/Drivers/UfsDxe/UfsDxe.inf
+@@ -18,6 +18,7 @@
+ [LibraryClasses]
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
++  TimerLib
+   MemoryMapHelperLib
+   PlatformUfsLib
+   UfsCalAdapterLib
+diff --git a/Silicon/Samsung/SamsungPkg/Library/RamManagerLib/RamManager.c b/Silicon/Samsung/SamsungPkg/Library/RamManagerLib/RamManager.c
+index 609d7e46..8e468040 100644
+--- a/Silicon/Samsung/SamsungPkg/Library/RamManagerLib/RamManager.c
++++ b/Silicon/Samsung/SamsungPkg/Library/RamManagerLib/RamManager.c
+@@ -10,6 +10,7 @@
+ //
+ // Global Variables
+ //
++STATIC EFI_STATUS B2lRamStatus=EFI_NOT_READY;
+ STATIC EFI_PHYSICAL_ADDRESS MemoryStart;
+ STATIC EFI_PHYSICAL_ADDRESS MemoryEnd;
+ STATIC EFI_MEMORY_RANGE     HoleRange[5];
+@@ -19,49 +20,30 @@ GetUsableMemoryRanges (
+   OUT EFI_MEMORY_RANGE **Range,
+   OUT UINT8             *RangeCount)
+ {
+-  // Set Inital Values
+-  EFI_PHYSICAL_ADDRESS  CurrentMemoryStart = MemoryStart;
+-  EFI_MEMORY_RANGE     *LocalRange         = NULL;
+-  UINT8                 LocalRangeCount    = ARRAY_SIZE (HoleRange) + 1;
+-
+-  // Allocate Memory
+-  LocalRange = AllocateZeroPool (sizeof (EFI_MEMORY_RANGE) * LocalRangeCount);
+-  if (LocalRange == NULL) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Allocate Memory for Memory Ranges!\n"));
+-    return EFI_OUT_OF_RESOURCES;
+-  }
+-
+-  // Go thru each Memory Hole
+-  for (UINT8 i = 0; i < ARRAY_SIZE (HoleRange); i++) {
+-    // Verify Memory Hole
+-    if (!HoleRange[i].Address) {
+-      continue;
++  // B2L RAM hole normalization v1
++  if(EFI_ERROR(B2lRamStatus))return B2lRamStatus;
++  EFI_MEMORY_RANGE *Result=AllocateZeroPool(sizeof(EFI_MEMORY_RANGE)*6);
++  if(Result==NULL)return EFI_OUT_OF_RESOURCES;
++  EFI_MEMORY_RANGE Sorted[5];CopyMem(Sorted,HoleRange,sizeof(Sorted));
++  for(UINTN i=0;i<5;i++){
++    if(Sorted[i].Length && (Sorted[i].Address>MAX_UINT64-Sorted[i].Length)){
++      FreePool(Result);return EFI_COMPROMISED_DATA;
+     }
+-
+-    // Set Memory Range Length
+-    UINT64 MemoryRangeLength = HoleRange[i].Address - CurrentMemoryStart;
+-
+-    // Parse Memory Range
+-    if (MemoryRangeLength > 0) {
+-      LocalRange[i].Address = CurrentMemoryStart;
+-      LocalRange[i].Length  = MemoryRangeLength;
++    for(UINTN j=i;j>0 && Sorted[j].Address<Sorted[j-1].Address;j--){
++      EFI_MEMORY_RANGE T=Sorted[j];Sorted[j]=Sorted[j-1];Sorted[j-1]=T;
+     }
+-
+-    // Set new Memory Range Start
+-    CurrentMemoryStart = HoleRange[i].Address + HoleRange[i].Length;
+   }
+-
+-  // Add Remaining Memory
+-  if (MemoryEnd > CurrentMemoryStart) {
+-    LocalRange[LocalRangeCount - 1].Address = CurrentMemoryStart;
+-    LocalRange[LocalRangeCount - 1].Length  = MemoryEnd - CurrentMemoryStart;
++  UINT64 Cursor=MemoryStart;UINT8 Count=0;
++  for(UINTN i=0;i<5;i++){
++    UINT64 Base=Sorted[i].Address,End=Base+Sorted[i].Length;
++    if(!Sorted[i].Length||End<=Cursor||Base>=MemoryEnd)continue;
++    if(Base>Cursor){Result[Count].Address=Cursor;Result[Count++].Length=Base-Cursor;}
++    if(End>MemoryEnd)End=MemoryEnd;
++    if(End>Cursor)Cursor=End;
+   }
+-
+-  // Pass Data
+-  *Range      = LocalRange;
+-  *RangeCount = LocalRangeCount;
+-
+-  return EFI_SUCCESS;
++  if(Cursor<MemoryEnd){Result[Count].Address=Cursor;Result[Count++].Length=MemoryEnd-Cursor;}
++  if(!Count){FreePool(Result);return EFI_NOT_FOUND;}
++  *Range=Result;*RangeCount=Count;return EFI_SUCCESS;
+ }
+ 
+ EFI_STATUS
+@@ -109,6 +91,8 @@ GetMemoryHoles ()
+   if (!EFI_ERROR (Status)) {
+     HoleRange[0].Address = HoleAddress;
+     HoleRange[0].Length  = HoleLength;
++  } else if (Status != EFI_NOT_FOUND) {
++    return Status;
+   }
+ 
+   // Get H-Arx Memory Hole
+@@ -116,6 +100,8 @@ GetMemoryHoles ()
+   if (!EFI_ERROR (Status)) {
+     HoleRange[1].Address = HoleAddress;
+     HoleRange[1].Length  = HoleLength;
++  } else if (Status != EFI_NOT_FOUND) {
++    return Status;
+   }
+ 
+   // Get DRM Plugin Memory Hole
+@@ -123,6 +109,8 @@ GetMemoryHoles ()
+   if (!EFI_ERROR (Status)) {
+     HoleRange[2].Address = HoleAddress;
+     HoleRange[2].Length  = HoleLength;
++  } else if (Status != EFI_NOT_FOUND) {
++    return Status;
+   }
+ 
+   // Get Secure PGTBL Memory Hole
+@@ -130,6 +118,8 @@ GetMemoryHoles ()
+   if (!EFI_ERROR (Status)) {
+     HoleRange[3].Address = HoleAddress;
+     HoleRange[3].Length  = HoleLength;
++  } else if (Status != EFI_NOT_FOUND) {
++    return Status;
+   }
+ 
+   // Add DRAM2 Carve-out
+@@ -147,6 +137,7 @@ GetMemoryData (
+   IN EFI_HANDLE        ImageHandle,
+   IN EFI_SYSTEM_TABLE *SystemTable)
+ {
++  B2lRamStatus=EFI_NOT_READY;
+   EFI_STATUS Status;
+ 
+   // Get Memory Start & End
+@@ -161,6 +152,7 @@ GetMemoryData (
+     return Status;
+   }
+ 
++  B2lRamStatus=EFI_SUCCESS;
+   return EFI_SUCCESS;
+ }
+ 
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 9b18ddb1..53364a60 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -1,241 +1,242 @@
+-/**
+-  Copyright (C) DuoWoA authors. All rights reserved.
+-  Copyright (C) Microsoft Corporation. All rights reserved.
+-
+-  SPDX-License-Identifier: BSD-2-Clause-Patent
+-**/
+-
+-#include <Library/PcdLib.h>
+-#include <Library/DebugLib.h>
+-#include <Library/AcpiTableUpdateLib.h>
+-#include <Library/DeviceBootManagerLib.h>
+-#include <Library/PlatformBootManagerLib.h>
+-#include <Library/UefiRuntimeServicesTableLib.h>
+-#include <Library/UefiBootServicesTableLib.h>
+-#include <Library/SecureBootHandlerLib.h>
+-#include <Library/MemoryAllocationLib.h>
+-#include <Library/MsBootOptionsLib.h>
+-#include <Library/BootGraphicsLib.h>
+-#include <Library/BootGraphics.h>
+-#include <Library/PrintLib.h>
+-
+-#include <Configuration/BootDevices.h>
+-
+-#include "BootManager.h"
+-
+-//
+-// Global Variables
+-//
+-STATIC UINTN XPos = 0;
+-STATIC UINTN YPos = 0;
+-
+-//
+-// BDS Combo Message
+-//
+-STATIC CONST CHAR8 *ComboMessage = "[Volume Up] Boot Manager";
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerBeforeConsole ()
+-{
+-  // Signal End Of DXE
+-  EfiEventGroupSignal (&gEfiEndOfDxeEventGroupGuid);
+-
+-  // Dispatch Deferred Images
+-  EfiBootManagerDispatchDeferredImages ();
+-
+-  // Register Boot Options
+-  MsBootOptionsLibRegisterDefaultBootOptions ();
+-
+-  // Register Console Variables
+-  EfiBootManagerUpdateConsoleVariable (ConIn,  (EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath,  NULL);
+-  EfiBootManagerUpdateConsoleVariable (ConOut, (EFI_DEVICE_PATH_PROTOCOL *)&DisplayDevicePath, NULL);
+-  EfiBootManagerUpdateConsoleVariable (ErrOut, (EFI_DEVICE_PATH_PROTOCOL *)&DisplayDevicePath, NULL);
+-
+-  // Execute Secondary Before Console
+-  DeviceBootManagerBeforeConsole (NULL, NULL);
+-}
+-
+-VOID
+-PostGopSetup (OUT EFI_GRAPHICS_OUTPUT_PROTOCOL **GopProtocol)
+-{
+-  EFI_STATUS                    Status;
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL *LocalGopProtocol;
+-
+-  // Verify Parameters
+-  if (GopProtocol == NULL) {
+-    return;
+-  }
+-
+-  // Locate GOP Protocol
+-  Status = gBS->HandleProtocol (gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, (VOID *)&LocalGopProtocol);
+-  if (EFI_ERROR (Status) && Status != EFI_UNSUPPORTED) {
+-    DEBUG ((EFI_D_ERROR, "%a: Failed to Locate GOP Protocol from Handle! Status = %r\n", __FUNCTION__, Status));
+-    return;
+-  }
+-
+-  // Check Status
+-  if (Status == EFI_UNSUPPORTED) {
+-    // Locate GOP Protocol
+-    Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID *)&LocalGopProtocol);
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((EFI_D_ERROR, "%a: Failed to Locate GOP Protocol! Status = %r\n", __FUNCTION__, Status));
+-      return;
+-    }
+-
+-    // Install GOP Protocol
+-    Status = gBS->InstallProtocolInterface (&gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, EFI_NATIVE_INTERFACE, LocalGopProtocol);
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((EFI_D_ERROR, "%a: Failed to Install GOP Protocol onto \"ConsoleOutHandle\"! Status = %r\n", __FUNCTION__, Status));
+-    }
+-  }
+-
+-  // Pass GOP Protocol
+-  *GopProtocol = LocalGopProtocol;
+-}
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerAfterConsole ()
+-{
+-  EFI_STATUS                    Status      = EFI_SUCCESS;
+-  EFI_GRAPHICS_OUTPUT_PROTOCOL *GopProtocol = NULL;
+-
+-  // Post Setup GOP
+-  PostGopSetup (&GopProtocol);
+-
+-  // Display Boot Logo
+-  Status = DisplayBootGraphic (BG_SYSTEM_LOGO);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "%a: Failed to Display Boot Logo! Status = %r\n", __FUNCTION__, Status));
+-  }
+-
+-  // Register Key Callback
+-  Status = RegisterKeyCallback ((EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath);
+-  if (!EFI_ERROR (Status) && GopProtocol != NULL) {
+-    // Set Screen Resolution
+-    UINT32 ScreenWidth  = GopProtocol->Mode->Info->HorizontalResolution;
+-    UINT32 ScreenHeight = GopProtocol->Mode->Info->VerticalResolution;
+-
+-    // Set Combo Message Position
+-    XPos = (ScreenWidth - AsciiStrLen (ComboMessage) * EFI_GLYPH_WIDTH) / 2;
+-    YPos = ScreenHeight * 48 / 50;
+-  }
+-
+-  // Execute Secondary After Console
+-  DeviceBootManagerAfterConsole ();
+-}
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerOnDemandConInConnect ()
+-{
+-  // Execute Secondary On Demand
+-  DeviceBootManagerOnDemandConInConnect ();
+-}
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerProcessBootCompletion (OUT EFI_BOOT_MANAGER_LOAD_OPTION *BootOption)
+-{
+-  return;
+-}
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerPriorityBoot (IN OUT UINT16 **BootNext)
+-{
+-  EFI_STATUS                   Status;
+-  EFI_BOOT_MANAGER_LOAD_OPTION LoadOption;
+-  BOOLEAN                      BootManagerFlag;
+-
+-  // Unregister Key Callback
+-  UnregisterKeyCallback ();
+-
+-  // Get Boot Manager Flag
+-  BootManagerFlag = EnterBootManager ();
+-  if (BootManagerFlag == FALSE) {
+-    return;
+-  }
+-
+-  // Get Boot Manager Load Option
+-  Status = MsBootOptionsLibGetBootManagerMenu (&LoadOption, NULL);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "%a: Failed to get Boot Manager Load Option! Status = %r", __FUNCTION__, Status));
+-    return;
+-  }
+-
+-  // Execute Boot Manager Load Option
+-  EfiBootManagerBoot           (&LoadOption);
+-  EfiBootManagerFreeLoadOption (&LoadOption);
+-}
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
+-{
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Color;
+-
+-  // Verify Combo Message Position
+-  if (XPos == 0 && YPos == 0) {
+-    return;
+-  }
+-
+-  // Get Timeout Time
+-  UINT16 Timeout = PcdGet16 (PcdPlatformBootTimeOut);
+-
+-  // Check Remaining Timeout
+-  if (TimeoutRemain == Timeout || TimeoutRemain == 0) {
+-    // Set Draw Color
+-    UINT8 DrawColor = (TimeoutRemain == Timeout) ? 0xFF : 0x00;
+-
+-    // Set GOP Draw Color
+-    Color.Red = Color.Green = Color.Blue = DrawColor;
+-
+-    // Print Combo Message
+-    AsciiPrintXY (XPos, YPos, &Color, NULL, ComboMessage);
+-  }
+-}
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerUnableToBoot ()
+-{
+-  EFI_STATUS Status;
+-
+-  // Execute Secondary Unable To Boot
+-  DeviceBootManagerUnableToBoot ();
+-
+-  // Display No Boot OS Logo
+-  Status = DisplayBootGraphic (BG_NO_BOOT_OS);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "%a: Failed to Display No Boot OS Logo! Status = %r\n", __FUNCTION__, Status));
+-    Print (L"No Operating System Found! Please make sure that an OS is Installed.\n");
+-  }
+-
+-  // Wait 10s
+-  gBS->Stall (10000000);
+-
+-  // Shutdown
+-  gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+-
+-  // Do Cpu Dead Loop
+-  CpuDeadLoop ();
+-}
+-
+-VOID
+-EFIAPI
+-PlatformBootManagerBdsEntry ()
+-{
+-  EFI_STATUS Status;
+-
+-  // Setup Secure Boot
+-  Status = SetupSecureBoot ();
+-  ASSERT_EFI_ERROR (Status);
+-
+-  // Update ACPI Tables
+-  UpdateAcpiTables ();
+-
+-  // Execute Secondary BDS Entry
+-  DeviceBootManagerBdsEntry ();
+-}
++#include <Library/UefiLib.h>
++#include <Library/DxeServicesLib.h>
++#include <Library/BaseLib.h>
++#include <PiDxe.h>
++/**
++  Copyright (C) DuoWoA authors. All rights reserved.
++  Copyright (C) Microsoft Corporation. All rights reserved.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Library/PcdLib.h>
++#include <Library/DebugLib.h>
++#include <Library/AcpiTableUpdateLib.h>
++#include <Library/DeviceBootManagerLib.h>
++#include <Library/PlatformBootManagerLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/SecureBootHandlerLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/MsBootOptionsLib.h>
++#include <Library/BootGraphicsLib.h>
++#include <Library/BootGraphics.h>
++#include <Library/PrintLib.h>
++
++#include <Configuration/BootDevices.h>
++
++#include "BootManager.h"
++
++//
++// Global Variables
++//
++STATIC UINTN XPos = 0;
++STATIC UINTN YPos = 0;
++
++//
++// BDS Combo Message
++//
++STATIC CONST CHAR8 *ComboMessage = "[Volume Up] Boot Manager";
++
++VOID
++EFIAPI
++PlatformBootManagerBeforeConsole ()
++{
++  // Signal End Of DXE
++  EfiEventGroupSignal (&gEfiEndOfDxeEventGroupGuid);
++
++  // Dispatch Deferred Images
++  EfiBootManagerDispatchDeferredImages ();
++
++  // Register Boot Options
++  // B2L XNU: do not register or rewrite persistent boot options.
++
++  // Register Console Variables
++  EfiBootManagerUpdateConsoleVariable (ConIn,  (EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath,  NULL);
++  EfiBootManagerUpdateConsoleVariable (ConOut, (EFI_DEVICE_PATH_PROTOCOL *)&DisplayDevicePath, NULL);
++  EfiBootManagerUpdateConsoleVariable (ErrOut, (EFI_DEVICE_PATH_PROTOCOL *)&DisplayDevicePath, NULL);
++
++  // Execute Secondary Before Console
++  DeviceBootManagerBeforeConsole (NULL, NULL);
++}
++
++VOID
++PostGopSetup (OUT EFI_GRAPHICS_OUTPUT_PROTOCOL **GopProtocol)
++{
++  EFI_STATUS                    Status;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL *LocalGopProtocol;
++
++  // Verify Parameters
++  if (GopProtocol == NULL) {
++    return;
++  }
++
++  // Locate GOP Protocol
++  Status = gBS->HandleProtocol (gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, (VOID *)&LocalGopProtocol);
++  if (EFI_ERROR (Status) && Status != EFI_UNSUPPORTED) {
++    DEBUG ((EFI_D_ERROR, "%a: Failed to Locate GOP Protocol from Handle! Status = %r\n", __FUNCTION__, Status));
++    return;
++  }
++
++  // Check Status
++  if (Status == EFI_UNSUPPORTED) {
++    // Locate GOP Protocol
++    Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID *)&LocalGopProtocol);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_ERROR, "%a: Failed to Locate GOP Protocol! Status = %r\n", __FUNCTION__, Status));
++      return;
++    }
++
++    // Install GOP Protocol
++    Status = gBS->InstallProtocolInterface (&gST->ConsoleOutHandle, &gEfiGraphicsOutputProtocolGuid, EFI_NATIVE_INTERFACE, LocalGopProtocol);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((EFI_D_ERROR, "%a: Failed to Install GOP Protocol onto \"ConsoleOutHandle\"! Status = %r\n", __FUNCTION__, Status));
++    }
++  }
++
++  // Pass GOP Protocol
++  *GopProtocol = LocalGopProtocol;
++}
++
++VOID
++EFIAPI
++PlatformBootManagerAfterConsole ()
++{
++  // B2L XNU: execute before BDS consumes cached BootNext or existing BootOrder.
++  // No boot option variables are created, removed or reordered by this path.
++  EFI_STATUS Status;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL *GopProtocol = NULL;
++  EFI_GUID LoaderGuid = { 0x92742D9E, 0x1A4F, 0x42F8, { 0x9D, 0xC9, 0x53, 0x89, 0x52, 0x97, 0xB2, 0xF4 } };
++  EFI_HANDLE LoaderImage = NULL;
++  VOID *LoaderBuffer = NULL;
++  UINTN LoaderSize = 0;
++
++  PostGopSetup (&GopProtocol);
++  EfiBootManagerConnectAll ();
++  Print (L"B2L: launching embedded XNU loader before BootNext/BootOrder\r\n");
++  Status = GetSectionFromAnyFv (&LoaderGuid, EFI_SECTION_PE32, 0, &LoaderBuffer, &LoaderSize);
++  if (!EFI_ERROR (Status)) {
++    Status = gBS->LoadImage (FALSE, gImageHandle, NULL, LoaderBuffer, LoaderSize, &LoaderImage);
++    FreePool (LoaderBuffer);
++    if (!EFI_ERROR (Status)) {
++      Status = gBS->StartImage (LoaderImage, NULL, NULL);
++    }
++  }
++  // Returning would expose old Windows boot entries. Keep the failure visible.
++  Print (L"B2L: XNU loader returned %r; automatic fallback stopped\r\n", Status);
++  CpuDeadLoop ();
++}
++
++VOID
++EFIAPI
++PlatformBootManagerOnDemandConInConnect ()
++{
++  // Execute Secondary On Demand
++  DeviceBootManagerOnDemandConInConnect ();
++}
++
++VOID
++EFIAPI
++PlatformBootManagerProcessBootCompletion (OUT EFI_BOOT_MANAGER_LOAD_OPTION *BootOption)
++{
++  return;
++}
++
++VOID
++EFIAPI
++PlatformBootManagerPriorityBoot (IN OUT UINT16 **BootNext)
++{
++  EFI_STATUS                   Status;
++  EFI_BOOT_MANAGER_LOAD_OPTION LoadOption;
++  BOOLEAN                      BootManagerFlag;
++
++  // Unregister Key Callback
++  UnregisterKeyCallback ();
++
++  // Get Boot Manager Flag
++  BootManagerFlag = EnterBootManager ();
++  if (BootManagerFlag == FALSE) {
++    return;
++  }
++
++  // Get Boot Manager Load Option
++  Status = MsBootOptionsLibGetBootManagerMenu (&LoadOption, NULL);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "%a: Failed to get Boot Manager Load Option! Status = %r", __FUNCTION__, Status));
++    return;
++  }
++
++  // Execute Boot Manager Load Option
++  EfiBootManagerBoot           (&LoadOption);
++  EfiBootManagerFreeLoadOption (&LoadOption);
++}
++
++VOID
++EFIAPI
++PlatformBootManagerWaitCallback (IN UINT16 TimeoutRemain)
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Color;
++
++  // Verify Combo Message Position
++  if (XPos == 0 && YPos == 0) {
++    return;
++  }
++
++  // Get Timeout Time
++  UINT16 Timeout = PcdGet16 (PcdPlatformBootTimeOut);
++
++  // Check Remaining Timeout
++  if (TimeoutRemain == Timeout || TimeoutRemain == 0) {
++    // Set Draw Color
++    UINT8 DrawColor = (TimeoutRemain == Timeout) ? 0xFF : 0x00;
++
++    // Set GOP Draw Color
++    Color.Red = Color.Green = Color.Blue = DrawColor;
++
++    // Print Combo Message
++    AsciiPrintXY (XPos, YPos, &Color, NULL, ComboMessage);
++  }
++}
++
++VOID
++EFIAPI
++PlatformBootManagerUnableToBoot ()
++{
++  EFI_STATUS Status;
++
++  // Execute Secondary Unable To Boot
++  DeviceBootManagerUnableToBoot ();
++
++  // Display No Boot OS Logo
++  Status = DisplayBootGraphic (BG_NO_BOOT_OS);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "%a: Failed to Display No Boot OS Logo! Status = %r\n", __FUNCTION__, Status));
++    Print (L"No Operating System Found! Please make sure that an OS is Installed.\n");
++  }
++
++  // Wait 10s
++  gBS->Stall (10000000);
++
++  // Shutdown
++  gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++
++  // Do Cpu Dead Loop
++  CpuDeadLoop ();
++}
++
++VOID
++EFIAPI
++PlatformBootManagerBdsEntry ()
++{
++  EFI_STATUS Status;
++
++  // Setup Secure Boot
++  Status = SetupSecureBoot ();
++  ASSERT_EFI_ERROR (Status);
++
++  // Update ACPI Tables
++  UpdateAcpiTables ();
++
++  // Execute Secondary BDS Entry
++  DeviceBootManagerBdsEntry ();
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc61..e5584df2 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -1,50 +1,54 @@
+-##
+-#  Copyright (C) Microsoft Corporation. All rights reserved.
+-#  SPDX-License-Identifier: BSD-2-Clause-Patent
+-##
+-
+-[Defines]
+-  INF_VERSION                    = 0x00010018
+-  BASE_NAME                      = BootManagerLib
+-  FILE_GUID                      = DF8F3324-5448-46BC-872C-BE198ECF2F76
+-  VERSION_STRING                 = 1.0
+-  MODULE_TYPE                    = DXE_DRIVER
+-  UEFI_SPECIFICATION_VERSION     = 2.7
+-  LIBRARY_CLASS                  = PlatformBootManagerLib|DXE_DRIVER
+-
+-[Sources]
+-  BootManager.c
+-  KeyCallback.c
+-
+-[Packages]
+-  MdePkg/MdePkg.dec
+-  PcBdsPkg/PcBdsPkg.dec
+-  MsCorePkg/MsCorePkg.dec
+-  MsGraphicsPkg/MsGraphicsPkg.dec
+-  MdeModulePkg/MdeModulePkg.dec
+-  SiliciumPkg/SiliciumPkg.dec
+-
+-[LibraryClasses]
+-  PcdLib
+-  DebugLib
+-  AcpiTableUpdateLib
+-  DeviceBootManagerLib
+-  UefiRuntimeServicesTableLib
+-  UefiBootServicesTableLib
+-  SecureBootHandlerLib
+-  MemoryAllocationLib
+-  MsBootOptionsLib
+-  BootGraphicsLib
+-  DevicePathLib
+-  PrintLib
+-
+-[Pcd]
+-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+-
+-[Guids]
+-  gEfiEndOfDxeEventGroupGuid
+-
+-[Protocols]
+-  gKeypadDeviceProtocolGuid
+-  gEfiGraphicsOutputProtocolGuid
+-  gEfiSimpleTextInputExProtocolGuid
++##
++#  Copyright (C) Microsoft Corporation. All rights reserved.
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010018
++  BASE_NAME                      = BootManagerLib
++  FILE_GUID                      = DF8F3324-5448-46BC-872C-BE198ECF2F76
++  VERSION_STRING                 = 1.0
++  MODULE_TYPE                    = DXE_DRIVER
++  UEFI_SPECIFICATION_VERSION     = 2.7
++  LIBRARY_CLASS                  = PlatformBootManagerLib|DXE_DRIVER
++
++[Sources]
++  BootManager.c
++  KeyCallback.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  PcBdsPkg/PcBdsPkg.dec
++  MsCorePkg/MsCorePkg.dec
++  MsGraphicsPkg/MsGraphicsPkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  UefiBootManagerLib
++  UefiLib
++  DxeServicesLib
++  BaseLib
++  PcdLib
++  DebugLib
++  AcpiTableUpdateLib
++  DeviceBootManagerLib
++  UefiRuntimeServicesTableLib
++  UefiBootServicesTableLib
++  SecureBootHandlerLib
++  MemoryAllocationLib
++  MsBootOptionsLib
++  BootGraphicsLib
++  DevicePathLib
++  PrintLib
++
++[Pcd]
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
++
++[Guids]
++  gEfiEndOfDxeEventGroupGuid
++
++[Protocols]
++  gKeypadDeviceProtocolGuid
++  gEfiGraphicsOutputProtocolGuid
++  gEfiSimpleTextInputExProtocolGuid

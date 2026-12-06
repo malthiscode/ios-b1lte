@@ -50,5 +50,5 @@ int main() {
 with tempfile.TemporaryDirectory() as td:
     c = Path(td) / 't.cpp'; c.write_text(code); exe = Path(td) / 't'
     subprocess.run(['clang++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    '-I', str(root / 'xnu-overlay/iokit/Kernel/arm'), str(c), '-o', str(exe)], check=True)
+                    '-I', str(root / 'xnu/iokit/Kernel/arm'), str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

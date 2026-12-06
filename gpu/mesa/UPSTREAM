@@ -1,0 +1,5 @@
+# Mesa release the GL and Metal libraries are built from (tools/srctree.py, scripts/build-mesa.sh).
+TREE=out/mesa/mesa-25.0.7
+TARBALL_URL=https://archive.mesa3d.org/mesa-25.0.7.tar.xz
+TARBALL_SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+UPSTREAM_TREE=8530fe3edc2c43ec31bfa6b8a2c740cb62d9b284

@@ -2,8 +2,8 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../uefi/XnuLoader/BootMenu.h"
-#include "../uefi/XnuLoader/BootMenuDraw.h"
+#include "../boot/xnuloader/XnuLoader/BootMenu.h"
+#include "../boot/xnuloader/XnuLoader/BootMenuDraw.h"
 
 int main(int argc, char **argv)
 {

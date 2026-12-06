@@ -16,7 +16,8 @@ out/
 
 __pycache__/
 *.pyc
-/userspace/wallpaper/*.jpg
+# Machine- and phone-specific values (config/local.env.example), private wallpaper
+config/local/
 
 # Logs, backups and editor leftovers from the build/flash loop
 *.log

@@ -1,0 +1,460 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+index c4cbbe9..8d2858f 100644
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -44,6 +44,20 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
+         -Warray-bounds-pointer-arithmetic
+ SFLAGS+= -include meta_features.h
+ 
++# Only B2L embeds the immutable OSS pthread provider; other targets use a kext.
++ifeq ($(CURRENT_MACHINE_CONFIG),B2L)
++B2L_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/b2l_libpthread
++B2L_PTHREAD_INC = -I$(B2L_PTHREAD_ROOT) -I$(B2L_PTHREAD_ROOT)/private -I$(B2L_PTHREAD_ROOT)/include
++b2l_pthread_init.o_INCFLAGS = $(B2L_PTHREAD_INC)
++b2l_pthread_support.o_INCFLAGS = $(B2L_PTHREAD_INC)
++b2l_pthread_synch.o_INCFLAGS = $(B2L_PTHREAD_INC)
++
++# Compile the real HFS sources with their kext KPI header view.
++B2L_HFS_ROOT = $(SRCROOT)/bsd/b2l_hfs
++B2L_HFS_OBJS = BTree.o BTreeAllocate.o BTreeMiscOps.o BTreeNodeOps.o BTreeNodeReserve.o BTreeScanner.o BTreeTreeOps.o BTreeWrapper.o CatalogUtilities.o FileExtentMapping.o FileIDsServices.o MacOSStubs.o UnicodeWrappers.o VolumeAllocation.o hfs_attrlist.o hfs_btreeio.o hfs_catalog.o hfs_chash.o hfs_cnode.o hfs_cprotect.o hfs_endian.o hfs_extents.o hfs_fsinfo.o hfs_hotfiles.o hfs_journal.o hfs_link.o hfs_lookup.o hfs_notification.o hfs_quota.o hfs_readwrite.o hfs_resize.o hfs_search.o hfs_vfsops.o hfs_vfsutils.o hfs_vnops.o hfs_xattr.o rangelist.o b2l_hfs_iokit.o
++$(foreach o,$(B2L_HFS_OBJS),$(eval $(o)_CFLAGS_ADD += -include $(B2L_HFS_ROOT)/b2l_hfs_compat.h -I$(B2L_HFS_ROOT) -I$(B2L_HFS_ROOT)/upstream -I$(B2L_HFS_ROOT)/upstream/core))
++endif
++
+ #
+ # Directories for mig generated files
+ #
+@@ -646,3 +660,16 @@ do_build_all:: do_all
+ 
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
++
++b2l_amfi.o_CFLAGS_ADD += -mgeneral-regs-only
++b2l_amfi_metadata.o_CFLAGS_ADD += -mgeneral-regs-only
++
++b2l_ufs_aux.o_CFLAGS_ADD += -mgeneral-regs-only
++
++# Called from the B2L EL0 exception path through a narrow BSD-side bridge.
++$(foreach o,b2l_pacga_siphash.o siphash.o,$(eval $(o)_CFLAGS_ADD += -mgeneral-regs-only))
++
++# Cache code can run during exception-driven learning; no SIMD state use.
++$(foreach o,b2l_native_cache.o b2l_cache_core.o CacheHfs.o CacheSha.o,$(eval $(o)_CFLAGS_ADD += -mgeneral-regs-only))
++
++b2l_persona_seed.o_CFLAGS_ADD += -mgeneral-regs-only
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6..91c7456 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -103,6 +103,15 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/b2l_ufs_core.c			optional b2l
++bsd/dev/b2l_ufs_disk.c			optional b2l
++bsd/dev/b2l_ufs_transport.c		optional b2l
++bsd/dev/b2l_mali_core.c			optional b2l
++bsd/dev/redwood_dwc3.c			optional b2l
++bsd/dev/b2l_exynos9820_usb.c		optional b2l
++bsd/dev/b2l_usb_stubs.c			optional b2l
++bsd/dev/b2l_usb_tools.c			optional b2l
++bsd/dev/b2l_scaler.c			optional b2l
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+@@ -380,6 +389,9 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/b2l_pthread_init.c		optional b2l
++bsd/pthread/b2l_pthread_support.c		optional b2l
++bsd/pthread/b2l_pthread_synch.c		optional b2l
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+@@ -624,3 +636,64 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk bound-checks
+ bsd/skywalk/packet/pbufpool.c			optional skywalk bound-checks
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk bound-checks
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk bound-checks
++
++# Pinned OSS hfs-715.120.4, staged by scripts/stage-hfs.py.
++bsd/b2l_hfs/upstream/core/BTree.c	optional b2l
++bsd/b2l_hfs/upstream/core/BTreeAllocate.c	optional b2l
++bsd/b2l_hfs/upstream/core/BTreeMiscOps.c	optional b2l
++bsd/b2l_hfs/upstream/core/BTreeNodeOps.c	optional b2l
++bsd/b2l_hfs/upstream/core/BTreeNodeReserve.c	optional b2l
++bsd/b2l_hfs/upstream/core/BTreeScanner.c	optional b2l
++bsd/b2l_hfs/upstream/core/BTreeTreeOps.c	optional b2l
++bsd/b2l_hfs/upstream/core/BTreeWrapper.c	optional b2l
++bsd/b2l_hfs/upstream/core/CatalogUtilities.c	optional b2l
++bsd/b2l_hfs/upstream/core/FileExtentMapping.c	optional b2l
++bsd/b2l_hfs/upstream/core/FileIDsServices.c	optional b2l
++bsd/b2l_hfs/upstream/core/MacOSStubs.c	optional b2l
++bsd/b2l_hfs/upstream/core/UnicodeWrappers.c	optional b2l
++bsd/b2l_hfs/upstream/core/VolumeAllocation.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_attrlist.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_btreeio.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_catalog.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_chash.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_cnode.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_cprotect.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_endian.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_extents.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_fsinfo.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_hotfiles.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_journal.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_link.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_lookup.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_notification.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_quota.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_readwrite.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_resize.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_search.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_vfsops.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_vfsutils.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_vnops.c	optional b2l
++bsd/b2l_hfs/upstream/core/hfs_xattr.c	optional b2l
++bsd/b2l_hfs/upstream/core/rangelist.c	optional b2l
++bsd/b2l_hfs/b2l_hfs_iokit.c	optional b2l
++bsd/b2l_hfs/b2l_hfs_encodings_osx.c	optional b2l
++bsd/kern/b2l_root_policy.c	optional b2l
++bsd/kern/b2l_sandbox.c	optional b2l
++
++bsd/kern/b2l_amfi.c optional b2l
++bsd/kern/b2l_amfi_metadata.c optional b2l
++
++bsd/dev/b2l_ufs_aux.c optional b2l
++
++# Automatic native-instruction cache (original sources).
++bsd/kern/b2l_native_cache.c optional b2l
++bsd/dev/b2l_hakios_net.c optional b2l
++bsd/dev/b2l_hakios_sta.c optional b2l
++bsd/dev/b2l_hakios_apple80211.c optional b2l
++bsd/dev/b2l_wpa.c optional b2l
++bsd/kern/b2l_cache_core.c optional b2l
++bsd/kern/CacheHfs.c optional b2l
++bsd/kern/CacheSha.c optional b2l
++
++bsd/kern/b2l_persona_seed.c optional b2l
++bsd/kern/b2l_diag.c optional b2l
+diff --git a/bsd/sys/make_symbol_aliasing.sh b/bsd/sys/make_symbol_aliasing.sh
+index 24fb244..5eb9d3a 100755
+--- a/bsd/sys/make_symbol_aliasing.sh
++++ b/bsd/sys/make_symbol_aliasing.sh
+@@ -34,7 +34,7 @@ fi
+ SDKROOT="$1"
+ OUTPUT="$2"
+ 
+-AVAILABILITY_PL="${SDKROOT}/${DRIVERKITROOT}/usr/local/libexec/availability.pl"
++AVAILABILITY_PL="${B2L_DEPSROOT:-${SDKROOT}/${DRIVERKITROOT}}/usr/local/libexec/availability.pl"
+ 
+ if [ ! -x "${AVAILABILITY_PL}" ] ; then
+     echo "Unable to locate ${AVAILABILITY_PL} (or not executable)" >&2
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 1a2bbeb..43d42fe 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -249,3 +249,15 @@ do_build_all:: do_all
+ 
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
++
++B2LEntitlements.cpo_CFLAGS_ADD += -mgeneral-regs-only
++
++B2LKeyStore.cpo_CFLAGS_ADD += -mgeneral-regs-only
++b2l_aks_core.o_CFLAGS_ADD += -mgeneral-regs-only
++
++B2LWatchdog.cpo_CFLAGS_ADD += -mgeneral-regs-only
++
++# CPU callbacks can run with IRQs/preemption disabled; never borrow SIMD.
++B2LCPU.cpo_CFLAGS_ADD += -mgeneral-regs-only
++
++B2LAMFI.cpo_CFLAGS_ADD += -mgeneral-regs-only
+diff --git a/iokit/conf/files b/iokit/conf/files
+index c72c690..6a96919 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -159,3 +159,36 @@ iokit/bsddev/skywalk/IOSkywalkSupport.cpp		optional iokitcpp skywalk
+ 
+ # Exclaves
+ iokit/Exclaves/Exclaves.cpp			optional iokitcpp
++
++# Exynos 9820 first-boot platform
++OPTIONS/b2l optional b2l
++iokit/Kernel/arm/B2LPlatformExpert.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LCPU.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LEntitlements.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LKeyStore.cpp optional iokitcpp b2l
++iokit/Kernel/arm/b2l_aks_core.c optional b2l
++
++iokit/Kernel/arm/B2LWatchdog.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LSurface.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LMaliService.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LMetalAccel.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LM2Scaler.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LFramebuffer.cpp optional iokitcpp b2l
++iokit/Kernel/arm/hid/B2LHID.cpp optional iokitcpp b2l
++iokit/Kernel/arm/hid/B2LHIDSystem.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LMedia.cpp optional iokitcpp b2l
++iokit/Kernel/arm/hid/IOHIDEvent.cpp optional iokitcpp b2l
++iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp optional iokitcpp b2l
++iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LInput.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LSecTsParser.c optional b2l
++
++iokit/Kernel/arm/B2LWifi.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LBluetooth.cpp optional iokitcpp b2l
++iokit/Kernel/arm/B2LHakiosWLAN.cpp optional iokitcpp b2l
++
++iokit/Kernel/arm/B2LAMFI.cpp optional iokitcpp b2l
+diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
+index 6ef0911..fb5b303 100644
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -19,6 +19,14 @@ include $(MakeInc_def)
+ CFLAGS+= -include meta_features.h -DLIBKERN_KERNEL_PRIVATE -DOSALLOCDEBUG=1
+ SFLAGS+= -include meta_features.h
+ 
++ifeq ($(CURRENT_MACHINE_CONFIG),B2L)
++B2L_AES_ROOT = $(SRCROOT)/libkern/crypto/b2l_bearssl
++B2L_AES_OBJECTS = b2l_aes.o b2l_aes_ct.o b2l_aes_ct_enc.o b2l_aes_ct_dec.o b2l_aes_ct_cbcenc.o b2l_aes_ct_cbcdec.o
++$(foreach object,$(B2L_AES_OBJECTS) b2l_md5.o,$(eval $(object)_INCFLAGS = -I$(B2L_AES_ROOT)/inc -I$(B2L_AES_ROOT)/src))
++$(foreach object,$(B2L_AES_OBJECTS) corecrypto_aes.o b2l_md5.o corecrypto_md5.o,$(eval $(object)_CFLAGS_ADD += -mgeneral-regs-only))
++endif
++
++
+ # Runtime support functions don't interact well with LTO (9294679)
+ stack_protector.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG)
+ 
+diff --git a/libkern/conf/files b/libkern/conf/files
+index c4684c2..4d9cc0e 100644
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -97,6 +97,12 @@ libkern/crypto/corecrypto_sha1.c		optional crypto
+ libkern/crypto/corecrypto_md5.c			optional crypto
+ libkern/crypto/corecrypto_des.c			optional crypto
+ libkern/crypto/corecrypto_aes.c			optional crypto
++libkern/crypto/b2l_aes.c	optional b2l
++libkern/crypto/b2l_aes_ct.c	optional b2l
++libkern/crypto/b2l_aes_ct_enc.c	optional b2l
++libkern/crypto/b2l_aes_ct_dec.c	optional b2l
++libkern/crypto/b2l_aes_ct_cbcenc.c	optional b2l
++libkern/crypto/b2l_aes_ct_cbcdec.c	optional b2l
+ libkern/crypto/corecrypto_aesxts.c		optional crypto
+ libkern/crypto/corecrypto_rand.c		optional crypto
+ libkern/crypto/corecrypto_rsa.c		    optional crypto
+@@ -137,3 +143,6 @@ libkern/libclosure/runtime.cpp      optional config_blocks
+ libkern/libclosure/libclosuredata.c optional config_blocks
+ 
+ libkern/compression/compression.c	standard
++
++# Real legacy MD5 for HFS volume UUIDs (pinned BearSSL input).
++libkern/crypto/b2l_md5.c	optional b2l
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index e37762b..313deb3 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else ifneq ($(findstring _host,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+-SUPPORTED_ARM64_MACHINE_CONFIGS = T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE
++SUPPORTED_ARM64_MACHINE_CONFIGS = B2L T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE
+ 
+ SPTM_ENABLED_SOCS_MacOSX = t6000 t8112 t6020 t8122 t6030 t6031 t6041 t6050 t8132 t8142
+ EXCLAVES_ENABLED_SOCS_MacOSX = t8142 t6050
+@@ -92,6 +92,8 @@ MACHINE_FLAGS_ARM64_T8122 = -DARM64_BOARD_CONFIG_T8122_T8130		-mcpu=apple-m3
+ MACHINE_FLAGS_ARM64_T8132 = -DARM64_BOARD_CONFIG_T8132			-mcpu=apple-m4
+ MACHINE_FLAGS_ARM64_T8142 = -DARM64_BOARD_CONFIG_T8142 			-mcpu=apple-m4+memtag+predres2
+ 
++MACHINE_FLAGS_ARM64_B2L = -DARM64_BOARD_CONFIG_B2L -mcpu=generic -march=armv8-a+crypto -Xclang -target-feature -Xclang +pan
++
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a+sme2
+ 
+ 
+@@ -370,8 +372,10 @@ ifeq ($(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG),)
+ # Without embdedded device map, use a default arch string
+ export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := $(shell echo $(CURRENT_ARCH_CONFIG) | tr A-Z a-z)
+ ifneq ($(filter arm64,$(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG)),)
++ifneq ($(CURRENT_MACHINE_CONFIG),B2L)
+ export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64e
+ endif
++endif
+ 
+ endif
+ 
+@@ -440,11 +444,14 @@ ARM64_PLKSEG_ADDR  = 0xfffffff004004000
+ ARM64_LINK_ADDR    = 0xfffffff007004000
+ 
+ # Use ARM_LARGE_MEMORY config for all MacOSX targets.
++# B1L-0388: B2L keeps the small-memory layout (its 4 KiB bootstrap tables only map 0xfffffff0...)
+ ifneq ($(filter $(PLATFORM),MacOSX),)
++ifneq ($(CURRENT_MACHINE_CONFIG),B2L)
+ ARM64_LARGE_MEMORY = 1
+ ARM64_PLKSEG_ADDR  = 0xfffffe0004004000
+ ARM64_LINK_ADDR    = 0xfffffe0007004000
+ endif
++endif
+ 
+ 
+ ifeq ($(ARM64_LARGE_MEMORY),1)
+@@ -913,6 +920,9 @@ LDFLAGS_KERNEL_GEN = \
+ 
+ # LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel -lfirehose_kernel
+ LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel -L$(SDKROOT)/usr/local/lib/kernel/platform
++ifneq ($(B2L_DEPSROOT),)
++LDFLAGS_KERNEL_SDK := -L$(B2L_DEPSROOT)/usr/local/lib/kernel $(LDFLAGS_KERNEL_SDK)
++endif
+ ifneq ($(KDKROOT),)
+ LDFLAGS_KERNEL_SDK     += -L$(KDKROOT)/usr/local/lib/kernel/platform
+ endif
+@@ -1151,7 +1161,7 @@ LD_KERNEL_LIBS	   = -lcc_kext
+ LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
+ 
+ # Link binary support library
+-ifneq ($(CURRENT_MACHINE_CONFIG),NONE)
++ifeq ($(filter NONE B2L,$(CURRENT_MACHINE_CONFIG)),)
+         LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
+ endif
+ 
+@@ -1196,6 +1206,11 @@ TIGHTBEAM_IN_SDK := 1
+ else ifneq ($(wildcard $(KDKROOT)/usr/local/lib/kernel/platform/libTightbeam.a),)
+ XNU_CONFIG_TIGHTBEAM := 1
+ endif
++ifeq ($(CURRENT_MACHINE_CONFIG),B2L)
++XNU_CONFIG_TIGHTBEAM := 0
++LDFLAGS_KERNEL_ONLY += -Wl,-no_fixup_chains
++endif
++
+ ifeq ($(XNU_CONFIG_TIGHTBEAM),1)
+   ifeq ($(TIGHTBEAM_IN_SDK),1)
+     # Force-import the Tightbeam static lib so that all of its symbols can be exported to kexts
+@@ -1228,6 +1243,9 @@ INCFLAGS_EXTERN	= -I$(SRCROOT)/EXTERNAL_HEADERS
+ INCFLAGS_GEN	= -I$(SRCROOT)/$(COMPONENT) -I$(OBJROOT)/EXPORT_HDRS/$(COMPONENT)
+ INCFLAGS_LOCAL	= -I.
+ INCFLAGS_SDK    = -I$(SDKROOT)/usr/local/include/kernel -I$(SDKROOT)/usr/local/include/iBoot -I$(SDKROOT)/$(KPINCDIR)/AppleFeatures
++ifneq ($(B2L_DEPSROOT),)
++INCFLAGS_SDK := -I$(B2L_DEPSROOT)/usr/local/include/kernel $(INCFLAGS_SDK)
++endif
+ INCFLAGS_PLATFORM = -I$(SDKROOT)/$(KPINCDIR)/platform
+ ifneq ($(KDKROOT),)
+ INCFLAGS_SDK   += -I$(KDKROOT)/$(KPINCDIR) -I$(KDKROOT)/System/Library/KernelSupport
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index 60f4224..0ed2d83 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -46,6 +46,13 @@ INSTALL_SF_MD_LCL_LIST = \
+ 
+ # Headers used to compile xnu
+ EXPORT_MD_LIST = \
++	b2l_arm64e_compat.h \
++	b2l_cpu_affinity.h \
++	b2l_early.h \
++	b2l_diag.h \
++	b2l_mach_filter.h \
++	b2l_log_core.h \
++	b2l_persistent_log.h \
+ 	cpc_arm64.h \
+ 	hv_hvc.h \
+ 	lowglobals.h \
+diff --git a/osfmk/conf/Makefile.template b/osfmk/conf/Makefile.template
+index e23dabe..0746a54 100644
+--- a/osfmk/conf/Makefile.template
++++ b/osfmk/conf/Makefile.template
+@@ -517,3 +517,14 @@ ${SOBJS}: assym.s
+ 
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
++
++# These helpers run in the kernel exception path: no FP/SIMD register use.
++$(foreach o,b2l_arm64e_compat.o b2l_compat.o b2l_pacga_qarma5.o,$(eval $(o)_CFLAGS_ADD += -mgeneral-regs-only))
++b2l_arm64e_compat.o_CFLAGS_ADD += -DVM_UNSAFE_TYPES
++b2l_compat.o_CFLAGS_ADD += -DB2L_COMPAT_USE_ASM
++
++b2l_log_core.o_CFLAGS_ADD += -mgeneral-regs-only
++b2l_persistent_log.o_CFLAGS_ADD += -mgeneral-regs-only
++
++# First-panic framebuffer and checkpoint formatter must not borrow SIMD.
++b2l_early.o_CFLAGS_ADD += -mgeneral-regs-only
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 75bbfc1..45f968f 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -398,6 +398,7 @@ osfmk/corecrypto/ccsha256_initial_state.c	standard
+ osfmk/corecrypto/ccsha256_K.c	standard
+ osfmk/corecrypto/ccsha256_ltc_compress.c	standard
+ osfmk/corecrypto/ccsha256_ltc_di.c	standard
++osfmk/corecrypto/b2l_ccsha1_ltc.c	standard
+ 
+ osfmk/corecrypto/ccsha512_di.c	standard
+ osfmk/corecrypto/ccsha512_initial_state.c	standard
+@@ -407,3 +408,8 @@ osfmk/corecrypto/ccsha512_ltc_di.c	standard
+ 
+ osfmk/prng/prng_random.c	standard
+ osfmk/prng/entropy.c   standard
++
++# B2L opt-in ARM64e development compatibility service.
++osfmk/arm64/b2l_arm64e_compat.c optional b2l
++osfmk/arm64/b2l_compat.c optional b2l
++osfmk/arm64/b2l_compat_fast.s optional b2l
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 878b515..e5ea422 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -1,3 +1,4 @@
++OPTIONS/b2l optional b2l
+ OPTIONS/config_ecc_logging	optional config_ecc_logging
+ OPTIONS/fb			optional fb
+ 
+@@ -21,7 +22,7 @@ osfmk/arm64/sptm/pmap/pmap_iommu.c	optional nos_arm_asm config_sptm
+ osfmk/arm64/sptm/pmap/pmap_misc.c	optional nos_arm_asm config_sptm
+ osfmk/arm64/sptm/pmap/pmap_ppl_interface.c	optional nos_arm_asm config_sptm
+ osfmk/arm64/sptm/start_sptm.s		optional nos_arm_asm config_sptm
+-osfmk/arm64/amcc_rorgn_sptm.c		optional nos_arm_asm config_sptm
++osfmk/arm64/amcc_rorgn_sptm.c		optional nos_arm_asm config_sptm not b2l
+ osfmk/arm64/sptm/arm_init_sptm.c	optional config_sptm
+ osfmk/arm64/sop.c			optional config_sptm
+ 
+@@ -35,10 +36,10 @@ osfmk/arm64/WKdmCompress_4k.s	standard
+ osfmk/arm64/WKdmData.s		standard
+ osfmk/arm64/lz4_decode_arm64.s  standard
+ osfmk/arm64/lz4_encode_arm64.s  standard
+-osfmk/arm64/amcc_rorgn_ppl.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_ppl_amcc.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_common.c optional nos_arm_asm
+-osfmk/arm64/amcc_rorgn_pv_ctrr.c optional nos_arm_asm
++osfmk/arm64/amcc_rorgn_ppl.c optional nos_arm_asm config_pmap_ppl not b2l
++osfmk/arm64/amcc_rorgn_ppl_amcc.c optional nos_arm_asm config_pmap_ppl not b2l
++osfmk/arm64/amcc_rorgn_common.c optional nos_arm_asm not b2l
++osfmk/arm64/amcc_rorgn_pv_ctrr.c optional nos_arm_asm not b2l
+ osfmk/arm64/bcopy.s standard
+ osfmk/arm64/bzero.s standard
+ osfmk/arm/caches.c		standard
+@@ -129,3 +130,9 @@ osfmk/kern/ecc_init.c		standard
+ osfmk/kern/ecc_logging.c	optional config_ecc_logging
+ 
+ osfmk/kern/memory_error_logging.c	standard
++
++osfmk/arm64/b2l_early.c optional b2l
++osfmk/arm64/b2l_prof.c optional b2l
++
++osfmk/arm64/b2l_log_core.c optional b2l
++osfmk/arm64/b2l_persistent_log.c optional b2l
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+index 75938b5..a4f03ec 100644
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -21,6 +21,11 @@ PRIVATE_DATAFILES = \
+ 
+ 
+ PRIVATE_KERNELFILES = \
++	b2l_ram.h \
++	b2l_ram_ranges.h \
++	B2L.h \
++	b2l_soc.h \
++	b2l_metal_set.h \
+ 	AIC.h \
+ 	apple_arm64_common.h \
+ 	apple_arm64_cpu.h \

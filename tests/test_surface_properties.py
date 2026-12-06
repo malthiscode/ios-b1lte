@@ -48,6 +48,7 @@ static OSObject*parse_fixture=nullptr;
  * it executes adapter byte validation, mutation, seed and I/O code verbatim.
  * It does not claim to retest Apple's OSUnserialize/OSSerialize implementation. */
 static OSObject*OSUnserializeXML(const char*,size_t){if(!parse_fixture)return nullptr;parse_fixture->retain();return parse_fixture;}
+static void b2l_surf_log_op(const char*,uint32_t,const char*){}  /* B1L-0137 operation log */
 '''
 TESTS = r'''static uint32_t word(B2LSurface*s,unsigned offset){uint32_t n;memcpy(&n,(uint8_t*)s->state->getBytesNoCopy()+offset,4);return n;}
 static std::vector<uint8_t> packet(uint32_t id,const std::vector<uint32_t>&tokens){std::vector<uint8_t>b(12+tokens.size()*4);memcpy(b.data(),&id,4);memcpy(b.data()+12,tokens.data(),tokens.size()*4);return b;}
@@ -136,8 +137,8 @@ def extract(text, start, end):
     return text.split(start, 1)[1].split(end, 1)[0]
 
 def test_metadata():
-    source = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp").read_text()
-    code = PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
+    source = (ROOT / "gpu/kernel/B2LSurface.cpp").read_text()
+    code = PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'
     code += "static void\nput32(" + extract(source, "static void\nput32(", "static void\nput64(")
     code += "static IOReturn\nb2l_struct_out(" + extract(source, "static IOReturn\nb2l_struct_out(", "/* Map s for this client")
     code += "static B2LSurface *\nb2l_surface_held(" + extract(source, "static B2LSurface *\nb2l_surface_held(", "/* BEGIN B2L SURFACE METADATA")
@@ -234,8 +235,8 @@ int main(){int baseline=live;
 '''
 
 def test_lookup_lifetime():
-    source = (ROOT / "xnu-overlay/iokit/Kernel/arm/B2LSurface.cpp").read_text()
-    code = LIFETIME_PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
+    source = (ROOT / "gpu/kernel/B2LSurface.cpp").read_text()
+    code = LIFETIME_PREAMBLE + '\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(ROOT/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'
     code += "B2LSurfaceRef *\nIOSurfaceRootUserClient::findRef(" + extract(source, "B2LSurfaceRef *\nIOSurfaceRootUserClient::findRef(", "IOReturn\nIOSurfaceRootUserClient::create(")
     code += "IOReturn\nIOSurfaceRootUserClient::trapRelease(" + extract(source, "IOReturn\nIOSurfaceRootUserClient::trapRelease(", "static IOExternalTrap b2l_surface_traps[]")
     code += LIFETIME_TESTS

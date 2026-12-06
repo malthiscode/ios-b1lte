@@ -3,6 +3,10 @@
 from pathlib import Path
 import subprocess,tempfile,struct
 r=Path(__file__).resolve().parents[1]
+import sys
+# Apple's device-extensions.plist and its signature (B1L-0073 research data): never in Git; exit 77 (skipped) without them
+if not (r/'out/research-0073/device-extensions.plist.sig').exists():
+ print('SKIP: needs out/research-0073/device-extensions.plist{,.sig} (Apple data, kept out of Git)');sys.exit(77)
 sig=(r/'out/research-0073/device-extensions.plist.sig').read_bytes()
 cd=[]
 for i in range(struct.unpack_from('>I',sig,8)[0]):
@@ -72,7 +76,7 @@ int main(int argc,char**argv){
 }
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-detached-') as td:
- d=Path(td);(d/'test.c').write_text(pre+'\n#include "'+str(r/'xnu-overlay/bsd/kern/b2l_amfi_detached.h')+'"\n'+post)
+ d=Path(td);(d/'test.c').write_text(pre+'\n#include "'+str(r/'kernel/overlay/bsd/kern/b2l_amfi_detached.h')+'"\n'+post)
  for i,b in enumerate(cd):(d/f'cd{i}').write_bytes(b)
- subprocess.run(['clang','-std=c11','-D_DARWIN_C_SOURCE','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'common/cache'),str(d/'test.c'),str(r/'common/cache/CacheSha.c'),'-o',str(d/'test')],check=True)
+ subprocess.run(['clang','-std=c11','-D_DARWIN_C_SOURCE','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I'+str(r/'kernel/cache'),str(d/'test.c'),str(r/'kernel/cache/CacheSha.c'),'-o',str(d/'test')],check=True)
  subprocess.run([str(d/'test'),str(r/'out/research-0073/device-extensions.plist'),str(d/'cd0'),str(d/'cd1')],check=True)

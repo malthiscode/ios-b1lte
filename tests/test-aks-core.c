@@ -33,8 +33,9 @@ int main(void){
    assert(r.structure[9]==2&&r.structure[10]==1&&r.structure[11]==3);
    for(size_t i=12;i<256;i++)assert(r.structure[i]==0);
    for(size_t cap=0;cap<12;cap++){c.structure_output_capacity=cap;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NO_SPACE);zero_reply(&r);}
-   c.structure_output_capacity=12;n=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);zero_reply(&r);
-   n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_NOT_FOUND);zero_reply(&r);
+   /* B1L-0208: every bag handle gets the same no-passcode answer. */
+   c.structure_output_capacity=12;n=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==12&&!memcmp(r.structure+6,"sls",3));
+   n=UINT64_MAX;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_SUCCESS&&r.structure_size==12&&r.structure[11]==3);
    n=0;c.scalar_input_count=0;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
    c.scalar_input_count=1;c.scalar_output_capacity=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);
    c.scalar_output_capacity=0;c.structure_input=&n;c.structure_input_size=1;assert(b2l_aks_dispatch(&s,&c,&r)==B2L_AKS_BAD_ARGUMENT);zero_reply(&r);

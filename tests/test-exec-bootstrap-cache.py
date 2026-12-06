@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess,tempfile
 r=Path(__file__).resolve().parents[1]
-s=(r/'out/build-env-0063/src/xnu/bsd/kern/kern_exec.c').read_text()
+s=(r/'xnu/bsd/kern/kern_exec.c').read_text()
 a=s.index('__attribute__((noinline))\nstatic int\nexec_add_user_string(');b=s.index('\n/*',a)
 copy=s[a:b]
 code=r'''
@@ -33,7 +33,7 @@ static bool PE_parse_boot_argn(const char*n,void*p,int size){assert(!strcmp(n,"b
 static void b2l_early_trace(const char*,...){++logs;}
 static int copystr(const char*s,char*d,int cap,size_t*n){if(force_error){*n=0;return EFAULT;}*n=std::min(strlen(s)+1,(size_t)cap);memcpy(d,s,*n);return *n==strlen(s)+1?0:ENAMETOOLONG;}
 static int copyinstr(user_addr_t,char*,int,size_t*){assert(false);return EFAULT;}
-''' + copy + '\n' + 'int b2l_apps_cache_is_ready(void){return ready;}\n'+(r/'xnu-overlay/bsd/kern/b2l_exec_bootstrap_cache.h').read_text() + r'''
+''' + copy + '\n' + 'int b2l_apps_cache_is_ready(void){return ready;}\n'+(r/'kernel/overlay/bsd/kern/b2l_exec_bootstrap_cache.h').read_text() + r'''
 int main(){
  const char*target="/usr/libexec/launchd_cache_loader";
  for(int trial=0;trial<10;++trial){
@@ -50,7 +50,7 @@ int main(){
   else if(trial<8){assert(error==E2BIG&&p.ip_strendp==old.ip_strendp&&p.ip_argc==1);}
   else if(trial==8){assert(error==EFAULT&&p.ip_strendp==old.ip_strendp&&p.ip_argc==1);}
   else{
-   const char*c="/private/var/db/b2l-launchd-bootstrap-v3.plist";const char*sig="/System/Library/xpc/launchd.plist.sig";
+   const char*c="/private/var/db/b2l-launchd-bootstrap-v5.plist";const char*sig="/System/Library/xpc/launchd.plist.sig";
    size_t bytes=strlen(c)+strlen(sig)+2;
    assert(!error&&p.ip_argc==3&&p.ip_envc==0&&p.ip_strendp==old.ip_strendp+bytes);
    assert(p.ip_argspace==old.ip_argspace-(int)bytes-16&&p.ip_strspace==old.ip_strspace-(int)bytes);

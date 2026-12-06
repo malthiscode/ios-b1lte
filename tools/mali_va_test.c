@@ -1,4 +1,4 @@
-/* B1L-0323: checks xnu-overlay/bsd/dev/hakios.mali_va.h on the Mac: cc -I xnu-overlay/bsd/dev tools/mali_va_test.c */
+/* B1L-0323: checks gpu/kernel/hakios.mali_va.h on the Mac: cc -I xnu/bsd/dev tools/mali_va_test.c */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

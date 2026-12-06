@@ -1,0 +1,212 @@
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 1f99f36..31c0d25 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -245,9 +245,15 @@ restart:
+    if (bo)
+       goto out_unlock;
+ 
++#ifdef __APPLE__
++   /* (what comes in here is an IOSurface, and the "file descriptor" its ID) */
++   struct hakios_drm_surface surface = { .surface = fd };
++   size = hakios_drm_surface(dev->fd, &surface) ? 0 : surface.size;
++#else
+    /* lseek() to get bo size */
+    size = lseek(fd, 0, SEEK_END);
+    lseek(fd, 0, SEEK_CUR);
++#endif
+ 
+    bo = import_bo_from_handle(dev, size, handle);
+ 
+@@ -474,7 +480,11 @@ fd_bo_fini_common(struct fd_bo *bo)
+    fd_bo_fini_fences(bo);
+ 
+    if (bo->map)
++#ifdef __APPLE__
++      hakios_drm_unmap(bo->dev->fd, bo->handle, bo->map);
++#else
+       os_munmap(bo->map, bo->size);
++#endif
+ 
+    if (handle) {
+       simple_mtx_lock(&table_lock);
+@@ -618,8 +628,13 @@ fd_bo_map_os_mmap(struct fd_bo *bo)
+    if (ret) {
+       return NULL;
+    }
++#ifdef __APPLE__
++   /* no mmap() on a device here: the kernel's driver maps the buffer (src/hakios-drm) */
++   return hakios_drm_map(bo->dev->fd, bo->handle, bo->size);
++#else
+    return os_mmap(0, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   bo->dev->fd, offset);
++#endif
+ }
+ 
+ /* For internal use only, does not check FD_BO_NOMAP: */
+diff --git a/src/freedreno/drm/msm/msm_priv.h b/src/freedreno/drm/msm/msm_priv.h
+index 2308aae..21b920d 100644
+--- a/src/freedreno/drm/msm/msm_priv.h
++++ b/src/freedreno/drm/msm/msm_priv.h
+@@ -176,7 +176,16 @@ get_abs_timeout(struct drm_msm_timespec *tv, uint64_t ns)
+    if (ns == OS_TIMEOUT_INFINITE)
+       ns = 3600ULL * NSEC_PER_SEC; /* 1 hour timeout is almost infinite */
+ 
++#ifdef __APPLE__
++   /* The kernel's driver goes by the clock that runs on while the machine sleeps,
++    * mach_continuous_time(), which is this one. CLOCK_MONOTONIC is another on Darwin: the
++    * date less the date the system says it was started at. Where the two are not the
++    * same, a time made of the one is long past by the other, and nothing is waited for.
++    */
++   clock_gettime(CLOCK_MONOTONIC_RAW, &t);
++#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
++#endif
+    tv->tv_sec = t.tv_sec + ns / NSEC_PER_SEC;
+    tv->tv_nsec = t.tv_nsec + ns % NSEC_PER_SEC;
+    if (tv->tv_nsec >= NSEC_PER_SEC) { /* handle nsec overflow */
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 7200250..c52e71d 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -408,6 +408,13 @@ create_cov(struct ir3_context *ctx, unsigned nrpt,
+          set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+       else if (rounding_mode == nir_rounding_mode_rtz)
+          set_cat1_round(cov.rpts, nrpt, ROUND_ZERO);
++      else
++         /* Nothing declared a mode, and the field defaults to ROUND_ZERO,
++          * which is truncation. IEEE-754, GLSL and OpenCL all require
++          * round-to-nearest-even here, so ask for it rather than letting the
++          * hardware's own default stand.
++          */
++         set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+    }
+ 
+    return cov;
+diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+index 1d35b43..1b9ebcd 100644
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -33,6 +33,10 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+    if (ir3_shader_debug & IR3_DBG_NOCACHE)
+       return;
+ 
++#ifdef __APPLE__
++   /* no build id in a Mach-O library to tell one build's shaders from another's: no cache */
++   return;
++#else
+    const char *renderer = fd_dev_name(compiler->dev_id);
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+@@ -46,6 +50,7 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+ 
+    uint64_t driver_flags = ir3_shader_debug_hash_key();
+    compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
++#endif
+ }
+ 
+ void
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 5839fe3..2847ae8 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -953,6 +953,8 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+                  uint32_t align_offset, bool offset_is_const,
+                  enum gl_access_qualifier access, const void *cb_data)
+ {
++   const struct ir3_compiler *compiler = cb_data;
++
+    align = nir_combined_align(align, align_offset);
+    assert(util_is_power_of_two_nonzero(align));
+ 
+@@ -970,6 +972,29 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+    if (intrin == nir_intrinsic_load_ubo)
+       bit_size = 32;
+ 
++   /* ldib/stib scale the offset by the texel size of the IBO descriptor, while
++    * lower_offset_for_ssbo() scales it by the size of the access. A driver with
++    * no narrower descriptor to point them at must therefore stay on dwords:
++    * otherwise a 16-bit access reads and writes at twice the byte offset it was
++    * given and an 8-bit one at four times -- and an 8-bit store is emitted as a
++    * typed R8 store, which a 32-bit descriptor does not describe at all.
++    *
++    * nir_lower_mem_access_bit_sizes turns what is left into a dword load plus a
++    * shift, or a store into the pair of 32-bit atomics it keeps for this, so the
++    * narrow access still happens -- it happens through a descriptor that exists.
++    */
++   if ((intrin == nir_intrinsic_load_ssbo || intrin == nir_intrinsic_store_ssbo) &&
++       ((bit_size == 16 && (!compiler || !compiler->options.storage_16bit)) ||
++        (bit_size == 8 && (!compiler || !compiler->options.storage_8bit)))) {
++      bit_size = 32;
++      /* Below a dword of alignment the pass reads with a mask and a shift and
++       * writes with a pair of atomics, and both of those work a dword at a
++       * time -- so ask for one, however many narrow components there were.
++       */
++      if (align < 4)
++         bytes = MIN2(bytes, 4);
++   }
++
+    return (nir_mem_access_size_align){
+       .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
+       .bit_size = bit_size,
+@@ -1092,6 +1117,12 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+                nir_var_mem_global | nir_var_mem_shared |
+                nir_var_function_temp | nir_var_mem_ssbo,
+       .callback = ir3_mem_access_size_align,
++      /* so the callback can ask which descriptors this driver writes */
++      .cb_data = (void *)so->compiler,
++      /* a narrow store the callback widened becomes an iand/ior pair of 32-bit
++       * atomics; threads that share a dword then do not lose each other's bytes
++       */
++      .may_lower_unaligned_stores_to_atomics = true,
+    };
+ 
+    progress |= OPT(s, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
+diff --git a/src/freedreno/ir3/ir3_nir_lower_io_offsets.c b/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+index 72a9337..ecb22cd 100644
+--- a/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
++++ b/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+@@ -126,6 +126,32 @@ ir3_nir_try_propagate_bit_shift(nir_builder *b, nir_def *offset,
+    return new_offset;
+ }
+ 
++/* Whether `(c + x) >> shift` and `(x >> shift) + (c >> shift)` are the same
++ * number for every x, which is what moving the shift inside the add assumes.
++ *
++ * They are not, twice over. A constant whose low `shift` bits are set loses
++ * them to `c >> shift`, so the offset comes out short. Worse, a negative
++ * constant -- a struct field reached through `buf[i - 1]`, which is ordinary
++ * code -- is a subtraction, and `(x - 4) >> 2` borrows from the bits above
++ * while `(x >> 2) + (0xfffffffc >> 2)` adds 0x3fffffff and does not: the two
++ * differ by 2^30 and the SSBO read lands outside the buffer, where a6xx
++ * returns zero without saying so.
++ *
++ * That was measured: fbs_bistochastize_iter reads grid_buf[id - 1].n with
++ * exactly this shape, and on an Adreno 7c+ Gen 3 it read 0 for every thread,
++ * which turned 1/sqrt(3) in all four of its outputs into 1/sqrt(3), 1/sqrt(4),
++ * 1/sqrt(5), 1/sqrt(6) (docs/air.md section 5).
++ *
++ * So split only a constant that is a whole number of elements and cannot be a
++ * subtraction. Everything else keeps the shift outside the add, which is what
++ * the code did before the folding was added and is always right.
++ */
++static bool
++shift_splits_over_iadd(uint32_t c, int shift)
++{
++   return (c & BITFIELD_MASK(shift)) == 0 && c < (1u << 31);
++}
++
+ static nir_def *
+ create_shift(nir_builder *b, nir_def *offset, int shift)
+ {
+@@ -138,7 +164,9 @@ create_shift(nir_builder *b, nir_def *offset, int shift)
+       nir_alu_instr *offset_instr = nir_instr_as_alu(offset->parent_instr);
+ 
+       if (offset_instr->op == nir_op_iadd &&
+-          nir_src_is_const(offset_instr->src[0].src)) {
++          nir_src_is_const(offset_instr->src[0].src) &&
++          shift_splits_over_iadd(
++             nir_src_as_const_value(offset_instr->src[0].src)->u32, shift)) {
+          nir_def *new_shift = ir3_nir_try_propagate_bit_shift(
+             b, offset_instr->src[1].src.ssa, -shift);
+ 

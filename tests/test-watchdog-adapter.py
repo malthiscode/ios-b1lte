@@ -4,7 +4,7 @@
 from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
-s=(root/'xnu-overlay/iokit/Kernel/arm/B2LWatchdog.cpp').read_text()
+s=(root/'platform/s10/kernel/B2LWatchdog.cpp').read_text()
 s=s[s.index('static IOReturn b2l_wdt_call'):s.index('IOReturn IOWatchdogUserClient::externalMethod')]
 pre=r'''
 #include <cassert>
@@ -32,7 +32,7 @@ struct IOExternalMethodArguments {
 
 #include <initializer_list>
 '''
-pre+='\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(root/'xnu-overlay/iokit/Kernel/arm/B2LMemoryIO.h').read_text()+'\n'
+pre+='\nenum {kIODirectionIn=1,kIODirectionOut=2};\n'+(root/'platform/s10/kernel/B2LMemoryIO.h').read_text()+'\n'
 post=r'''
 int main(){
  IOExternalMethodArguments a;

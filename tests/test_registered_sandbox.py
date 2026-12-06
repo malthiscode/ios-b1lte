@@ -31,6 +31,7 @@ body=r'''
 #define CONFIG_MACF 1
 #define ENOPOLICY 103
 #define PRIV_WORK_INTERVAL 1008
+#define PRIV_SKYWALK_REGISTER_USER_PIPE 12000
 #define PRIVCHECK_DEFAULT_UNPRIVILEGED_FLAG 1
 #define MAC_MAX_POLICY_NAME 64
 #define AUDIT_ARG(...) ((void)0)
@@ -57,6 +58,9 @@ static int test_printf(const char *format,...) {(void)format;atomic_fetch_add(&l
 static bool b2l_arm64e_compat_enabled(void){return compat;}
 static bool cs_process_global_enforcement(void){return enforcement;}
 static bool proc_is64bit(proc_t p){return p->is64;}
+static int self_pid=100;
+static int proc_selfpid(void){return self_pid;}
+int b2l_btd_dyld_pid=-1;
 static int copyin(user_addr_t a,void *p,size_t n){copyins++;if(a<0x1000||a>sizeof(memory)||n>sizeof(memory)-a)return EFAULT;memcpy(p,memory+a,n);return 0;}
 static int copyout(const void *p,user_addr_t a,size_t n){copyouts++;if((int)copyouts==fail_copyout||a<0x1000||a>sizeof(memory)||n>sizeof(memory)-a)return EFAULT;memcpy(memory+a,p,n);return 0;}
 static int copyinstr(user_addr_t a,char *p,size_t n,size_t *z){for(size_t i=0;i<n;i++){if(copyin(a+i,p+i,1))return EFAULT;if(!p[i]){*z=i+1;return 0;}}return ENAMETOOLONG;}
@@ -131,7 +135,12 @@ static void test_privilege_composition(void){
  assert(!priv_check_cred(&root,1009,0));
  assert(priv_check_cred(&root,1009,PRIVCHECK_DEFAULT_UNPRIVILEGED_FLAG)==EPERM);
  priv_restrict_error=EACCES;assert(priv_check_cred(&regular,PRIV_WORK_INTERVAL,0)==EACCES);priv_restrict_error=0;
- enforcement=true;assert(priv_check_cred(&regular,PRIV_WORK_INTERVAL,0)==EPERM);
+ enforcement=true;assert(priv_check_cred(&regular,PRIV_WORK_INTERVAL,0)==EPERM);enforcement=false;
+ /* B1L-0282: the Skywalk user pipe privilege goes to bluetoothd only (pid recorded at its exec). */
+ assert(priv_check_cred(&regular,PRIV_SKYWALK_REGISTER_USER_PIPE,0)==EPERM);
+ b2l_btd_dyld_pid=self_pid;assert(!priv_check_cred(&regular,PRIV_SKYWALK_REGISTER_USER_PIPE,0));
+ assert(priv_check_cred(&regular,1009,0)==EPERM);
+ b2l_btd_dyld_pid=self_pid+1;assert(priv_check_cred(&regular,PRIV_SKYWALK_REGISTER_USER_PIPE,0)==EPERM);b2l_btd_dyld_pid=-1;
 }
 static void *concurrent(void *arg){(void)arg;for(unsigned i=0;i<5000;i++){assert(!b2l_sandbox_syscall(&process,33,0));assert(!b2l_sandbox_priv_grant(NULL,1008));}return NULL;}
 static void test_bounded_atomic_logs(void){

@@ -1,0 +1,6 @@
+# Our files added to the Mesa tree (tools/srctree.py): "repository path  tree path".
+gpu/mesa/air                         src/compiler/air     # AIR -> NIR front end: Scion/HakiOS's (MIT) + our changes
+gpu/mesa/hakios-drm                  src/hakios-drm       # libdrm stand-in talking to the kernel's HakiosMali
+gpu/metal/b2l_metal_core.c     src/gallium/targets/osmesa/b2l_metal_core.c
+gpu/metal/hakios_metal.h       src/gallium/targets/osmesa/hakios_metal.h
+gpu/mesa/overlay                     .

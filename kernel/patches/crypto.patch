@@ -1,0 +1,577 @@
+diff --git a/libkern/crypto/corecrypto_aes.c b/libkern/crypto/corecrypto_aes.c
+index 20ff4f1..6417338 100644
+--- a/libkern/crypto/corecrypto_aes.c
++++ b/libkern/crypto/corecrypto_aes.c
+@@ -32,10 +32,40 @@
+ #include <corecrypto/ccaes.h>
+ #include <kern/debug.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* Real portable legacy CBC/ECB modes; no partial global crypto table. */
++extern const struct ccmode_cbc b2l_aes_cbc_encrypt;
++extern const struct ccmode_cbc b2l_aes_cbc_decrypt;
++#define AES_CBC_ENCRYPT_MODE (&b2l_aes_cbc_encrypt)
++#define AES_CBC_DECRYPT_MODE (&b2l_aes_cbc_decrypt)
++/* GCM remains unsupported without a complete real mode. Every legacy API
++ * must decline before reading a missing table or mode callback. */
++static const struct ccmode_gcm *
++b2l_aes_gcm_mode(const struct ccmode_gcm *mode)
++{
++	return mode != NULL && mode->size != 0 && mode->block_size != 0 &&
++	       mode->init != NULL && mode->set_iv != NULL && mode->gmac != NULL &&
++	       mode->gcm != NULL && mode->finalize != NULL && mode->reset != NULL ? mode : NULL;
++}
++#define AES_GCM_ENCRYPT_MODE b2l_aes_gcm_mode(g_crypto_funcs == NULL ? NULL : g_crypto_funcs->ccaes_gcm_encrypt)
++#define AES_GCM_DECRYPT_MODE b2l_aes_gcm_mode(g_crypto_funcs == NULL ? NULL : g_crypto_funcs->ccaes_gcm_decrypt)
++#else
++#define AES_CBC_ENCRYPT_MODE (g_crypto_funcs->ccaes_cbc_encrypt)
++#define AES_CBC_DECRYPT_MODE (g_crypto_funcs->ccaes_cbc_decrypt)
++#define AES_GCM_ENCRYPT_MODE (g_crypto_funcs->ccaes_gcm_encrypt)
++#define AES_GCM_DECRYPT_MODE (g_crypto_funcs->ccaes_gcm_decrypt)
++#endif
++
+ aes_rval
+ aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (cx == NULL) return aes_error;
++	/* The legacy API accepts exactly 128/192/256 bits or 16/24/32 bytes. */
++	if (key_len == 128 || key_len == 192 || key_len == 256) key_len /= 8;
++#endif
++
++	const struct ccmode_cbc *cbc = AES_CBC_ENCRYPT_MODE;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_encrypt_ctx)) {
+@@ -49,7 +79,11 @@ aes_rval
+ aes_encrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (cx == NULL) return aes_error;
++#endif
++
++	const struct ccmode_cbc *cbc = AES_CBC_ENCRYPT_MODE;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+@@ -72,7 +106,13 @@ aes_encrypt(const unsigned char *in_blk, unsigned char *out_blk, aes_encrypt_ctx
+ aes_rval
+ aes_decrypt_key(const unsigned char *key, int key_len, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (cx == NULL) return aes_error;
++	/* The legacy API accepts exactly 128/192/256 bits or 16/24/32 bytes. */
++	if (key_len == 128 || key_len == 192 || key_len == 256) key_len /= 8;
++#endif
++
++	const struct ccmode_cbc *cbc = AES_CBC_DECRYPT_MODE;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_decrypt_ctx)) {
+@@ -86,7 +126,11 @@ aes_rval
+ aes_decrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (cx == NULL) return aes_error;
++#endif
++
++	const struct ccmode_cbc *cbc = AES_CBC_DECRYPT_MODE;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+@@ -134,7 +178,7 @@ aes_decrypt_key256(const unsigned char *key, aes_decrypt_ctx cx[1])
+ aes_rval
+ aes_encrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -145,18 +189,21 @@ aes_encrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ aes_rval
+ aes_encrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+ 
++	#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs->ccgcm_init_with_iv_fn == NULL) return aes_error;
++#endif
+ 	return g_crypto_funcs->ccgcm_init_with_iv_fn(gcm, ctx, key_len, key, in_iv);
+ }
+ 
+ aes_rval
+ aes_encrypt_set_iv_gcm(const unsigned char *in_iv, unsigned int len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -167,7 +214,7 @@ aes_encrypt_set_iv_gcm(const unsigned char *in_iv, unsigned int len, ccgcm_ctx *
+ aes_rval
+ aes_encrypt_reset_gcm(ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -178,18 +225,21 @@ aes_encrypt_reset_gcm(ccgcm_ctx *ctx)
+ aes_rval
+ aes_encrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+ 
++	#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs->ccgcm_inc_iv_fn == NULL) return aes_error;
++#endif
+ 	return g_crypto_funcs->ccgcm_inc_iv_fn(gcm, ctx, out_iv);
+ }
+ 
+ aes_rval
+ aes_encrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -201,7 +251,7 @@ aes_rval
+ aes_encrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+     unsigned char *out_blk, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -212,7 +262,7 @@ aes_encrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+ aes_rval
+ aes_encrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -228,7 +278,7 @@ aes_encrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -239,18 +289,21 @@ aes_decrypt_key_gcm(const unsigned char *key, int key_len, ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_key_with_iv_gcm(const unsigned char *key, int key_len, const unsigned char *in_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+ 
++	#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs->ccgcm_init_with_iv_fn == NULL) return aes_error;
++#endif
+ 	return g_crypto_funcs->ccgcm_init_with_iv_fn(gcm, ctx, key_len, key, in_iv);
+ }
+ 
+ aes_rval
+ aes_decrypt_set_iv_gcm(const unsigned char *in_iv, size_t len, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -266,7 +319,7 @@ aes_decrypt_set_iv_gcm(const unsigned char *in_iv, size_t len, ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_reset_gcm(ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -277,18 +330,21 @@ aes_decrypt_reset_gcm(ccgcm_ctx *ctx)
+ aes_rval
+ aes_decrypt_inc_iv_gcm(unsigned char *out_iv, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+ 
++	#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs->ccgcm_inc_iv_fn == NULL) return aes_error;
++#endif
+ 	return g_crypto_funcs->ccgcm_inc_iv_fn(gcm, ctx, out_iv);
+ }
+ 
+ aes_rval
+ aes_decrypt_aad_gcm(const unsigned char *aad, unsigned int aad_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -300,7 +356,7 @@ aes_rval
+ aes_decrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+     unsigned char *out_blk, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -311,7 +367,7 @@ aes_decrypt_gcm(const unsigned char *in_blk, unsigned int num_bytes,
+ aes_rval
+ aes_decrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return aes_error;
+ 	}
+@@ -327,7 +383,7 @@ aes_decrypt_finalize_gcm(unsigned char *tag, size_t tag_bytes, ccgcm_ctx *ctx)
+ size_t
+ aes_encrypt_get_ctx_size_gcm(void)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_encrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_ENCRYPT_MODE;
+ 	if (!gcm) {
+ 		return 0;
+ 	}
+@@ -337,7 +393,7 @@ aes_encrypt_get_ctx_size_gcm(void)
+ size_t
+ aes_decrypt_get_ctx_size_gcm(void)
+ {
+-	const struct ccmode_gcm *gcm = g_crypto_funcs->ccaes_gcm_decrypt;
++	const struct ccmode_gcm *gcm = AES_GCM_DECRYPT_MODE;
+ 	if (!gcm) {
+ 		return 0;
+ 	}
+diff --git a/libkern/crypto/corecrypto_md5.c b/libkern/crypto/corecrypto_md5.c
+index 242dcdb..be30afe 100644
+--- a/libkern/crypto/corecrypto_md5.c
++++ b/libkern/crypto/corecrypto_md5.c
+@@ -2,6 +2,9 @@
+ #include <libkern/crypto/md5.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include "b2l_md5.h"
++#endif
+ 
+ static uint64_t
+ getCount(MD5_CTX *ctx)
+@@ -40,6 +43,9 @@ MD5ToDi(const struct ccdigest_info *di, MD5_CTX *md5_ctx, struct ccdigest_ctx *d
+ void
+ MD5Init(MD5_CTX *ctx)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!g_crypto_funcs) { b2l_md5_init(ctx); return; }
++#endif
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -51,6 +57,9 @@ MD5Init(MD5_CTX *ctx)
+ void
+ MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!g_crypto_funcs) { b2l_md5_update(ctx, data, len); return; }
++#endif
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -62,6 +71,9 @@ MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
+ void
+ MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (!g_crypto_funcs) { b2l_md5_final(digest, ctx); return; }
++#endif
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+diff --git a/libkern/crypto/corecrypto_rand.c b/libkern/crypto/corecrypto_rand.c
+index d46815b..4f0bb6e 100644
+--- a/libkern/crypto/corecrypto_rand.c
++++ b/libkern/crypto/corecrypto_rand.c
+@@ -29,6 +29,14 @@
+ #include <libkern/crypto/crypto_internal.h>
+ #include <corecrypto/ccrng.h>
+ #include <libkern/crypto/rand.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <sys/random.h>
++/* Internal XNU declaration from kern/misc_protos.h, not exported to libkern. */
++extern uint64_t early_random(void);
++#include <limits.h>
++#include <kern/assert.h>
++#include "b2l_kmem_random.h"
++#endif
+ 
+ int
+ cc_rand_generate(void *out, size_t outlen)
+@@ -43,6 +51,19 @@ cc_rand_generate(void *out, size_t outlen)
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs == NULL) {
++		/* Genuine boot-seeded early DRBG, then the registered kernel DRBG. */
++		uint8_t *cursor = out;
++		while (outlen != 0) {
++			u_int chunk = outlen > UINT_MAX ? UINT_MAX : (u_int)outlen;
++			read_frandom(cursor, chunk);
++			cursor += chunk;
++			outlen -= chunk;
++		}
++		return 0;
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -58,6 +79,12 @@ crypto_random_generate(
+ 	void *random,
+ 	size_t random_size)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs == NULL) {
++		b2l_kmem_generate(ctx, random, random_size);
++		return;
++	}
++#endif
+ 	g_crypto_funcs->random_generate_fn(ctx, random, random_size);
+ }
+ 
+@@ -67,12 +94,22 @@ crypto_random_uniform(
+ 	uint64_t bound,
+ 	uint64_t *random)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs == NULL) {
++		assert(bound != 0);
++		*random = b2l_kmem_bounded(ctx, bound);
++		return;
++	}
++#endif
+ 	g_crypto_funcs->random_uniform_fn(ctx, bound, random);
+ }
+ 
+ size_t
+ crypto_random_kmem_ctx_size(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs == NULL) return sizeof(struct b2l_kmem_rng);
++#endif
+ 	return g_crypto_funcs->random_kmem_ctx_size_fn();
+ }
+ 
+@@ -80,5 +117,11 @@ void
+ crypto_random_kmem_init(
+ 	crypto_random_ctx_t ctx)
+ {
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	if (g_crypto_funcs == NULL) {
++		((struct b2l_kmem_rng *)ctx)->state = early_random();
++		return;
++	}
++#endif
+ 	g_crypto_funcs->random_kmem_init_fn(ctx);
+ }
+diff --git a/libkern/crypto/corecrypto_sha1.c b/libkern/crypto/corecrypto_sha1.c
+index 5fd982b..18cccb1 100644
+--- a/libkern/crypto/corecrypto_sha1.c
++++ b/libkern/crypto/corecrypto_sha1.c
+@@ -2,6 +2,17 @@
+ #include <libkern/crypto/sha1.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++/* B1L-0202: no corecrypto kext, g_crypto_funcs stays NULL (same as corecrypto_sha2.c) */
++#include <corecrypto/ccsha1.h>
++#define B2L_SHA1_DI (g_crypto_funcs == NULL ? &ccsha1_ltc_di : g_crypto_funcs->ccsha1_di)
++#define B2L_SHA1_INIT(di, c) ccdigest_init(di, c)
++#define B2L_SHA1_UPDATE(di, c, l, d) ccdigest_update(di, c, l, d)
++#else
++#define B2L_SHA1_DI g_crypto_funcs->ccsha1_di
++#define B2L_SHA1_INIT(di, c) g_crypto_funcs->ccdigest_init_fn(di, c)
++#define B2L_SHA1_UPDATE(di, c, l, d) g_crypto_funcs->ccdigest_update_fn(di, c, l, d)
++#endif
+ 
+ 
+ static uint64_t
+@@ -40,10 +51,10 @@ SHA1ToDi(const struct ccdigest_info *di, SHA1_CTX *sha1_ctx, struct ccdigest_ctx
+ void
+ SHA1Init(SHA1_CTX *ctx)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
++	const struct ccdigest_info *di = B2L_SHA1_DI;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+-	g_crypto_funcs->ccdigest_init_fn(di, di_ctx);
++	B2L_SHA1_INIT(di, di_ctx);
+ 
+ 	DiToSHA1(di, di_ctx, ctx);
+ }
+@@ -51,18 +62,18 @@ SHA1Init(SHA1_CTX *ctx)
+ void
+ SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
++	const struct ccdigest_info *di = B2L_SHA1_DI;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+ 	SHA1ToDi(di, ctx, di_ctx);
+-	g_crypto_funcs->ccdigest_update_fn(di, di_ctx, len, data);
++	B2L_SHA1_UPDATE(di, di_ctx, len, data);
+ 	DiToSHA1(di, di_ctx, ctx);
+ }
+ 
+ void
+ SHA1Final(void *digest, SHA1_CTX *ctx)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
++	const struct ccdigest_info *di = B2L_SHA1_DI;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+ 	SHA1ToDi(di, ctx, di_ctx);
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+index 7392f0c..d06360b 100644
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -31,6 +31,9 @@
+ #include <libkern/libkern.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#if defined(ARM64_BOARD_CONFIG_B2L)
++#include <corecrypto/ccsha2.h>
++#endif
+ 
+ #if defined(CRYPTO_SHA2)
+ 
+@@ -38,30 +41,50 @@ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	di = g_crypto_funcs == NULL ? &ccsha256_ltc_di : g_crypto_funcs->ccsha256_di;
++#else
+ 	di = g_crypto_funcs->ccsha256_di;
++#endif
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+ 	if (ccdigest_di_size(di) > sizeof(SHA256_CTX)) {
+ 		panic("%s: inconsistent size for SHA256 context", __FUNCTION__);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	ccdigest_init(di, ctx->ctx);
++#else
+ 	g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
++#endif
+ }
+ 
+ void
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	di = g_crypto_funcs == NULL ? &ccsha256_ltc_di : g_crypto_funcs->ccsha256_di;
++#else
+ 	di = g_crypto_funcs->ccsha256_di;
++#endif
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	ccdigest_update(di, ctx->ctx, len, data);
++#else
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
++#endif
+ }
+ 
+ void
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	di = g_crypto_funcs == NULL ? &ccsha256_ltc_di : g_crypto_funcs->ccsha256_di;
++#else
+ 	di = g_crypto_funcs->ccsha256_di;
++#endif
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+ }
+@@ -103,30 +126,50 @@ void
+ SHA512_Init(SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	di = g_crypto_funcs == NULL ? &ccsha512_ltc_di : g_crypto_funcs->ccsha512_di;
++#else
+ 	di = g_crypto_funcs->ccsha512_di;
++#endif
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+ 	if (ccdigest_di_size(di) > sizeof(SHA512_CTX)) {
+ 		panic("%s: inconsistent size for SHA512 context", __FUNCTION__);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	ccdigest_init(di, ctx->ctx);
++#else
+ 	g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
++#endif
+ }
+ 
+ void
+ SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	di = g_crypto_funcs == NULL ? &ccsha512_ltc_di : g_crypto_funcs->ccsha512_di;
++#else
+ 	di = g_crypto_funcs->ccsha512_di;
++#endif
+ 
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	ccdigest_update(di, ctx->ctx, len, data);
++#else
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
++#endif
+ }
+ 
+ void
+ SHA512_Final(void *digest, SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++#if defined(ARM64_BOARD_CONFIG_B2L)
++	di = g_crypto_funcs == NULL ? &ccsha512_ltc_di : g_crypto_funcs->ccsha512_di;
++#else
+ 	di = g_crypto_funcs->ccsha512_di;
++#endif
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+ }

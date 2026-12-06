@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
-xnu=Path(os.environ.get('XNU_PATH',root/'out/build-env-0063/src/xnu'))
+xnu=Path(os.environ.get('XNU_PATH',root/'xnu'))
 module=ast.parse((root/'tests/test-mach-filter.py').read_text())
 prefix=next(ast.literal_eval(n.value) for n in module.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='prefix' for t in n.targets))
 with tempfile.TemporaryDirectory(prefix='b2l-anon-native-') as td:
@@ -60,7 +60,7 @@ int main(void){
  puts("Native anonymous constructor: typed forward only, backward/wrong type exclusion, named derive unchanged, inactive pass-through, filtering and allocation cleanup passed");
 }
 '''
- body=prefix+'\n#include "'+str(root/'xnu-overlay/bsd/kern/b2l_mach_filter.h')+'"\n'+mock+branch+test
+ body=prefix+'\n#include "'+str(root/'kernel/overlay/bsd/kern/b2l_mach_filter.h')+'"\n'+mock+branch+test
  (d/'test.c').write_text(body);cc=os.getenv('CLANG') or shutil.which('clang');assert cc
- subprocess.run([cc,'-I'+str(d/'include'),'-I'+str(root/'xnu-overlay/osfmk'),'-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-pthread',str(d/'test.c'),'-o',str(d/'test')],check=True)
+ subprocess.run([cc,'-I'+str(d/'include'),'-I'+str(root/'xnu/osfmk'),'-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-pthread',str(d/'test.c'),'-o',str(d/'test')],check=True)
  subprocess.run([str(d/'test')],check=True)

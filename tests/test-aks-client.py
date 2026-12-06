@@ -3,7 +3,7 @@
 """Compile complete production C++ class implementation with a kernel API mock."""
 from pathlib import Path
 import tempfile,subprocess
-r=Path(__file__).resolve().parents[1];arm=r/'xnu-overlay/iokit/Kernel/arm'
+r=Path(__file__).resolve().parents[1];arm=r/'xnu/iokit/Kernel/arm'
 pre=r'''
 #include <cassert>
 #include <cstdint>
@@ -19,6 +19,7 @@ pre=r'''
 #define __unused __attribute__((unused))
 #endif
 #define os_atomic_load(p,order) (*(p))
+#define os_atomic_inc_orig(p,order) ((*(p))++)
 #define os_atomic_cmpxchgv(p,o,n,out,order) ((*(p)==(o))?(*(p)=(n),true):(*(out)=*(p),false))
 enum {kIODirectionIn=1,kIODirectionOut=2};
 using IOReturn=int;using IOByteCount=size_t;using UInt32=uint32_t;using task_t=void*;

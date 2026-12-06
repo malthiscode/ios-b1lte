@@ -63,7 +63,8 @@ assert(host==CPU_SUBTYPE_ARM64_V8);
 assert(!b2l_arm64e_current_task());current=&process;
 process.p_cputype=CPU_TYPE_ARM64;process.p_cpusubtype=CPU_SUBTYPE_ARM64E|CPU_SUBTYPE_PTRAUTH_ABI;
 assert(b2l_arm64e_current_task());process.p_cputype=7;assert(!b2l_arm64e_current_task());
-process.p_cputype=CPU_TYPE_ARM64;process.p_cpusubtype=CPU_SUBTYPE_ARM64_V8;assert(!b2l_arm64e_current_task());
+/* B1L-0341: plain arm64 processes run the arm64e cache too. */
+process.p_cputype=CPU_TYPE_ARM64;process.p_cpusubtype=CPU_SUBTYPE_ARM64_V8;assert(b2l_arm64e_current_task());
 puts("Actual-source ARM64e grade/process opt-in gate PASS");return 0;}
 '''
 with tempfile.TemporaryDirectory(prefix='b2l-grade-') as d:

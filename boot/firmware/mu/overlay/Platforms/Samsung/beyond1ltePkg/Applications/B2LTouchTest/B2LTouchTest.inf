@@ -1,0 +1,24 @@
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = B2LTouchTest
+  FILE_GUID                      = 2F5C9A48-740C-4C02-A993-434953F15A50
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = B2LTouchTestEntry
+
+[Sources]
+  B2LTouchTest.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  beyond1ltePkg/beyond1lte.dec
+
+[LibraryClasses]
+  UefiBootServicesTableLib
+  UefiApplicationEntryPoint
+  UefiLib
+
+[Protocols]
+  gB2LTouchDiagnosticProtocolGuid
+  gEfiAbsolutePointerProtocolGuid
+  gEfiGraphicsOutputProtocolGuid

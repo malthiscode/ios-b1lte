@@ -3,7 +3,7 @@
 """Exercise actual Mach provider code with native callback ownership contracts."""
 import os, pathlib, shutil, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
-provider = root / "xnu-overlay/bsd/kern/b2l_mach_filter.h"
+provider = root / "kernel/overlay/bsd/kern/b2l_mach_filter.h"
 prefix = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -166,5 +166,5 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="b2l-mach-filter-") as td:
     d=pathlib.Path(td);(d/"include/mach").mkdir(parents=True);(d/"include/mach/kern_return.h").write_text("typedef int kern_return_t;\n");(d/"test.c").write_text(prefix+'\n#include "'+str(provider)+'"\n'+suffix)
     compiler=os.getenv("CLANG") or shutil.which("clang");assert compiler
-    subprocess.run([compiler,"-I"+str(d/"include"),"-I"+str(root/"xnu-overlay/osfmk"),"-std=c11","-Wall","-Wextra","-Werror","-g","-pthread","-fsanitize=address,undefined","-fno-omit-frame-pointer",str(d/"test.c"),"-o",str(d/"test")],check=True)
+    subprocess.run([compiler,"-I"+str(d/"include"),"-I"+str(root/"xnu/osfmk"),"-std=c11","-Wall","-Wextra","-Werror","-g","-pthread","-fsanitize=address,undefined","-fno-omit-frame-pointer",str(d/"test.c"),"-o",str(d/"test")],check=True)
     subprocess.run([str(d/"test")],check=True)

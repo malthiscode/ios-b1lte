@@ -82,6 +82,32 @@ b2l_sandbox_container_expected(user_addr_t argument)
     return error;
 }
 
+/* B1L-0489: sandbox_check(pid, NULL, SANDBOX_FILTER_NONE) asks "is this process sandboxed at all": libsystem_sandbox's
+ * sandbox_check_common sends op 2 with { u64 result address, u64 pid, u64 operation (0 here), u64 filter type, u64 filter
+ * argument, u64 flags } and reads the 8-byte result: non-zero means sandboxed. Answering 0 (unconfined) made iMessage's
+ * MessagesBlastDoorService stop at start ("BlastDoor/Sandbox.swift:62: Fatal error: BlastDoor cannot run unsandboxed",
+ * 0488, every ~10 s). Only the BlastDoor services are told "sandboxed", and only for that question; every operation check
+ * stays allowed. */
+static int
+b2l_sandbox_check_whole(struct proc *process, user_addr_t argument)
+{
+    struct { uint64_t result, pid, operation, filter, filter_arg, flags; } a;
+    static _Atomic uint32_t said;
+    uint64_t one = 1;
+
+    if (strnstr(proc_best_name(process), "BlastDoor", MAXCOMLEN + 1) == NULL) {
+        return 0;
+    }
+    if (copyin(argument, &a, sizeof(a)) != 0 || a.operation != 0 || a.filter != 0 || a.result == 0) {
+        return 0;
+    }
+    if (os_atomic_inc_orig(&said, relaxed) < 4) {
+        printf("B2L Sandbox: B1L-0489 %s[%d] asked whether it is sandboxed: yes\n", proc_best_name(process),
+            proc_pid(process));
+    }
+    return copyout(&one, (user_addr_t)a.result, sizeof(one));
+}
+
 static int
 b2l_sandbox_syscall(struct proc *process, int operation, user_addr_t argument)
 {
@@ -92,6 +118,8 @@ b2l_sandbox_syscall(struct proc *process, int operation, user_addr_t argument)
     }
     b2l_sandbox_log_operation(operation);
     switch (operation) {
+    case 2: /* B1L-0489: sandbox_check */
+        return b2l_sandbox_check_whole(process, argument);
     case 4: /* container-path query: no fabricated path */
         return ENOENT;
     case 5: case 6: case 7: case 0x50:

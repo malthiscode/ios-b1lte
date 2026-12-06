@@ -85,6 +85,7 @@ enum {
 #define B2L_SURFACE_ROW_ALIGN         64
 #define B2L_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
 #define B2L_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+#define B2L_SURFACE_STATE_USE         0x18    /* u32[2] in the state page: connections using it, per category (B1L-0476) */
 #define kIOSurfaceLockReadOnly          0x1
 
 static IOLock       *b2l_surface_lock;
@@ -192,6 +193,15 @@ static uint32_t *
 b2l_surface_seed(B2LSurface *s)
 {
 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + B2L_SURFACE_STATE_SEED);
+}
+
+/* B1L-0476: IOSurfaceIsInUse() reads these two words of the state page and never asks the kernel
+ * (IOSurfaceClientIsInUse: ldr x8,[state,#0x18]); the library traps only on its own 0->1 and 1->0. */
+static void
+b2l_surface_use_add(B2LSurface *s, unsigned int category, SInt32 delta)
+{
+	(void)OSAddAtomic(delta, (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + B2L_SURFACE_STATE_USE +
+	    4 * category));
 }
 
 /*
@@ -504,8 +514,9 @@ public:
 	IOMemoryMap  *data;
 	IOMemoryMap  *state;
 	uint32_t      count;
+	uint32_t      use[2];   /* B1L-0476: this client's use counts, per category, added into the state page */
 
-	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+	bool init() APPLE_KEXT_OVERRIDE { use[0] = use[1] = 0; return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
 };
 
@@ -517,6 +528,12 @@ B2LSurfaceRef::free()
 	OSSafeReleaseNULL(data);
 	OSSafeReleaseNULL(state);
 	if (surface != NULL) {
+		for (unsigned int c = 0; c < 2; c++) {   /* a client that goes away stops using it (B1L-0476) */
+			if (use[c] != 0) {
+				b2l_surface_use_add(surface, c, -(SInt32)use[c]);
+				use[c] = 0;
+			}
+		}
 		b2l_surface_put(surface);
 		surface->release();
 		surface = NULL;
@@ -574,6 +591,8 @@ public:
 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
 
 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
+	IOReturn trapUseDecrement(void *id, void *category, void *, void *, void *, void *);
+	IOReturn useCount(uint32_t id, uintptr_t category, SInt32 delta);
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
@@ -1049,10 +1068,36 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 }
 
 IOReturn
-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
-    void *, void *, void *, void *)
+IOSurfaceRootUserClient::useCount(uint32_t id, uintptr_t category, SInt32 delta)
 {
+	if (category > 1) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(fLock);
+	B2LSurfaceRef *ref = findRef(id, NULL);
+	if (ref == NULL) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotFound;
+	}
+	if (delta > 0 || ref->use[category] != 0) {   /* a decrement below zero is the library's to ignore, and ours */
+		ref->use[category] += delta;
+		b2l_surface_use_add(ref->surface, (unsigned int)category, delta);
+	}
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
+}
+
+/* traps 0 and 1: IOSurfaceIncrementUseCount / IOSurfaceDecrementUseCount (id, category) */
+IOReturn
+IOSurfaceRootUserClient::trapUseCount(void *id, void *category, void *, void *, void *, void *)
+{
+	return useCount((uint32_t)(uintptr_t)id, (uintptr_t)category, 1);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUseDecrement(void *id, void *category, void *, void *, void *, void *)
+{
+	return useCount((uint32_t)(uintptr_t)id, (uintptr_t)category, -1);
 }
 
 static IOReturn
@@ -1329,6 +1374,21 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
 	}
 	/* B1L-0351: every lock of IOSurface.framework (planes, FlushProcessorCaches too) is this trap or the next */
 	s->cpuUsed();
+	/* B1L-0476: a processor must not read or redraw a surface the GPU is still drawing: icons came out striped,
+	 * rows from two pictures (as HakiOS's lockCommon, which waits for MiniIOSurfaceDrawn(500) first). It also
+	 * cleans and invalidates the surface's lines once the job is done. */
+	uint64_t seq = s->maliSeq;
+	if (seq != 0) {
+		if (HakiosMaliDrawn(s, 500)) {
+			/* done and its lines cleaned: the next lock has nothing to wait for or clean, unless a new job named it */
+			(void)__atomic_compare_exchange_n(&s->maliSeq, &seq, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+		} else {
+			static volatile UInt32 told;
+			if (OSCompareAndSwap(0, 1, &told)) {
+				IOLog("B2L SURF: lock of surface %u went on after 500 ms without its GPU job\n", s->id);
+			}
+		}
+	}
 	if ((uintptr_t)options & kIOSurfaceLockReadOnly) {
 		HakiosMaliCpuReads(s);
 	}
@@ -1367,7 +1427,7 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
 
 static IOExternalTrap b2l_surface_traps[] = {
 	[kB2LSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
-	[kB2LSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+	[kB2LSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseDecrement },
 	[kB2LSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
 	[kB2LSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
 	[kB2LSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },

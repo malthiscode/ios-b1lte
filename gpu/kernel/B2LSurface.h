@@ -64,6 +64,8 @@ public:
 
 /* B1L-0351: a processor is about to read it (B2LMaliService.cpp) */
 void HakiosMaliCpuReads(B2LSurface *surface);
+/* the surface's last GPU job is done, waited for at most this long (B2LMaliService.cpp) */
+bool HakiosMaliDrawn(B2LSurface *surface, uint64_t milliseconds);
 
 /* Retained surface for an id, or NULL. */
 B2LSurface *b2l_surface_copy(uint32_t id);

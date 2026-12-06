@@ -23,6 +23,8 @@ extern "C" int get_preemption_level(void);
 #include "B2LThermal.h"
 #include "B2LAudio.h"   /* B1L-0210: audio stage A0, read-only */
 #include "B2LBattery.h" /* B1L-0354: MAX77705 gauge and charger, read-only */
+#include "B2LHaptic.h"  /* B1L-0357: vibrator, fed by /dev/hakios-haptic */
+#include "B2LUsb.h"     /* B1L-0374: USB device side, read-only probe */
 extern "C" void hakios_mali_init(void);   /* bsd/dev/b2l_mali_core.c (G3) */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);

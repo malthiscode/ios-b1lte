@@ -19,8 +19,10 @@ static int last_error;
 uint64_t volatile b2l_log_beat;
 /* B1L-0201: write now (a caller about to do something that may freeze) */
 void b2l_log_kick(void){thread_wakeup((event_t)&disk_writer);}
-void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);}
-void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);}
+/* B1L-0376: a second reader of every character, the USB gadget's (bsd/dev/redwood_dwc3.c); it only copies */
+void (*volatile b2l_log_tap)(char c);
+void b2l_log_append(char c){b2l_log_ring_append(&console_ring,(uint8_t)c);void(*t)(char)=b2l_log_tap;if(t)t(c);}
+void b2l_log_append_bytes(const void*p,size_t n){b2l_log_ring_append_bytes(&console_ring,p,n);void(*t)(char)=b2l_log_tap;if(t)for(size_t i=0;i<n;i++)t(((const char*)p)[i]);}
 static void b2l_log_worker(void*argument __unused,wait_result_t result __unused)
 {
     unsigned reports=0;

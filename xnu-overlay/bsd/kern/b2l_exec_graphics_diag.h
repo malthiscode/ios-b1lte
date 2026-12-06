@@ -56,20 +56,20 @@ b2l_exec_render_env(struct image_params *imgp, int pointer_size)
 	return 0;
 }
 
-/* B1L-0026: b2l-springboard-v7.dylib in SpringBoard (blue placeholder behind
+/* B1L-0026: b2l-springboard-v8.dylib in SpringBoard (blue placeholder behind
  * the wallpaper windows; userspace/b2l-springboard.m), the way ios-a5xelte
  * herolte inserts libherosb. dyld honours DYLD_INSERT_LIBRARIES only when the
  * AMFI policy answers call 90 for this pid (b2l_amfi_constraint.h).
  * Kill switch: boot-arg b2l_sb_inject=0. */
 #define B2L_SB_PATH "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
-#define B2L_SB_LIB  "/usr/local/lib/b2l-springboard-v7.dylib"
+#define B2L_SB_LIB  "/usr/local/lib/b2l-springboard-v9.dylib"
 int b2l_sb_dyld_pid = -1;
 int b2l_bb_dyld_pid = -1;      /* B1L-0031: backboardd given the EAGL bridge */
 #define B2L_BB_PATH "/usr/libexec/backboardd"
 #define B2L_BB_LIB  "/usr/local/lib/b2l-gl-v9/libb2l-gl.dylib"
 /* B1L-0044: Metal M1, the test library (userspace/metal/b2l_metal_test.m) when the GLES bridge is off */
 #define B2L_MTEST_HOST "/weatherd"   /* B1L-0054: an ordinary daemon, not a boot task */
-#define B2L_BB_MTEST "/usr/local/lib/b2l-metal-v168/libb2l-metal-test.dylib"
+#define B2L_BB_MTEST "/usr/local/lib/b2l-metal-v169/libb2l-metal-test.dylib"
 static int
 b2l_exec_bb_inject(struct image_params *imgp, int pointer_size)
 {
@@ -117,7 +117,7 @@ b2l_exec_bb_inject(struct image_params *imgp, int pointer_size)
  * backboardd's (CPU) compositor. Since B1L-0252 only with boot-arg b2l_metal_app=1. */
 /* B1L-0242: the Metal test app (b2l_metal_suite.m) moved from Clock (30 s to open) to Voice Memos (2 s) */
 #define B2L_APP_HOST "/VoiceMemos.app/VoiceMemos"
-#define B2L_APP_LIB "/usr/local/lib/b2l-metal-v168/libb2l-metal-app.dylib"
+#define B2L_APP_LIB "/usr/local/lib/b2l-metal-v169/libb2l-metal-app.dylib"
 int b2l_app_dyld_pid = -1;
 static int
 b2l_exec_app_inject(struct image_params *imgp, int pointer_size)
@@ -250,6 +250,24 @@ b2l_exec_count_backboardd(struct image_params *imgp)
 	printf("B2L METAL: backboardd start %d\n", n);
 	if (n == 3) b2l_metal_ui_fallback();
 }
+/* B1L-0377: every program started with OS_ACTIVITY_DT_MODE=YES. libsystem_trace takes it only when AMFI's answer to
+ * call 90 allows development variables (b2l_amfi_constraint.h, while a USB host has the port open by default); then
+ * os_log messages are also written to standard error, which sys_generic.c sends to the host (redwood_dwc3.c). They
+ * still go to logd as well (checked on macOS 26 with os_log and NSLog). Kill switch: b2l_oslog_usb=0. */
+static int
+b2l_exec_oslog_env(struct image_params *imgp, int pointer_size)
+{
+	extern int redwood_usb_ulog_mode(void);
+	static const char setting[] = "OS_ACTIVITY_DT_MODE=YES";
+	if (redwood_usb_ulog_mode() == 0 || (pointer_size != 4 && pointer_size != 8)) return 0;
+	if (b2l_exec_env_has(imgp, setting, sizeof("OS_ACTIVITY_DT_MODE=") - 1)) return 0;
+	if (imgp->ip_argspace < (int)(sizeof(setting) + 3 * pointer_size) || imgp->ip_strspace < (int)sizeof(setting)) return 0;
+	int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
+	if (error) return error;
+	imgp->ip_argspace -= pointer_size;
+	imgp->ip_envc++;
+	return 0;
+}
 static int
 b2l_exec_graphics_diag(struct image_params *imgp, int pointer_size)
 {
@@ -257,6 +275,8 @@ b2l_exec_graphics_diag(struct image_params *imgp, int pointer_size)
 	int render_error = b2l_exec_block_loops(imgp);
 	if (render_error) return render_error;
 	render_error = b2l_exec_render_env(imgp, pointer_size);
+	if (render_error) return render_error;
+	render_error = b2l_exec_oslog_env(imgp, pointer_size);   /* B1L-0377 */
 	if (render_error) return render_error;
 	render_error = b2l_exec_sb_inject(imgp, pointer_size);
 	if (render_error) return render_error;

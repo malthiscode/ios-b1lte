@@ -5,6 +5,7 @@ This repository contains or derives from the third-party works below. Each file 
 ## Apple Public Source License 2.0 (APSL 2.0)
 
 - **Apple XNU** (xnu-12377), https://github.com/apple-oss-distributions/xnu — `patches/` and the Apple-copyrighted files in `xnu-overlay/`. Some XNU files also carry Carnegie Mellon University (Mach) and University of California (BSD) notices, kept as found.
+- **Jesvi-iOS** (HakiOS authors, kernel side under APSL 2.0) — https://github.com/jesvi-eulah/Jesvi-iOS: the USB device driver `xnu-overlay/bsd/dev/redwood_dwc3.c`, `redwood_usb_acm.h`, `redwood_usb_compat.h`, `redwood_usb_glue.h` and `bsd/sys/redwood_input.h` (B1L-0376), changes marked B1L; `b2l_exynos9820_usb.c` and `b2l_usb_stubs.c` are written after its Exynos glue and stubs.
 - **Apple hfs** (hfs-715.120.4) and **libpthread** (539.100.4) — staged by `scripts/stage-hfs.py` and `scripts/stage-libpthread.py`.
 
 APSL 2.0 terms that apply here: Apple's notices stay in each file; modified files are published as source; the license text is at https://opensource.apple.com/apsl/. TODO: add the full text as `LICENSE.APSL` and a modification notice ("modified by …, date") to each changed Apple file, as section 2.2(c) requires.

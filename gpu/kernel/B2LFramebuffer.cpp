@@ -163,6 +163,7 @@ SYSCTL_UINT(_kern, OID_AUTO, b2l_fb_cursor, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_
 /* B1L-0096: the zero-copy display, below */
 static void b2l_zc_init(uint64_t panel);
 static bool b2l_zc_show(uint64_t phys, uint32_t bytesPerRow);
+static void b2l_zc_hold(B2LSurface *s);   /* B1L-0483 */
 /* B1L-0432: the row pitch the pixels really have. macOS WindowServer's '&BGA' frames carry a surface bytesPerRow of
  * width*4 but one plane padded wider (5888 for 1440), which the GPU writes at (guacamole macos27/0017 sweet_fb_bpr). */
 static inline uint32_t
@@ -609,7 +610,9 @@ AppleCLCD::swap(const uint8_t *rec)
 			int32_t w0 = lr[0][4] > 0 ? lr[0][4] : (int32_t)base->width, h0 = lr[0][5] > 0 ? lr[0][5] : (int32_t)base->height;
 			int ok0 = 0;
 
-			(void)b2l_zc_show(fPhys, fRowBytes);
+			if (b2l_zc_show(fPhys, fRowBytes)) {
+				b2l_zc_hold(NULL);   /* B1L-0483 */
+			}
 			IOLockLock(fLock);
 			uint64_t pbytes = (uint64_t)fRowBytes * fHeight;
 			ok0 = b2l_blit((void *)fPixels, pbytes, fWidth, fHeight, fRowBytes, (const void *)base->kernelAddress(),
@@ -720,6 +723,7 @@ AppleCLCD::swap(const uint8_t *rec)
 		{
 			uint64_t phys = s == fSurface ? fPhys : s->scanoutPhys;
 			if (phys != 0 && covered && (int)layer == top && b2l_zc_show(phys, b2l_fb_bpr(s))) {
+				b2l_zc_hold(s == fSurface ? NULL : s);   /* B1L-0483 */
 				if (!fConsolePaused) {
 					b2l_early_gui_present();
 					fConsolePaused = true;
@@ -733,7 +737,9 @@ AppleCLCD::swap(const uint8_t *rec)
 			OSSafeReleaseNULL(s);
 			continue;
 		}
-		(void)b2l_zc_show(fPhys, fRowBytes);   /* a copy goes to the panel memory: the display reads that again */
+		if (b2l_zc_show(fPhys, fRowBytes)) {   /* a copy goes to the panel memory: the display reads that again */
+			b2l_zc_hold(NULL);
+		}
 		uintptr_t src = s->kernelAddress();
         if(src && s->memory && s->bytesPerElement==4 && s->elementWidth==1 && s->elementHeight==1 &&
             B2L_FB_IS_BGRA(s->pixelFormat)) {
@@ -895,7 +901,35 @@ static bool b2l_zc_on;
 static uint64_t b2l_zc_panel, b2l_zc_shown;
 static uint32_t b2l_zc_src_size, b2l_zc_shown_bpr, b2l_zc_panel_bpr;   /* B1L-0098: IDMA_SRC_SIZE (width = row length in pixels) */
 static unsigned b2l_zc_flips;
-static unsigned b2l_zc_late;   /* B1L-0479: flips the panel took more than 20 ms to take */
+static unsigned b2l_zc_late;
+/* B1L-0483: with three scan-out surfaces or more, a flip does not wait for the panel to take it: the surfaces on
+ * screen and pending are held "in use" (b2l_zc_hold) so backboardd draws into the third. Boot-arg b2l_zc_async=0: off. */
+static int b2l_zc_async = 1;
+static B2LSurface *b2l_zc_held[2];   /* [0] on screen (or leaving it), [1] the last flip; NULL: the panel's memory */
+static unsigned b2l_zc_async_flips;
+static void
+b2l_zc_hold(B2LSurface *s)
+{
+	if (s == b2l_zc_held[1]) {
+		return;
+	}
+	/* the flip to b2l_zc_held[1] was taken before this one was written (b2l_zc_show waits for it): [0] is off screen */
+	if (b2l_zc_held[0] != NULL) {
+		b2l_surface_display_use(b2l_zc_held[0], -1);
+		b2l_zc_held[0]->release();
+	}
+	b2l_zc_held[0] = b2l_zc_held[1];
+	if (s != NULL) {
+		s->retain();
+		b2l_surface_display_use(s, 1);
+	}
+	b2l_zc_held[1] = s;
+}
+static bool
+b2l_zc_async_now(void)
+{
+	return b2l_zc_async && b2l_zc_flips >= 8 && b2l_surface_scanout_surfaces() >= 3;
+}   /* B1L-0479: flips the panel took more than 20 ms to take */
 /* B1L-0113: read by the backboardd sampler (osfmk/arm64/b2l_prof.c) */
 static unsigned b2l_fb_swaps;
 extern "C" unsigned b2l_fb_swap_count(void) { return __atomic_load_n(&b2l_fb_swaps, __ATOMIC_RELAXED); }
@@ -925,6 +959,7 @@ b2l_zc_init(uint64_t panel)
 {
 	uint32_t want = 1;
 	PE_parse_boot_argn("b2l_fb_zc", &want, sizeof(want));
+	PE_parse_boot_argn("b2l_zc_async", &b2l_zc_async, sizeof(b2l_zc_async));   /* B1L-0483 */
 	b2l_zc_panel = panel;
 	b2l_zc_decon = b2l_zc_map(B2L_DECON_PA, 0x10000, &b2l_zc_decon_map);
 	b2l_zc_dma = b2l_zc_map(B2L_DMA_PA, 0x8000, &b2l_zc_dma_map);
@@ -1048,7 +1083,14 @@ b2l_zc_show(uint64_t phys, uint32_t bytesPerRow)
 		/* B1L-0479: every flip waits for the panel to take it (about one refresh) before the caller hands the
 		 * previous buffer back to backboardd: with only two buffers, not waiting let it draw into the one still on
 		 * screen (tearing). Only the first eight can turn zero-copy off. */
-		for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 &&
+		if (b2l_zc_async_now()) {
+			/* B1L-0483: the next flip waits for this one instead (above); backboardd draws into a third buffer */
+			if ((++b2l_zc_async_flips & 1023) == 1) {
+				IOLog("B2L ZC: B1L-0483 %u flips without waiting for the panel (%d scan-out surfaces)\n",
+				    b2l_zc_async_flips, b2l_surface_scanout_surfaces());
+			}
+			req = 0;
+		} else for (int i = 0; ((req = b2l_zc_decon[B2L_DECON_UPDATE_REQ]) & B2L_DECON_UPDATE_BITS) != 0 &&
 		    i < (b2l_zc_flips < 8 ? 200 : 80); i++) {
 			delay_for_interval(250, NSEC_PER_USEC);   /* 50 ms for the first eight, then 20 ms (over one refresh) */
 		}

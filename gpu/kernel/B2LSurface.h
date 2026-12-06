@@ -86,6 +86,9 @@ B2LSurface *b2l_surface_create_physical(uint64_t phys, uint32_t width,
 /* B1L-0096: the panel's size and format, set by the display (B2LFramebuffer.cpp): a surface of exactly that, made by
  * backboardd, is given physically contiguous write-combined memory the display can scan out (at most a few). */
 void b2l_surface_set_scanout_shape(uint32_t width, uint32_t height, uint32_t bytesPerRow, bool contiguous);
+/* B1L-0483: the display's hold on a surface (IOSurfaceIsInUse), and how many scan-out surfaces backboardd has */
+void b2l_surface_display_use(B2LSurface *s, SInt32 delta);
+int b2l_surface_scanout_surfaces(void);
 
 /* B1L-0097: an ordinary (cached) surface of the given shape, published in the table: the display's default surface,
  * so that nothing draws into the memory the panel is reading */

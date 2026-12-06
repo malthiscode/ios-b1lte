@@ -58,6 +58,11 @@
 #include "B2LSurface.h"
 #define MALI_SEQ_PENDING (~0ull)      /* B2L: as MiniIOSurface.h */
 typedef B2LSurface MiniIOSurface;
+#if XNU_TARGET_OS_OSX
+#define B2L_WINDOW_SERVER(w) (strcmp((w), "backboardd") == 0 || strcmp((w), "WindowServer") == 0)
+#else
+#define B2L_WINDOW_SERVER(w) (strcmp((w), "backboardd") == 0)
+#endif
 static inline MiniIOSurface *MiniIOSurfaceCopy(uint32_t id) { return b2l_surface_copy(id); }
 static inline void MiniIOSurfaceDrop(MiniIOSurface *s) { if (s) s->release(); }
 static inline void MiniIOMobileFramebufferShow(const uint8_t *, uint32_t, uint32_t, uint32_t) {}
@@ -79,6 +84,7 @@ void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t h
 uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
 uint64_t hakios_mali_enqueue(uint64_t chain, bool fragment);
 bool hakios_mali_wait(uint64_t seq, uint64_t timeout_ns);
+bool hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void * cookie, void (*release)(void * cookie));
 
 void HakiosMaliStart(void);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
@@ -90,6 +96,9 @@ uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;
 static uint64_t gMaliLiveBytes;
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 extern "C" uint32_t memorystatus_get_available_page_count(void);   /* B1L-0302: bsd/sys/kern_memorystatus_xnu.h */
+extern "C" uint64_t get_task_phys_footprint(task_t);   /* B1L-0478: osfmk/kern/bsd_kern.c */
+extern "C" uint64_t get_task_iokit_mapped(task_t);
+extern "C" uint64_t get_task_internal(task_t);
 extern "C" int memorystatus_set_memlimits(proc_t p, int32_t active_limit, int32_t inactive_limit, uint8_t options);   /* B1L-0477 */
 extern "C" uint64_t b2l_surface_wired_bytes(void);
 /* the first buffers ever made, for matching a GPU fault's address to one of them */
@@ -206,6 +215,7 @@ struct mali_buffer {
 	bool snap;                              /* B1L-0477: `memory` is a copy of the surface's pixels (snapRefresh) */
 	uint32_t snapWrites;                    /* the surface's `writes` and `maliSeq` when copied */
 	uint64_t snapMali;
+	uint32_t flags;                         /* B1L-0478: PANFROST_BO_* it was made with (kept buffers match them) */
 };
 
 static IOLock * gMaliLock;
@@ -214,6 +224,7 @@ static IOLock * gMaliLock;
 #define B2L_SCAN_CLIENTS 32   /* B1L-0247: 8 -> 32, every client's memory is now reported */
 static struct mali_buffer * volatile b2l_scan_tables[B2L_SCAN_CLIENTS];
 static char b2l_scan_names[B2L_SCAN_CLIENTS][24];   /* B1L-0247: the process that opened each table */
+static task_t b2l_scan_tasks[B2L_SCAN_CLIENTS];      /* B1L-0478: its task (a reference), for the footprint jetsam sees */
 
 
 /*
@@ -223,10 +234,12 @@ static char b2l_scan_names[B2L_SCAN_CLIENTS][24];   /* B1L-0247: the process tha
  * panfrost_bo_cache_fetch). Only buffers no job still uses (done without waiting) and that are not an IOSurface's.
  * With gMaliLock held. Stops once `want` bytes are back; returns what came back.
  */
+static uint64_t keptTrim(struct mali_buffer * owner, bool all);   /* B1L-0478 */
+
 static uint64_t
 b2l_mali_purge(uint64_t want)
 {
-	uint64_t back = 0;
+	uint64_t back = keptTrim(NULL, true);   /* B1L-0478: the kept buffers first */
 	uint32_t n = 0;
 	for (int c = 0; c < B2L_SCAN_CLIENTS && back < want; c++) {
 		struct mali_buffer * table = b2l_scan_tables[c];
@@ -293,6 +306,9 @@ b2l_mali_purge(uint64_t want)
 static uint32_t gMaliFlush = 1;
 static uint32_t gMaliFlushLazy = 1;     /* B1L-0351: boot-arg b2l_flush_lazy=0: before every job, as until 0350 */
 static uint32_t gMaliSnap = 1;          /* B1L-0477: boot-arg b2l_snap=0: the window server reads the surfaces themselves */
+static uint32_t gMaliFairMs = 30;       /* B1L-0478: boot-args b2l_fair_ms, b2l_late_free, b2l_keep (see below) */
+static uint32_t gMaliLate = 1;
+static uint32_t gMaliKeep = 1;
 static uint32_t gMaliSnapsMade, gMaliSnapsRefreshed, gMaliSnapsKept;
 
 static void flushSurface(MiniIOSurface * s);
@@ -462,6 +478,9 @@ HakiosMaliStart(void)
 	(void)PE_parse_boot_argn("mali_flush", &gMaliFlush, sizeof(gMaliFlush));
 	(void)PE_parse_boot_argn("b2l_flush_lazy", &gMaliFlushLazy, sizeof(gMaliFlushLazy));
 	(void)PE_parse_boot_argn("b2l_snap", &gMaliSnap, sizeof(gMaliSnap));
+	(void)PE_parse_boot_argn("b2l_late_free", &gMaliLate, sizeof(gMaliLate));
+	(void)PE_parse_boot_argn("b2l_fair_ms", &gMaliFairMs, sizeof(gMaliFairMs));
+	(void)PE_parse_boot_argn("b2l_keep", &gMaliKeep, sizeof(gMaliKeep));
 	IOLog("B2L MALI: B1L-0351 surfaces cleaned %s\n", gMaliFlushLazy ? "after the processor's use" : "before every job");
 	gpu = OSTypeAlloc(HakiosMali);
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
@@ -487,12 +506,14 @@ class HakiosMaliUserClient : public IOUserClient
 	struct mali_buffer *    fBuffers;               /* handle n is fBuffers[n - 1] */
 	uint32_t                fNextBuffer;
 	uint32_t                fSubmits, fFailed, fRequests;
+	uint64_t                fLastSeq;               /* B1L-0478: this client's last job (fairness) */
+	bool                    fWindowServer;
 
 	struct mali_buffer * buffer(uint32_t handle);
 	void freeBuffer(struct mali_buffer * b);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
 	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
-	    uint32_t flags, uint64_t backed = ~0ull);
+	    uint32_t flags, uint64_t backed = ~0ull, uint64_t reuse = 0);
 	IOReturn surfaceBuffer(struct mali_surface * request);
 
 public:
@@ -524,6 +545,7 @@ HakiosMaliUserClient::start(IOService * provider)
 		 */
 		char who[32];
 		proc_selfname(who, sizeof(who));
+		fWindowServer = B2L_WINDOW_SERVER(who);   /* B1L-0478 */
 		if (strcmp(who, "iconservicesagent") == 0 || strcmp(who, "chronod") == 0) {
 			int err = memorystatus_set_memlimits(current_proc(), 384, 384, 0x01 | 0x02);
 			IOLog("B2L MALI: B1L-0477 memory limit of %s raised to 384 MB -> %d\n", who, err);
@@ -533,6 +555,8 @@ HakiosMaliUserClient::start(IOService * provider)
 	for (int i = 0; fBuffers != NULL && i < B2L_SCAN_CLIENTS; i++) {   /* B1L-0128 */
 		if (OSCompareAndSwapPtr(NULL, fBuffers, (void * volatile *) &b2l_scan_tables[i])) {
 			proc_selfname(b2l_scan_names[i], sizeof(b2l_scan_names[i]));   /* B1L-0247 */
+			task_reference(current_task());
+			b2l_scan_tasks[i] = current_task();   /* B1L-0478 */
 			break;
 		}
 	}
@@ -548,10 +572,136 @@ HakiosMaliUserClient::buffer(uint32_t handle)
 	return &fBuffers[handle - 1];
 }
 
+/* B1L-0478: what a closed buffer held, given back by the Mali worker once its last job is done (hakios_mali_unmap_later) */
+struct mali_late_free {
+	IOMemoryDescriptor * memory;
+	MiniIOSurface * surface;
+	uint64_t size;
+};
+/*
+ * B1L-0478, after HakiOS's gpu_fair_ms (BoardGPU.cpp): jobs run one at a time from one queue, so a program that queues
+ * frame after frame (widgets, the wallpaper, icon rendering) has the window server's frames wait behind all of them.
+ * Every client but backboardd submits only once its last job is done, or after this many ms. Boot-arg b2l_fair_ms (0: off).
+ */
+static uint64_t gMaliFairWaits, gMaliFairWaitedUs;
+          /* boot-arg b2l_late_free=0: closing waits for the buffer's job, as until 0477 */
+
+static void
+maliLateRelease(void * cookie)
+{
+	struct mali_late_free * f = (struct mali_late_free *) cookie;
+
+	OSAddAtomic64(-(SInt64)f->size, (volatile SInt64 *)&gMaliLiveBytes);
+	f->memory->release();
+	if (f->surface != NULL) {
+		MiniIOSurfaceDrop(f->surface);
+	}
+	IOFreeType(f, struct mali_late_free);
+}
+
+/*
+ * B1L-0478 (M2), after HakiOS's kept buffers (BoardGPU.cpp `keep`, 8eed281: creation 2-3.5 ms -> 0.2 ms): a closed buffer
+ * of 256 KB or more, no longer mapped in its program, keeps its pages and its GPU addresses here, and the same program's
+ * next buffer of that size takes it instead of new wired memory mapped 4 KB at a time (CREATE_BO was 2 ms on average,
+ * up to 29 ms, in 0477). Kept at most 60 s, within 256 MB in all; given back under memory pressure (b2l_mali_purge) and
+ * when the program goes. Only to the program that made it: what it held is that program's own. Boot-arg b2l_keep=0: off.
+ */
+#define MALI_KEEP               64
+#define MALI_KEEP_BYTES         (256ull << 20)
+#define MALI_KEEP_MIN           (256ull << 10)
+#define MALI_KEEP_SECS          60
+static struct mali_kept {
+	struct mali_buffer * owner;             /* the client's table */
+	IOMemoryDescriptor * memory;
+	uint64_t address, size, seq, when;
+	uint32_t flags;
+} gMaliKept[MALI_KEEP];
+static uint64_t gMaliKeptBytes, gMaliKeptHits, gMaliKeptMisses, gMaliKeptKept;
+
+/* With the lock held: the kept buffer given back for good (by the worker, hakios_mali_unmap_later). */
+static void
+keptRelease(uint32_t i)
+{
+	struct mali_kept * k = &gMaliKept[i];
+	struct mali_late_free * f = IOMallocType(struct mali_late_free);
+
+	f->memory = k->memory;
+	f->surface = NULL;
+	f->size = k->size;
+	gMaliKeptBytes -= k->size;
+	if (!hakios_mali_unmap_later(k->address, k->size, k->seq, f, maliLateRelease)) {
+		IOFreeType(f, struct mali_late_free);
+		(void) hakios_mali_wait(k->seq, 3ull * NSEC_PER_SEC);
+		hakios_mali_unmap(k->address, k->size);
+		OSAddAtomic64(-(SInt64)k->size, (volatile SInt64 *)&gMaliLiveBytes);
+		k->memory->release();
+	}
+	bzero(k, sizeof(*k));
+}
+
+/* With the lock held: those of `owner`, all of them, or those older than 60 s given back; the bytes. */
+static uint64_t
+keptTrim(struct mali_buffer * owner, bool all)
+{
+	uint64_t now = mach_absolute_time(), limit, back = 0;
+
+	nanoseconds_to_absolutetime((uint64_t) MALI_KEEP_SECS * NSEC_PER_SEC, &limit);
+	for (uint32_t i = 0; i < MALI_KEEP; i++) {
+		struct mali_kept * k = &gMaliKept[i];
+		if (k->memory != NULL && (all || (owner != NULL && k->owner == owner) || now - k->when > limit)) {
+			back += k->size;
+			keptRelease(i);
+		}
+	}
+	return back;
+}
+
 /* With the lock held. */
 void
 HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
 {
+	if (gMaliKeep && b->surface == NULL && !b->purged && b->size >= MALI_KEEP_MIN && b->size <= MALI_KEEP_BYTES / 2 &&
+	    b->memory->getLength() >= b->size && b->memory->getRetainCount() == 1) {
+		/* B1L-0478: kept (M2); the oldest make way */
+		while (gMaliKeptBytes + b->size > MALI_KEEP_BYTES) {
+			uint32_t old = MALI_KEEP;
+			for (uint32_t i = 0; i < MALI_KEEP; i++) {
+				if (gMaliKept[i].memory != NULL && (old == MALI_KEEP || gMaliKept[i].when < gMaliKept[old].when)) {
+					old = i;
+				}
+			}
+			if (old == MALI_KEEP) {
+				break;
+			}
+			keptRelease(old);
+		}
+		uint32_t slot = MALI_KEEP;
+		for (uint32_t i = 0; i < MALI_KEEP && slot == MALI_KEEP; i++) {
+			if (gMaliKept[i].memory == NULL) {
+				slot = i;
+			}
+		}
+		if (slot != MALI_KEEP && gMaliKeptBytes + b->size <= MALI_KEEP_BYTES) {
+			gMaliKept[slot] = (struct mali_kept) { fBuffers, b->memory, b->address, b->size, b->last_seq,
+				                               mach_absolute_time(), b->flags };
+			gMaliKeptBytes += b->size;
+			gMaliKeptKept++;
+			bzero(b, sizeof(*b));
+			return;
+		}
+	}
+	if (gMaliLate) {
+		struct mali_late_free * f = IOMallocType(struct mali_late_free);
+
+		f->memory = b->memory;
+		f->surface = b->surface;
+		f->size = b->size;
+		if (hakios_mali_unmap_later(b->address, b->size, b->last_seq, f, maliLateRelease)) {
+			bzero(b, sizeof(*b));
+			return;
+		}
+		IOFreeType(f, struct mali_late_free);   /* (the list is full: as before) */
+	}
 	/* not while a job queued or running may still use it (jobs are run in a queue) */
 	if (b->last_seq != 0 && !hakios_mali_wait(b->last_seq, 3ull * NSEC_PER_SEC)) {
 		/* B1L-0037: a job that may still use it: the memory is kept (leaked) and stays in the GPU's tables, never
@@ -578,7 +728,7 @@ HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
  */
 struct mali_buffer *
 HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
-    uint32_t flags, uint64_t backed)
+    uint32_t flags, uint64_t backed, uint64_t reuse)
 {
 	struct mali_buffer * b = NULL;
 	bool mapped = true;
@@ -596,6 +746,11 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 	if (b == NULL) {
 		IOLog("HakiosMali: no handles left\n");
 		return NULL;
+	}
+	if (reuse != 0) {
+		b->address = reuse;     /* B1L-0478: a kept buffer, still in the GPU's tables */
+		b->size = size;
+		return b;
 	}
 	b->address = hakios_mali_address(size, !(flags & PANFROST_BO_NOEXEC));
 	/* every 4 KB of it: the GPU's pages, a quarter of the kernel's 16 KB ones */
@@ -692,6 +847,37 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 	 * B1L-0103, among them the 1088x2304 RGBA16Float textures of the Control Center's Liquid Glass) while the
 	 * IOSurfaces of the same heap still came. Any page the GPU's 40-bit addresses reach will do. */
 	memory = NULL;
+	if (gMaliKeep && !(request->flags & PANFROST_BO_HEAP) && size >= MALI_KEEP_MIN) {
+		/* B1L-0478 (M2): this program's kept buffer of the same kind, at most a quarter bigger, its last job done */
+		(void) keptTrim(NULL, false);
+		uint32_t best = MALI_KEEP;
+		for (uint32_t i = 0; i < MALI_KEEP; i++) {
+			struct mali_kept * k = &gMaliKept[i];
+			if (k->memory != NULL && k->owner == fBuffers && k->flags == request->flags && k->size >= size &&
+			    k->size - size <= size / 4 && k->memory->getLength() >= backed &&
+			    (best == MALI_KEEP || k->size < gMaliKept[best].size) && (k->seq == 0 || hakios_mali_wait(k->seq, 0))) {
+				best = i;
+			}
+		}
+		if (best != MALI_KEEP) {
+			struct mali_kept k = gMaliKept[best];
+			b = newBuffer(k.memory, 0, k.size, &request->handle, request->flags, backed, k.address);
+			if (b != NULL) {
+				bzero(&gMaliKept[best], sizeof(gMaliKept[best]));
+				gMaliKeptBytes -= k.size;
+				gMaliKeptHits++;
+				b->memory = k.memory;
+				b->flags = request->flags;
+				request->offset = b->address;
+				if (gMaliKeptHits % 1000 == 1) {
+					IOLog("B2L MALI: B1L-0478 kept buffers: %llu given again, %llu made new, %llu kept, %llu MB kept now\n",
+					    gMaliKeptHits, gMaliKeptMisses, gMaliKeptKept, gMaliKeptBytes >> 20);
+				}
+				return kIOReturnSuccess;
+			}
+		}
+		gMaliKeptMisses++;
+	}
 	uint64_t b2l_t0 = mach_absolute_time(), b2l_t1 = 0;   /* B1L-0300 */
 	bool b2l_contig = false;
 	/* B1L-0258: with less than 256 MB available, take back purgeable buffers first (twice what this one needs).
@@ -742,6 +928,7 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 	}
 	b2l_create_note(size, b2l_t0, b2l_t1, b2l_t2, mach_absolute_time(), b2l_contig);   /* B1L-0300 */
 	b->memory = memory;
+	b->flags = request->flags;   /* B1L-0478 */
 	request->offset = b->address;
 	if (backed < size) {
 		IOLog("HakiosMali: heap of %llu MB addresses, %llu MB of memory behind them\n", size >> 20, backed >> 20);
@@ -846,10 +1033,16 @@ IOReturn
 HakiosMaliUserClient::clientClose(void)
 {
 	IOLockLock(gMaliLock);
+	uint32_t keep = gMaliKeep;
+	gMaliKeep = 0;          /* (a client that goes keeps nothing: its own buffers go back) */
 	for (uint32_t i = 0; fBuffers != NULL && i < MALI_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL) {
 			freeBuffer(&fBuffers[i]);
 		}
+	}
+	gMaliKeep = keep;
+	if (fBuffers != NULL) {
+		(void) keptTrim(fBuffers, false);   /* B1L-0478 */
 	}
 	IOLockUnlock(gMaliLock);
 	if (fSubmits != 0) {
@@ -864,7 +1057,16 @@ HakiosMaliUserClient::free(void)
 {
 	if (fBuffers != NULL) {
 		for (int i = 0; i < B2L_SCAN_CLIENTS; i++) {   /* B1L-0128 */
-			OSCompareAndSwapPtr(fBuffers, NULL, (void * volatile *) &b2l_scan_tables[i]);
+			if (b2l_scan_tables[i] == fBuffers) {
+				IOLockLock(gMaliLock);   /* (b2l_mali_mem_report reads the task under it) */
+				task_t t = b2l_scan_tasks[i];
+				b2l_scan_tasks[i] = TASK_NULL;
+				b2l_scan_tables[i] = NULL;
+				IOLockUnlock(gMaliLock);
+				if (t != TASK_NULL) {
+					task_deallocate(t);   /* B1L-0478 */
+				}
+			}
 		}
 		IODelete(fBuffers, struct mali_buffer, MALI_BUFFERS);
 		fBuffers = NULL;
@@ -973,6 +1175,19 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		}
 		return ret;
 	}
+	if (selector == kPanfrostSubmit && gMaliFairMs != 0 && !fWindowServer && fLastSeq != 0 &&
+	    !hakios_mali_wait(fLastSeq, 0)) {
+		/* B1L-0478: fairness, before the lock (nobody else waits for this one) */
+		uint64_t t0 = mach_absolute_time(), us;
+		(void) hakios_mali_wait(fLastSeq, (uint64_t) gMaliFairMs * NSEC_PER_MSEC);
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &us);
+		gMaliFairWaits++;
+		gMaliFairWaitedUs += us / 1000;
+		if (gMaliFairWaits % 2000 == 1) {
+			IOLog("B2L MALI: B1L-0478 fairness: %llu submits waited for their previous job, %llu ms in all\n",
+			    gMaliFairWaits, gMaliFairWaitedUs / 1000);
+		}
+	}
 	IOLockLock(gMaliLock);
 	if (fRequests++ < 4) {                  /* B2L: 4, not 32: every line also lands on the boot console */
 		IOLog("HakiosMali: request %#x, %zu bytes\n", selector, size);
@@ -1042,6 +1257,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			}
 		}
 		r.submit.jc = seq;
+		if (seq != 0) {
+			fLastSeq = seq;   /* B1L-0478 */
+		}
 		break;
 	}
 	case kHakiosMaliSurface:
@@ -1181,7 +1399,7 @@ b2l_mali_mem_report(void)
 	IOLockLock(gMaliLock);
 	for (int c = 0; c < B2L_SCAN_CLIENTS; c++) {
 		struct mali_buffer * table = b2l_scan_tables[c];
-		uint64_t live = 0, purgeable = 0, surfaces = 0;
+		uint64_t live = 0, purgeable = 0, surfaces = 0, wired = 0;
 		uint32_t n = 0;
 		if (table == NULL) {
 			continue;
@@ -1196,13 +1414,24 @@ b2l_mali_mem_report(void)
 				surfaces += b->size;
 			} else {
 				live += b->size;
+				wired += b->memory->getLength();   /* B1L-0478: the tiler heap is 128 MB of addresses, 16 MB of pages */
 				if (b->dontneed) {
 					purgeable += b->size;
 				}
 			}
 		}
-		printf("mali mem: %s: %llu MB in %u buffers, %llu MB of them marked purgeable; IOSurfaces %llu MB\n",
-		    b2l_scan_names[c], live >> 20, n, purgeable >> 20, surfaces >> 20);
+		printf("mali mem: %s: %llu MB in %u buffers (%llu MB of pages), %llu MB of them marked purgeable; IOSurfaces %llu MB\n",
+		    b2l_scan_names[c], live >> 20, n, wired >> 20, purgeable >> 20, surfaces >> 20);
+		task_t t = b2l_scan_tasks[c];
+		if (t != TASK_NULL) {
+			/* B1L-0478: what jetsam compares with the limit: every user mapping of an IOKit descriptor counts whole */
+			printf("mali mem: %s: footprint %llu MB = mapped from the kernel (iokit) %llu MB + its own memory %llu MB + other\n",
+			    b2l_scan_names[c], get_task_phys_footprint(t) >> 20, get_task_iokit_mapped(t) >> 20,
+			    get_task_internal(t) >> 20);
+		}
 	}
+	/* B1L-0478 */
+	printf("mali mem: kept buffers %llu MB (%llu given again, %llu made new, %llu kept); fairness waits %llu (%llu ms)\n",
+	    gMaliKeptBytes >> 20, gMaliKeptHits, gMaliKeptMisses, gMaliKeptKept, gMaliFairWaits, gMaliFairWaitedUs / 1000);
 	IOLockUnlock(gMaliLock);
 }

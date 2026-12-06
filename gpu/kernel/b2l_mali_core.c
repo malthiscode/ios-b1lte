@@ -1694,11 +1694,11 @@ hakios_mali_address(uint64_t size, bool executable)
 	return address;
 }
 
-void
-hakios_mali_unmap(uint64_t gpu, uint64_t size)
+/* B1L-0126: a buffer's addresses, remembered as freed (for naming a later fault). With mali_lock held. */
+static void
+mali_note_freed(uint64_t gpu, uint64_t size)
 {
-	lck_mtx_lock(&mali_lock);
-	{   /* B1L-0126 */
+	{
 		uint32_t f = mali_freed_next % MALI_FREED;
 		mali_freed[f].address = gpu;
 		mali_freed[f].size = size;
@@ -1720,6 +1720,13 @@ hakios_mali_unmap(uint64_t gpu, uint64_t size)
 			mali_recent[i].freed = 1;
 		}
 	}
+}
+
+void
+hakios_mali_unmap(uint64_t gpu, uint64_t size)
+{
+	lck_mtx_lock(&mali_lock);
+	mali_note_freed(gpu, size);
 	unmap_pages(gpu, size);
 	lck_mtx_unlock(&mali_lock);
 	lck_mtx_lock(&mali_job_lock);                   /* an entry taken out: the TLB may hold it */
@@ -2069,6 +2076,83 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 	return gov_on ? 2 : 1;
 }
 
+/*
+ * B1L-0478, after HakiOS's buffers "given back early" (BoardGPU.cpp fLeft/reap): a buffer a program closes goes on this
+ * list and the worker takes it out of the GPU's tables between two jobs, once the last job that named it is done, one
+ * MMU update for all of them. Closing never waits for the GPU any more, nor holds every other client back while it
+ * does (GEM_CLOSE was 1.5 ms on average, 0.65 s per 10 s of backboardd's render thread in 0477).
+ */
+#define MALI_LATE 2048
+static struct mali_late { uint64_t gpu, size, seq; void *cookie; } mali_late[MALI_LATE];
+static uint32_t mali_late_count;
+static void (*mali_late_release)(void *cookie);
+static LCK_MTX_DECLARE(mali_late_lock, &mali_lock_group);
+static uint64_t mali_late_reaped, mali_late_batches;
+
+bool
+hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void *cookie, void (*release)(void *cookie))
+{
+	bool queued = false;
+
+	lck_mtx_lock(&mali_late_lock);
+	if (mali_late_count < MALI_LATE) {
+		mali_late_release = release;
+		mali_late[mali_late_count++] = (struct mali_late) { gpu, size, seq, cookie };
+		queued = true;
+	}
+	lck_mtx_unlock(&mali_late_lock);
+	if (queued) {
+		lck_mtx_lock(&mali_queue_lock);   /* (the worker looks at mali_late_count under this one before it sleeps) */
+		lck_mtx_unlock(&mali_queue_lock);
+		wakeup((caddr_t)&mali_queue_count);
+	}
+	return queued;
+}
+
+/* By the worker, no job running: the closed buffers whose last job is done, out of the tables and given back. */
+static void
+mali_reap(void)
+{
+	struct mali_late done[64];
+	uint32_t n = 0;
+	uint64_t finished;
+
+	lck_mtx_lock(&mali_queue_lock);
+	finished = mali_done_seq;
+	lck_mtx_unlock(&mali_queue_lock);
+	lck_mtx_lock(&mali_late_lock);
+	for (uint32_t i = 0; i < mali_late_count && n < 64;) {
+		if (mali_late[i].seq <= finished) {
+			done[n++] = mali_late[i];
+			mali_late[i] = mali_late[--mali_late_count];
+		} else {
+			i++;
+		}
+	}
+	void (*release)(void *) = mali_late_release;
+	lck_mtx_unlock(&mali_late_lock);
+	if (n == 0) {
+		return;
+	}
+	lck_mtx_lock(&mali_job_lock);
+	lck_mtx_lock(&mali_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		mali_note_freed(done[i].gpu, done[i].size);
+		unmap_pages(done[i].gpu, done[i].size);
+	}
+	as0_update(pt_transtab, pt_transcfg());
+	for (uint32_t i = 0; i < n; i++) {
+		(void)mali_va_free(&mali_va, done[i].gpu, done[i].size);
+	}
+	lck_mtx_unlock(&mali_lock);
+	lck_mtx_unlock(&mali_job_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		release(done[i].cookie);
+	}
+	mali_late_reaped += n;
+	mali_late_batches++;
+}
+
 static void
 mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
@@ -2076,9 +2160,21 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		uint64_t chain, seq;
 		bool fragment;
 
+		mali_reap();    /* B1L-0478 */
 		lck_mtx_lock(&mali_queue_lock);
 		while (mali_queue_count == 0) {
 			uint64_t deadline;
+
+			if (__atomic_load_n(&mali_late_count, __ATOMIC_RELAXED) != 0) {
+				/* B1L-0478: closed buffers waiting, the GPU idle: given back now */
+				lck_mtx_unlock(&mali_queue_lock);
+				uint32_t before = mali_late_count;
+				mali_reap();
+				lck_mtx_lock(&mali_queue_lock);
+				if (mali_late_count != before) {
+					continue;
+				}
+			}
 
 			if (!gov_on || gov_level == 0) {
 				lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_count, THREAD_UNINT);

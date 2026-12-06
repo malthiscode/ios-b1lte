@@ -654,6 +654,19 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 		    kIOMapWriteCombineCache, (vm_size_t) backed, PAGE_SIZE);
 	}
 	}   /* B1L-0258: attempts */
+	/* B1L-0476: refused with 34 MB free but 1.4 GB the system can take back (backboardd's burst of full-screen targets in
+	 * 0475): give the pageout daemon a moment, without the lock every client's GPU work needs, and try again. */
+	for (int wait = 0; memory == NULL && wait < 8 &&
+	    (uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE > backed + (64ull << 20); wait++) {
+		IOLockUnlock(gMaliLock);
+		IOSleep(5);
+		IOLockLock(gMaliLock);
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+		    kIOMapWriteCombineCache, (vm_size_t) backed, PAGE_SIZE);
+		if (memory != NULL) {
+			IOLog("B2L MALI: buffer of %llu MB made after %d waits of 5 ms\n", backed >> 20, wait + 1);
+		}
+	}
 	if (memory == NULL) {
 		IOLog("HakiosMali: no memory for a buffer of %llu bytes (B1L-0119: free %llu MB, wired %llu MB, GPU buffers "
 		    "alive %llu MB, IOSurfaces %llu MB)\n", size, (uint64_t)vm_page_free_count * PAGE_SIZE >> 20,

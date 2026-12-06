@@ -23,6 +23,7 @@ b2l_exec_env_has(struct image_params *imgp, const char *key, size_t key_len)
  * CoreAnimation's asynchronous offscreen nodes trip ogl-context.cpp:1186
  * (found != slist->end()) in backboardd's software renderer (B1L-0013 crash,
  * keyboard/backdrops). Kill switch: boot-arg b2l_ca_env=0. */
+static int b2l_bb_starts;   /* B1L-0487: backboardd's starts since boot (b2l_exec_count_backboardd, which runs first) */
 static int
 b2l_exec_render_env(struct image_params *imgp, int pointer_size)
 {
@@ -34,15 +35,30 @@ b2l_exec_render_env(struct image_params *imgp, int pointer_size)
 		/* B1L-0155 (WiFi diagnostic): wifid mirrors its os_log messages to standard error,
 		 * which sys_generic.c copies into the persistent log (b2l_wifid_log=0 stops it) */
 		{ "/usr/sbin/wifid", "OS_ACTIVITY_DT_MODE=YES" },
+		/* B1L-0487: names found in QuartzCore 23G90 (strings of the shared cache); -[CAWindowServerDisplay
+		 * tripleBuffered] answers IOMFBDisplay's presentation latency != 0. GPU renderer only; boot-arg
+		 * b2l_ca_triple=0 leaves them out. Values: "1" (not verified how CA parses them; see CA_LOG_TRIPLE_BUFFERING) */
+		{ "/usr/libexec/backboardd", "CA_FORCE_TRIPLE_BUFFERED_LATENCY=1" },
+		{ "/usr/libexec/backboardd", "CA_LOG_TRIPLE_BUFFERING=1" },
 	};
 	int enabled = 1, backdrop = 0;   /* B1L-0042: off by default; the GPU renders Liquid Glass backdrops at full scale */
 	PE_parse_boot_argn("b2l_ca_env", &enabled, sizeof(enabled));
 	PE_parse_boot_argn("b2l_ca_backdrop", &backdrop, sizeof(backdrop));
+	/* B1L-0487: the CA_DISABLE_ASYNC* pair works around a crash of the CPU renderer (B1L-0013). With the GPU renderer
+	 * (b2l_metal_ui, starts 1-2: the third gets the CPU renderer) they are left out unless boot-arg b2l_ca_async=0. */
+	int ui = 1, async = 1, triple = 1;
+	PE_parse_boot_argn("b2l_metal_ui", &ui, sizeof(ui));
+	PE_parse_boot_argn("b2l_ca_async", &async, sizeof(async));
+	PE_parse_boot_argn("b2l_ca_triple", &triple, sizeof(triple));
+	bool gpu = ui && b2l_bb_starts < 3;
 	if (!enabled || (pointer_size != 4 && pointer_size != 8)) return 0;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
 		if (strcmp(path, table[i].path)) continue;
 		if (!backdrop && !strncmp(table[i].setting, "CA_BACKDROP_SCALE=", 18)) continue;
+		if (gpu && async && !strncmp(table[i].setting, "CA_DISABLE_ASYNC", 16)) continue;   /* B1L-0487 */
+		if ((!gpu || !triple) && (!strncmp(table[i].setting, "CA_FORCE_TRIPLE", 15) ||
+		    !strncmp(table[i].setting, "CA_LOG_TRIPLE", 13))) continue;
 		const char *eq = strchr(table[i].setting, '=');
 		size_t key_len = (size_t)(eq - table[i].setting) + 1, len = strlen(table[i].setting) + 1;
 		if (b2l_exec_env_has(imgp, table[i].setting, key_len)) continue;
@@ -243,10 +259,9 @@ extern void b2l_metal_ui_fallback(void);
 static void
 b2l_exec_count_backboardd(struct image_params *imgp)
 {
-	static int starts;
 	const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 	if (strcmp(path, B2L_BB_PATH)) return;
-	int n = __atomic_add_fetch(&starts, 1, __ATOMIC_RELAXED);
+	int n = __atomic_add_fetch(&b2l_bb_starts, 1, __ATOMIC_RELAXED);
 	printf("B2L METAL: backboardd start %d\n", n);
 	if (n == 3) b2l_metal_ui_fallback();
 }

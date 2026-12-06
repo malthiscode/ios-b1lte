@@ -70,3 +70,18 @@ backboardd n'alloue qu'une surface de la taille de l'écran et affiche en altern
 noyau : double tampon. Qu'est-ce qui fait passer CoreAnimation/IOMobileFramebuffer à trois tampons sur un vrai
 iPhone (propriété du framebuffer, réponse d'un sélecteur, autre) ? Non vérifié, à chercher avant tout nouveau
 travail sur le triple tampon.
+
+## B1L-0487 — triple tampon de CoreAnimation (réponse partielle à la question B1L-0484)
+
+Trouvé dans QuartzCore 23G90 (désassemblage du cache partagé, `static-work/orig`) :
+
+- `-[CAWindowServerDisplay tripleBuffered]` rend `presentation_latency() != 0` (`CA::WindowServer::IOMFBDisplay`, champ
+  à +29488). Ce champ est écrit par `IOMFBDisplay::finish_update` et `IOMFBDisplay::can_update_`, sous des conditions
+  qui lisent des drapeaux de l'écran (+656 bit 63, +672 & 0x1c00) et deux `ca_debug_options` (+0xc1, +0xe2).
+- Réglages présents dans le binaire : `CA_FORCE_TRIPLE_BUFFERED_LATENCY`, `CA_LOG_TRIPLE_BUFFERING`,
+  `CA_ENABLE_PREFERS_TRIPLE_BUFFERED_LATENCY`, `CA_FORCE_DOUBLE_BUFFERING`.
+- QuartzCore attend aussi des rappels « buffer libéré » d'IOMobileFramebuffer (`iomfb_relbuf_info`,
+  `IOMFBDisplay::wait_for_relbuf_info`) ; notre noyau n'envoie que la notification vsync (type 5).
+
+Pas vérifié : la valeur attendue par `CA_FORCE_TRIPLE_BUFFERED_LATENCY` (0487 essaie `1`), le lien exact entre les
+`ca_debug_options` +0xc1/+0xe2 et ces noms, et le format des rappels relbuf.

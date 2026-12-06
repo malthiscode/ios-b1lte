@@ -9,7 +9,7 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | Option | Read by the kernel in |
 |---|---|
 | `b2l_arm64e_compat=1` | `osfmk/arm64/b2l_arm64e_compat.c:216` |
-| `b2l_diag=1` | `bsd/kern/b2l_amfi.c:204`, `bsd/kern/b2l_diag.c:37`, `bsd/kern/b2l_exec_graphics_diag.h:294` |
+| `b2l_diag=1` | `bsd/kern/b2l_amfi.c:204`, `bsd/kern/b2l_diag.c:37`, `bsd/kern/b2l_exec_graphics_diag.h:309` |
 | `b2l_gpu_icons=1` | our Metal plug-in (gpu/metal/b2l_metal_plugin.m, through kern.bootargs) |
 | `b2l_native_cache=1` | `bsd/dev/b2l_ufs_disk.c:471`, `bsd/kern/b2l_native_cache.c:85` |
 | `b2l_pacga_pair=1` | `osfmk/arm64/b2l_arm64e_compat.c:231` |
@@ -43,35 +43,37 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_audio_adt` | `iokit/Kernel/arm/B2LPlatformExpert.cpp:106` |
 | `b2l_audio_ios` | `bsd/kern/b2l_audio_seed.h:108` |
 | `b2l_audio_max` | `iokit/Kernel/arm/B2LAudio.h:785` |
-| `b2l_backlight` | `iokit/Kernel/arm/B2LFramebuffer.cpp:394` |
+| `b2l_backlight` | `iokit/Kernel/arm/B2LFramebuffer.cpp:408` |
 | `b2l_batt` | `iokit/Kernel/arm/B2LBattery.h:493` |
-| `b2l_block_daemons` | `bsd/kern/b2l_exec_graphics_diag.h:221` |
-| `b2l_block_tts` | `bsd/kern/b2l_exec_graphics_diag.h:212` |
+| `b2l_block_daemons` | `bsd/kern/b2l_exec_graphics_diag.h:237` |
+| `b2l_block_tts` | `bsd/kern/b2l_exec_graphics_diag.h:228` |
 | `b2l_bt` | `iokit/Kernel/arm/B2LBluetooth.cpp:76`, `iokit/Kernel/arm/B2LBluetooth.cpp:198` |
 | `b2l_bt_ios` | `bsd/kern/b2l_bt_seed.h:61`, `bsd/kern/b2l_exec_bluetooth.h:38` |
 | `b2l_bt_launchd` | `bsd/kern/b2l_bt_seed.h:64` |
 | `b2l_bt_vsc` | `iokit/Kernel/arm/B2LBluetooth.cpp:663` |
-| `b2l_ca_backdrop` | `bsd/kern/b2l_exec_graphics_diag.h:40` |
-| `b2l_ca_env` | `bsd/kern/b2l_exec_graphics_diag.h:39` |
+| `b2l_ca_async` | `bsd/kern/b2l_exec_graphics_diag.h:51` |
+| `b2l_ca_backdrop` | `bsd/kern/b2l_exec_graphics_diag.h:46` |
+| `b2l_ca_env` | `bsd/kern/b2l_exec_graphics_diag.h:45` |
+| `b2l_ca_triple` | `bsd/kern/b2l_exec_graphics_diag.h:52` |
 | `b2l_cache_purge` | `bsd/kern/b2l_native_cache.c:364` |
 | `b2l_cache_reclaim` | `bsd/kern/b2l_native_cache.c:354` |
 | `b2l_cache_restore` | `bsd/kern/b2l_native_cache.c:352` |
 | `b2l_cache_workers` | `bsd/kern/b2l_native_cache.c:397` |
 | `b2l_cc_reset` | `bsd/kern/b2l_apps_layout.h:106` |
 | `b2l_chip_id` | `iokit/Kernel/IOUserClient.cpp:2821`, `iokit/Kernel/arm/B2LPlatformExpert.cpp:60` |
-| `b2l_clcd_backlight` | `iokit/Kernel/arm/B2LFramebuffer.cpp:386` |
+| `b2l_clcd_backlight` | `iokit/Kernel/arm/B2LFramebuffer.cpp:400` |
 | `b2l_decmpfs` | `bsd/kern/b2l_decmpfs.h:205` |
-| `b2l_diag` | `bsd/kern/b2l_amfi.c:204`, `bsd/kern/b2l_diag.c:37`, `bsd/kern/b2l_exec_graphics_diag.h:294` |
+| `b2l_diag` | `bsd/kern/b2l_amfi.c:204`, `bsd/kern/b2l_diag.c:37`, `bsd/kern/b2l_exec_graphics_diag.h:309` |
 | `b2l_dvfs` | `iokit/Kernel/arm/B2LCPU.cpp:559` |
 | `b2l_ext_reset` | `bsd/kern/b2l_apps_layout.h:159` |
-| `b2l_fair_ms` | `iokit/Kernel/arm/B2LMaliService.cpp:482` |
-| `b2l_fb_lh` | `iokit/Kernel/arm/B2LFramebuffer.cpp:275` |
-| `b2l_fb_lw` | `iokit/Kernel/arm/B2LFramebuffer.cpp:274` |
-| `b2l_fb_zc` | `iokit/Kernel/arm/B2LFramebuffer.cpp:903` |
-| `b2l_flush_lazy` | `iokit/Kernel/arm/B2LMaliService.cpp:479` |
+| `b2l_fair_ms` | `iokit/Kernel/arm/B2LMaliService.cpp:495` |
+| `b2l_fb_lh` | `iokit/Kernel/arm/B2LFramebuffer.cpp:289` |
+| `b2l_fb_lw` | `iokit/Kernel/arm/B2LFramebuffer.cpp:288` |
+| `b2l_fb_zc` | `iokit/Kernel/arm/B2LFramebuffer.cpp:986` |
+| `b2l_flush_lazy` | `iokit/Kernel/arm/B2LMaliService.cpp:492` |
 | `b2l_fp_launchd` | `bsd/kern/b2l_bt_seed.h:73` |
-| `b2l_gl` | `bsd/kern/b2l_exec_graphics_diag.h:83`, `bsd/kern/b2l_userspace_seed.h:139` |
-| `b2l_gles_app` | `bsd/kern/b2l_exec_graphics_diag.h:158` |
+| `b2l_gl` | `bsd/kern/b2l_exec_graphics_diag.h:99`, `bsd/kern/b2l_userspace_seed.h:139` |
+| `b2l_gles_app` | `bsd/kern/b2l_exec_graphics_diag.h:174` |
 | `b2l_gpu` | `iokit/Kernel/arm/B2LCPU.cpp:748` |
 | `b2l_gpu_dvfs` | `iokit/Kernel/arm/B2LCPU.cpp:610` |
 | `b2l_gpu_job` | `iokit/Kernel/arm/B2LCPU.cpp:771` |
@@ -82,14 +84,14 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_hw_model` | `iokit/Kernel/arm/B2LPlatformExpert.cpp:86` |
 | `b2l_iokit_trace` | `iokit/Kernel/IOUserClient.cpp:2762` |
 | `b2l_kbd_dictation` | `bsd/kern/b2l_kbd_dictation.h:17` |
-| `b2l_keep` | `iokit/Kernel/arm/B2LMaliService.cpp:483` |
-| `b2l_late_free` | `iokit/Kernel/arm/B2LMaliService.cpp:481` |
+| `b2l_keep` | `iokit/Kernel/arm/B2LMaliService.cpp:496` |
+| `b2l_late_free` | `iokit/Kernel/arm/B2LMaliService.cpp:494` |
 | `b2l_log_sec` | `osfmk/arm64/b2l_persistent_log.c:32` |
-| `b2l_mali` | `bsd/dev/b2l_mali_core.c:2430` |
+| `b2l_mali` | `bsd/dev/b2l_mali_core.c:2442` |
 | `b2l_metal` | `bsd/kern/b2l_userspace_seed.h:155`, `iokit/Kernel/arm/B2LMetalAccel.cpp:58` |
-| `b2l_metal_app` | `bsd/kern/b2l_exec_graphics_diag.h:127` |
-| `b2l_metal_test` | `bsd/kern/b2l_exec_graphics_diag.h:84` |
-| `b2l_metal_ui` | `iokit/Kernel/arm/B2LMetalAccel.cpp:70` |
+| `b2l_metal_app` | `bsd/kern/b2l_exec_graphics_diag.h:143` |
+| `b2l_metal_test` | `bsd/kern/b2l_exec_graphics_diag.h:100` |
+| `b2l_metal_ui` | `bsd/kern/b2l_exec_graphics_diag.h:50`, `iokit/Kernel/arm/B2LMetalAccel.cpp:70` |
 | `b2l_native_cache` | `bsd/dev/b2l_ufs_disk.c:471`, `bsd/kern/b2l_native_cache.c:85` |
 | `b2l_oslog_usb` | `bsd/dev/redwood_dwc3.c:458` |
 | `b2l_pac_fastcheck` | `osfmk/arm64/b2l_arm64e_compat.c:225` |
@@ -98,15 +100,15 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_panel` | `iokit/Kernel/arm/B2LPanel.h:289` |
 | `b2l_panel_delay` | `iokit/Kernel/arm/B2LPanel.h:240` |
 | `b2l_panel_test` | `iokit/Kernel/arm/B2LPanel.h:241` |
-| `b2l_perf` | `iokit/Kernel/arm/B2LFramebuffer.cpp:833` |
+| `b2l_perf` | `iokit/Kernel/arm/B2LFramebuffer.cpp:868` |
 | `b2l_product_id` | `iokit/Kernel/IOUserClient.cpp:2848`, `iokit/Kernel/arm/B2LPlatformExpert.cpp:130` |
 | `b2l_report_arm64e` | `osfmk/kern/host.c:237` |
 | `b2l_reset` | `bsd/dev/b2l_usb_tools.c:724` |
 | `b2l_root_gib` | `bsd/dev/b2l_ufs_disk.c:319` |
 | `b2l_root_off_gib` | `bsd/dev/b2l_ufs_disk.c:318` |
 | `b2l_root_rw` | `bsd/b2l_hfs/b2l_hfs_iokit.c:35` |
-| `b2l_sb_inject` | `bsd/kern/b2l_exec_graphics_diag.h:182`, `bsd/kern/b2l_userspace_seed.h:248` |
-| `b2l_snap` | `iokit/Kernel/arm/B2LMaliService.cpp:480` |
+| `b2l_sb_inject` | `bsd/kern/b2l_exec_graphics_diag.h:198`, `bsd/kern/b2l_userspace_seed.h:248` |
+| `b2l_snap` | `iokit/Kernel/arm/B2LMaliService.cpp:493` |
 | `b2l_synth_mac` | `iokit/Kernel/arm/B2LPlatformExpert.cpp:42` |
 | `b2l_system_log` | `bsd/dev/b2l_ufs_disk.c:416` |
 | `b2l_thermal` | `iokit/Kernel/arm/B2LCPU.cpp:626` |
@@ -121,5 +123,6 @@ The command line is written in `boot/xnuloader/XnuLoader/XnuLoader.c` (one for i
 | `b2l_wifi_nowrite` | `iokit/Kernel/arm/B2LWifi.cpp:251` |
 | `b2l_wifid_log` | `bsd/kern/sys_generic.c:179` |
 | `b2l_wk_jit` | `bsd/kern/kern_mman.c:490` |
+| `b2l_zc_async` | `iokit/Kernel/arm/B2LFramebuffer.cpp:987` |
 | `b2lscalerrect` | `iokit/Kernel/arm/B2LM2Scaler.cpp:495` |
 | `b2lscalerswap` | `iokit/Kernel/arm/B2LM2Scaler.cpp:501` |

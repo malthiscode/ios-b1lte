@@ -85,3 +85,25 @@ Trouvé dans QuartzCore 23G90 (désassemblage du cache partagé, `static-work/or
 
 Pas vérifié : la valeur attendue par `CA_FORCE_TRIPLE_BUFFERED_LATENCY` (0487 essaie `1`), le lien exact entre les
 `ca_debug_options` +0xc1/+0xe2 et ces noms, et le format des rappels relbuf.
+
+## B1L-0488 — pourquoi CA reste en double tampon (suite de B1L-0487)
+
+Trouvé dans QuartzCore 23G90 (`static-work/orig`) :
+
+- Table des `ca_debug_options` à `0x1e6202de8` (353 noms) ; octets à `0x1ecd9d46c + index`.
+  - `CA_FORCE_TRIPLE_BUFFERED_LATENCY` est l'index 0xc1, confirmé.
+  - 0xe2 est `CA_DISABLE_ARBITRARY_PRESENTATION_LATENCY`.
+  - `CA_FORCE_DOUBLE_BUFFERING` (0x7d) ne sert qu'à `CAMetalLayer` et `CAEAGLLayer`, pas à l'écran.
+  - `CA_ENABLE_PREFERS_TRIPLE_BUFFERED_LATENCY` n'est lu nulle part par une lecture d'octet directe.
+- La latence de présentation (+29488) est écrite à trois endroits :
+  - `set_presentation_latency` (case 0x960 de la table, appelée seulement par `IOMFBServer::frame_info_callback`), qui prend le minimum avec `refresh_rate()` ;
+  - `finish_update` ;
+  - `can_update_`, avec un chemin « forcé » (option 0xc1) qui n'est pris que si la case 0x928 de la table rend faux et si les octets +3901/+3902 du rendu le permettent.
+  - Le chemin naturel demande aussi les drapeaux d'écran +672 & 0x1c00 et +656 bit 63.
+- `IOMFBDisplay::swap_wait` est appelé depuis `can_update_` au début de chaque image. `swap_wait_timeout` le rappelle toutes les 100 µs tant qu'il rend « pas fini ». 0488 s'en sert : l'attente de l'écran passe de SwapEnd à SwapWait.
+
+Pas vérifié :
+
+- d'où viennent les drapeaux +656/+672 (propriétés IOMFB ? sélecteurs refusés 22/27/29/33 ?) ;
+- si nos rappels « frame info » (sélecteur 74) devraient appeler `frame_info_callback` ;
+- ce que rend la case 0x928.

@@ -378,6 +378,18 @@ say_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg
 	}
 	return 0;
 }
+/* B1L-0486: the id of the surface the panel still shows after a flip that did not wait, 0 once it took the new one
+ * (B2LFramebuffer.cpp); the Metal driver reads it before drawing into a display surface */
+extern uint32_t b2l_fb_zc_busy(void);
+static int
+b2l_zc_busy_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t v = b2l_fb_zc_busy();
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, zc_busy, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    b2l_zc_busy_sysctl, "IU", "B1L-0486: surface still on the panel, 0 when none");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, say, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     say_line, "A", "");
 

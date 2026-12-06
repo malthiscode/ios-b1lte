@@ -53,6 +53,8 @@
 /* B2L (B1L-0485): pan_job.c; weak so a Gallium driver without it simply loads DontCare as Load */
 struct pipe_context;
 void panfrost_b2l_dontcare(struct pipe_context *pipe, unsigned buffers) __attribute__((weak));
+void panfrost_b2l_pass_start(struct pipe_context *pipe) __attribute__((weak));   /* B2L (B1L-0486) */
+int panfrost_b2l_discard(struct pipe_context *pipe, struct pipe_resource *prsrc) __attribute__((weak));
 #endif
 /* for rwa_texture_from_surface: a resource over memory somebody else allocated is a
  * winsys_handle, and the one modifier an IOSurface of this port's kernel can carry is
@@ -1769,6 +1771,8 @@ rwa_texture_discard(struct rwa_texture *texture)
          attached = true;
    if (!attached)
       return 0;
+   if (panfrost_b2l_discard)   /* B2L (B1L-0486): not when the batch holds an earlier pass too */
+      return panfrost_b2l_discard(device->pipe, texture->res);
    device->pipe->invalidate_resource(device->pipe, texture->res);
    return 1;
 }
@@ -7773,7 +7777,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * mask, and a mask of nothing means no clear at all -- which is three load actions
     * of Load and the case where this does nothing.
     */
-   if (draw->b2l_dontcare_mask && panfrost_b2l_dontcare) {   /* B2L (B1L-0485) */
+   if ((draw->b2l_dontcare_mask & (1u << 16)) && panfrost_b2l_pass_start)   /* B2L (B1L-0486): first draw of a pass */
+      panfrost_b2l_pass_start(pipe);
+   if ((draw->b2l_dontcare_mask & 0x3ffu) && panfrost_b2l_dontcare) {   /* B2L (B1L-0485) */
       unsigned dc = 0;
       for (unsigned i = 0; i < draw->color_count && i < 8; i++)
          if (((draw->b2l_dontcare_mask >> i) & 1) && draw->color[i])

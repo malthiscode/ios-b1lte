@@ -6871,7 +6871,8 @@ done:
 	b2l_ct_add(B2L_CT_MESA_DRAW, b2l_md0);
 	/* B2L (B1L-0329; off from 0334 for yellow corners; back in 0486 with panfrost_b2l_discard keeping the stores of a
 	 * batch that holds an earlier pass too -- B1L-0332's case) */
-	if (b2l_md_rc == 0 && mesa.texture_discard != NULL && (work->b2lDiscardMask || work->b2lDiscardDepth)) {
+	/* B1L-0487: off again -- 0486 brought the yellow back even with that guard; the cause is not the merged batch */
+	if (0 && b2l_md_rc == 0 && mesa.texture_discard != NULL && (work->b2lDiscardMask || work->b2lDiscardDepth)) {
 		for (unsigned i = 0; i < work->colorCount && i < 8; i++)
 			if ((work->b2lDiscardMask & (1u << i)) && [work->color[i] isKindOfClass:[HakiosMetalTexture class]])
 				b2l_txl_discarded += (uint64_t)mesa.texture_discard([(HakiosMetalTexture *)work->color[i] mesaTexture]);

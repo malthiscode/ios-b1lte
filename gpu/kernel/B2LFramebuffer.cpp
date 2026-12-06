@@ -912,7 +912,7 @@ static unsigned b2l_zc_late;
 static struct { uint64_t since, wait_abs; unsigned flips, async, waited, panel, distinct; uint64_t phys[8]; } b2l_zc_diag;
 /* B1L-0483: with three scan-out surfaces or more, a flip does not wait for the panel to take it: the surfaces on
  * screen and pending are held "in use" (b2l_zc_hold) so backboardd draws into the third. Boot-arg b2l_zc_async=0: off. */
-static int b2l_zc_async = 2;   /* B1L-0486: 2 = also with two buffers, the Metal driver waiting (kern.hakios.zc_busy) */
+static int b2l_zc_async = 1;   /* B1L-0487: back to 1 (three surfaces); 2 = also with two buffers, the Metal driver waiting (0486: icons blinked) */
 static B2LSurface *b2l_zc_held[2];   /* [0] on screen (or leaving it), [1] the last flip; NULL: the panel's memory */
 static unsigned b2l_zc_async_flips;
 static void

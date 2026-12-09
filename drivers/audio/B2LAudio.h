@@ -614,6 +614,7 @@ struct b2l_aud_svc {
     uint32_t wpos, zpos, below, muted, max_below, faults, cool, vol_seen;
     volatile uint32_t tick, sound_tick, vol_gen;
     uint64_t in, lost, resyncs, played;
+    uint32_t peak;     /* iOS 27 diagnostic: the largest |L+R| (32 bit) since the amplifier went on */
     volatile bool running;
     uint32_t wahead;   /* frames the writer was ahead of the RDMA when last seen; only shrinks until a write */
     bool wvalid, amp_on, dead;
@@ -663,6 +664,8 @@ extern "C" uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n)
             const int32_t m = ((int32_t)lr[2 * i] + (int32_t)lr[2 * i + 1]) * 32768;   /* (L + R) / 2, 32 bit */
             f[0] = 0; f[1] = m; f[2] = 0; f[3] = 0;
             loud = loud || m;
+            const uint32_t a = m < 0 ? (uint32_t)-(int64_t)m : (uint32_t)m;
+            if (a > s->peak) s->peak = a;
         }
         b2l_aud_ring_clean(s->ring, s->wpos, taken);
         s->wpos = (s->wpos + taken) % N; s->wahead = ahead + taken;
@@ -754,8 +757,9 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
     } else if (!sound && s->amp_on) {
         b2l_aud_amp_down(s);
         s->amp_on = false;
-        b2l_diag_record("B2L AUDIO: ios-stop amp=off in=%llu lost=%llu resyncs=%llu played=%llu\n",
-            (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, (unsigned long long)s->played);
+        b2l_diag_record("B2L AUDIO: ios-stop amp=off in=%llu lost=%llu resyncs=%llu played=%llu peak=%08x\n",
+            (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, (unsigned long long)s->played, s->peak);
+        s->peak = 0;
     } else if (s->amp_on) {
         uint32_t v = 0;
         if (s->vol_seen != s->vol_gen) {

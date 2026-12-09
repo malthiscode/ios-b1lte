@@ -1,0 +1,82 @@
+# iOS 27 sur le Galaxy S10, à côté d'iOS 26 et de macOS 27
+
+Branche `ios-27`. État : **en cours, jamais démarré.** Ce document dit ce qui est mesuré, ce qui est décidé et ce qui
+reste à faire. Les doutes sont dans `docs/OPEN_QUESTIONS.md` (section iOS 27).
+
+## 1. Étude : comment HakiOS fait démarrer iOS 27
+
+Source : https://github.com/oosexgang/hakios-xnu-kernel, branche `common` (lue le 2026-12-09, `e72c3ed`) :
+`darwin/README.md`, `darwin/tools/unpack.sh`, `darwin/tools/mkimage26.py`, `Documentation/darwin26-boot.md`,
+`kernel/patches/README.md`.
+
+| Sujet | HakiOS | Nous (iOS 26) |
+|---|---|---|
+| IPSW | 27.2 (24B119), fichiers `iPhone12,1` | 26.6.2 (23G90) `iPhone17,2` ; iOS 27 : **27.2 (24B119) `iPhone17,2`** (d94ap) |
+| Noyau | xnu-12377 compilé (pas de KDK Apple dans l'image), le même pour Darwin 26 et 27 | xnu-12377 + KDK 26.5 pour compiler ; **le même noyau iOS sert iOS 26 et iOS 27** |
+| Racine | image APFS **en lecture seule** (fichiers choisis par `select-system.py`), en RAM (`md0`) ou dans leur partition `darwin` ; `/private/var` en RAM, ou volume APFS de données sur la flash (`var_store`) | **HFS+ journalisé, en écriture**, copie complète de l'OS et des cryptex, dans une tranche de USERDATA |
+| Cache dyld | `pacstrip cache` (tout le cache, corecrypto compris) puis `fips26.py` (HMAC FIPS de corecrypto recalculée ; valeurs de 27.2 connues) | `nc-static apply` (corecrypto **exclu**, émulé par le noyau) : pas de correction FIPS nécessaire |
+| launchd | leur `stage0` à la place de `/sbin/launchd` (monte une petite image `/hakios`, lance leur `init`, puis `launchd.darwin`) ; tâches remplacées par les leurs, cache `xpc/launchd.plist` réécrit, `launchd_unsecure_cache` | launchd d'Apple, cache de tâches d'Apple, `launchd_unsecure_cache=1` ; réglages par `scripts/prepare-ios-root.py` et par le noyau au démarrage (`b2l_userspace_seed.h`) |
+| Daemons | bibliothèques insérées par le noyau (`kern.exec_inject`) : rétroéclairage, fond d'écran, barre d'état… | bibliothèque SpringBoard publiée par le noyau (`b2l-springboard-v9.dylib`), apps, Wi-Fi, BT, audio, Metal semés depuis SYSTEM |
+
+Ce que Darwin 27 demande au noyau xnu-12377 (`Documentation/darwin26-boot.md`, « Darwin 27 ») et où on en est :
+
+| Besoin | HakiOS | Chez nous |
+|---|---|---|
+| région partagée > 6 Gio (le cache + 512 Mio de glissement) | 7 Gio | macOS : 8 Gio ; iOS : 6 Gio → **à mesurer sur le cache 24B119 `iPhone17,2`** |
+| `security.mac.lockdown_mode_state_public` | ajouté | déjà là (B1L-0408, `lockdown_mode.c`) |
+| `posix_spawnattr` de 0x100 octets | relu au bon décalage | déjà là (B1L-0427, `kern_exec.c`) |
+| `ATTR_CMN_FULLPATH` valide sur le volume | ajouté (APFS) | rien à faire : HFS déclare `ATTR_CMN_VALIDMASK` (tous les bits) |
+
+Choix : **on garde notre méthode d'iOS 26** (racine HFS en écriture, launchd d'Apple, semis par le noyau), parce que
+toutes les fonctions qui marchent sous iOS 26 en dépendent ; on reprend de HakiOS ce qui est propre à iOS 27 (les
+besoins noyau ci-dessus, et leurs constats d'espace utilisateur si on les rencontre : libEDR, ScreenTimeAgent, chiens
+de garde).
+
+## 2. Sauvegardes (hors git)
+
+`~/Developer/s10-port/backups/ios27-pre-2026-12-09/` :
+- `boot-0490.img` : copie de `out/b1l-metal-0490/boot.img`, SHA-256 `bd96028f…87ce33` (vérifié) ;
+- `boot-phone-read.img` : BOOT lu sur le téléphone (TWRP, lecture seule), 57 671 680 octets, SHA-256 `368e9bc5…3220ff` ;
+  ses 50 085 872 premiers octets sont exactement l'image 0490, le reste n'est pas nul (restes d'images plus anciennes) ;
+- en-têtes lus : `hdr-*.bin`, `system-hdr.bin`, `probe.bin`. USERDATA n'est pas sauvegardé.
+
+## 3. Place dans USERDATA (mesuré le 2026-12-09, TWRP, lecture seule)
+
+USERDATA = `sda34`, 487 930 860 Kio (465,3 Gio), secteurs de 4096 octets. En-têtes HFS (octet 1024) :
+
+| Décalage | Contenu |
+|---|---|
+| 0 Gio | HFSX, 8 388 608 blocs de 4096 = 32 Gio (iOS 26) |
+| 32 Gio | zéro |
+| 64 Gio | HFSX, 16 777 216 blocs = 64 Gio (macOS 27) |
+| 128 Gio | zéro |
+
+Sondage d'un bloc de 4 Kio par Gio : 32..63 et 128..258 Gio tout à zéro ; **données inconnues** à 259, 261–263,
+267–271, 274 et 287 Gio (ni HFS ni journal B2L : le journal persistant est dans les 16 derniers Mio de SYSTEM).
+
+**Tranche iOS 27 : 128..160 Gio** (32 Gio, demande du propriétaire), `rd=b2l-userdata b2l_root_off_gib=128 b2l_root_gib=32`.
+Elle suit macOS, n'écrase rien de mesuré et reste loin des données inconnues.
+
+## 4. Menu et BOOT
+
+- Menu XnuLoader : **Boot iOS / Boot iOS 27 / Boot macOS / Stay here / Reboot to recovery / Reboot**. iOS 27 seulement
+  sur choix explicite ; le compte à rebours démarre toujours iOS 26.
+- Pas de troisième noyau : iOS 27 prend le **noyau iOS** (premier bloc `B2LXNU02`), avec ses propres boot-args
+  (`XnuLoader.c`). BOOT 0490 fait 50 085 872 octets sur 57 671 680 ; un troisième noyau (~23 Mo) n'y tiendrait pas.
+
+## 5. Cache natif d'iOS 27
+
+`b2l_native_cache=2` : second magasin `b2l-cache-2.bin` sur SYSTEM, lié à la racine iOS 27 ; iOS 26 garde
+`b2l-cache.bin` (`=1`) sans changement. Le chargeur prend l'identité de la racine dans la tranche (USERDATA + 128 Gio).
+Sans le cache natif, les fichiers de SYSTEM (Wi-Fi, BT, audio, Metal) ne seraient pas lus : `b2l_system_hfs_ok` n'est
+posé que par `b2l_start_native_cache`.
+
+Place : SYSTEM a **0,51 Gio libres** (134 347 blocs, en-tête lu le 2026-12-09) ; le magasin iOS 26 fait 5,52 Gio et en
+utilisait 69 575 cellules de 24 Kio (journal B1L-140). Magasin iOS 27 prévu : 469 753 856 octets (19 114 cellules),
+créé par `ADD_CMD="bash tools/host/add-native-cache2.sh HEADER 469753856" tools/host/system-add-fast.sh native-cache2`.
+
+## 6. Racine iOS 27
+
+`sudo env IPSW_DIR=… REPO=… NAME=ios27-userdata CACHE_SRC=… CACHE_ORIG=… bash tools/host/build-ios-root.sh` (même
+chaîne qu'iOS 26 : copie OS + cryptex, `prepare-ios-root.py`, cache traduit par `nc-static apply`, `macho-apply`).
+Écriture dans USERDATA à 128 Gio : `flash-delta.sh` avec un décalage (seuls les blocs différents passent par l'USB).

@@ -22,7 +22,7 @@ Entrées :
 
 1. **Boot iOS** (démarrer iOS), choisi automatiquement après 5 s sans touche. Option de build : `-D B2L_MENU_TIMEOUT_S=n` ; 0 veut dire pas de démarrage automatique.
 2. **Boot iOS 27** (test) : même noyau qu'iOS 26 (premier bloc de BOOT), racine HFS dans la tranche 128..160 Gio de USERDATA (`b2l_root_off_gib=128 b2l_root_gib=32`), sans `b2l_native_cache`. Seulement sur choix explicite, jamais par le compte à rebours. Voir `docs/ios27.md`.
-3. **Boot macOS 27** (test) : second noyau de BOOT, tranche 64..128 Gio (`docs/dualboot-macos.md`).
+3. **Boot macOS 27** (test) : second noyau de BOOT, tranche 64..128 Gio (`docs/macos/dual-boot.md` de la branche `ios-b1lte-main`).
 4. **Stay here** (ne pas démarrer) : le téléphone attend, sans chien de garde. Une touche ramène au menu.
 5. **Reboot to recovery** : écrit `INFORM3 = 0x12345674` et `SYSIP_DAT0 = 0xFF` dans le PMU (`0x15860000`), puis demande un reset. Ce sont les valeurs du noyau Samsung exynos9820 (`drivers/samsung/sec_reboot.c`, `drivers/soc/samsung/exynos-reboot.c`). **Pas encore testé sur le téléphone.**
 6. **Reboot** : comme le noyau Samsung (`exynos-reboot.c`), `RST_STAT = 0` puis `SWRESET (0x3A00) = 1 << 1` dans le PMU ; `ResetSystem(EfiResetCold)` en secours. Le reset du firmware Silicium écrit `1` (valeur du 9810) et ne fait rien sur le S10 (vu en B1L-0216).

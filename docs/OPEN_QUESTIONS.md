@@ -107,3 +107,20 @@ Pas vérifié :
 - d'où viennent les drapeaux +656/+672 (propriétés IOMFB ? sélecteurs refusés 22/27/29/33 ?) ;
 - si nos rappels « frame info » (sélecteur 74) devraient appeler `frame_info_callback` ;
 - ce que rend la case 0x928.
+
+## iOS 27 (branche `ios-27`, `docs/ios27.md`)
+
+- **Données inconnues dans USERDATA** vers 259–287 Gio (sondage d'un bloc par Gio, 2026-12-09) : ni HFS ni journal
+  B2L. Origine pas cherchée (restes d'Android ou d'une ancienne image ?). La tranche iOS 27 (128..160 Gio) les évite ;
+  un sondage par Gio ne prouve pas que 128..160 est vide partout, mais `flash-delta.sh` compare chaque bloc de 4 Mio.
+- **Réglages appliqués à la racine iOS 26 après B1L-0250** (`set-root-prefs.sh`, `set-launchd-env.sh`) : aucune
+  trace écrite de ceux qui ont été passés. La racine iOS 27 part de `build-ios-root.sh` + `prepare-ios-root.py` ; ce qui
+  manquera se verra au démarrage.
+- **Bibliothèque SpringBoard `b2l-springboard-v9.dylib`** semée par le noyau : écrite pour SpringBoard 23G90. Pas
+  vérifié qu'elle ne casse pas SpringBoard 24B119 (coupure possible : `b2l_sb_inject=0`).
+- **`b2l_apps_layout.h`** nomme le conteneur LaunchServices d'iOS 26 par son UUID
+  (`5FD6E102-…`) : sur iOS 27 ce dossier n'existera pas (le renommage échoue sans effet ?). Pas vérifié.
+- **Magasin `b2l-cache-2.bin`** : 0,51 Gio libres sur SYSTEM ; l'allocation HFS peut dépasser 8 extents, que le
+  chargeur refuse (alors : pas de cache, émulation seule, sans dégât). À vérifier après création.
+- **Région partagée** : HakiOS a dû passer à 7 Gio pour le cache 24B119 `iPhone12,1`. Le nôtre (`iPhone17,2`) est à
+  mesurer avant de toucher au noyau iOS (6 Gio aujourd'hui).

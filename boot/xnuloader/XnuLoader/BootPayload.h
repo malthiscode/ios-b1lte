@@ -12,7 +12,7 @@ EFI_STATUS B2lLoadBootPayload(UINTN Which, VOID **Kernel, UINTN *KernelSize, UIN
 // Public LUN identity from the actual loaded BOOT partition's parent path.
 // Returns NOT_FOUND for filesystem fallback or an unrecognized controller.
 EFI_STATUS B2lGetBootUfsLun(UINT32 *Lun);
-// B1L-0395: 1 when the BOOT Android header cmdline starts with "b2l_default_os=macos", 2 with "b2l_default_os=ios27"
-// (scripts/package-boot.py --default-os). Read only; anything else or any error means 0 (iOS 26 stays the default).
-UINT8 B2lBootDefaultOs(VOID);
+// B1L-0395: TRUE when the BOOT Android header cmdline starts with "b2l_default_os=macos" (scripts/package-boot.py
+// --default-os). Read only; any error means FALSE (iOS stays the default).
+BOOLEAN B2lBootDefaultMacos(VOID);
 #endif

@@ -64,20 +64,15 @@ main(void)
 
     /* B1L-0395: with macOS as the default, the countdown boots macOS; a key still stops it. */
     b2l_menu_init(&m, B2L_MENU_BOOT, 5000, B2L_START_NORMAL, 0);
-    m.default_os = 1;
+    m.default_macos = 1;
     assert(b2l_menu_event(&m, B2L_KEY_NONE, 5000) == B2L_ACT_BOOT_MACOS);
     b2l_menu_init(&m, B2L_MENU_BOOT, 5000, B2L_START_NORMAL, 0);
-    m.default_os = 1;
+    m.default_macos = 1;
     assert(b2l_menu_event(&m, B2L_KEY_SELECT, 100) == B2L_ACT_BOOT && !m.counting);
 
     /* A remembered iOS 27 choice only places the cursor too: the countdown never boots it. */
     b2l_menu_init(&m, B2L_MENU_BOOT_IOS27, 5000, B2L_START_NORMAL, 0);
     assert(m.selected == B2L_MENU_BOOT_IOS27 && b2l_menu_event(&m, B2L_KEY_NONE, 5000) == B2L_ACT_BOOT);
-
-    /* b2l_default_os=ios27: the countdown boots iOS 27. */
-    b2l_menu_init(&m, B2L_MENU_BOOT, 5000, B2L_START_NORMAL, 0);
-    m.default_os = 2;
-    assert(b2l_menu_event(&m, B2L_KEY_NONE, 5000) == B2L_ACT_BOOT_IOS27);
 
     /* An out-of-range remembered value falls back to boot. */
     b2l_menu_init(&m, 77, 5000, B2L_START_NORMAL, 0);

@@ -27,8 +27,7 @@ struct b2l_menu {
     unsigned shown_seconds;     /* last countdown value drawn, to redraw once a second */
     enum b2l_menu_key last_key;
     uint64_t last_key_ms;
-    int default_os;             /* B1L-0395: what the countdown boots, from the BOOT header cmdline b2l_default_os=:
-                                   0 iOS 26, 1 macOS (macos), 2 iOS 27 (ios27) */
+    int default_macos;          /* B1L-0395: countdown boots macOS (BOOT header cmdline b2l_default_os=macos) */
 };
 
 /* remembered: the item chosen last time (B2L_MENU_COUNT if none). It only places the cursor: when the countdown ends

@@ -129,17 +129,12 @@ EFI_STATUS B2lLoadBootPayload(UINTN Which, VOID **Kernel, UINTN *KernelSize, UIN
   return Status;
 }
 
-STATIC BOOLEAN B2lCmdlineIs(CONST UINT8 *Cmdline, CONST CHAR8 *Value, UINTN Length) {
-  /* the value must end the cmdline or be followed by a space */
-  return CompareMem(Cmdline, Value, Length) == 0 && (Cmdline[Length] == 0 || Cmdline[Length] == ' ');
-}
-
-UINT8 B2lBootDefaultOs(VOID) {
-  STATIC CONST CHAR8 Key[] = "b2l_default_os=ios27";   /* the longest value: sizes the header read */
+BOOLEAN B2lBootDefaultMacos(VOID) {
+  STATIC CONST CHAR8 Key[] = "b2l_default_os=macos";
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
-  UINT8 Os = 0;
-  if (EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) return 0;
+  BOOLEAN Macos = FALSE;
+  if (EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) return FALSE;
   for (UINTN Index = 0; Index < Count; Index++) {
     EFI_BLOCK_IO_PROTOCOL *Block;
     EFI_DISK_IO_PROTOCOL *Disk;
@@ -155,10 +150,10 @@ UINT8 B2lBootDefaultOs(VOID) {
     if (EFI_ERROR(Disk->ReadDisk(Disk, Block->Media->MediaId, 0, sizeof(Header), Header)) ||
         CompareMem(Header, "ANDROID!", 8) != 0) continue;
     /* Android v1 cmdline at offset 64; the key must end there or be followed by a space. */
-    Os = B2lCmdlineIs(Header + 64, "b2l_default_os=macos", sizeof("b2l_default_os=macos") - 1) ? 1 :
-         B2lCmdlineIs(Header + 64, Key, sizeof(Key) - 1) ? 2 : 0;
+    Macos = CompareMem(Header + 64, Key, sizeof(Key) - 1) == 0 &&
+            (Header[64 + sizeof(Key) - 1] == 0 || Header[64 + sizeof(Key) - 1] == ' ');
     break;
   }
   FreePool(Handles);
-  return Os;
+  return Macos;
 }

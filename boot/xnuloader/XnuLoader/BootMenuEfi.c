@@ -173,9 +173,8 @@ B2lBootMenu(CONST CHAR8 *Note, BOOLEAN NoCountdown)
 
     enum b2l_menu_start Start = NoCountdown ? B2L_START_FORCE_MENU : ProbeStart(Timer);
     b2l_menu_init(&Menu, Remembered(), B2L_MENU_TIMEOUT_S * 1000u, Start, NowMs());
-    Menu.default_os = B2lBootDefaultOs();
-    if (Menu.default_os && Start == B2L_START_NORMAL)
-        Menu.selected = Menu.default_os == 1 ? B2L_MENU_BOOT_MACOS : B2L_MENU_BOOT_IOS27;
+    Menu.default_macos = B2lBootDefaultMacos();
+    if (Menu.default_macos && Start == B2L_START_NORMAL) Menu.selected = B2L_MENU_BOOT_MACOS;
     Draw(&Menu, NowMs(), Note, NULL);
     for (;;) {
         enum b2l_menu_key Key = WaitKey(Timer, 100);

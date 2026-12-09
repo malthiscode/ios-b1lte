@@ -22,7 +22,7 @@ struct b2l_haud_volume { uint32_t below, muted; };
 #define B2L_HAUD_SET_VOLUME _IOW('r', 1, struct b2l_haud_volume)
 #define B2L_HAUD_LOG        _IOW('r', 2, char[200])
 
-#define B2L_HAUD_V   "b2l-audio-v2"
+#define B2L_HAUD_V   "b2l-audio-v3"   /* B1L-0495: HakiOS common f9ef8c6 + B2L changes (userland/hakios-audio) */
 #define B2L_HAUD_DRV "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver"
 static unsigned b2l_haud_log_lines;
 

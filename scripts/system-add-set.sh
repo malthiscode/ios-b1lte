@@ -10,7 +10,7 @@ set -euo pipefail
 V=$1
 R=$(cd "$(dirname "$0")/.." && pwd)
 T=$HOME/Developer/s10-port/b1l-tools
-A="$HOME/Developer/android/platform-tools/adb -s RF8M41AJVRX"
+A="$HOME/Developer/android/platform-tools/adb -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 L=$R/out/live
 O=${SET_BUILD:-$HOME/Developer/s10-port/build-metal}/$V
 DEV=/dev/block/sda25; BYTES=7340032000; BS=4194304

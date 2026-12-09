@@ -179,7 +179,7 @@ def main():
     p.add_argument("--firmware", type=Path, help="4 MiB FD rebuilt with XnuLoader embedded")
     p.add_argument("--kernel", type=Path, help="Plain ARM64 mach.development.b2l")
     p.add_argument("--kernel-macos", type=Path, help="Optional macOS-platform B2L kernel, second payload for the menu")
-    p.add_argument("--default-os", choices=("ios", "macos"), default="ios",
+    p.add_argument("--default-os", choices=("ios", "macos", "ios27"), default="ios",
                    help="B1L-0395: OS the menu countdown boots (BOOT header cmdline b2l_default_os=...)")
     p.add_argument("--loader", type=Path, help="XnuLoader.efi embedded in that FD")
     p.add_argument("--output-dir", type=Path)

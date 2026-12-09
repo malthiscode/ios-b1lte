@@ -13,7 +13,7 @@ b2l_menu_init(struct b2l_menu *menu, unsigned remembered, uint32_t timeout_ms, e
     menu->shown_seconds = b2l_menu_seconds_left(menu, now_ms);
     menu->last_key = B2L_KEY_NONE;
     menu->last_key_ms = 0;
-    menu->default_macos = 0;
+    menu->default_os = 0;
 }
 
 unsigned
@@ -32,7 +32,8 @@ b2l_menu_event(struct b2l_menu *menu, enum b2l_menu_key key, uint64_t now_ms)
         if (!menu->counting) return B2L_ACT_NONE;
         if (now_ms >= menu->start_ms && now_ms - menu->start_ms >= menu->timeout_ms) {
             menu->counting = 0;
-            return menu->default_macos ? B2L_ACT_BOOT_MACOS : B2L_ACT_BOOT;    /* never the remembered item: see BootMenu.h */
+            /* never the remembered item: see BootMenu.h */
+            return menu->default_os == 1 ? B2L_ACT_BOOT_MACOS : menu->default_os == 2 ? B2L_ACT_BOOT_IOS27 : B2L_ACT_BOOT;
         }
         unsigned left = b2l_menu_seconds_left(menu, now_ms);
         if (left == menu->shown_seconds) return B2L_ACT_NONE;

@@ -4,6 +4,8 @@
 # run of differing blocks (max 64 blocks = 256 MiB) is pushed, hash-checked,
 # written with fsync, and read back. The final pass re-hashes every block.
 #   flash-delta.sh IMAGE BY-NAME EXPECTED_BLOCK EXPECTED_PARTITION_BYTES
+# OFFSET_BLOCKS=N: the image goes N 4 MiB blocks into the partition (an OS slice of USERDATA, docs/ios27.md:
+# 128 GiB = 32768); only that window is read and written.
 set -euo pipefail
 image=$1 name=$2 expect=$3 psize=$4
 adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
@@ -11,13 +13,14 @@ adb="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 bs=$((4 * 1024 * 1024)); maxrun=64
 size=$(stat -f %z "$image")
 (( size % bs == 0 )) || { echo "image size not a multiple of 4 MiB" >&2; exit 1; }
-n=$((size / bs))
+n=$((size / bs)); off=${OFFSET_BLOCKS:-0}
+[[ "$off" =~ ^[0-9]+$ ]] || { echo "OFFSET_BLOCKS must be a number" >&2; exit 1; }
 [[ "$($adb get-state)" == recovery ]] || { echo "not in TWRP" >&2; exit 1; }
 [[ "$($adb shell id -u | tr -d '\r')" == 0 ]] || { echo "no root" >&2; exit 1; }
 [[ "$($adb shell getprop ro.boot.em.model | tr -d '\r')" == SM-G973F ]] || { echo "wrong model" >&2; exit 1; }
 [[ "$($adb shell readlink -f /dev/block/by-name/$name | tr -d '\r')" == "$expect" ]] || { echo "by-name mismatch" >&2; exit 1; }
 [[ "$($adb shell blockdev --getsize64 $expect | tr -d '\r')" == "$psize" ]] || { echo "size mismatch" >&2; exit 1; }
-(( size <= psize )) || { echo "image larger than partition" >&2; exit 1; }
+(( size + off * bs <= psize )) || { echo "image larger than partition (after OFFSET_BLOCKS)" >&2; exit 1; }
 [[ "$($adb shell "grep -c ${expect##*/} /proc/mounts" | tr -d '\r')" == 0 ]] || { echo "$expect is mounted" >&2; exit 1; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
@@ -25,7 +28,7 @@ hash_device() {   # one sha256 per 4 MiB block, in order; 8 workers on contiguou
   local per=$(( (n + 7) / 8 ))
   $adb shell "rm -f /tmp/b1l-h.*; w=0; while [ \$w -lt 8 ]; do \
       ( i=\$((w * $per)); e=\$(( (w + 1) * $per )); [ \$e -gt $n ] && e=$n; \
-        while [ \$i -lt \$e ]; do echo \"\$i \$(dd if=$expect bs=$bs skip=\$i count=1 2>/dev/null | sha256sum | cut -c1-64)\"; i=\$((i+1)); done > /tmp/b1l-h.\$w ) & \
+        while [ \$i -lt \$e ]; do echo \"\$i \$(dd if=$expect bs=$bs skip=\$((i + $off)) count=1 2>/dev/null | sha256sum | cut -c1-64)\"; i=\$((i+1)); done > /tmp/b1l-h.\$w ) & \
       w=\$((w+1)); done; wait; cat /tmp/b1l-h.0 /tmp/b1l-h.1 /tmp/b1l-h.2 /tmp/b1l-h.3 /tmp/b1l-h.4 /tmp/b1l-h.5 /tmp/b1l-h.6 /tmp/b1l-h.7; rm -f /tmp/b1l-h.*" </dev/null |
     tr -d '\r' | awk 'BEGIN{p=-1} {if($1!=p+1){print "HASH ORDER ERROR" > "/dev/stderr"; exit 1} p=$1; print $2}'
 }
@@ -65,8 +68,8 @@ while read -r s e <&3; do
   want=$(shasum -a 256 "$tmp/r" | cut -d' ' -f1)
   $adb push "$tmp/r" /tmp/b1l-run >/dev/null
   [[ "$($adb shell sha256sum /tmp/b1l-run | cut -c1-64)" == "$want" ]] || { echo "run $k corrupted in transfer" >&2; exit 1; }
-  $adb shell "dd if=/tmp/b1l-run of=$expect bs=$bs seek=$s conv=notrunc,fsync 2>/dev/null && rm -f /tmp/b1l-run && sync"
-  have=$($adb shell "echo 3 > /proc/sys/vm/drop_caches; dd if=$expect bs=$bs skip=$s count=$cnt 2>/dev/null | sha256sum" | cut -c1-64)
+  $adb shell "dd if=/tmp/b1l-run of=$expect bs=$bs seek=$((s + off)) conv=notrunc,fsync 2>/dev/null && rm -f /tmp/b1l-run && sync"
+  have=$($adb shell "echo 3 > /proc/sys/vm/drop_caches; dd if=$expect bs=$bs skip=$((s + off)) count=$cnt 2>/dev/null | sha256sum" | cut -c1-64)
   [[ "$have" == "$want" ]] || { echo "run $k readback mismatch (blocks $s-$e)" >&2; exit 1; }
   echo "run $k/$runs blocks $s-$e ($((cnt * 4)) MiB) written and verified"
 done 3< "$tmp/runs"

@@ -59,3 +59,13 @@ Le S9 de Scion a exactement la même topologie : DMIC1 sur IN3L, MICBIAS1A, UAIF
 - Le plug-in Metal refuse le GPU à `com.apple.WebKit.GPU` depuis B1L-0294 : les pages sortaient blanches.
 - Rien de prêt chez HakiOS ni chez Scion. Première étape : `b2l_gpu_all=1` pour revoir le défaut, le corriger, puis
   rendre le GPU à WebKit.
+
+## B1L-0496 (première fournée)
+
+- Micro : `drivers/audio/B2LMic.h`, boot-arg `b2l_mic` (2 par défaut). Étape 1 en lecture seule ; étape 2 allume LDO18M
+  par ACPM si besoin (`b2l_pmic_rw` dans `B2LCPU.cpp`), relâche le reset, lit l'identifiant du codec par SPI piloté à
+  la main, puis remet tout comme avant. Les registres viennent des sources Samsung du 9820 (LineageOS).
+- Vidéo : `drivers/media/B2LMfc.h`, boot-arg `b2l_mfc` (1 par défaut) : état du domaine `pd-mfc` seulement.
+  `b2l_mfc=2` lit aussi les registres de version si le domaine est allumé.
+- Safari : Metal v182 rend le GPU à `com.apple.WebKit.GPU` (`b2l_gpu_webkit=0` le retire) et envoie dans le journal
+  les shaders `path_*` de SpringBoard (icônes du Centre de contrôle).

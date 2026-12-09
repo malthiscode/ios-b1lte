@@ -130,3 +130,7 @@ Pas vérifié :
 Le DTS de la carte ne donne que la broche CS de SPI2 (`gpp0-7`, fonction 2) ; l'horloge, MOSI et MISO sont dans le
 `.dtsi` du 9820, que nous n'avons pas. Par analogie avec CS sur `gpp0-7`, ce seraient `gpp0-4..6`, mais rien ne le
 prouve. À lire sur le téléphone (configuration des broches laissée par S-Boot) ou dans les sources Samsung.
+
+Réponse partielle (B1L-0496) : `exynos9820.dts` de Samsung (`spi2-bus`) donne bien `gpp0-4`, `gpp0-5`, `gpp0-6` en
+fonction 2. Quelle broche est l'horloge, la sortie ou l'entrée reste déduit de l'ordre des broches USI (horloge, sortie,
+entrée, CS) ; B1L-0496 le vérifie en lisant l'identifiant du codec.

@@ -7,6 +7,8 @@
 #      the full pull of system-add-gl.sh, checked against the phone's own sha256 as before;
 #   3. flash-delta.sh reuses the phone's hashes from step 1 (DEV_HASHES) instead of reading the partition again, writes
 #      and reads back every changed run, and saves the new image's block hashes for the next time (SAVE_HOST_HASHES).
+# ADD_CMD="command args": run it with the mounted SYSTEM volume appended instead of copying $GL_BUILD/VERSION_DIR
+# (VERSION_DIR then only names the image), e.g. docs/ios27.md's second native-cache store.
 set -euo pipefail
 V=$1
 T=$HOME/Developer/s10-port/b1l-tools
@@ -14,7 +16,7 @@ A="${ADB:-adb} -s ${B2L_SERIAL:?set B2L_SERIAL (config/local.env.example)}"
 L=$HOME/Developer/s10-port/beyond2lte-ios/out/live
 O=${GL_BUILD:-$HOME/Developer/s10-port/build-gl}/$V
 DEV=/dev/block/sda25; BYTES=7340032000
-[ -d "$O" ]
+[ -n "${ADD_CMD:-}" ] || [ -d "$O" ]
 [ "$($A get-state </dev/null)" = recovery ]
 cd "$L"
 start=$(date +%s)
@@ -53,9 +55,13 @@ fi
 rm -f "b1l-system-$V.img"; cp -c b1l-system-live.img "b1l-system-$V.img"
 mnt=$(hdiutil attach -plist -nobrowse -imagekey diskimage-class=CRawDiskImage "b1l-system-$V.img" </dev/null | grep -A1 '<key>mount-point</key>' | grep -o '<string>.*</string>' | sed 's/<[^>]*>//g' | head -1)
 [ -n "$mnt" ]; mdutil -i off "$mnt" >/dev/null 2>&1 || true
-mkdir -p "$mnt/$V"
-for f in "$O"/*; do [ -f "$f" ] && ditto --nohfsCompression "$f" "$mnt/$V/$(basename "$f")"; done
-shasum -a 256 "$mnt/$V"/*
+if [ -n "${ADD_CMD:-}" ]; then
+	$ADD_CMD "$mnt"
+else
+	mkdir -p "$mnt/$V"
+	for f in "$O"/*; do [ -f "$f" ] && ditto --nohfsCompression "$f" "$mnt/$V/$(basename "$f")"; done
+	shasum -a 256 "$mnt/$V"/*
+fi
 # B1L-0149: Broadcom WiFi firmware + NVRAM for B2LWifi (read by the kernel at seed time), kept out of git
 WF=$HOME/Developer/s10-port/device-s10/wifi-bt-fw/system
 if [ -d "$WF" ]; then

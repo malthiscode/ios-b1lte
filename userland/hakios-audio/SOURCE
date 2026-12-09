@@ -1,0 +1,6 @@
+HakiOS's AudioServerPlugIn: github.com/oosexgang/hakios-xnu-kernel, branch common, components/audio/audio_plugin.c and
+audio_plugin.plist (here Info.plist) at f9ef8c6d90ca837098bf36843eb4d4ff9713e909 (2026-12-09). It keeps HakiOS's licence,
+the APSL 2.0 (that repository's NOTICE.md; LICENSES/APSL-2.0.txt here). hakios.audio.h is the userland half of the S10
+kernel's /dev/hakios-audio (kernel/overlay/bsd/kern/b2l_audio_seed.h).
+B2L changes, marked "B2L" in the source: the header's name; log lines also go to the kernel's log (ioctl 'r' 2); the
+device opened again when it was not there at the start; the cycles the HAL skips on the speaker counted and said at the stop.

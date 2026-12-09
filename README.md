@@ -1,128 +1,77 @@
 # beyond2lte-ios
 
-Boot Apple's open source XNU kernel on the Samsung Galaxy S10+ SM-G975F
-(`beyond2lte`, abbreviated **B2L**, Exynos 9820).
+Boot Apple's open source XNU kernel, iOS 27 and macOS 27 on the Samsung Galaxy S10
+(SM-G973F, `beyond1lte`, Exynos 9820). The board code is shared with the S10+
+(`beyond2lte`, abbreviated **B2L**), where the port started.
 
-The port boots XNU and iOS userspace on the physical device. SpringBoard UI
-has appeared, and all eight CPUs have passed timer and cross-CPU interrupt
-checks. This is an experimental bring-up: UI responsiveness, service stability
-and hardware coverage remain incomplete. An IPSW is needed for iOS userspace,
-but not for a standalone kernel/console boot.
+This is an experimental bring-up. iOS 27 reaches its home screen with GPU
+acceleration, but service stability, icon rendering and hardware coverage are
+incomplete. An IPSW is needed for iOS userspace; no Apple file is in this repository.
 
 ## Boot chain
 
 `Samsung S-Boot → BootShim → beyond2lte UEFI → embedded XnuLoader → XNU`
 
-The existing [beyond2lte UEFI port](https://github.com/orhunnx/beyond2lte-uefi)
-is an external firmware dependency. This repository contains the XNU board
-changes, standalone EFI applications and packaging scripts. ACPI and Windows
-implementation files are not copied here. The XNU firmware profile omits ACPI
-and selects the XNU loader as its default boot application. U-Boot is not used.
+The [beyond2lte UEFI port](https://github.com/orhunnx/beyond2lte-uefi) is an
+external firmware dependency. This repository holds the XNU board changes, the
+EFI loader and boot menu, and the packaging and host scripts. U-Boot is not used.
 
-## Device support and implementation
+The loader's menu ([boot menu](docs/boot-menu.md)) offers:
 
-Current installed checkpoint: **0100**. The owner confirms Settings opens on
-0099;0100 logs verify D94 touch-profile selection. Icons/alert backing and a
-SpringBoard assertion remain unresolved. The native installer rejects HFS
-staging, so source-image application migration is incomplete. The0101 owned
-publisher/native-cache comparison fix is compiled/tested but not installed.
-See [current findings](docs/0100-userspace-findings.md) and the
-[HFS/APFS comparison](docs/hfs-apfs-installation.md).
+1. **Boot iOS**: iOS 27, chosen after 5 s without a key;
+2. **Boot macOS 27** (test): the second kernel in BOOT;
+3. stay in the menu, reboot to recovery, reboot.
 
-Earlier runtime checkpoint **0083**: the owner observed SpringBoard with fluid
-animations, but touch input was absent. The kernel log shows a failed first
-sensor probe and touch disabled throughout the run. **0084** adds bounded
-deferred startup retries. Recovery logs verify successful sensor setup on
-attempt 2 and delivery into backboardd; responsive UI input remains unverified. **0085** verifies all eight CPUs and three Edge clusters, but its shared
-system-group override incorrectly preferred A75 for userspace services too.
-**0086 is installed with exact BOOT readback verification**; it restricts
-that override to IO-storage workers. M4 placement is observed in 0086, but the owner still reports no UI after
-40 minutes. Startup performance remains unresolved. **Verified** means observed on this S10+, **Partial** means working with
-known limits, and **Pending** means implemented/tested without runtime acceptance.
-**0087 reached eight initialized CPUs but failed HFS root selection.**
-[0088](docs/build-0088.md) fixes UFS DMA validation for the added owned RAM
-banks; 0088 reached the lock screen. **[0089](docs/build-0089.md) is installed**
-with exact BOOT readback verification and fixes current-format HID child-event
-headers. Responsive touch and startup speed still require device evidence.
-**[0090](docs/build-0090.md) is installed with exact BOOT readback verification.**
-Its loader selects a SipHash-2-4 PACGA trial, and steady-state key reads no longer
-take the global mutex. 0090 runtime confirms SipHash activation, but
-the owner still reports no UI after80 minutes. **[0091](docs/build-0091.md) is installed with exact BOOT readback verification.**
-It adds a bounded adjacent-PACGA pair trial and sampled timing; 0091 runtime confirms
-5.2 million paired extra instructions, but sampled VM-query elapsed time still
-dominates the wrapper. **[0092](docs/build-0092.md) is installed with exact BOOT readback verification.**
-It replaces the expensive metadata query with a direct executable-leaf check;
-The owner now reports an Apple logo at about1 minute and the lock screen at
-about1.5 minutes after power-on (manual timings), and confirms working touch.
-Fresh0092 samples reduce mean VM-query elapsed time from about2.08ms to4.92us.
-The owner then reports a completely black screen after tapping Settings, with
-no recovery from a short power-button press, and incorrectly drawn icons.
-Native CoreImage render failures are present; the black-screen cause and
-long-run stability remain unresolved.
-**[0093](docs/build-0093.md) is installed with exact BOOT readback verification.** It corrects the proven zero IOSurface dimension
-limits consumed by CoreImage CPU rendering and adds bounded presentation
-progress counters. 0093 runtime no longer records the earlier CoreImage size errors, but the owner
-still reports malformed icons and Settings black screen.
-**[0094](docs/build-0094.md) is installed with exact BOOT readback verification.** It adds scoped native CoreGraphics backtraces to
-identify the remaining NULL colorspace/context; it is a diagnostic trial.
-Historical build notes below retain the status at the time of each experiment.
+## Storage layout
 
-**[0095](docs/build-0095.md) is installed with exact BOOT readback verification.** It reports explicit unencrypted HFS
-FileProtectionNone, completes the artwork device profile, and includes the owner's explicitly approved, bounded native
-SystemAppMigrator bootstrap. Native app installation, PosterBoard migration and the visible graphics result await a fresh run.
+Nothing is repartitioned: every system lives in existing partitions.
 
-**[0097](docs/build-0097.md) runtime identifies `No service cache` in launchd.**
-The derived cache in 0096/0097 was shorter than the parent's fixed shared-memory
-view. [0098](docs/build-0098.md) preserves the exact original length while adding
-the one approved bootstrap job. Its production build and native XPC parsing
-checks pass. [0098 runtime](docs/0098-userspace-findings.md) confirms service startup
-and native iPhone artwork-profile regeneration. Its owned helper crashed in
-dyld before main, and Settings triggered an IOGMD wire-count panic.
-**[0099](docs/build-0099.md) is installed with exact BOOT readback verification
-and reboot completed.** It balances descriptor prepare/complete at owned
-adapter byte-copy sites and compiles the helper as arm64e. Its captured
-runtime results follow below.
+| Where | What |
+| --- | --- |
+| BOOT (55 MiB) | UEFI firmware, loader, iOS kernel and macOS kernel (`B2LXNU02` payload trailers) |
+| SYSTEM, HFS | `b2l-cache-2.bin`, iOS 27's native-code cache (`b2l_native_cache=2`); drivers' files (Wi-Fi, Bluetooth, audio, Metal); a 16 MiB kernel log at its end |
+| USERDATA 0..32 GiB | the former iOS 26 root, no longer booted |
+| USERDATA 64..128 GiB | macOS 27 root (HFS) |
+| USERDATA 128..160 GiB | iOS 27 root (journaled HFSX, `b2l_root_off_gib=128 b2l_root_gib=32`) |
 
-[0099 runtime](docs/0099-userspace-findings.md): the owner confirms Settings
-opens. Icons and alert backing remain incorrect. The app helper now executes,
-but native staging rejects the HFS root (APFS required, error166), and no apps
-are installed. [0100](docs/build-0100.md) adds the missing D94 target used to
-select the already-present UIKit EventTimingProfiles resources. **0100 is
-installed with exact BOOT readback verification and reboot completed; D94
-touch-profile selection is verified in its runtime log.**
+## iOS 27 on the S10
 
-[0100 logs](docs/0100-userspace-findings.md) now verify D94 touch-profile
-selection. Rendering failures and a SpringBoard assertion remain. The cache
-translated34 words in our owned helper, exposing an exact-byte publisher
-mismatch; the0101 fix is compiled and tested but **not installed**. Native
-migration still needs [HFS staging compatibility](docs/hfs-apfs-installation.md),
-and the failed one-attempt receipt is preserved.
+iOS 27.2 (24B119) of the iPhone17,2, prepared as described in
+[docs/ios27.md](docs/ios27.md):
 
-| Component | Device status | How it works / current limits |
-| --- | --- | --- |
-| Boot chain and XNU startup | Verified | S-Boot loads the packaged UEFI firmware. The embedded EFI loader reads XNU from the BOOT trailer, builds Apple `boot_args`/device tree and hands control to XNU. |
-| CPU, scheduler and interrupts | Verified: 8/8 CPUs | Four Cortex-A55, two Cortex-A75 and two Samsung M4 cores run through the B2L platform driver, GICv2 and architected timers. Per-CPU timers and bidirectional SGI1/xcall checks pass; the kernel uses an explicit generic ARMv8 target. See [0082](docs/build-0082.md). [0085](docs/build-0085.md) adds A55/E, A75/M and M4/P clusters with QoS preferences; three-cluster startup is verified. [0086](docs/build-0086.md) corrects the shared system-group preference; runtime performance remains pending. |
-| RAM | Partial: 6976MiB owned at0090 startup | [0087](docs/build-0087.md) retains the primary arena and adds separately owned conventional-memory spans. Fixed firmware/EL2/display reservations and physical gaps are excluded. The whitelist ceiling is about7045MiB;0090 reports6976MiB owned across13 spans and reaches userspace. Long-run allocator coverage remains incomplete. |
-| Native UFS storage | Verified | XNU accesses the Exynos UFS controller directly after the EFI handoff, with GPT partition discovery, bounded reads/writes, flush and readback. Storage is not emulated by a host computer. |
-| Root filesystem | Verified: read/write | The Apple OSS HFS driver mounts the journaled HFS root inside USERDATA and performs journal replay. This port uses HFS rather than native iOS APFS. |
-| ARM64e userspace | Partial | Kernel traps emulate supported instructions missing on Exynos, including authenticated control flow and LDAPR. This allows real launchd, dyld and iOS services to execute; it does not provide hardware pointer-authentication security or universal instruction coverage. |
-| Persistent native-code cache | Verified | Four workers learn eligible executed instructions and commit checked A/B records to a roughly 5.52 GiB SYSTEM cache file. A 1.5 MiB RAM hot window and disk index avoid keeping the whole file in RAM. On the next normal boot, XNU applies matching pages to the HFS root before launchd, archives undo data and reclaims applied cells. This is selective reuse, not a complete offline ARM64e conversion. See [cache lifecycle](docs/native-cache.md). |
-| Display and SpringBoard UI | Partial; Settings opens on0099 | Native QuartzCore software rendering submits IOSurfaces; the B2L framebuffer path copies supported BGRA layers to physical scanout using the CPU. 0092 reaches the lock screen in about90s by owner timing and touch works. The owner reports malformed icons and a black screen after tapping Settings; CoreImage render failures are logged, but causality for the black screen is unresolved. See [CPU presentation](docs/build-0061.md). |
-| Source-image application migration | Blocked: native staging requires APFS | The owned arm64e helper invokes the shipped SystemAppMigrator once;0099 finds50 candidates but installs0. MIStagingManager rejects the HFS volume with error166. A real HFS-compatible staging path and native desired-state handling remain required. |
-| GPU acceleration | Not implemented | There is no working Mali graphics driver for this iOS stack. Visible frames currently use the CPU presentation path. |
-| Touchscreen | Partial; touch accepted on0092 | Native sec_ts/HSI2C input reaches backboardd, which matches it as the main built-in digitizer. [0089](docs/build-0089.md) fixes current-format child framing. On0092 the owner confirms working touch, and the kernel records down/up events. Settings subsequently produces a black screen; sustained interaction remains unverified. |
-| Physical buttons | Partial | GPIO input becomes HID consumer events for power/volume; Bixby currently maps to Home. The power-off overlay has been observed. Button events do not imply working audio or complete power management. |
-| Display brightness | Verified on B1L-0373 (owner: whole slider works) | iOS's brightness slider drives the S6E3HA9 panel. An `AppleARMBacklight` service under AppleCLCD publishes `IODisplayParameters`, the d94ap `backlight-marketing-table` and `backlight-calibration-parameters`, which CoreBrightness/BrightnessControl need. The `brightness-nits` iOS sets (and `DisplayBrightnessNitsNVRAM` at boot, so the level survives a reboot) go to a panel thread (`B2LPanel.h`) that sends DCS commands through DSIM0 in command mode: level-2 key, AOR (`B1`) and gamma update (`F7 03`) only, from a closed list, each write read back, every wait bounded, never in the swap path. 1..1060 nits map on a log scale to Samsung's normal AOR range 0x0BC9..0x0014, with a fade; no level 0, no HBM, no `0x51`, no MTP/flash writes. The bootloader's gamma is kept, so absolute nits are not calibrated; auto-brightness is not provided. Host test: `tests/test-panel-dcs.cpp`. |
-| Kernel and iOS logs | Verified | Framed kernel records persist in a separate 16 MiB SYSTEM tail. Native tracev3, UUIDText, timesync and crash reports can be exported from recovery and decoded offline; redacted/missing strings and uncommitted panic-tail records remain possible. |
-| AMFI, entitlements and containers | Partial | Scoped B2L development providers expose original identity/entitlement metadata and selected native API contracts. They do not establish Apple's production signing chain. 0083 adds exact pinned `extensions.plist` detached-data admission to target the ExtensionKit/DataMigrator retry storm; runtime acceptance is pending. |
-| Sandbox / Photos access | Partial; 0083 fix pending | Development extension capabilities track issuer, target, consumer and lifetime. 0083 grows token/handle storage in chunks to address the observed ENOSPC/Photos failure. This does not implement full production sandbox enforcement or grant blanket TCC access. See [0083](docs/build-0083.md). |
-| KeyStore / passcode state | Development only | A volatile no-passcode KeyStore supplies the limited startup and lock-state contracts used by this unencrypted HFS environment. It is not a SEP, hardware-backed key storage or encrypted iOS data protection. See [KeyStore scope](docs/development-keystore.md) and [lock-state correction](docs/build-0071.md). |
-| Watchdog service | Partial | IOWatchdog accepts the supported userspace check-ins. Hardware watchdog reset/recovery is not implemented by this service. |
-| Software product identity | Partial: native iPhone artwork profile verified on0098 | `hw.product`/`hw.machine` now advertise `iPhone17,2`; `/buttons/home-button-type=2` selects no physical Home button. Samsung driver matching is retained. Previously, the unknown product fell back to the iPod class. Native MobileGestalt now regenerates phone idiom, subtype2868, scale3 and iPhone16ProMax artwork metadata. The displayed identity still needs runtime confirmation. |
-| System suspend / resume | Not implemented | Deep system sleep is disabled to avoid entering unsupported CPU halt/resume paths. Display blanking and interrupt-driven CPU idle are separate; battery life and sustained thermal behavior are not validated. |
-| WiFi | Address metadata only | The loader privately supplies this device's real WiFi address to MobileGestalt, avoiding a known discovery timeout. There is no working WiFi networking driver in this iOS port; the address is not committed to the repository. |
-| Bluetooth, cellular and audio | Not validated | No working Bluetooth, modem/call or speaker/microphone path is claimed. Installing an iPhone IPSW or advertising its product identity does not add these hardware drivers. |
-| USB / ADB | Recovery only | Logs and BOOT updates use Android recovery's USB/ADB stack. A working iOS USB gadget/ADB connection is not provided by XNU. |
+| Component | Status on the S10 |
+| --- | --- |
+| Boot to SpringBoard | Works (owner, build 0492/0493) |
+| Display and Liquid Glass | Works; no artifacts, tearing or blocks as on iOS 26 (owner) |
+| GPU (Mali-G76 through Mesa/Panfrost) | Active for backboardd and apps |
+| Touch, keyboard | Work; the keyboard is fluid since dictation is turned off in UIKit (0493) |
+| Wi-Fi, Bluetooth | Networks and devices are listed; joining a network is not yet confirmed |
+| Settings | Opens; killed three times by FrontBoard's watchdog (`0x8badf00d`), once on the Wi-Fi page |
+| Control Center and Calculator symbols | Drawn as grey outlines only ([GPU notes](docs/gpu/ARCHITECTURE.md)) |
+| Sound, battery, brightness | Worked on iOS 26; not yet checked on iOS 27 |
+| Security | Development only: kernel-emulated ARM64e PAC, no SEP, unencrypted HFS |
+
+## Building and installing iOS 27
+
+All phone writes are made from TWRP, only with the owner's approval, and read back.
+
+1. **Kernel**: `python3 tools/srctree.py kernel assemble --force`, then
+   `scripts/build-kernel.sh` ([build notes](docs/build.md)).
+2. **BOOT**: build the loader and firmware in a disposable Mu tree
+   (`scripts/build-efi.sh`), then `scripts/package-boot.py` with `--kernel`,
+   `--kernel-macos`, `--loader` and `--max-image-bytes 57671680`
+   ([packaging](docs/packaging.md)); flash it with `flash-boot.sh IMG SHA256`.
+3. **dyld cache**: translate the 24B119 cache with `nc-static apply`
+   (corecrypto excluded) into `static-work/out-ios27`.
+4. **Root**: `sudo bash tools/host/build-ios-root.sh` writes
+   `out/ipsw/ios27-userdata.hfs.img` (32 GiB).
+5. **USERDATA**: write only the changed 4 MiB blocks at 128 GiB:
+   `OFFSET_BLOCKS=32768 tools/host/flash-delta.sh IMG userdata /dev/block/sda34 <partition bytes>`.
+6. **Native cache**: create `b2l-cache-2.bin` on SYSTEM, bound to the root's
+   first 4096 bytes: `ADD_CMD="bash tools/host/add-native-cache2.sh HEADER BYTES" tools/host/system-add-fast.sh native-cache2`.
+
+Logs: `scripts/pull-b2l-log.py --serial S --output F` from TWRP (kernel log on
+SYSTEM), `tools/host/b2l-usb.py log` over the USB console while iOS runs.
 
 ## Source baseline
 
@@ -139,7 +88,11 @@ See [0082](docs/build-0082.md), [0083](docs/build-0083.md) and the
 [automatic native cache](docs/native-cache.md) for the current CPU target,
 latest fixes, read-only EFI staging and journal-safe pre-init code-page reuse.
 
-## Build and package status
+## Bring-up history (S10+, iOS 26)
+
+Earlier milestones, kept as they were written; the build notes in `docs/` hold the details.
+
+### Build and package status
 
 The standalone ARM64 kernel, debugging symbols, EFI loader and external 4 MiB
 firmware profile build locally. Packaging produces a single Android v1

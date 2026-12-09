@@ -655,18 +655,20 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		lck_mtx_unlock(&apple80211_lock);
 		{
 			/*
-			 * B1L-0204: iOS 26 ends an asynchronous join (wifid's Apple80211AssociateAsync) with this event's data
-			 * (IO80211 23G90 __eventRead -> __dispatchAsyncAssocEvent): 10 tries of 44 bytes, then u32 at 448 (a
-			 * status 1000..1010), u32 at 452 the join's result (as ASSOCIATE_RESULT: 1 = joined, which
-			 * __errorForAssociateResult makes 0) and u32 at 456 "the result is here". With 456 at 0 it asks for
-			 * the result through the user client we do not have, and the join is said to have failed.
+			 * B1L-0204: an asynchronous join (wifid's Apple80211AssociateAsync) ends with this event's data, read by
+			 * IO80211's __eventRead -> __dispatchAsyncAssocEvent: the tries, then a status, then u32 "the join's
+			 * result" (as ASSOCIATE_RESULT: 1 = joined, which __errorForAssociateResult makes 0) and u32 "the result
+			 * is here". With the latter at 0 it asks for the result through the user client we do not have, and the
+			 * join is said to have failed. iOS 26 (23G90): 10 tries of 44 bytes, result at 452, flag at 456.
+			 * iOS 27 (24B119, __dispatchAsyncAssocEvent 0x28cd26b9c): tries of 52 bytes, result at 532, flag at 536;
+			 * with iOS 26's offsets the join never ended. Only iOS 27 (and macOS 27) are booted now.
 			 */
-			uint32_t done[116] = { 0 };     /* 464 bytes */
+			uint32_t done[136] = { 0 };     /* 544 bytes */
 
 			lck_mtx_lock(&apple80211_lock);
-			done[452 / 4] = join_result;
+			done[532 / 4] = join_result;
 			lck_mtx_unlock(&apple80211_lock);
-			done[456 / 4] = 1;
+			done[536 / 4] = 1;
 			post(EVENT_ASSOC_DONE, done, sizeof(done));
 		}
 		break;

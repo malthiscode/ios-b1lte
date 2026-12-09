@@ -39,16 +39,27 @@ Nothing is repartitioned: every system lives in existing partitions.
 iOS 27.2 (24B119) of the iPhone17,2, prepared as described in
 [docs/ios27.md](docs/ios27.md):
 
-| Component | Status on the S10 |
+| Component | Status on the S10 (build 0495, 9 December 2026) |
 | --- | --- |
-| Boot to SpringBoard | Works (owner, build 0492/0493) |
-| Display and Liquid Glass | Works; no artifacts, tearing or blocks as on iOS 26 (owner) |
-| GPU (Mali-G76 through Mesa/Panfrost) | Active for backboardd and apps |
+| Boot to SpringBoard | Works |
+| Display and Liquid Glass | Works; no artifacts or tearing |
+| GPU (Mali-G76 through Mesa/Panfrost) | Active for backboardd and apps; each program's tiler heap now takes 32 MB of the shared 4 GB GPU address space, not 128 MB (0495) |
 | Touch, keyboard | Work; the keyboard is fluid since dictation is turned off in UIKit (0493) |
-| Wi-Fi, Bluetooth | Networks and devices are listed; joining a network is not yet confirmed |
-| Settings | Opens; killed three times by FrontBoard's watchdog (`0x8badf00d`), once on the Wi-Fi page |
-| Control Center and Calculator symbols | Drawn as grey outlines only ([GPU notes](docs/gpu/ARCHITECTURE.md)) |
-| Sound, battery, brightness | Worked on iOS 26; not yet checked on iOS 27 |
+| Wi-Fi | Works: networks join and the Internet answers (0494) |
+| Bluetooth | Turns on and pairs (0494, bluetoothd's platform forced) |
+| Speaker | Works without stutter with HakiOS's current HAL plug-in (0495) |
+| Bluetooth audio | Plays, but stutters |
+| Microphone | Does not work: the S10 kernel has no capture driver (`/dev/hakios-mic`) |
+| Safari | Pages load, drawn by the CPU (WebKit's GPU process gets no GPU, no JIT); downloads stop at the end (`WebKitBlobResource` error 1) |
+| News | Loads |
+| Weather | Opens without crashing since 0495, but finds no place |
+| Stocks, App Store | Load forever |
+| Calendar | Stays black |
+| Screenshots | Taken, but never saved to Photos (`DCIM` stays empty) |
+| Geometry Dash (OpenGL ES) | Runs, but the screen shows a frozen picture; the right picture appears only in the closing animation |
+| Control Center symbols | Only their antialiased edge is drawn, not the fill ([GPU notes](docs/gpu/ARCHITECTURE.md), [iOS 27 notes](docs/ios27.md)) |
+| Settings | Opens; killed by FrontBoard's watchdog (`0x8badf00d`) a few times |
+| Battery, brightness | Worked on iOS 26; not yet checked on iOS 27 |
 | Security | Development only: kernel-emulated ARM64e PAC, no SEP, unencrypted HFS |
 
 ## Building and installing iOS 27

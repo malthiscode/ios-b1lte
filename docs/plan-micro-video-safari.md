@@ -1,0 +1,61 @@
+# Micro, décodage vidéo matériel et Safari au GPU (iOS 27, S10)
+
+Demande du propriétaire du 9 décembre 2026. Cette page dit ce que le S10 a, ce qu'apportent HakiOS et Scion, et
+l'ordre des étapes. Chaque étape sur le téléphone demande l'accord du propriétaire (flash de BOOT ou de SYSTEM).
+
+## 1. Micro
+
+### Ce que le S10 a (DTS `exynos9820-beyond1lte_eur_open_26.dts`)
+
+| Élément | S10 | Source |
+|---|---|---|
+| Codec | Cirrus CS47L93 (`cirrus,cs47l93`) sur `spi@10470000` (fragment 79, SPI2), CS sur `gpp0-7` fonction 2, reset `gpg1-0` | DTS l. 5970-6010 |
+| Micro principal | numérique, DMIC1 sur IN3L, alimenté par MICBIAS1A | `samsung,routing` : `"DMIC1", "MICBIAS1A", "IN3L", "DMIC1"` |
+| Second micro | DMIC2 sur IN4L, MICBIAS1B | même ligne |
+| Micro du casque | IN1BL, MICBIAS2A | même ligne |
+| Alimentations | AVDD, DBVDD1, CPVDD1 : LDO17M `vdd_pmic_codec_1p8` (toujours allumé) ; DCVDD, CPVDD2 : LDO18M `vdd_codec_1p2`, 1,2 V, pas toujours allumé | DTS l. 5595-5614 |
+| PMIC | S2MPS19, via ACPM : canal IPC 2, canal speedy 0 | DTS l. 5268-5271 |
+| Horloges du codec | `cirrus,fll1-refclk` MCLK1 26 MHz, sysclk 98,304 MHz | DTS l. 1650-1656 |
+| Lien codec-ABOX | UAIF0 en I2S, vers l'AIF1 du codec | DTS l. 1995-2005 |
+| MICVDD | 3,0 V | DTS l. 6062 |
+
+Le S9 de Scion a exactement la même topologie : DMIC1 sur IN3L, MICBIAS1A, UAIF0 vers AIF1, enregistrement par WDMA1.
+
+### Ce qu'on reprend
+
+- `Scion-Project/hackios-xnu-kernel`, `drivers/audio/codec/hakios.cs47l93.c` : les étapes du codec (alimentation,
+  identifiant, FLL, horloge système, MICVDD, MICBIAS1/1A, IN3L, AIF1), registre par registre.
+- Le même dépôt, `drivers/audio/abox/hakios.exynos_abox.c`, `abox_mic=1` : UAIF0 et WDMA1, puis `/dev/hakios-mic`.
+- Le plug-in audio v3 (`userland/hakios-audio`) lit déjà `/dev/hakios-mic` et annonce les quatre canaux d'iOS 27.
+
+### Ce qui manque chez nous
+
+- Un accès au PMIC par ACPM : `platform/s10/kernel/B2LACPM.h` ne fait que le DVFS (canal 5). Il faut le canal 2 pour
+  allumer LDO18M. Le modèle : `hakios.exynos_acpm.c` de Scion.
+- Un SPI : aucun pilote SPI dans le noyau. Le plus sûr est de piloter les broches à la main, comme pour l'I2C des
+  amplis (B1L-0211). Les broches de SPI2 hors CS (`gpp0-4..6`) sont à vérifier : le DTS de la carte ne les nomme pas
+  (le `.dtsi` du SoC manque). → `docs/OPEN_QUESTIONS.md`.
+- UAIF0 et WDMA côté ABOX : `drivers/audio/B2LAudio.h` ne fait qu'UAIF1 et RDMA0.
+
+### Étapes (boot-arg `b2l_mic=N`, désactivé par défaut)
+
+1. Lecture seule : PMU, CMU_PERIC0, broches `gpp0` et `gpg1`, état de LDO17M et LDO18M.
+2. LDO18M allumé, reset relâché, identifiant du codec lu par SPI (0x6364 attendu pour un CS47L93 / CS47L92).
+3. FLL1 et horloge système à 48 kHz.
+4. MICVDD, MICBIAS1/1A, IN3L : niveau du micro dans le journal, une ligne par seconde.
+5. AIF1 esclave, UAIF0 maître, WDMA1 dans un anneau : quelques secondes enregistrées et envoyées au Mac.
+6. `/dev/hakios-mic` pour iOS.
+
+## 2. Décodage vidéo matériel
+
+- Scion a un pilote MFC pour l'Exynos 9810 (`drivers/media/mfc/hakios.exynos_mfc.c`, 1365 lignes) et un pont vers
+  VideoToolbox (`userland/src/mfc_vt.m`, `mfc_decoder.c`).
+- Le S10 a un 9820 : MFC d'une autre version. Le nœud MFC n'est pas dans le DTS de la carte, il faut l'adresse, les
+  horloges, le domaine d'alimentation et le firmware MFC d'Android.
+- Après le micro.
+
+## 3. Safari au GPU
+
+- Le plug-in Metal refuse le GPU à `com.apple.WebKit.GPU` depuis B1L-0294 : les pages sortaient blanches.
+- Rien de prêt chez HakiOS ni chez Scion. Première étape : `b2l_gpu_all=1` pour revoir le défaut, le corriger, puis
+  rendre le GPU à WebKit.

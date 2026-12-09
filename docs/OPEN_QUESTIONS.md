@@ -124,3 +124,9 @@ Pas vérifié :
   chargeur refuse (alors : pas de cache, émulation seule, sans dégât). À vérifier après création.
 - **Région partagée** : HakiOS a dû passer à 7 Gio pour le cache 24B119 `iPhone12,1`. Le nôtre (`iPhone17,2`) est à
   mesurer avant de toucher au noyau iOS (6 Gio aujourd'hui).
+
+## SPI2 du codec CS47L93 sur le S10 (2026-12-09)
+
+Le DTS de la carte ne donne que la broche CS de SPI2 (`gpp0-7`, fonction 2) ; l'horloge, MOSI et MISO sont dans le
+`.dtsi` du 9820, que nous n'avons pas. Par analogie avec CS sur `gpp0-7`, ce seraient `gpp0-4..6`, mais rien ne le
+prouve. À lire sur le téléphone (configuration des broches laissée par S-Boot) ou dans les sources Samsung.

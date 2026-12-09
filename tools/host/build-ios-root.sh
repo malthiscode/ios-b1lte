@@ -89,15 +89,15 @@ mdutil -i off "$root" >/dev/null 2>&1 || true   # no Spotlight index written int
   echo "unexpected source layout" >&2; exit 1; }
 
 echo "== 3/7 copy OS"
-"$python" -I "$tools/copy-tree.py" "$os" "$root" --report "$out/copy-os.json"
+"$python" -I "$tools/copy-tree.py" "$os" "$root" --report "$out/${NAME:+$NAME-}copy-os.json"
 echo "== 4/7 copy cryptexes"
 mkdir -p "$root/private/preboot/Cryptexes"
-"$python" -I "$tools/copy-tree.py" "$sysos" "$root/private/preboot/Cryptexes/OS" --report "$out/copy-systemos.json"
-"$python" -I "$tools/copy-tree.py" "$appos" "$root/private/preboot/Cryptexes/App" --report "$out/copy-appos.json"
+"$python" -I "$tools/copy-tree.py" "$sysos" "$root/private/preboot/Cryptexes/OS" --report "$out/${NAME:+$NAME-}copy-systemos.json"
+"$python" -I "$tools/copy-tree.py" "$appos" "$root/private/preboot/Cryptexes/App" --report "$out/${NAME:+$NAME-}copy-appos.json"
 
 echo "== 5/7 prepare-ios-root.py (dry run, apply, verify)"
 "$python" -I "$repo/scripts/prepare-ios-root.py" "$root" --dry-run
-"$python" -I "$repo/scripts/prepare-ios-root.py" "$root" --report "$out/prepare-report.json"
+"$python" -I "$repo/scripts/prepare-ios-root.py" "$root" --report "$out/${NAME:+$NAME-}prepare-report.json"
 "$python" -I "$repo/scripts/prepare-ios-root.py" "$root" --verify
 
 echo "== 5b/7 PAC translation (as B1L-0011/0012 did on the old root)"

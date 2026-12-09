@@ -80,3 +80,25 @@ créé par `ADD_CMD="bash tools/host/add-native-cache2.sh HEADER 469753856" tool
 `sudo env IPSW_DIR=… REPO=… NAME=ios27-userdata CACHE_SRC=… CACHE_ORIG=… bash tools/host/build-ios-root.sh` (même
 chaîne qu'iOS 26 : copie OS + cryptex, `prepare-ios-root.py`, cache traduit par `nc-static apply`, `macho-apply`).
 Écriture dans USERDATA à 128 Gio : `flash-delta.sh` avec un décalage (seuls les blocs différents passent par l'USB).
+
+## Résultats sur le S10 (2026-12-09)
+
+- **0491** : menu avec l'entrée iOS 27 ; iOS 26 démarre toujours jusqu'à SpringBoard (~140 s).
+- **Racine** écrite dans USERDATA 128..160 Gio (8192 blocs relus), `b2l-cache-2.bin` (469 753 856 octets) ajouté à SYSTEM.
+- **Premier démarrage d'iOS 27** : tous les services montent, mais l'écran reste vide. Chaque `SwapEnd` est refusé
+  (`e00002c2`) : iOS 27 envoie un enregistrement plus long que 0x588 octets, comme macOS 27. Corrigé en 0492.
+- **0492** : l'écran s'affiche (constaté par le propriétaire). Le Liquid Glass est rendu sans les artefacts, déchirures
+  ni blocs d'iOS 26, et paraît un peu plus fluide (impression, pas de mesure). Wi-Fi et Bluetooth sont listés, et
+  l'accélération GPU est active. Dans le Control Center et la Calculatrice, les symboles n'apparaissent qu'en contours
+  gris, sans leur blanc : c'est le dessin GPU de SpringBoard décrit dans `docs/gpu/ARCHITECTURE.md`, qui reste à corriger.
+- **Réglages** tués trois fois par le chien de garde de FrontBoard (`0x8badf00d`), dont une fois sur la page Wi-Fi.
+  Rapports `.ips` dans `/var/mobile/Library/Logs/CrashReporter` ; la cause n'est pas encore analysée.
+- **Clavier lent** : le correctif de dictée B1L-0164 visait le sous-cache .03 d'iOS 26. Sur 24B119, les mêmes méthodes
+  sont dans .01 (UUID `72d1e6cb…`). Le correctif reconnaît maintenant les deux caches ; clavier fluide en 0493 (propriétaire).
+- **0493** : le menu ne démarre plus qu'iOS 27 (et macOS). `b2l-cache.bin` d'iOS 26 a été supprimé de SYSTEM : il faisait
+  5 788 123 136 octets, qui sont maintenant libres. La tranche 0..32 Gio de USERDATA garde l'ancienne racine iOS 26,
+  qui n'est plus démarrée.
+- **Journal 0492** (`out/logs/kernel-0492-ios27.log`, hors git) : `watchdogd`, `wifip2pd` et `fairplayd.H2` sont
+  relancés chacun ~315 fois (sortie propre au bout de 0,06 à 2 s). Leur coût sur la fluidité n'est pas mesuré.
+  Au premier démarrage, `contextstored` a réessayé en boucle de créer `knowledgeC.db`, tant que
+  `/var/mobile/Library/CoreDuet` n'existait pas ; le dossier existe maintenant.

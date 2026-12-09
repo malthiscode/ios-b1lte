@@ -82,7 +82,7 @@ static int reclaim_disabled;
 static int apply_stale;static uint64_t purged,purge_kept;
 
 
-static int enabled(void){int v=0;return b2l_arm64e_compat_enabled()&&PE_parse_boot_argn("b2l_native_cache",&v,sizeof(v))&&v==1;}
+static int enabled(void){int v=0;return b2l_arm64e_compat_enabled()&&PE_parse_boot_argn("b2l_native_cache",&v,sizeof(v))&&(v==1||v==2);}   /* 2: second store, see b2l_ufs_disk.c */
 void b2l_native_cache_storage(const struct b2l_io*io,const uint8_t id[12]){
  if(!io||!io->read||!io->write||!io->sync||io->bytes<B2L_NC_HEADER+B2L_NC_CELL)return;
  cache_io=*io;memcpy(root_identity,id,12);storage_ready=1;

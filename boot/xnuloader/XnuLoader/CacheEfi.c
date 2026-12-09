@@ -38,17 +38,18 @@ static EFI_STATUS partition(const CHAR16*upper,const CHAR16*lower,struct disk_re
  }
  FreePool(handles);return found==1?EFI_SUCCESS:EFI_NOT_FOUND;
 }
-UINTN B2lStageNativeCache(VOID*destination,UINTN capacity){
+/* RootOffset: the root HFS inside USERDATA (0, or an OS slice); Name: that root's store on SYSTEM. */
+UINTN B2lStageNativeCache(VOID*destination,UINTN capacity,UINT64 RootOffset,const char*Name){
  struct disk_reader system,root;uint8_t vh[512],id[12],headers[8192];struct b2l_cache_fork fork;struct b2l_io view;
  if(capacity<B2L_NC_HEADER||EFI_ERROR(partition(L"SYSTEM",L"system",&system))||
     EFI_ERROR(partition(L"USERDATA",L"userdata",&root)))return 0;
- if(read_disk(&root,1024,vh,sizeof(vh))||vh[0]!='H'||(vh[1]!='+'&&vh[1]!='X'))return 0;
+ if(RootOffset>MAX_UINT64-1024||read_disk(&root,RootOffset+1024,vh,sizeof(vh))||vh[0]!='H'||(vh[1]!='+'&&vh[1]!='X'))return 0;
  CopyMem(id,vh+104,8);CopyMem(id+8,vh+16,4);
  struct b2l_hfs*h=AllocateZeroPool(sizeof(*h));struct b2l_hfs_file file;
  if(!h)return 0;
  struct b2l_io io={read_disk,NULL,NULL,&system,system.bytes};
  int error=b2l_hfs_open(h,&io);
- if(!error)error=b2l_hfs_find(h,"b2l-cache.bin",&file);
+ if(!error)error=b2l_hfs_find(h,Name,&file);
  if(!error)error=b2l_hfs_cache_view(h,&file,&fork,&view);
  if(!error)error=view.read(view.ctx,0,headers,sizeof(headers));
  const uint8_t*selected=NULL;

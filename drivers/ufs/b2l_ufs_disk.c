@@ -468,7 +468,7 @@ b2l_system_file_copy(const char *path, int (*sink)(void *, uint64_t, const void 
 }
 static void b2l_start_native_cache(void)
 {
- int enabled=0;if(!PE_parse_boot_argn("b2l_native_cache",&enabled,sizeof(enabled))||enabled!=1)return;
+ int enabled=0;if(!PE_parse_boot_argn("b2l_native_cache",&enabled,sizeof(enabled))||(enabled!=1&&enabled!=2))return;
  struct b2l_ufs_aux_layout layout;uint64_t capacity;int error=b2l_ufs_capacity(&b2l_reader,&capacity);
  if(!error)error=b2l_ufs_aux_layout(&b2l_partitions,b2l_root_index,b2l_reader.block_size,capacity,&layout);
  if(error)return;
@@ -478,7 +478,7 @@ static void b2l_start_native_cache(void)
  error=b2l_hfs_open(&b2l_cache_hfs,&disk);
  if(!error&&b2l_cache_hfs.bytes!=layout.hfs_size)error=EINVAL;
  if(!error)b2l_system_hfs_ok=1;     /* B1L-0031: files of SYSTEM for b2l_system_file_copy() */
- if(!error)error=b2l_hfs_find(&b2l_cache_hfs,"b2l-cache.bin",&file);
+ if(!error)error=b2l_hfs_find(&b2l_cache_hfs,enabled==2?"b2l-cache-2.bin":"b2l-cache.bin",&file);   /* 2: a second root's store (iOS 27) */
  if(!error)error=b2l_hfs_cache_view(&b2l_cache_hfs,&file,&b2l_cache_fork,&sink);
  uint8_t vh[512],id[12];size_t done=0;
  if(!error){lck_mtx_lock(&b2l_ufs_disk_lock);

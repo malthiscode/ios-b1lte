@@ -23,7 +23,7 @@
 #include "b2l_secondary.h"
 extern const UINT8 B2LSecondaryTemplate[], B2LSecondaryTemplateEnd[];
 #include "b2l_cache_core.h"
-UINTN B2lStageNativeCache(VOID*,UINTN);
+UINTN B2lStageNativeCache(VOID*,UINTN,UINT64,const char*);
 VOID B2lTouchHandoff(UINT64[24]);
 STATIC_ASSERT(B2L_SEED_BYTES == B2L_BOOT_SEED_SIZE, "BOOT payload and XNU seed sizes must match");
 
@@ -289,7 +289,8 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, B2L_BOOT_CHOICE Os)
     UINTN CacheSize=0;
     if(CachePhysical>=Base && CachePhysical-Base<=ArenaSize &&
        B2L_NC_HEADER+B2L_DT_SPACE+sizeof(*Args)+8192<=ArenaSize-(CachePhysical-Base))
-        CacheSize=B2lStageNativeCache((VOID*)(UINTN)CachePhysical,B2L_NC_HEADER);
+        CacheSize=Os==B2L_CHOICE_BOOT_IOS27?B2lStageNativeCache((VOID*)(UINTN)CachePhysical,B2L_NC_HEADER,128ULL<<30,"b2l-cache-2.bin")
+                                       :B2lStageNativeCache((VOID*)(UINTN)CachePhysical,B2L_NC_HEADER,0,"b2l-cache.bin");
     if(CacheSize){Dt.native_cache_base=CachePhysical;Dt.native_cache_size=CacheSize;}
     DtPhysical = ALIGN_VALUE(CachePhysical+CacheSize, 4096);
     B2lTouchHandoff(Dt.touch_status);
@@ -319,12 +320,12 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, B2L_BOOT_CHOICE Os)
                 "rd=b2l-userdata b2l_root_off_gib=64 b2l_root_gib=64 b2l_root_rw=1 ignition_level=0 b2l_unsealed_root=1 b2l_arm64e_compat=1 "
                 "b2l_pacga_pair=1 cs_enforcement_disable=1 b2l_system_log=1 b2l_diag=1 exception_log_max_pid=4096");
     else if (Os == B2L_CHOICE_BOOT_IOS27)
-        /* iOS 27: same kernel and arguments as iOS 26, its own HFS slice of USERDATA right after macOS (docs/ios27.md).
-         * No b2l_native_cache: that store on SYSTEM keeps one root identity, iOS 26's. */
+        /* iOS 27: same kernel and arguments as iOS 26, its own HFS slice of USERDATA right after macOS (docs/ios27.md),
+         * and its own native-cache store on SYSTEM (b2l_native_cache=2: b2l-cache-2.bin; iOS 26 keeps b2l-cache.bin). */
         AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
                 "rd=b2l-userdata b2l_root_off_gib=128 b2l_root_gib=32 b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
-                "launchd_unsecure_cache=1 b2l_system_log=1 b2l_diag=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096 b2l_gpu_icons=1"
+                "launchd_unsecure_cache=1 b2l_system_log=1 b2l_native_cache=2 b2l_diag=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096 b2l_gpu_icons=1"
                 B2L_FB_LOGICAL_ARGS);
     else
     AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),

@@ -850,6 +850,11 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 	}
 	if ((request->flags & PANFROST_BO_HEAP) && backed > MALI_HEAP_BACKED) {
 		backed = MALI_HEAP_BACKED;      /* B1L-0037: not 128 MB of wired memory for the tiler */
+		/* B1L-0495: nor 128 MB of the one 4 GB address space every program shares. The GPU faults at the end of what
+		 * is backed, so addresses past it were never used (no MMU fault in 0492's log); a guard as big as the memory
+		 * is left unmapped after it. With 128 MB each, about twenty programs' heaps filled the space and the next
+		 * program had no GPU (Weather, 0494: "a buffer of 134217728 bytes cannot be entered", then a SIGTRAP). */
+		size = MIN(size, 2 * MALI_HEAP_BACKED);
 	} else if (backed >= (8ull << 20)) {
 		/* B1L-0331: size classes. Full-screen targets come in many sizes (26.2, 27.9, 28.0, 30.3, 30.6, 35.0,
 		 * 36.2 MB in 0325-0327) and each freed one left a hole the next, slightly bigger, could not use: refusals

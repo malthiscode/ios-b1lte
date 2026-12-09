@@ -2194,7 +2194,8 @@ b2l_describe_function(id fn, const char *stage)
 	{   /* B2L (B1L-0449, diagnostic): macOS's white screen. The colour passes' AIR, to read on the Mac (air2nir --ll) */
 		const char *fn = [[fragment name] UTF8String] ?: "";
 		if (strncmp(fn, "Tc3x", 4) == 0 || strstr(fn, "c3m") != NULL || strncmp(fn, "SimpleTexture", 13) == 0 ||
-		    strcmp(fn, "TimgA2Xh_Isrc") == 0 || strcmp(fn, "A2Xh") == 0) {   /* B1L-0452: + Timg, A2Xh, vertex */
+		    strcmp(fn, "TimgA2Xh_Isrc") == 0 || strcmp(fn, "A2Xh") == 0 ||   /* B1L-0452: + Timg, A2Xh, vertex */
+		    strncmp(fn, "path_", 5) == 0) {   /* B1L-0495: RenderBox's path fill (iOS 27 symbols drawn hollow) */
 			for (int st = 0; st < 2; st++) {
 				NSData *air = st ? vertex_air : fragment_air;
 				const char *nm = st ? ([[vertex name] UTF8String] ?: "vertex") : fn;

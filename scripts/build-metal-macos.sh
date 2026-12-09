@@ -6,7 +6,7 @@
 # /System/Library/Extensions/B2LMetal<set>.bundle (the name the kernel publishes as MetalPluginName).
 # Output: ~/Developer/s10-port/build-metal/$V-macos.
 set -euo pipefail
-V=${V:-b2l-metal-v181}
+V=${V:-b2l-metal-v182}
 R=$(cd "$(dirname "$0")/.." && pwd)
 O=~/Developer/s10-port/build-metal/$V-macos
 T=$O.src

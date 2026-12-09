@@ -2191,11 +2191,17 @@ b2l_describe_function(id fn, const char *stage)
 			}
 		}
 	}
+	if (strncmp([[fragment name] UTF8String] ?: "", "path_", 5) == 0 && strcmp(getprogname(), "SpringBoard") == 0) {
+		/* B1L-0496: RenderBox's path passes in SpringBoard, through the kernel's log (B1L-0495's /private/tmp copies
+		 * were refused by the sandbox): iOS 27's Control Center symbols come out as their edge alone */
+		b2l_dump_linked([[fragment name] UTF8String], fragment_air);
+		if (vertex_air != nil)
+			b2l_dump_linked([[vertex name] UTF8String] ?: "vertex", vertex_air);
+	}
 	{   /* B2L (B1L-0449, diagnostic): macOS's white screen. The colour passes' AIR, to read on the Mac (air2nir --ll) */
 		const char *fn = [[fragment name] UTF8String] ?: "";
 		if (strncmp(fn, "Tc3x", 4) == 0 || strstr(fn, "c3m") != NULL || strncmp(fn, "SimpleTexture", 13) == 0 ||
-		    strcmp(fn, "TimgA2Xh_Isrc") == 0 || strcmp(fn, "A2Xh") == 0 ||   /* B1L-0452: + Timg, A2Xh, vertex */
-		    strncmp(fn, "path_", 5) == 0) {   /* B1L-0495: RenderBox's path fill (iOS 27 symbols drawn hollow) */
+		    strcmp(fn, "TimgA2Xh_Isrc") == 0 || strcmp(fn, "A2Xh") == 0) {   /* B1L-0452: + Timg, A2Xh, vertex */
 			for (int st = 0; st < 2; st++) {
 				NSData *air = st ? vertex_air : fragment_air;
 				const char *nm = st ? ([[vertex name] UTF8String] ?: "vertex") : fn;

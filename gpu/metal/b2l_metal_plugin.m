@@ -52,7 +52,8 @@ psay(const char *format, ...)
 	 * Shaders are now kept on disk for every process (B1L-0290), so each compiles once, not at every boot. */
 	static const char *const denied[] = { "SpringBoard", "chronod", "iconservicesagent", "WidgetRenderer_Default",
 	    "SBRendererService",   /* B1L-0337: PosterBoard and MercuryPosterExtension get the Mali, to draw Apple's wallpaper */
-	    "com.apple.WebKit.GPU" };   /* B1L-0294: Safari's pages came out white with it on the Mali (0292/0293) */
+	    "com.apple.WebKit.GPU" };   /* B1L-0294: Safari's pages came out white with it on the Mali (0292/0293);
+	                                 * B1L-0496: given back on iOS 27 (owner: Safari on the GPU), b2l_gpu_webkit=0 denies it */
 	const char *me = getprogname();
 #if TARGET_OS_OSX
 	/* B1L-0422, macOS: every process gets a device, WindowServer first (it waits for one before its first frame:
@@ -89,7 +90,7 @@ psay(const char *format, ...)
 		ok = true;
 		for (unsigned i = 0; i < sizeof(denied) / sizeof(denied[0]); i++)
 			if (strcmp(me, denied[i]) == 0)
-				ok = icons && i < 3;
+				ok = (icons && i < 3) || (i == 5 && strstr(args, "b2l_gpu_webkit=0") == NULL);
 	}
 	if (!ok) {
 		/* not the window server: no device, as the hidden plug-in of B1L-0049. NOT released: -[_MTLDevice dealloc]

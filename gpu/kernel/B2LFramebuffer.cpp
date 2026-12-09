@@ -1379,16 +1379,18 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		break;
 	case kB2LFBSwapEnd: {
 		uint8_t rec[B2L_FB_SWAP_REC_SIZE];
+		/* B1L-0442: macOS 27's record is 0x6e0 bytes (kern_SwapBegin bzero); its first 0x588 bytes are laid out as
+		 * iOS 26's (kern_SwapSetLayer: ids +0x9c, rects +0xac, masks +0x14c). iOS 27 (24B119) sends a longer record
+		 * too: with != 0x588 every SwapEnd failed (e00002c2) and nothing showed. Both read the first 0x588 bytes. */
 		if (args->structureInputDescriptor != NULL ||
-#if XNU_TARGET_OS_OSX
-		    /* B1L-0442: macOS 27's record is 0x6e0 bytes (kern_SwapBegin bzero), refused until now (no swap at all);
-		     * its first 0x588 bytes are laid out as iOS's (kern_SwapSetLayer: ids +0x9c, rects +0xac, masks +0x14c) */
 		    args->structureInput == NULL || args->structureInputSize < B2L_FB_SWAP_REC_SIZE) {
-#else
-		    args->structureInput == NULL || args->structureInputSize != B2L_FB_SWAP_REC_SIZE) {
-#endif
 			ret = kIOReturnBadArgument;
 			break;
+		}
+		static bool b2l_rec_size_said;
+		if (!b2l_rec_size_said) {
+			b2l_rec_size_said = true;
+			IOLog("B2L FB: SwapEnd record 0x%llx bytes\n", (uint64_t)args->structureInputSize);
 		}
 		memcpy(rec, args->structureInput, sizeof(rec));
 		__atomic_add_fetch(&b2l_fb_swaps, 1, __ATOMIC_RELAXED);   /* B1L-0113 */

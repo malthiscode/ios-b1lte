@@ -3,7 +3,7 @@
  * after b2l_apps_publish() and the b2l_bt_fetch() declaration; called from
  * b2l_userspace_before_init() in place of the bare b2l_bt_fetch().
  * 1. b2l_bt_fetch(): bt.hcd from SYSTEM:/b2l-wifi/ into the kernel (B2LBluetooth.cpp).
- * 2. /usr/local/lib/b2l-bluetool-v3.dylib (B1L-0274; v1 and v2 stay on disk, unused) (BlueTool stand-in, userspace/b2l-bluetool.c),
+ * 2. /usr/local/lib/b2l-bluetool-v4.dylib (iOS 27; v1 to v3 stay on disk, unused) (BlueTool stand-in, userspace/b2l-bluetool.c),
  *    once; a later version takes a new file name. Kill switch: b2l_bt_ios=0 (no dylib,
  *    and b2l_exec_bluetooth.h then adds nothing either). */
 #ifndef B2L_BT_SEED_H
@@ -79,7 +79,7 @@ b2l_bt_seed(vfs_context_t ctx)
 	}
 	int e = b2l_apps_directory("/usr/local", ctx);
 	if (!e) e = b2l_apps_directory("/usr/local/lib", ctx);
-	if (!e) e = b2l_apps_publish("/usr/local/lib/b2l-bluetool-v3.dylib", "/usr/local/lib/.b2l-bluetool-v3.dylib",
+	if (!e) e = b2l_apps_publish("/usr/local/lib/b2l-bluetool-v4.dylib", "/usr/local/lib/.b2l-bluetool-v4.dylib",
 	    b2l_bt_tool_dylib, sizeof(b2l_bt_tool_dylib), 0755, ctx);
 	printf("B2L BLUETOOTH SEED: BlueTool stand-in publication error=%d\n", e);
 }

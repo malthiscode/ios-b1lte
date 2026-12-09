@@ -12,7 +12,7 @@
 #define B2L_EXEC_BLUETOOTH_H
 
 #define B2L_BT_TOOL_PATH "/usr/sbin/BlueTool"
-#define B2L_BT_TOOL_LIB  "/usr/local/lib/b2l-bluetool-v3.dylib"
+#define B2L_BT_TOOL_LIB  "/usr/local/lib/b2l-bluetool-v4.dylib"
 int b2l_bt_dyld_pid = -1;
 int b2l_btd_dyld_pid = -1;   /* B1L-0273: bluetoothd gets the same library (platform, see userspace/b2l-bluetool.c) */
 

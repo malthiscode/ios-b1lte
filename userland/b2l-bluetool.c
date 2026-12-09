@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* b2l-bluetool-v3.dylib: stand-in for Apple's BlueTool on the S10 (Bluetooth step 3,
+/* b2l-bluetool-v4.dylib: stand-in for Apple's BlueTool on the S10 (Bluetooth step 3,
  * docs/bluetooth-plan.md section 6). The kernel (B2LBluetooth.cpp) already powers the
  * BCM4375, loads its patch RAM and sets the address, so the only job left for BlueTool
  * is to answer bluetoothd's XPC requests on com.apple.BlueTool:
@@ -9,7 +9,7 @@
  * exists (= chip up), everything else answers 0, as ios-pipa's stand-in does.
  * Inserted into /usr/sbin/BlueTool by the kernel's exec hook (b2l_exec_bluetooth.h);
  * BlueTool's main() calls getopt("c:hf:F:R") first, which is where we take over.
- * Also inserted into bluetoothd (v2, fixed in v3): see b2l_MGIsDeviceOneOfType below. */
+ * Also inserted into bluetoothd (v2, fixed in v3): see b2l_MGIsDeviceOneOfType below. v4: iOS 27's bluetoothd. */
 #include <dispatch/dispatch.h>
 #include <xpc/xpc.h>
 #include <sys/socket.h>
@@ -147,11 +147,15 @@ static int b2l_getopt(int argc, char *const argv[], const char *optstring)
  * The platform ids follow the order of Apple's Broadcom generations; 0x16 is the most common one (32 device lists).
  * Boot-arg b2l_bt_platform=0x13|0x14|0x16|0x17|0x18|0x19 (default 0x16), 0 = leave MobileGestalt alone. */
 extern bool MGIsDeviceOneOfType(const void *, ...);
-static const uint8_t btd_uuid[16] = {   /* bluetoothd 23G90: DA7ADF00-04FA-3EE0-8782-E336E0982712 */
-	0xda, 0x7a, 0xdf, 0x00, 0x04, 0xfa, 0x3e, 0xe0, 0x87, 0x82, 0xe3, 0x36, 0xe0, 0x98, 0x27, 0x12 };
+/* v4: bluetoothd of iOS 27 (24B119). Its table has the same shape as 23G90's (89 sites there, 91 here, each
+ * MGIsDeviceOneOfType -> cbz -> operator new(0x6d0) -> constructor(platform id)); the sites below are, as in v3,
+ * the first site of each platform id. 23G90's (UUID DA7ADF00-..., 0x431c68 0x431e50 0x432160 0x432628 0x432f30
+ * 0x4326b8) are gone with iOS 26: with them iOS 27's bluetoothd matched nothing and crashed reading +0x350. */
+static const uint8_t btd_uuid[16] = {   /* bluetoothd 24B119: D7EEB6C7-334E-33BB-92CA-2D5161C82E6F */
+	0xd7, 0xee, 0xb6, 0xc7, 0x33, 0x4e, 0x33, 0xbb, 0x92, 0xca, 0x2d, 0x51, 0x61, 0xc8, 0x2e, 0x6f };
 static const struct { uint32_t platform, ret; } plat_sites[] = {   /* return address after each first call */
-	{ 0x13, 0x431c68 }, { 0x14, 0x431e50 }, { 0x16, 0x432160 },
-	{ 0x17, 0x432628 }, { 0x18, 0x432f30 }, { 0x19, 0x4326b8 },
+	{ 0x13, 0x517a88 }, { 0x14, 0x517c70 }, { 0x16, 0x517f80 },
+	{ 0x17, 0x518448 }, { 0x18, 0x518d50 }, { 0x19, 0x5184d8 },
 };
 static uint32_t plat_want;   /* 0: MobileGestalt left alone */
 static volatile int plat_seen;
@@ -181,8 +185,8 @@ __attribute__((constructor)) static void plat_init(void)
 {
 	if (strcmp(getprogname(), "bluetoothd")) return;
 	plat_want = (uint32_t)bootarg("b2l_bt_platform", 0x16);
-	os_log(OS_LOG_DEFAULT, "b2l-bluetool v3: in bluetoothd, platform %#x", plat_want);
-	tool_log("v3 in bluetoothd (pid %d), platform %#x", getpid(), plat_want);
+	os_log(OS_LOG_DEFAULT, "b2l-bluetool v4: in bluetoothd, platform %#x", plat_want);
+	tool_log("v4 in bluetoothd (pid %d), platform %#x", getpid(), plat_want);
 }
 
 static bool b2l_MGIsDeviceOneOfType(const void *first, ...)

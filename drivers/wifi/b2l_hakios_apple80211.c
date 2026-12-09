@@ -134,7 +134,9 @@ struct apple80211_scan_request {
 	uint32_t short_ssid, unused_3;
 };
 
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
+/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes up to iOS 26; iOS 27 asks for 2280, the same head, 2048 bytes
+ * of elements and 92 more (Scion-Project/hackios-xnu-kernel docs/ios27/WIFI.md). The whole 2280 are given, zeroed: with
+ * 1164 the rest of wifid's buffer was left as it came. A request for less gets its first req_len bytes, as before. */
 struct apple80211_scan_result {
 	uint32_t version;
 	struct apple80211_channel channel;
@@ -148,7 +150,8 @@ struct apple80211_scan_result {
 	uint32_t age_ms;
 	uint8_t flags, unused_2;
 	uint16_t elements_length;               /* comes in as the room there is */
-	uint8_t elements[1024];
+	uint8_t elements[2048];
+	uint8_t rest[92];
 };
 
 /* ASSOCIATE (20): 908 bytes on iOS 26 (IO80211 builder at 0x25d48006c in 23G90): the 16.5 layout with 32-bit
@@ -191,9 +194,9 @@ _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(stru
 _Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
     offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
     "the scan request as Darwin userland 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
+_Static_assert(sizeof(struct apple80211_scan_result) == 2280 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
     offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
-    "a scan's result as Darwin userland 16.5 has it");
+    "a scan's result as iOS 27 has it (16.5's head)");
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,

@@ -25,6 +25,8 @@ extern "C" int get_preemption_level(void);
 #include "B2LBattery.h" /* B1L-0354: MAX77705 gauge and charger, read-only */
 #include "B2LHaptic.h"  /* B1L-0357: vibrator, fed by /dev/hakios-haptic */
 #include "B2LUsb.h"     /* B1L-0374: USB device side, read-only probe */
+#include "B2LMic.h"     /* B1L-0496: CS47L93 microphone codec over bit-banged SPI */
+#include "B2LMfc.h"     /* B1L-0496: MFC video decoder, read-only probe */
 extern "C" void hakios_mali_init(void);   /* bsd/dev/b2l_mali_core.c (G3) */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
@@ -402,6 +404,27 @@ extern "C" int64_t b2l_pmic_rtc_seconds(void)
     IOLog("B2L RTC: 20%02u-%02u-%02u %02u:%02u:%02u UTC -> %lld\n", d[6] & 0x7f, d[5] & 0x0f, d[4] & 0x1f,
         d[2] & 0x1f, d[1] & 0x7f, d[0] & 0x7f, t);
     return t;
+}
+
+/* B1L-0496: one byte of the S2MPS19 (type 1: its PMIC block, s2mps19-regulator.h) for the microphone's codec
+ * supply (B2LMic.h). func 0 read, 1 write. 0 on success, the value read in *v. */
+extern "C" int b2l_pmic_rw(uint32_t type, uint32_t reg, uint32_t func, uint8_t *v)
+{
+    static struct b2l_acpm a;
+    static bool ready;
+    if (!ready) {
+        a.sram = (volatile uint8_t *)ml_io_map(B2L_ACPM_SRAM_PA, B2L_ACPM_SRAM_SIZE);
+        a.mbox = (volatile uint8_t *)ml_io_map(B2L_ACPM_MBOX_PA, B2L_ACPM_MBOX_SIZE);
+        if (!a.sram || !a.mbox || b2l_acpm_parse_ch(&a, 2)) return -1;
+        a.reply = 1;
+        if (b2l_acpm_rd(&a, a.rx_front) < a.len) b2l_acpm_wr(&a, a.rx_rear, b2l_acpm_rd(&a, a.rx_front));
+        ready = true;
+    }
+    uint32_t c[4] = { (type & 0xf) << 8 | (reg & 0xff), (func & 0xff) | (uint32_t)*v << 8, 0, 0 };
+    if (b2l_acpm_xfer(&a, c)) return -2;
+    if ((c[1] >> 24) & 0xff) return -3;
+    if (func == 0) *v = (uint8_t)(c[1] >> 8);
+    return 0;
 }
 
 static void b2l_measure_all(const char *when, processor_t const procs[MAX_CPUS])
@@ -868,6 +891,8 @@ void B2LCPU::finishStartup(void *, wait_result_t)
         b2l_dvfs_start(procs);
         b2l_gpu_probe();
         b2l_audio_probe();
+        b2l_mic_probe();      /* B1L-0496: microphone codec, b2l_mic=0 off */
+        b2l_mfc_probe();      /* B1L-0496: hardware video decoder, read-only */
         b2l_battery_probe();
         /* G3 (B1L-0029): HakiOS-derived Mali service (bsd/dev/b2l_mali_core.c); its own thread, b2l_mali=0 off. */
         hakios_mali_init();

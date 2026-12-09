@@ -6,17 +6,22 @@
 #
 # Reads the decrypted 23G90 images in ~/Developer/s10-port/ipsw-23G90 and writes
 # beyond2lte-ios/out/ipsw/ios26-userdata.hfs.img. Touches no phone.
+# Another iOS (docs/ios27.md): IPSW_DIR (decrypted OS/SystemOS/AppOS.dmg already there), REPO, NAME (image name),
+# CACHE_SRC and CACHE_ORIG (translated and original dyld cache directories), e.g.
+#   sudo env IPSW_DIR=.../ipsw-24B119 REPO=.../beyond2lte-ios-refactor NAME=ios27-userdata \
+#     CACHE_SRC=.../static-work/out-ios27 CACHE_ORIG=.../static-work/orig-ios27 bash build-ios-root.sh
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
 user_home=$(eval echo "~${SUDO_USER:-$USER}")
 port="$user_home/Developer/s10-port"
-ipsw="$port/ipsw-23G90"
+ipsw="${IPSW_DIR:-$port/ipsw-23G90}"
 tools="$port/b1l-tools"
-repo="$port/beyond2lte-ios"
+repo="${REPO:-$port/beyond2lte-ios}"
 python="$user_home/Developer/tools/mamba/envs/s10/bin/python3"
 out="$repo/out/ipsw"
-image="$out/ios26-userdata.hfs.img"
-log="$out/build-ios-root.log"
+name="${NAME:-ios26-userdata}"
+image="$out/$name.hfs.img"
+log="$out/build-${NAME:+$NAME-}ios-root.log"
 
 mkdir -p "$out"
 # B1L-0250: an earlier image is kept, renamed with its date (nothing is deleted).
@@ -69,8 +74,8 @@ attach() {
 
 echo "== 1/7 create raw 32 GiB case-sensitive Journaled HFS+"
 hdiutil create -size 32g -layout NONE -fs "Case-sensitive Journaled HFS+" \
-  -volname B2LIOSROOT -type UDTO -o "$out/ios26-userdata.hfs"
-mv "$out/ios26-userdata.hfs.cdr" "$image"
+  -volname B2LIOSROOT -type UDTO -o "$out/$name.hfs"
+mv "$out/$name.hfs.cdr" "$image"
 chown "${SUDO_USER:-root}" "$image"
 
 echo "== 2/7 attach images"
@@ -99,8 +104,8 @@ echo "== 5b/7 PAC translation (as B1L-0011/0012 did on the old root)"
 # static-work/out-0250: the original cache translated by nc-static apply (PACGA ABI v2, stub islands; corecrypto
 # excluded) plus the two MediaServices NOPs (B1L-0011); compared with static-work/orig: 2 unexpected changes, both
 # those NOPs (static-work/compare-0250.txt). Written in place: same size, inode and owner.
-cache_src="$port/static-work/out-0250"
-cache_orig="$port/static-work/orig"
+cache_src="${CACHE_SRC:-$port/static-work/out-0250}"
+cache_orig="${CACHE_ORIG:-$port/static-work/orig}"
 nc="$tools/static-translate/nc-static"
 rel=private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
 [[ -d "$cache_src" && -d "$cache_orig" && -x "$nc" ]] || { echo "missing out-0250, orig or nc-static" >&2; exit 1; }
@@ -135,5 +140,5 @@ fsck_hfs -fn "$dev"
 cleanup; attached=()
 
 echo "== 7/7 hash"
-shasum -a 256 "$image" | tee "$out/ios26-userdata.hfs.img.sha256"
+shasum -a 256 "$image" | tee "$image.sha256"
 echo "done: $image"

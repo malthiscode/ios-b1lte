@@ -134,3 +134,13 @@ Scion-Project/hackios-xnu-kernel (S9, iOS 27) note aussi que `bluetoothd` d'iOS 
 | Bourse, App Store : chargement infini | Rien de décisif. `EntitlementsProviderErrorDomain 3001` et storefront AMS absent. | à analyser |
 | Captures d'écran absentes de Photos | Aucun fichier dans `DCIM`. assetsd : `failed (Operation not supported) to update class` (classe de protection des fichiers, que la racine HFS n'a pas). Le lien avec les captures n'est pas prouvé. | à analyser |
 | Calendrier tout noir | Aucune ligne de `MobileCal` pendant l'essai. | à analyser |
+
+### Icônes du Control Center réduites à leur bord (photo du propriétaire, 0494)
+
+Les symboles des modules (rotation, lampe, minuteur, calculatrice, appareil photo, enregistrement, scanner, lecture)
+n'ont que leur bord anti-crénelé, sans le plein blanc ; ceux du module de connexion (avion, Wi-Fi, Bluetooth) sont justes.
+SpringBoard a le GPU (`b2l_gpu_icons=1`) et dessine ces symboles avec RenderBox : `path_distance_fragment` pour le bord,
+`path_interior_fragment` pour l'intérieur, tous deux sur une cible RGBA16Float (format 115) sans mélange fixe. Le bord
+sort, l'intérieur non : c'est la passe d'intérieur qui est en cause. Elle n'est pas refusée (aucune ligne `B2L REFUSED`),
+donc son module n'est pas envoyé au Mac (`b2l_dump_module` ne part que sur un refus). Étape suivante : envoyer ce
+module au Mac et comparer son NIR avec ce que fait le shader d'Apple (lecture du tampon d'image, comptage d'enroulement).

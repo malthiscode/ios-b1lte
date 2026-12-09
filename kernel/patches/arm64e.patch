@@ -603,7 +603,7 @@ index d3cd6e8..e96e919 100644
  		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
  		break;
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
-index 0b68829..e6e86a3 100644
+index 0b68829..f5241d1 100644
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
 @@ -51,6 +51,9 @@
@@ -626,25 +626,27 @@ index 0b68829..e6e86a3 100644
  
  #if defined(__arm64__)
  #include <arm/cpu_data_internal.h>
-@@ -706,6 +712,17 @@ vm_shared_region_create(
+@@ -706,6 +712,19 @@ vm_shared_region_create(
  			size = SHARED_REGION_SIZE_ARM64;
  			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
  			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
-+#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(ARM64_BOARD_CONFIG_B2L)
 +			/*
 +			 * B2L (M4): the macOS 27 arm64e dyld cache spans ~7.18 GiB (0x180000000..0x34bb24000),
 +			 * more than SHARED_REGION_SIZE_ARM64 (6 GiB), so dyld cannot map it in the default region.
-+			 * Give macOS an 8 GiB shared region: base 0x180000000 + 0x200000000 = 0x380000000, below the
-+			 * 63 GiB user limit (0xFC0000000), leaving ~0.8 GiB of slide room (cache maxSlide 0x20000000).
-+			 * iOS keeps the 6 GiB macro. Base stays at 0x180000000, so no commpage/pmap boundary moves.
++			 * iOS 27 too (docs/ios27.md): 24B119 iPhone17,2 spans 0x18ffb4000 plus a 0x20000000 max slide;
++			 * hakios-xnu-kernel 0005-vm.patch made the same finding (7 GiB there).
++			 * An 8 GiB shared region: base 0x180000000 + 0x200000000 = 0x380000000, below the
++			 * 63 GiB user limit (0xFC0000000). iOS 26's smaller cache maps unchanged.
++			 * Base stays at 0x180000000, so no commpage/pmap boundary moves.
 +			 */
 +			size = 0x200000000ULL;
 +			pmap_nesting_size = 0x200000000ULL;
-+#endif /* XNU_TARGET_OS_OSX */
++#endif
  			break;
  #else
  		case CPU_TYPE_I386:
-@@ -849,13 +866,17 @@ vm_shared_region_create(
+@@ -849,13 +868,17 @@ vm_shared_region_create(
  		goto done;
  	}
  
@@ -669,7 +671,7 @@ index 0b68829..e6e86a3 100644
  
  	assert(!sub_map->disable_vmentry_reuse);
  	sub_map->is_nested_map = TRUE;
-@@ -1549,6 +1570,9 @@ vm_shared_region_map_file_setup(
+@@ -1549,6 +1572,9 @@ vm_shared_region_map_file_setup(
  		 */
  		if (shared_region->sr_slide == 0 && srfmp->slide != 0) {
  			shared_region->sr_slide = srfmp->slide;
@@ -679,7 +681,7 @@ index 0b68829..e6e86a3 100644
  		} else if (shared_region->sr_slide != 0 &&
  		    srfmp->slide != 0 &&
  		    shared_region->sr_slide != srfmp->slide) {
-@@ -3345,6 +3369,10 @@ vm_shared_region_slide_page_v3(
+@@ -3345,6 +3371,10 @@ vm_shared_region_slide_page_v3(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}
@@ -690,7 +692,7 @@ index 0b68829..e6e86a3 100644
  #endif /* __has_feature(ptrauth_calls) */
  		} else {
  			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
-@@ -3564,6 +3592,10 @@ vm_shared_region_slide_page_v5(
+@@ -3564,6 +3594,10 @@ vm_shared_region_slide_page_v5(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}

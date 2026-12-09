@@ -102,3 +102,21 @@ chaîne qu'iOS 26 : copie OS + cryptex, `prepare-ios-root.py`, cache traduit par
   relancés chacun ~315 fois (sortie propre au bout de 0,06 à 2 s). Leur coût sur la fluidité n'est pas mesuré.
   Au premier démarrage, `contextstored` a réessayé en boucle de créer `knowledgeC.db`, tant que
   `/var/mobile/Library/CoreDuet` n'existait pas ; le dossier existe maintenant.
+
+## Retours du propriétaire après 0493, et causes trouvées (2026-12-09)
+
+| Symptôme (propriétaire) | Cause, d'après les journaux et le code d'Apple | État |
+|---|---|---|
+| Bluetooth impossible à activer | `bluetoothd` plante à chaque lancement (`EXC_BAD_ACCESS` à 0x350). `b2l-bluetool` force sa plateforme Broadcom à des adresses de retour du `bluetoothd` d'iOS 26 (UUID `DA7ADF00…`) ; celui d'iOS 27 (`D7EEB6C7…`) ne correspond pas, la plateforme reste NULL. | v4 : sites d'iOS 27 (0x16 à +0x517f80), à tester |
+| Wi-Fi : le mot de passe est pris, la connexion ne finit jamais | IO80211 d'iOS 27 (`__dispatchAsyncAssocEvent` 0x28cd26b9c) lit le résultat d'une association à +532 et son drapeau à +536 ; le pilote écrivait ceux d'iOS 26 (+452, +456). | corrigé, à tester |
+| (même) | `SCAN_RESULT` et `CURRENT_NETWORK` font 2280 octets sous iOS 27 (Scion, `docs/ios27/WIFI.md`) ; le pilote n'en remplissait que 1164. | corrigé, à tester |
+| Réglages lents sur la page Wi-Fi | Réglages tués 3 fois par FrontBoard (`0x8badf00d`). Le rapport `.ips` (1 Mo, root) n'a pas pu être lu par la console USB. | cause inconnue |
+| Aucun son sur le haut-parleur, volume réglable | Le pilote reçoit les trames (`lost=0`), allume l'ampli (`amp=on`, pas de sourdine) et en joue des millions ; rien ne s'entend. | diagnostic `peak=` ajouté à `ios-stop` |
+| Captures d'écran absentes de Photos | Aucun fichier dans `/var/mobile/Media/DCIM` (pas de `100APPLE`). | à analyser |
+| Calendrier (et une autre app) restent noirs | Widgets du Calendrier : « Content load failed » dans WidgetRenderer ; l'app elle-même pas encore analysée. | à analyser |
+| Icônes en contours gris, sans plein blanc | Dessin GPU de SpringBoard (`docs/gpu/ARCHITECTURE.md`). | à faire |
+
+Scion-Project/hackios-xnu-kernel (S9, iOS 27) note aussi que `bluetoothd` d'iOS 27 utilise le « scan core » et le
+« LP core » d'Apple, absents de la BCM4361, puis redémarre (raison 701). Ils le règlent par des préférences
+(`com.apple.MobileBluetooth.debug` : `ScanCore/EnableScanCore` NO, `LowPowerCoreScan/DisableLowPowerCoreScan` YES).
+À appliquer ici seulement si la BCM4375 montre le même redémarrage.

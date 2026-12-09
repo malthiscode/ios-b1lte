@@ -1,25 +1,23 @@
 #!/bin/bash
-# Build the 32 GiB case-sensitive Journaled HFS+ iOS 26 root for the S10 port,
-# following beyond2lte-ios/docs/ios-userspace-root.md. Run with sudo:
+# Build the 32 GiB case-sensitive Journaled HFS+ iOS 27 (24B119) root for the S10 port (docs/ios27.md). Run with sudo:
 #
-#   sudo bash build-ios-root.sh
+#   sudo bash tools/host/build-ios-root.sh
 #
-# Reads the decrypted 23G90 images in ~/Developer/s10-port/ipsw-23G90 and writes
-# beyond2lte-ios/out/ipsw/ios26-userdata.hfs.img. Touches no phone.
-# Another iOS (docs/ios27.md): IPSW_DIR (decrypted OS/SystemOS/AppOS.dmg already there), REPO, NAME (image name),
-# CACHE_SRC and CACHE_ORIG (translated and original dyld cache directories), e.g.
-#   sudo env IPSW_DIR=.../ipsw-24B119 REPO=.../beyond2lte-ios-refactor NAME=ios27-userdata \
-#     CACHE_SRC=.../static-work/out-ios27 CACHE_ORIG=.../static-work/orig-ios27 bash build-ios-root.sh
+# Reads the iPhone17,2 27.2 24B119 IPSW in ~/Developer/s10-port/ipsw-24B119 (decrypted there on the first run) and the
+# dyld cache translated by nc-static apply (static-work/out-ios27, originals in static-work/orig-ios27); writes
+# out/ipsw/ios27-userdata.hfs.img of the repository holding this script. Touches no phone: the image goes to USERDATA
+# at 128 GiB with OFFSET_BLOCKS=32768 tools/host/flash-delta.sh (README.md).
+# Overrides: IPSW_DIR, REPO, NAME (image name), CACHE_SRC, CACHE_ORIG.
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
 user_home=$(eval echo "~${SUDO_USER:-$USER}")
 port="$user_home/Developer/s10-port"
-ipsw="${IPSW_DIR:-$port/ipsw-23G90}"
+ipsw="${IPSW_DIR:-$port/ipsw-24B119}"
 tools="$port/b1l-tools"
-repo="${REPO:-$port/beyond2lte-ios}"
+repo="${REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"
 python="$user_home/Developer/tools/mamba/envs/s10/bin/python3"
 out="$repo/out/ipsw"
-name="${NAME:-ios26-userdata}"
+name="${NAME:-ios27-userdata}"
 image="$out/$name.hfs.img"
 log="$out/build-${NAME:+$NAME-}ios-root.log"
 
@@ -36,18 +34,17 @@ exec > >(tee "$log") 2>&1
 
 echo "== 0/7 decrypted IPSW images"
 if [[ ! -f "$ipsw/OS.dmg" || ! -f "$ipsw/SystemOS.dmg" || ! -f "$ipsw/AppOS.dmg" ]]; then
-  src="$user_home/Downloads/iPhone17,2_26.6.2_23G90_Restore.ipsw"
+  src="$ipsw/iPhone17,2_27.2_24B119_Restore.ipsw"
   [[ -f "$src" ]] || { echo "missing $src" >&2; exit 1; }
-  mkdir -p "$ipsw"
-  unzip -o -q "$src" 094-95611-090.dmg.aea 094-96846-092.dmg.aea 094-96441-094.dmg -d "$ipsw"
-  for pair in "094-95611-090:OS" "094-96846-092:SystemOS"; do
+  unzip -o -q "$src" 141-09154-215.dmg.aea 141-08378-227.dmg.aea 141-08824-244.dmg -d "$ipsw"
+  for pair in "141-09154-215:OS" "141-08378-227:SystemOS"; do
     name=${pair%%:*}; dst=${pair##*:}
     head -c 65536 "$ipsw/$name.dmg.aea" > "$ipsw/$name.head"
     key=$("$python" -I "$tools/aea-key.py" "$ipsw/$name.head")
     aea decrypt -i "$ipsw/$name.dmg.aea" -o "$ipsw/$dst.dmg" -key-value "$key"
     rm -f "$ipsw/$name.head"
   done
-  mv "$ipsw/094-96441-094.dmg" "$ipsw/AppOS.dmg"
+  mv "$ipsw/141-08824-244.dmg" "$ipsw/AppOS.dmg"
   chown -R "${SUDO_USER:-root}" "$ipsw"
 fi
 ls -la "$ipsw"/OS.dmg "$ipsw"/SystemOS.dmg "$ipsw"/AppOS.dmg
@@ -101,14 +98,14 @@ echo "== 5/7 prepare-ios-root.py (dry run, apply, verify)"
 "$python" -I "$repo/scripts/prepare-ios-root.py" "$root" --verify
 
 echo "== 5b/7 PAC translation (as B1L-0011/0012 did on the old root)"
-# static-work/out-0250: the original cache translated by nc-static apply (PACGA ABI v2, stub islands; corecrypto
-# excluded) plus the two MediaServices NOPs (B1L-0011); compared with static-work/orig: 2 unexpected changes, both
-# those NOPs (static-work/compare-0250.txt). Written in place: same size, inode and owner.
-cache_src="${CACHE_SRC:-$port/static-work/out-0250}"
-cache_orig="${CACHE_ORIG:-$port/static-work/orig}"
+# static-work/out-ios27: the original 24B119 cache translated by nc-static apply (PACGA ABI v2, stub islands; corecrypto
+# excluded); compared with static-work/orig-ios27: 82/82 files, no unexpected change (docs/ios27.md).
+# Written in place: same size, inode and owner.
+cache_src="${CACHE_SRC:-$port/static-work/out-ios27}"
+cache_orig="${CACHE_ORIG:-$port/static-work/orig-ios27}"
 nc="$tools/static-translate/nc-static"
 rel=private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
-[[ -d "$cache_src" && -d "$cache_orig" && -x "$nc" ]] || { echo "missing out-0250, orig or nc-static" >&2; exit 1; }
+[[ -d "$cache_src" && -d "$cache_orig" && -x "$nc" ]] || { echo "missing $cache_src, $cache_orig or nc-static" >&2; exit 1; }
 n=0
 for f in "$cache_src"/dyld_shared_cache_arm64e*; do
   name=$(basename "$f"); dst="$root/$rel/$name"

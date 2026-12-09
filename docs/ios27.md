@@ -144,3 +144,14 @@ SpringBoard a le GPU (`b2l_gpu_icons=1`) et dessine ces symboles avec RenderBox 
 sort, l'intérieur non : c'est la passe d'intérieur qui est en cause. Elle n'est pas refusée (aucune ligne `B2L REFUSED`),
 donc son module n'est pas envoyé au Mac (`b2l_dump_module` ne part que sur un refus). Étape suivante : envoyer ce
 module au Mac et comparer son NIR avec ce que fait le shader d'Apple (lecture du tampon d'image, comptage d'enroulement).
+
+### Après 0495 (2026-12-09)
+
+- Haut-parleur : le son n'est plus haché avec le plug-in v3 (propriétaire). L'audio Bluetooth reste haché.
+- Météo : ne plante plus (tas GPU de 32 Mo), mais ne trouve aucun lieu.
+- Icônes du Control Center : inchangées. Les copies des shaders `path_*` vers `/private/tmp` échouent toutes
+  (« failed » : le bac à sable des apps l'interdit). Il faut les envoyer par la console USB (`b2l_dump_linked`).
+- Geometry Dash (OpenGL ES) : le jeu dessine et présente (`b2l-gl-app: present ... by the GPU`, trois IOSurfaces en
+  rotation), mais l'écran garde une image figée ; la bonne image n'apparaît que dans l'animation de fermeture. Piste :
+  backboardd ne relit pas une IOSurface déjà importée quand une autre app la réécrit.
+- Téléchargements Safari : toujours bloqués à la fin.

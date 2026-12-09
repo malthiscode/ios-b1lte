@@ -120,3 +120,17 @@ Scion-Project/hackios-xnu-kernel (S9, iOS 27) note aussi que `bluetoothd` d'iOS 
 « LP core » d'Apple, absents de la BCM4361, puis redémarre (raison 701). Ils le règlent par des préférences
 (`com.apple.MobileBluetooth.debug` : `ScanCore/EnableScanCore` NO, `LowPowerCoreScan/DisableLowPowerCoreScan` YES).
 À appliquer ici seulement si la BCM4375 montre le même redémarrage.
+
+### Après 0494 (2026-12-09)
+
+| Retour | Ce que montrent les journaux | État |
+|---|---|---|
+| Wi-Fi et Bluetooth | Fonctionnent comme sous iOS 26 (propriétaire). | réglé (0494) |
+| Son robotique (musique de Safari, sonnerie de test) | Le noyau reçoit toutes les trames sans perte ni resynchronisation (lecture de 12,87 s : 617 984 trames). Le défaut est donc avant le noyau. Le plug-in prend à chaque horodatage du fil temps réel le verrou des appels de propriétés ; HakiOS l'a retiré le 18 novembre. | plug-in v3 (HakiOS `common` f9ef8c6) avec un compteur des cycles sautés par le HAL, à tester |
+| Micro | Le S10 n'a pas de `/dev/hakios-mic` : aucun pilote de capture dans le noyau. Le plug-in v3 annonce les 4 canaux qu'iOS 27 attend. | pilote micro à écrire |
+| Safari : rendu des pages | CPU : le plug-in Metal refuse le GPU à `com.apple.WebKit.GPU` (pages blanches, B1L-0294), et le JIT est coupé. | constat |
+| Safari : téléchargement jamais terminé | `download failed: WebKitBlobResource Code=1`. | à analyser |
+| Météo : rien ne charge, plante | `HakiosMali: a buffer of 134217728 bytes cannot be entered into the GPU's address space`, puis `PANFROST_CREATE_BO failed (err=12)`, Metal inutilisable, SIGTRAP au bout de 4,5 s. Tous les programmes partagent un seul espace d'adresses GPU de 4 Go, et chacun y réserve 128 Mo pour son tas de tuiles (16 Mo réellement alloués). | à corriger (côté GPU) |
+| Bourse, App Store : chargement infini | Rien de décisif. `EntitlementsProviderErrorDomain 3001` et storefront AMS absent. | à analyser |
+| Captures d'écran absentes de Photos | Aucun fichier dans `DCIM`. assetsd : `failed (Operation not supported) to update class` (classe de protection des fichiers, que la racine HFS n'a pas). Le lien avec les captures n'est pas prouvé. | à analyser |
+| Calendrier tout noir | Aucune ligne de `MobileCal` pendant l'essai. | à analyser |

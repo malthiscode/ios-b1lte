@@ -56,6 +56,7 @@ b2l_menu_event(struct b2l_menu *menu, enum b2l_menu_key key, uint64_t now_ms)
     case B2L_KEY_SELECT:
         switch (menu->selected) {
         case B2L_MENU_BOOT: return B2L_ACT_BOOT;
+        case B2L_MENU_BOOT_IOS27: return B2L_ACT_BOOT_IOS27;   /* explicit choice only, like macOS */
         case B2L_MENU_BOOT_MACOS: return B2L_ACT_BOOT_MACOS;   /* only on an explicit choice, never the countdown */
         case B2L_MENU_HOLD: return B2L_ACT_HOLD;
         case B2L_MENU_RECOVERY: return B2L_ACT_RECOVERY;

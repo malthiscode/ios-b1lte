@@ -25,9 +25,9 @@ struct font { const unsigned char *bits; unsigned w, h; };
 static const struct font big = { &spleen_32_64[0][0], SPLEEN_32_64_W, SPLEEN_32_64_H };
 static const struct font small = { &spleen_16_32[0][0], SPLEEN_16_32_W, SPLEEN_16_32_H };
 
-static const char *const labels[B2L_MENU_COUNT] = { "Boot iOS", "Boot macOS", "Stay here", "Reboot to recovery", "Reboot" };
+static const char *const labels[B2L_MENU_COUNT] = { "Boot iOS", "Boot iOS 27", "Boot macOS", "Stay here", "Reboot to recovery", "Reboot" };
 static const char *const details[B2L_MENU_COUNT] = {
-    "Start iOS 26 now", "Start macOS 27 (test)", "Don't boot, wait in this menu", "Restart into TWRP (untested)", "Restart the phone",
+    "Start iOS 26 now", "Start iOS 27 (test)", "Start macOS 27 (test)", "Don't boot, wait in this menu", "Restart into TWRP (untested)", "Restart the phone",
 };
 
 static void put(const struct canvas *c, int x, int y, uint32_t color)
@@ -135,7 +135,7 @@ static void note_lines(const struct canvas *c, int x, int y, unsigned cols, cons
 void b2l_menu_render(uint32_t *pixels, uint32_t stride, uint32_t width, uint32_t height, const struct b2l_menu_view *v)
 {
     const struct canvas c = { pixels, stride, width, height };
-    const int margin = 96, cw = (int)width - 2 * margin, ch = 208, gap = 36, H = (int)height;
+    const int margin = 96, cw = (int)width - 2 * margin, ch = 176, gap = 24, H = (int)height;
     char line[64];
 
     for (uint32_t y = 0; y < height; y++)
@@ -156,12 +156,12 @@ void b2l_menu_render(uint32_t *pixels, uint32_t stride, uint32_t width, uint32_t
         /* B1L-0324: an icon at the left of each card, the text after it */
         int ix = margin + 40, iy = y + (ch - 128) / 2, tx = ix + 128 + 40;
         if (i == B2L_MENU_BOOT) icon(&c, ix, iy, icon_ios26, ICON_IOS26_SIZE);
-        else if (i == B2L_MENU_BOOT_MACOS) {}   /* no macOS icon yet: text only */
+        else if (i == B2L_MENU_BOOT_IOS27 || i == B2L_MENU_BOOT_MACOS) {}   /* no icon yet: text only */
         else if (i == B2L_MENU_HOLD) pause_sign(&c, ix, iy, 128, fill);
         else if (i == B2L_MENU_RECOVERY) icon(&c, ix, iy, icon_settings, ICON_SETTINGS_SIZE);
         else icon(&c, ix, iy, icon_reboot, ICON_REBOOT_SIZE);
-        text(&c, &big, 1, tx, y + 36, labels[i], TEXT);
-        text(&c, &small, 1, tx, y + 36 + (int)big.h + 16, details[i], sel ? DIM_SEL : DIM);
+        text(&c, &big, 1, tx, y + 24, labels[i], TEXT);
+        text(&c, &small, 1, tx, y + 24 + (int)big.h + 12, details[i], sel ? DIM_SEL : DIM);
         if (sel) text(&c, &big, 1, margin + cw - 64 - (int)big.w, y + (ch - (int)big.h) / 2, ">", TEXT);
     }
 
@@ -180,7 +180,7 @@ void b2l_menu_render(uint32_t *pixels, uint32_t stride, uint32_t width, uint32_t
         centered(&c, &big, 1, y, "Automatic boot is off", DIM);
     }
 
-    if (v->note) note_lines(&c, margin, H * 70 / 100, (unsigned)cw / big.w, v->note);
+    if (v->note) note_lines(&c, margin, H * 77 / 100, (unsigned)cw / big.w, v->note);
 
     static const char *const keys[3][2] = { { "Volume +/-", "move" }, { "Power", "select" }, { "Bixby", "stop the timer" } };
     int kx = margin + 64;

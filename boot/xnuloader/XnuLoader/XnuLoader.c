@@ -211,8 +211,9 @@ static EFI_STATUS ClaimExtraRam(VOID *Map,struct b2l_dt_config *Dt)
  return b2l_ram_validate(Dt->ram,Dt->ram_count,Dt->memory_base,Dt->memory_size)?EFI_COMPROMISED_DATA:EFI_SUCCESS;
 }
 
-STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
+STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, B2L_BOOT_CHOICE Os)
 {
+    BOOLEAN Macos = Os == B2L_CHOICE_BOOT_MACOS;
     EFI_STATUS Status;
     EFI_LOADED_IMAGE_PROTOCOL *Image;
     VOID *Kernel = NULL, *MemoryMap = NULL;
@@ -233,6 +234,7 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
         return EFI_UNSUPPORTED;
     }
     if (Macos) Print(L"B2L: macOS 27 test boot (second BOOT payload, USERDATA slice)\r\n");
+    if (Os == B2L_CHOICE_BOOT_IOS27) Print(L"B2L: iOS 27 test boot (iOS kernel, USERDATA slice 128+32 GiB)\r\n");
     Status = B2lLoadBootPayload(Macos ? 1 : 0, &Kernel, &KernelSize, Dt.random_seed, Dt.wifi_mac);
     if (!EFI_ERROR(Status)) {
         PayloadSeed = TRUE;
@@ -316,6 +318,14 @@ STATIC EFI_STATUS B2lBootXnu(EFI_HANDLE ImageHandle, BOOLEAN Macos)
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
                 "rd=b2l-userdata b2l_root_off_gib=64 b2l_root_gib=64 b2l_root_rw=1 ignition_level=0 b2l_unsealed_root=1 b2l_arm64e_compat=1 "
                 "b2l_pacga_pair=1 cs_enforcement_disable=1 b2l_system_log=1 b2l_diag=1 exception_log_max_pid=4096");
+    else if (Os == B2L_CHOICE_BOOT_IOS27)
+        /* iOS 27: same kernel and arguments as iOS 26, its own HFS slice of USERDATA right after macOS (docs/ios27.md).
+         * No b2l_native_cache: that store on SYSTEM keeps one root identity, iOS 26's. */
+        AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
+                "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
+                "rd=b2l-userdata b2l_root_off_gib=128 b2l_root_gib=32 b2l_root_rw=1 b2l_unsealed_root=1 b2l_arm64e_compat=1 b2l_pacga_pair=1 cs_enforcement_disable=1 "
+                "launchd_unsecure_cache=1 b2l_system_log=1 b2l_diag=1 b2l_userspace_bootstrap=1 exception_log_max_pid=4096 b2l_gpu_icons=1"
+                B2L_FB_LOGICAL_ARGS);
     else
     AsciiStrCpyS(Args->command_line, sizeof(Args->command_line),
                 "-v debug=0x14e serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam "
@@ -394,7 +404,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     (VOID)SystemTable;
     for (;;) {
         B2L_BOOT_CHOICE Choice = B2lBootMenu(Note, Failed);
-        EFI_STATUS Status = B2lBootXnu(ImageHandle, Choice == B2L_CHOICE_BOOT_MACOS);    /* returns only on a failure before ExitBootServices */
+        EFI_STATUS Status = B2lBootXnu(ImageHandle, Choice);    /* returns only on a failure before ExitBootServices */
         B2lBootFailed(Status);
         if (gST->ConIn == NULL) return Status;          /* no keypad: hand back to the firmware as before */
         Note = "The last boot failed (see the message shown before this menu). Automatic boot is off.";

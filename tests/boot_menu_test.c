@@ -23,12 +23,14 @@ main(void)
     assert(b2l_menu_event(&m, B2L_KEY_UP, 100) == B2L_ACT_REDRAW && m.selected == B2L_MENU_REBOOT && !m.counting);
     assert(b2l_menu_event(&m, B2L_KEY_NONE, 60000) == B2L_ACT_NONE);      /* no boot after a key */
     assert(b2l_menu_event(&m, B2L_KEY_DOWN, 200) == B2L_ACT_REDRAW && m.selected == B2L_MENU_BOOT);
-    assert(b2l_menu_event(&m, B2L_KEY_DOWN, 360) == B2L_ACT_REDRAW && m.selected == B2L_MENU_BOOT_MACOS);
-    assert(b2l_menu_event(&m, B2L_KEY_SELECT, 370) == B2L_ACT_BOOT_MACOS);
-    assert(b2l_menu_event(&m, B2L_KEY_DOWN, 540) == B2L_ACT_REDRAW && m.selected == B2L_MENU_HOLD);
-    assert(b2l_menu_event(&m, B2L_KEY_SELECT, 560) == B2L_ACT_HOLD);
-    assert(b2l_menu_event(&m, B2L_KEY_DOWN, 700) == B2L_ACT_REDRAW && m.selected == B2L_MENU_RECOVERY);
-    assert(b2l_menu_event(&m, B2L_KEY_SELECT, 800) == B2L_ACT_RECOVERY);
+    assert(b2l_menu_event(&m, B2L_KEY_DOWN, 360) == B2L_ACT_REDRAW && m.selected == B2L_MENU_BOOT_IOS27);
+    assert(b2l_menu_event(&m, B2L_KEY_SELECT, 365) == B2L_ACT_BOOT_IOS27);
+    assert(b2l_menu_event(&m, B2L_KEY_DOWN, 520) == B2L_ACT_REDRAW && m.selected == B2L_MENU_BOOT_MACOS);
+    assert(b2l_menu_event(&m, B2L_KEY_SELECT, 530) == B2L_ACT_BOOT_MACOS);
+    assert(b2l_menu_event(&m, B2L_KEY_DOWN, 680) == B2L_ACT_REDRAW && m.selected == B2L_MENU_HOLD);
+    assert(b2l_menu_event(&m, B2L_KEY_SELECT, 690) == B2L_ACT_HOLD);
+    assert(b2l_menu_event(&m, B2L_KEY_DOWN, 840) == B2L_ACT_REDRAW && m.selected == B2L_MENU_RECOVERY);
+    assert(b2l_menu_event(&m, B2L_KEY_SELECT, 900) == B2L_ACT_RECOVERY);
     assert(b2l_menu_event(&m, B2L_KEY_DOWN, 1000) == B2L_ACT_REDRAW && m.selected == B2L_MENU_REBOOT);
     assert(b2l_menu_event(&m, B2L_KEY_SELECT, 1100) == B2L_ACT_REBOOT);
     assert(b2l_menu_event(&m, B2L_KEY_DOWN, 1300) == B2L_ACT_REDRAW && m.selected == B2L_MENU_BOOT);
@@ -40,9 +42,9 @@ main(void)
     assert(b2l_menu_event(&m, B2L_KEY_DOWN, 1000) == B2L_ACT_REDRAW && m.selected == 1);
     assert(b2l_menu_event(&m, B2L_KEY_DOWN, 1149) == B2L_ACT_NONE && m.selected == 1);
     assert(b2l_menu_event(&m, B2L_KEY_UP, 1150) == B2L_ACT_REDRAW && m.selected == 0);
-    assert(b2l_menu_event(&m, B2L_KEY_UP, 1301) == B2L_ACT_REDRAW && m.selected == 4);
+    assert(b2l_menu_event(&m, B2L_KEY_UP, 1301) == B2L_ACT_REDRAW && m.selected == 5);
     /* A clock that goes backwards is not a bounce: the key is taken rather than blocked until the clock catches up. */
-    assert(b2l_menu_event(&m, B2L_KEY_UP, 10) == B2L_ACT_REDRAW && m.selected == 3);
+    assert(b2l_menu_event(&m, B2L_KEY_UP, 10) == B2L_ACT_REDRAW && m.selected == 4);
 
     /* BACK only stops the countdown. */
     b2l_menu_init(&m, B2L_MENU_HOLD, 5000, B2L_START_NORMAL, 0);
@@ -67,6 +69,10 @@ main(void)
     b2l_menu_init(&m, B2L_MENU_BOOT, 5000, B2L_START_NORMAL, 0);
     m.default_macos = 1;
     assert(b2l_menu_event(&m, B2L_KEY_SELECT, 100) == B2L_ACT_BOOT && !m.counting);
+
+    /* A remembered iOS 27 choice only places the cursor too: the countdown never boots it. */
+    b2l_menu_init(&m, B2L_MENU_BOOT_IOS27, 5000, B2L_START_NORMAL, 0);
+    assert(m.selected == B2L_MENU_BOOT_IOS27 && b2l_menu_event(&m, B2L_KEY_NONE, 5000) == B2L_ACT_BOOT);
 
     /* An out-of-range remembered value falls back to boot. */
     b2l_menu_init(&m, 77, 5000, B2L_START_NORMAL, 0);

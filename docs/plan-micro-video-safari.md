@@ -113,3 +113,22 @@ l'IPSW (`OS.dmg`, `RenderBox.framework/default.metallib`, jamais commité). Une 
 traduit bien) ; `fract(y)` est la couverture du bord. Le signe des enroulements ne compte donc pas, et les deux
 correctifs n'y pouvaient rien. Restent à mesurer sur le téléphone : que la passe `path_interior` (triangles instanciés,
 masque vert, addition) écrit bien dans la cible 1, et ce que le framebuffer fetch de la cible 1 relit.
+
+### Mesure de 0499 (`B2L COV`, Metal v185)
+
+Après un redémarrage de SpringBoard et l'ouverture du Centre de contrôle, pour chaque forme (cibles 844x299 et 689x298,
+en RG16Float) :
+
+| Moment | Pixels non nuls | Pixels ≥ 0,99 | Min | Max |
+|---|---|---|---|---|
+| avant `path_distance` | 0 | 0 | 0 | 0 |
+| après `path_distance` | 237 120 | 0 | 0,0039 | 0,5 |
+| après `path_interior` | 237 120 | 121 886 | 0,0039 | 1,5 |
+| après `accumulator_color` | 0 | 0 | 0 | 0 |
+
+La couverture est juste avant la dernière passe : bord entre 0 et 0,5, intérieur 1 à 1,5. La passe
+`accumulator_color_fragment` la relit puis la remet à 0 (attendu). Dans `accumulator_shape`, tous les modes donnent 1
+pour une couverture de 1 : si l'intérieur sort vide, la faute est dans ce que cette passe relit (framebuffer fetch de la
+cible 1) ou dans `composite`. Les lignes ne disent pas quel processus dessine ; les icônes du Centre de contrôle passent
+peut-être par iconservicesagent (`accumulator_coverage_fragment`). Prochaine mesure : la couleur écrite par
+l'accumulateur (cible 0) aux pixels intérieurs et aux pixels de bord, avec le nom du processus.

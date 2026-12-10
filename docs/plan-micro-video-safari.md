@@ -102,3 +102,14 @@ Panfrost ne mélange aucun format flottant en matériel (`panfrost_blendable_for
 
 RG32Float est stocké en RG16Float (`pixel_format()` d'`air_metal.c`, boot-arg `b2l_rg32f=1` pour revenir), Metal v184,
 noyau 0498. SYSTEM et BOOT flashés et relus, téléphone laissé sous TWRP. Journal de 0497 : `out/logs/kernel-0497-ios27.log`.
+
+### Icônes après 0498 (propriétaire : « toujours »)
+
+Ni le sens des faces (0497) ni RG16Float (0498) ne remplissent les symboles. Les shaders de RenderBox sont lisibles dans
+l'IPSW (`OS.dmg`, `RenderBox.framework/default.metallib`, jamais commité). Une icône se fait en trois passes :
+`path_interior` (somme des ±1 dans le vert de la cible 1), `path_distance` (max du bord), puis
+`accumulator_color_fragment`, qui relit la cible 1 par framebuffer fetch. Dans `accumulator_shape` (mode 2) :
+`floor(y)` est le nombre d'enroulements, testé par `air.convert.u.i1.f.f32` (≠ 0, que notre `air_intrinsics.c`
+traduit bien) ; `fract(y)` est la couverture du bord. Le signe des enroulements ne compte donc pas, et les deux
+correctifs n'y pouvaient rien. Restent à mesurer sur le téléphone : que la passe `path_interior` (triangles instanciés,
+masque vert, addition) écrit bien dans la cible 1, et ce que le framebuffer fetch de la cible 1 relit.

@@ -1119,6 +1119,24 @@ pixel_format(unsigned mtl)
 {
    if (mtl >= 40 && mtl <= 43 && !packed16_served())
       return NULL;
+   /* B2L (B1L-0498): RG32Float stored as RG16Float. iOS 27's RenderBox sums its paths' winding (+1/-1, additive
+    * blend, green only) and keeps their edge (max blend) in an RG32Float target; the Mali blends no float format in
+    * hardware and its blend shader over 32-bit floats is the suspect for the hollow Control Center symbols. Winding
+    * counts and coverage fit half floats exactly. shortcut: CPU uploads and readbacks of such a texture would see
+    * 4-byte pixels where Metal says 8; none seen yet. Boot-arg b2l_rg32f=1 keeps true RG32Float. */
+   if (mtl == 105) {
+      static int half = -1;
+      static const struct rwa_pixel_format as_half = { 105, "MTLPixelFormatRG32Float (as RG16Float)",
+                                                       PIPE_FORMAT_R16G16_FLOAT };
+      if (half < 0) {
+         char args[1024] = "";
+         size_t len = sizeof(args) - 1;
+         (void)sysctlbyname("kern.bootargs", args, &len, NULL, 0);
+         half = strstr(args, "b2l_rg32f=1") == NULL;
+      }
+      if (half)
+         return &as_half;
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(rwa_pixel_formats); i++)
       if (rwa_pixel_formats[i].mtl == mtl)
          return &rwa_pixel_formats[i];

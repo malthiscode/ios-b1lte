@@ -7322,6 +7322,55 @@ out:
    return rc;
 }
 
+/* B2L (B1L-0499, diagnostic): what RenderBox's coverage target (colour attachment 1) holds around each path draw and
+ * before the accumulator reads it. iOS 27's Control Center symbols keep their edge and lose their fill; this says
+ * which pass loses it. Green channel (RenderBox writes y only): pixels, non-zero, >= 0.99 in magnitude, min, max.
+ * Boot-arg b2l_covprobe=0 turns it off; at most 80 lines a process. */
+static void
+b2l_cov_probe(struct pipe_context *pipe, struct pipe_surface *s, const char *fname, const char *when)
+{
+   static int on = -1, lines;
+   if (on < 0) {
+      char args[1024] = "";
+      size_t len = sizeof(args) - 1;
+      (void)sysctlbyname("kern.bootargs", args, &len, NULL, 0);
+      on = strstr(args, "b2l_covprobe=0") == NULL;
+   }
+   if (!on || !s || !s->texture || lines >= 80)
+      return;
+   enum pipe_format f = s->texture->format;
+   if (f != PIPE_FORMAT_R16G16_FLOAT && f != PIPE_FORMAT_R32G32_FLOAT)
+      return;
+   unsigned w = u_minify(s->texture->width0, s->u.tex.level), h = u_minify(s->texture->height0, s->u.tex.level);
+   struct pipe_transfer *t = NULL;
+   const uint8_t *m = pipe_texture_map(pipe, s->texture, s->u.tex.level, s->u.tex.first_layer, PIPE_MAP_READ,
+                                       0, 0, w, h, &t);
+   if (!m)
+      return;
+   unsigned nz = 0, full = 0;
+   float lo = 0, hi = 0;
+   for (unsigned y = 0; y < h; y++) {
+      const uint8_t *row = m + (size_t)y * t->stride;
+      for (unsigned x = 0; x < w; x++) {
+         float g = f == PIPE_FORMAT_R16G16_FLOAT ? _mesa_half_to_float(((const uint16_t *)row)[2 * x + 1])
+                                                 : ((const float *)row)[2 * x + 1];
+         if (g != 0.0f) {
+            nz++;
+            if (g >= 0.99f || g <= -0.99f)
+               full++;
+            lo = nz == 1 || g < lo ? g : lo;
+            hi = nz == 1 || g > hi ? g : hi;
+         }
+      }
+   }
+   pipe_texture_unmap(pipe, t);
+   char line[200];
+   int n = snprintf(line, sizeof(line), "B2L COV: %s %s: %ux%u %s nonzero %u full %u min %g max %g", fname, when,
+                    w, h, util_format_short_name(f), nz, full, lo, hi);
+   (void)sysctlbyname("kern.hakios.say", NULL, NULL, line, (size_t)MIN2(n, (int)sizeof(line) - 1));
+   lines++;
+}
+
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
@@ -7881,7 +7930,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .count = draw->vertex_count,
          .index_bias = index_size ? draw->base_vertex : 0,
       };
+      bool b2l_cov = draw->color_count > 1 && (strncmp(fname, "path_", 5) == 0 ||
+                                              strncmp(fname, "accumulator_", 12) == 0);
+      if (b2l_cov)
+         b2l_cov_probe(pipe, surf[1], fname, "before");
       pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
+      if (b2l_cov)
+         b2l_cov_probe(pipe, surf[1], fname, "after");
    }
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn

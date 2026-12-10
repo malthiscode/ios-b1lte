@@ -97,3 +97,8 @@ Le remplissage est donc la somme des ±1 dans le canal vert d'une cible RG32Floa
 Panfrost ne mélange aucun format flottant en matériel (`panfrost_blendable_formats` n'en a pas) : il passe par un
 « blend shader » qui relit la cible. C'est la piste suivante : vérifier sur le téléphone, avec un dessin de test
 (`metal_drv_test.m`), qu'une addition dans RG32Float avec le masque vert donne bien la somme. Non vérifié.
+
+### B1L-0498 (flashé, pas encore démarré)
+
+RG32Float est stocké en RG16Float (`pixel_format()` d'`air_metal.c`, boot-arg `b2l_rg32f=1` pour revenir), Metal v184,
+noyau 0498. SYSTEM et BOOT flashés et relus, téléphone laissé sous TWRP. Journal de 0497 : `out/logs/kernel-0497-ios27.log`.

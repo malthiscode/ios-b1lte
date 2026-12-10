@@ -6972,8 +6972,22 @@ rwa_render_create(struct rwa_device *device,
     * util_framebuffer_get_num_samples) and emits with emit_msaa. So this bit is the
     * honest state for a multisample pass and not the thing that turns multisampling on.
     */
+   /* B2L (B1L-0496): the viewport's y scale is negative (below), which turns every triangle's winding over; Mesa's
+    * state tracker flips front_ccw in the same breath (st_atom_rasterizer.c, fb_orientation), this did not. So
+    * Metal's front faces (Clockwise, its default) read as back faces, and RenderBox's path_interior_fragment, which
+    * adds +1 or -1 by front_facing, wrote -1 inside every iOS 27 symbol: the fill vanished, the edge stayed.
+    * shortcut: -setFrontFacingWinding: is still ignored (Clockwise assumed), plumb it once a CounterClockwise user shows.
+    * Boot-arg b2l_front_ccw=0 puts the old state back. */
+   static int b2l_front_ccw = -1;
+   if (b2l_front_ccw < 0) {
+      char args[1024] = "";
+      size_t len = sizeof(args) - 1;
+      (void)sysctlbyname("kern.bootargs", args, &len, NULL, 0);
+      b2l_front_ccw = strstr(args, "b2l_front_ccw=0") == NULL;
+   }
    render->rast = device->pipe->create_rasterizer_state(device->pipe,
       &(struct pipe_rasterizer_state){
+         .front_ccw = b2l_front_ccw,
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
          .multisample = samples > 1, .scissor = 1 /* B2L (B1L-0099) */ });

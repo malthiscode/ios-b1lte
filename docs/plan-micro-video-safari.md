@@ -82,3 +82,18 @@ Le S9 de Scion a exactement la même topologie : DMIC1 sur IN3L, MICBIAS1A, UAIF
 - Icônes : les shaders `path_*` de SpringBoard sont arrivés par la console. `path_interior_fragment` écrit
   (0, ±1 selon `front_facing`) dans la cible 1, `path_distance_fragment` (0, couverture du bord). Le correctif du sens
   des faces est dans 0497 / Metal v183.
+
+### Icônes après 0497 (propriétaire : « Toujours pas réglé »)
+
+Le jeu v183 est bien chargé (noyau et bundle `B2LMetalv183`), le sens des faces n'était donc pas la seule cause.
+Ce que disent les `B2L PIPESHAPE` de SpringBoard et d'iconservicesagent pour les deux passes :
+
+| Passe | Cible 1 | Mélange | Masque | Opération |
+|---|---|---|---|---|
+| `path_interior_fragment` | format 105 (RG32Float) | oui, 1/1 | 4 (vert seul) | addition (0) |
+| `path_distance_fragment` | format 105 (RG32Float) | oui, 1/1 | 4 (vert seul) | max (4) |
+
+Le remplissage est donc la somme des ±1 dans le canal vert d'une cible RG32Float, et le bord un max dans le même canal.
+Panfrost ne mélange aucun format flottant en matériel (`panfrost_blendable_formats` n'en a pas) : il passe par un
+« blend shader » qui relit la cible. C'est la piste suivante : vérifier sur le téléphone, avec un dessin de test
+(`metal_drv_test.m`), qu'une addition dans RG32Float avec le masque vert donne bien la somme. Non vérifié.

@@ -69,3 +69,16 @@ Le S9 de Scion a exactement la même topologie : DMIC1 sur IN3L, MICBIAS1A, UAIF
   `b2l_mfc=2` lit aussi les registres de version si le domaine est allumé.
 - Safari : Metal v182 rend le GPU à `com.apple.WebKit.GPU` (`b2l_gpu_webkit=0` le retire) et envoie dans le journal
   les shaders `path_*` de SpringBoard (icônes du Centre de contrôle).
+
+### Résultats de 0496 (journal `out/logs/kernel-0496-ios27.log`)
+
+- Micro, étape 1 : S-Boot laisse `gpp0` en entrée (fonction 0, pas SPI), le codec en reset (`gpg1-0` bas) et LDO18M
+  éteint (L18CTRL 0x28 : 1,2 V réglé, enable 0).
+- Micro, étape 2 : LDO18M allumé, reset relâché, le registre 0 répond **0x6371** (CS47L92/93), le registre 1 0x0001.
+  Les broches du SPI piloté à la main sont donc les bonnes. Tout a été remis comme avant.
+- MFC : `pd-mfc` conf=1 status=1. Le test « allumé » de `B2LMfc.h` vient du S9 ([3:0] = 0xF) et dit « off » ; sur le
+  9820, B2LAudio.h lit le bit 0 seul pour `pd-aud`. À trancher avant `b2l_mfc=2` (une lecture d'un bloc sans horloge
+  peut bloquer le bus).
+- Icônes : les shaders `path_*` de SpringBoard sont arrivés par la console. `path_interior_fragment` écrit
+  (0, ±1 selon `front_facing`) dans la cible 1, `path_distance_fragment` (0, couverture du bord). Le correctif du sens
+  des faces est dans 0497 / Metal v183.

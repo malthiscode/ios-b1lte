@@ -29,6 +29,8 @@ static volatile uint8_t *i2c;
 static uint32_t timeout_us = 100000;
 static uint8_t last_command;
 static unsigned transfer_logs;
+static const char *last_stage = "not started";
+static uint64_t events_read, events_posted, transfers_failed;
 
 static struct {
 	bool down;
@@ -176,6 +178,7 @@ start_chip(void)
 		}
 	}
 	timeout_us = 20000;
+	last_stage = stage;
 	hakios_say("sec_ts: %s (boot 0x%x integrity 0x%x id %02x%02x%02x%02x%02x)\n", stage, boot, integrity, id[0], id[1],
 	    id[2], id[3], id[4]);
 	quiesce();
@@ -189,9 +192,11 @@ event(const uint8_t *e)
 	unsigned action = (e[0] >> 6) & 3, id = (e[0] >> 2) & 0xf, type = ((e[6] >> 6) << 2) | (e[7] >> 6);
 	uint32_t x = ((uint32_t)e[1] << 4) | (e[3] >> 4), y = ((uint32_t)e[2] << 4) | (e[3] & 0xf);
 
+	events_read++;
 	if ((e[0] & 3) != 0 || id == 0 || action == 0) {
 		return;
 	}
+	events_posted++;
 	x = (x > COORD_MAX ? COORD_MAX : x) * 65535 / COORD_MAX;
 	y = (y > COORD_MAX ? COORD_MAX : y) * 65535 / COORD_MAX;
 	if (action == 3) {                              /* release */
@@ -232,9 +237,18 @@ static void
 sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	unsigned attempts = 0, failures = 0;
+	uint32_t panic_s = 0;
+	uint64_t start = now_us();
 	bool ready = false;
 
+	/* sec_ts_panic=S: after S seconds, a panic that says how the touch screen went (the log is then kept) */
+	PE_parse_boot_argn("sec_ts_panic", &panic_s, sizeof(panic_s));
 	for (;;) {
+		if (panic_s != 0 && now_us() - start > (uint64_t)panic_s * 1000000) {
+			panic("sec_ts_panic: stage %s, ready %d, attempts %u, events read %llu posted %llu, transfers failed %llu, "
+			    "timings 0x%x 0x%x ctrl 0x%x", last_stage, ready, attempts, events_read, events_posted, transfers_failed,
+			    r(0x60), r(0x64), r(0));
+		}
 		if (!ready) {
 			if (attempts < 4) {
 				attempts++;
@@ -261,6 +275,9 @@ sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 					event(events[i]);
 				}
 			}
+		}
+		if (!ok) {
+			transfers_failed++;
 		}
 		if (ok) {
 			failures = 0;

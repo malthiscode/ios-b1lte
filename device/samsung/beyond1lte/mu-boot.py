@@ -25,6 +25,11 @@ def main():
     a.add_argument('--out', type=Path, required=True)
     a.add_argument('--clang', default='clang')
     a.add_argument('--objcopy', default='llvm-objcopy')
+    a.add_argument('--entry', action='append', default=[], metavar='NAME=TEXT',
+                   help='an entry added to the payload (usb=: the loader stays and takes fastboot commands)')
+    a.add_argument('--cmdline-add', default='', metavar='ARGS', help='boot arguments added to the payload\'s cmdline')
+    a.add_argument('--file', action='append', default=[], metavar='NAME=PATH',
+                   help='the payload entry NAME (ramdisk, resident, ...) made of this file, replaced or added')
     a = a.parse_args()
 
     fd = a.fd.read_bytes()
@@ -41,9 +46,22 @@ def main():
             at = src.find(struct.pack('<I', PAYLOAD_MAGIC), at + 1)
     else:
         sys.exit('no XNUP payload in ' + str(a.payload_from))
-    payload = src[at:at + 8 + size]
+    entries = payload_entries(src[at:at + 8 + size])
     if 'kernel' not in names:
         sys.exit('the payload has no kernel: ' + ', '.join(names))
+    if a.cmdline_add:
+        entries = [(n, (d.rstrip(b'\0') + b' ' + a.cmdline_add.encode() + b'\0') if n == 'cmdline' else d)
+                   for n, d in entries]
+    for f in a.file:
+        name, _, path = f.partition('=')
+        data = Path(path).read_bytes()
+        entries = [e for e in entries if e[0] != name] + [(name, data)]
+    for e in a.entry:
+        name, _, text = e.partition('=')
+        entries.append((name, text.encode() + b'\0' if text else b''))
+    body = b''.join(struct.pack('<16sII', n.encode(), len(d), 0) + d + bytes(-len(d) % 16) for n, d in entries)
+    payload = struct.pack('<II', PAYLOAD_MAGIC, len(body)) + body
+    names = [n for n, _ in entries]
 
     work = a.out.parent / 'mu-boot-parts'
     work.mkdir(parents=True, exist_ok=True)

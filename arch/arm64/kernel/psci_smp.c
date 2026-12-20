@@ -121,7 +121,7 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
                     "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 	}
-	return (int64_t)x0;
+	return (int64_t)(int32_t)x0;   /* (PSCI answers in 32 bits: Samsung's 0.1 leaves the upper half of x0 clear) */
 }
 
 static const char *psci_error(int64_t status);
@@ -150,12 +150,48 @@ psci_error(int64_t status)
 	return (status <= 0 && status > -(int64_t)(sizeof(names) / sizeof(names[0]))) ? names[-status] : "?";
 }
 
+/*
+ * The number the firmware's PSCI knows each core by, where it is not the core's MPIDR (Samsung's Exynos 9820:
+ * 0 .. 5 and 0x100, 0x101, while the cores read 0x000 .. 0x500 and 0x100, 0x101): "psci-id" beside "reg" in the
+ * loader's /cpus/cpuN. A core without one is known by its MPIDR.
+ */
+static struct { uint32_t reg, psci; } psci_smp_ids[MAX_CPUS];
+static unsigned psci_smp_id_count;
+
+static uint64_t
+psci_target(uint32_t phys_id)
+{
+	for (unsigned i = 0; i < psci_smp_id_count; i++) {
+		if (psci_smp_ids[i].reg == phys_id) {
+			return psci_smp_ids[i].psci;
+		}
+	}
+	return phys_id;
+}
+
 void
 psci_smp_init(void)
 {
 	DTEntry chosen;
 	void const *prop;
 	unsigned int size;
+
+	psci_smp_id_count = 0;          /* (called again: read anew, not added to) */
+	for (unsigned i = 0; i < MAX_CPUS && i < 10; i++) {
+		char path[16] = "/cpus/cpu0";
+		DTEntry cpu;
+		void const *reg, *id;
+		unsigned int reg_size, id_size;
+
+		path[9] = (char)('0' + i);
+		if (SecureDTLookupEntry(NULL, path, &cpu) == kSuccess &&
+		    SecureDTGetProperty(cpu, "reg", &reg, &reg_size) == kSuccess && reg_size == sizeof(uint32_t) &&
+		    SecureDTGetProperty(cpu, "psci-id", &id, &id_size) == kSuccess && id_size == sizeof(uint32_t)) {
+			memcpy(&psci_smp_ids[psci_smp_id_count].reg, reg, sizeof(uint32_t));
+			memcpy(&psci_smp_ids[psci_smp_id_count].psci, id, sizeof(uint32_t));
+			psci_smp_id_count++;
+		}
+	}
 
 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
 	    SecureDTGetProperty(chosen, "psci-method", &prop, &size) == kSuccess &&
@@ -267,9 +303,9 @@ psci_smp_start_cpu(int cpu)
 		loader_log_line(line);
 	}
 	if (psci_smp_loader_entry != 0) {
-		status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
+		status = psci_call(PSCI_CPU_ON, psci_target(phys_id), psci_smp_loader_entry, entry);
 	} else {
-		status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
+		status = psci_call(PSCI_CPU_ON, psci_target(phys_id), entry, 0);
 	}
 	if (status != 0) {
 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
@@ -442,7 +478,7 @@ psci_smp_stop_others(void)
 		while (now < deadline) {
 			if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) {
 				/* it has said it is going; the firmware knows when it has gone (if it can tell at all) */
-				int64_t state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
+				int64_t state = psci_call(PSCI_AFFINITY_INFO, psci_target(cdp->cpu_phys_id), 0, 0);
 
 				if (state == PSCI_AFFINITY_OFF || state < 0) {
 					break;
@@ -451,7 +487,7 @@ psci_smp_stop_others(void)
 			now = mach_absolute_time();
 		}
 		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
-		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
+		    psci_call(PSCI_AFFINITY_INFO, psci_target(cdp->cpu_phys_id), 0, 0) != PSCI_AFFINITY_OFF) {
 			psci_smp_note(" did not stop: it is left running\n", cpu);
 		}
 	}
@@ -578,7 +614,7 @@ psci_smp_sleep_boot_cpu(void)
 			;
 		}
 		do {
-			state = psci_call(PSCI_AFFINITY_INFO, other->cpu_phys_id, 0, 0);
+			state = psci_call(PSCI_AFFINITY_INFO, psci_target(other->cpu_phys_id), 0, 0);
 		} while (state != PSCI_AFFINITY_OFF && state >= 0 && psci_sleep_counter() < until);
 		if (state != PSCI_AFFINITY_OFF && state >= 0) {
 			others_on++;

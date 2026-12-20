@@ -1,0 +1,3 @@
+# phone_first on every core the board lists: the next run after phone_first, once Darwin has come up on one core.
+include phone_first
+cpus=8

@@ -48,7 +48,36 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 		status = (int64_t)smc_call(function, a1, a2, NULL, NULL);
 		smc_x3 = 0;
 	}
-	return status;
+	/* PSCI's results are 32-bit numbers: a firmware that leaves the upper half of x0 clear (Samsung's PSCI 0.1 on the
+	 * S10: 0xFFFFFFFF for NOT_SUPPORTED) is read as the negative number it means */
+	return (int64_t)(int32_t)status;
+}
+
+/* a core's MPIDR, its number, and the number the firmware's PSCI knows it by: the board's table (core_table), or the
+ * number in core_shift's field of MPIDR, which PSCI takes as it is */
+static uint64_t
+core_mpidr(const struct platform *p, int core)
+{
+	return p->core_table ? p->core_mpidr[core] : (uint64_t)core << p->core_shift;
+}
+
+static int
+core_of(const struct platform *p, uint64_t mpidr)
+{
+	for (int i = 0; i < p->core_table; i++) {
+		if (p->core_mpidr[i] == mpidr) {
+			return i;
+		}
+	}
+	return p->core_table ? -1 : (int)(mpidr >> p->core_shift);
+}
+
+static uint64_t
+core_psci(const struct platform *p, uint64_t mpidr)
+{
+	int core = p->core_table ? core_of(p, mpidr) : -1;
+
+	return core >= 0 ? p->core_psci[core] : mpidr;
 }
 
 /*
@@ -96,7 +125,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
 
 	/* the last argument arrives in that core's x0 */
-	status = psci_call(PSCI_CPU_ON, mpidr, (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
+	status = psci_call(PSCI_CPU_ON, core_psci(PLAT, mpidr), (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
 
 	started = last_pet = last_battery = last_beat_at = READ_SYSREG(CNTVCT_EL0);
 	block_area.watch.magic = WATCH_MAGIC;

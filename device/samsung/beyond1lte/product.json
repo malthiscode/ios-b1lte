@@ -12,7 +12,7 @@
     "width": 1440,
     "height": 3040
   },
-  "default_defconfig": "phone_first",
+  "default_defconfig": "phone_smp",
   "boot": {
     "fastboot_product": "beyond1lte",
     "header_version": 1,

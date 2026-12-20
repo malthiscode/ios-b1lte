@@ -19,6 +19,9 @@ struct platform {
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
+	int core_table;                  /* when not 0: the cores are the board's table below, not numbers in core_shift's field */
+	uint32_t core_mpidr[8];          /* ... each core's MPIDR (Aff2..Aff0), as it reads its own: the device tree's "reg" */
+	uint32_t core_psci[8];           /* ... and the number the firmware's PSCI knows it by (CPU_ON, AFFINITY_INFO) */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
 	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its

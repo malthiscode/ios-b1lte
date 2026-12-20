@@ -1,0 +1,32 @@
+## The Galaxy S10's USB device controller (Exynos 9820 DWC3) for HakiOS's loader: HAKIOS_USB_DEVICE_GUID
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = B2LUsbDeviceDxe
+  FILE_GUID                      = 6F0B2C1E-5A3D-4E8B-9C41-2D7E8A1B3F90
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = B2LUsbDeviceEntry
+
+[Sources]
+  B2LUsbDeviceDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+
+[Protocols]
+  gEfiCpuArchProtocolGuid
+
+[Depex]
+  gEfiCpuArchProtocolGuid

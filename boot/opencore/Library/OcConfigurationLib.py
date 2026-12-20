@@ -63,7 +63,7 @@ FLASH_WRITE_NEEDS = ('var_apfs=1', 'root_apfs=')
 SCHEMA = {
     'Booter': {
         'Fastboot': {'Product': (str, ''), 'HeaderVersion': (int, 1), 'OsVersion': (int, 0),
-                     'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048), 'PayloadInRamDisk': (bool, False), 'RawImage': (bool, False),
+                     'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048), 'PayloadInRamDisk': (bool, False), 'RawImage': (bool, False), 'LoadAt': (int, 0),
                      'Avb': {'Footer': (bool, False), 'PartitionSize': (int, 0), 'Properties': (dict, {}),
                              'KernelCmdline': [(str, '')]}},
         'Loader': {'Path': (str, LOADER), 'FramebufferBase': (int, 0)},

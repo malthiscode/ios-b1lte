@@ -156,6 +156,9 @@ psci_error(int64_t status)
  * loader's /cpus/cpuN. A core without one is known by its MPIDR.
  */
 static struct { uint32_t reg, psci; } psci_smp_ids[MAX_CPUS];
+/* the loader's mailbox (/chosen/hakios,secondary-mailbox): [0] where a started core goes on to, [1..3] what the
+ * last core to reach the loader's entry wrote (MPIDR, x0, CurrentEL); NULL without one */
+static volatile uint64_t *psci_smp_mailbox;
 static unsigned psci_smp_id_count;
 
 static uint64_t
@@ -206,6 +209,17 @@ psci_smp_init(void)
 
 		if (found && size == sizeof(uint64_t)) {
 			memcpy(&psci_smp_loader_entry, prop, sizeof(psci_smp_loader_entry));
+		}
+		if (psci_smp_mailbox == NULL &&
+		    SecureDTGetProperty(chosen, "hakios,secondary-mailbox", &prop, &size) == kSuccess && size == sizeof(uint64_t)) {
+			uint64_t pa;
+			vm_offset_t va;
+
+			memcpy(&pa, prop, sizeof(pa));
+			va = ml_io_map(pa & ~(uint64_t)PAGE_MASK, PAGE_SIZE);
+			if (va != 0) {
+				psci_smp_mailbox = (volatile uint64_t *)(va + (pa & PAGE_MASK));
+			}
 		}
 		snprintf(line, sizeof(line), "hakios: psci_smp_init: secondary-entry %s, size %u, 0x%llx\n",
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
@@ -302,6 +316,11 @@ psci_smp_start_cpu(int cpu)
 		    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
 		loader_log_line(line);
 	}
+	if (psci_smp_mailbox != NULL) {
+		psci_smp_mailbox[0] = entry;
+		psci_smp_mailbox[1] = psci_smp_mailbox[2] = psci_smp_mailbox[3] = 0;
+		__builtin_arm_dsb(DSB_SY);
+	}
 	if (psci_smp_loader_entry != 0) {
 		status = psci_call(PSCI_CPU_ON, psci_target(phys_id), psci_smp_loader_entry, entry);
 	} else {
@@ -347,6 +366,11 @@ psci_smp_start_cpu(int cpu)
 		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
 		    cpu, phys_id, PSCI_SMP_START_SECONDS,
 		    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request");
+		if (psci_smp_mailbox != NULL) {
+			printf("psci: the loader's entry %s (MPIDR 0x%llx, x0 0x%llx, CurrentEL 0x%llx)\n",
+			    psci_smp_mailbox[1] != 0 || psci_smp_mailbox[3] != 0 ? "was reached" : "was not reached",
+			    psci_smp_mailbox[1], psci_smp_mailbox[2], psci_smp_mailbox[3]);
+		}
 	}
 	return KERN_FAILURE;
 }

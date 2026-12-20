@@ -36,6 +36,9 @@ void secondary_cpu_entry(void);
 /* hakios: what the first secondary core saw in secondary_cpu_entry (pacib fingerprints, IB key and
  * CPACR read-backs around a first FP instruction); written with the MMU off, read by the loader */
 volatile uint64_t secondary_probe[8] __attribute__((aligned(64)));
+/* hakios: [0] the kernel's reset vector, written by the kernel before CPU_ON (0: x0's); [1..3] the last core
+ * to reach secondary_cpu_entry: its MPIDR, x0 and CurrentEL, written with the MMU off */
+volatile uint64_t secondary_mailbox[8] __attribute__((aligned(64)));
 
 /*
  * Where the kernel has the firmware start its other processors (/chosen/hakios,secondary-entry):
@@ -53,6 +56,15 @@ __asm__ (
         /* exactly what other_cpu_entry does before the keys (on that core they then stay put):
          * vectors, CPACR, and the fixed bits of SCTLR with the MMU and caches off */
         "  msr daifset, #0xf\n"
+        /* the mailbox (/chosen/hakios,secondary-mailbox): this core says it got here (MPIDR, x0, CurrentEL) */
+        "  adrp x9, secondary_mailbox\n"
+        "  add  x9, x9, :lo12:secondary_mailbox\n"
+        "  mrs x10, mpidr_el1\n"
+        "  str x10, [x9, #8]\n"
+        "  str x0, [x9, #16]\n"
+        "  mrs x10, CurrentEL\n"
+        "  str x10, [x9, #24]\n"
+        "  dsb sy\n"
         /* no instruction or translation of the run before: the core may have kept them through its CPU_OFF */
         "  ic iallu\n"
         "  tlbi vmalle1\n"
@@ -111,7 +123,12 @@ __asm__ (
         "  dsb sy\n"
         /* one call into the firmware (PSCI_VERSION) with the keys in place: the hypervisor takes the
          * core's registers as they are now, keys included, instead of what it held from CPU_ON */
-        "3: mov x20, x0\n"
+        /* the kernel's reset vector: the mailbox's, when the kernel wrote one (a firmware may not pass x0) */
+        "3: adrp x20, secondary_mailbox\n"
+        "  ldr x20, [x20, :lo12:secondary_mailbox]\n"
+        "  cbnz x20, 4f\n"
+        "  mov x20, x0\n"
+        "4:\n"
         "  adrp x10, psci_by_hvc\n"
         "  ldr x9, [x10, :lo12:psci_by_hvc]\n"
         "  movz x0, #0x0000\n"

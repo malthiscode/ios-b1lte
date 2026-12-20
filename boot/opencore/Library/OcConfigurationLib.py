@@ -63,7 +63,7 @@ FLASH_WRITE_NEEDS = ('var_apfs=1', 'root_apfs=')
 SCHEMA = {
     'Booter': {
         'Fastboot': {'Product': (str, ''), 'HeaderVersion': (int, 1), 'OsVersion': (int, 0),
-                     'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048), 'PayloadInRamDisk': (bool, False),
+                     'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048), 'PayloadInRamDisk': (bool, False), 'RawImage': (bool, False),
                      'Avb': {'Footer': (bool, False), 'PartitionSize': (int, 0), 'Properties': (dict, {}),
                              'KernelCmdline': [(str, '')]}},
         'Loader': {'Path': (str, LOADER), 'FramebufferBase': (int, 0)},
@@ -406,7 +406,8 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
     paths = {'Booter > Loader > Path': config['Booter']['Loader']['Path'], 'Kernel > Path': config['Kernel']['Path'],
              'UEFI > Driver': uefi['Driver'], 'DeviceTree > Board': config['DeviceTree']['Board']}
     # (v3, v4: ABL takes the trees from vendor_boot; a payload in the ramdisk: S-Boot gives its own, from dtb)
-    if config['Booter']['Fastboot']['HeaderVersion'] < 3 and not config['Booter']['Fastboot']['PayloadInRamDisk']:
+    if config['Booter']['Fastboot']['HeaderVersion'] < 3 and not config['Booter']['Fastboot']['PayloadInRamDisk'] \
+            and not config['Booter']['Fastboot']['RawImage']:
         paths['UEFI > DeviceTree'] = uefi['DeviceTree']
     for key, path in paths.items():
         if not (efi / path).is_file():

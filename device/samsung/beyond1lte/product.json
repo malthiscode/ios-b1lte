@@ -21,7 +21,7 @@
     "dynamic_partitions": false
   },
   "payload": {
-    "in_ramdisk": true,
+    "raw": true,
     "base": "0x8E000000",
     "max": "0x08000000"
   },

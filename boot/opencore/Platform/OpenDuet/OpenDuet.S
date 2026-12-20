@@ -29,6 +29,19 @@ duet_config:
 start:
 	msr	daifset, #0xf
 	mov	x20, x0                 /* the device tree */
+	/* the first sign of life, before anything can fail: 64 magenta lines at the top of the bootloader's screen
+	 * (the MMU and the caches off: plain memory). A phone that keeps its logo never ran this. */
+	adr	x9, duet_config
+	ldr	x10, [x9, #0x20]        /* fb_base */
+	cbz	x10, 7f
+	ldr	w11, [x9, #0x30]        /* fb_stride, pixels */
+	lsl	x11, x11, #6            /* 64 lines */
+	mov	w12, #0xff00ff
+	orr	w12, w12, #0xff000000
+6:	str	w12, [x10], #4
+	subs	x11, x11, #1
+	b.ne	6b
+7:
 	mrs	x1, CurrentEL
 	lsr	x1, x1, #2
 	cmp	x1, #2

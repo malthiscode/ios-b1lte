@@ -106,7 +106,7 @@ def configure(image: bytes, fb: tuple[int, int, int, int] | None, payload_size: 
 def boot_image(duet: bytes, payload: bytes, dtb: bytes, fb: tuple[int, int, int, int] | None,
                header_version: int = 1, payload_base: int = PAYLOAD_BASE, os_version: int = 0,
                cmdline: str = OcBootImageLib.CMDLINE, page: int = OcBootImageLib.PAGE, in_ramdisk: bool = False,
-               payload_max: int = PAYLOAD_MAX) -> bytes:
+               payload_max: int = PAYLOAD_MAX, raw: bool = False) -> bytes:
     """The Android boot image, its kernel gzip(OpenDuet, configured, + the payload). The phone's device trees go
     where its own boot image keeps them: appended to the kernel (v0, v1), the dtb section (v2), or nowhere (v3, v4:
     ABL takes them from the vendor_boot partition).
@@ -118,6 +118,11 @@ def boot_image(duet: bytes, payload: bytes, dtb: bytes, fb: tuple[int, int, int,
         raise DuetError('the payload is not an XNUP container')
     if len(payload) > payload_max - 0x1000:
         raise DuetError(f'the payload is {len(payload)} bytes; {payload_max:#x} is kept for it')
+    if raw:
+        # (S-Boot, as our Mu image boots it: the kernel uncompressed with the payload behind it, an empty RAM disk,
+        # no tree: S-Boot gives its own)
+        kernel = configure(duet, fb, len(payload), payload_base=payload_base, payload_max=payload_max) + payload
+        return OcBootImageLib.android_image(kernel, header_version, b'', os_version, cmdline, page, ramdisk=b'')
     if in_ramdisk:
         kernel = configure(duet, fb, 0, payload_base=payload_base, payload_max=payload_max, flags=IN_RAMDISK)
         return OcBootImageLib.android_image(kernel, header_version, b'', os_version, cmdline, page,

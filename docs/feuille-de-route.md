@@ -183,3 +183,19 @@ iPhone 11 (`iPhone12,1`, profils N104) ; nous restons D94, chaque composant est 
 
 - [ ] Météo : capture pendant l'ouverture ; les données exigent FairPlay (HakiOS : pas contournable).
 - [ ] App Store, Bourse : chargement infini. Téléchargements Safari. Captures d'écran absentes de Photos.
+
+## Portage HakiOS (branche `hakios-s10` de `~/Developer/s10-port/hakios-s10`, à part de ce dépôt)
+
+Notre Mu UEFI, le loader et le noyau HakiOS d'oosexgang, identité iPhone12,1, iOS 27.2 sur `userdata`.
+
+- [x] 7 cœurs sur 8 démarrés (le 2e A55 partage le MPIDR 0x100 d'un M4).
+- [x] Racine APFS iOS 27.2 sur `userdata` (sda34), lue par le noyau via le loader resté sur le cœur 0.
+- [x] libignition passe avec `restore=1` (le noyau masque `rd=md0` ; sans, il cherche un volume Preboot).
+- [x] `ldapr` émulé (les M4 n'ont pas RCPC) ; journal de panique dans `dqmdbg` (sda22), lisible depuis TWRP.
+- [x] Programmes de `/hakios` signés ad hoc (launchd refuse un binaire non « plateforme »).
+- [x] Écran de verrouillage de SpringBoard affiché (20 décembre 2026), GPU coupé.
+- [ ] Toucher, boutons, rétroéclairage (`touchscreen=0 buttons=0 backlight=0` pour l'instant).
+- [ ] USB du loader : les commandes fastboot restent sans réponse.
+- [ ] `ldapr` → `ldar` dans le cache (pacstrip) : 164 776 occurrences, chacune une exception aujourd'hui.
+- [ ] Instructions absentes des cœurs du S10 et non émulées : FCMA (25 270, BLAS), FHM (4 524, Vision),
+      SHA3/SHA512 (1 228), BF16 (1 200), I8MM (693), CSSC (242) ; à émuler si une trace montre qu'elles tournent.

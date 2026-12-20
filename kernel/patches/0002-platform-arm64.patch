@@ -2067,7 +2067,17 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
  SECURITY_READ_ONLY_EARLY(struct console_ops) cons_ops[] = {
  	{
  		.putc = serial_putc_options, .getc = _serial_getc,
-@@ -261,6 +267,10 @@ _cnputc(char c, bool poll)
+@@ -248,6 +254,9 @@ get_cons_ops_index(void)
+  * @param poll Whether or not this call should poll instead of going to sleep
+  *             waiting for an interrupt when the hardware device isn't ready
+  */
++/* hakios: every console character to a tap as well (the S10's USB console, bsd/dev/board/redwood_dwc3.c) */
++void (*volatile hakios_console_tap)(char c);
++
+ static inline void
+ _cnputc(char c, bool poll)
+ {
+@@ -261,6 +270,10 @@ _cnputc(char c, bool poll)
  	}
  
  	cons_ops[idx].putc(c, poll);
@@ -2078,6 +2088,21 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
  }
  
  /**
+@@ -523,6 +536,14 @@ console_resume()
+ void
+ console_write(char *str, int size)
+ {
++	/* hakios: every character printed, as it comes, to the tap as well (the S10's USB console) */
++	if (hakios_console_tap != NULL && str != NULL) {
++		for (int k = 0; k < size; k++) {
++			if (str[k] != '\r') {
++				hakios_console_tap(str[k]);
++			}
++		}
++	}
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c

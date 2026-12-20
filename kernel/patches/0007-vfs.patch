@@ -544,3 +544,44 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	kfree_data(realpath, bufsize);
  	return error;
  }
+@@ -15525,3 +15548,40 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++/* hakios (S10 USB console, bsd/dev/board/usb_tools.c): file commands by absolute kernel path */
++int hakios_kernel_rename(const char *from, const char *to, int replace, vfs_context_t ctx);
++int
++hakios_kernel_rename(const char *from, const char *to, int replace, vfs_context_t ctx)
++{
++	int error = renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++	    UIO_SYSSPACE, replace ? 0 : RENAME_EXCL);
++
++	if (error == ENOTSUP && !replace) {     /* no RENAME_EXCL in this file system: the caller checked the target */
++		error = renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to),
++		    UIO_SYSSPACE, 0);
++	}
++	return error;
++}
++int hakios_kernel_unlink(const char *path, vfs_context_t ctx);
++int
++hakios_kernel_unlink(const char *path, vfs_context_t ctx)
++{
++	return unlinkat_internal(ctx, AT_FDCWD, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++int hakios_kernel_rmdir(const char *path, vfs_context_t ctx);
++int
++hakios_kernel_rmdir(const char *path, vfs_context_t ctx)
++{
++	return rmdirat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++int hakios_kernel_mkdir(const char *path, int mode, vfs_context_t ctx);
++int
++hakios_kernel_mkdir(const char *path, int mode, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(ctx, CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}

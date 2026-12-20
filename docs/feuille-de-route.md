@@ -194,7 +194,9 @@ Notre Mu UEFI, le loader et le noyau HakiOS d'oosexgang, identité iPhone12,1, i
 - [x] `ldapr` émulé (les M4 n'ont pas RCPC) ; journal de panique dans `dqmdbg` (sda22), lisible depuis TWRP.
 - [x] Programmes de `/hakios` signés ad hoc (launchd refuse un binaire non « plateforme »).
 - [x] Écran de verrouillage de SpringBoard affiché (20 décembre 2026), GPU coupé.
-- [ ] Toucher, boutons, rétroéclairage (`touchscreen=0 buttons=0 backlight=0` pour l'instant).
+- [x] Toucher multitouch : pilote `sec_ts.c` (HSI2C 0x104b0000), le minuteur de B2LTouchDxe coupé dans le Mu de HakiOS.
+- [ ] Boutons, rétroéclairage (`buttons=0 backlight=0` pour l'instant).
+- [ ] Rendu : iOS dessine en 828 x 1792 (iPhone 11, 2x), mis à l'échelle par le processeur (bilinéaire) sur 1440 x 3040.
 - [ ] USB du loader : les commandes fastboot restent sans réponse.
 - [ ] `ldapr` → `ldar` dans le cache (pacstrip) : 164 776 occurrences, chacune une exception aujourd'hui.
 - [ ] Instructions absentes des cœurs du S10 et non émulées : FCMA (25 270, BLAS), FHM (4 524, Vision),

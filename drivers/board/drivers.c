@@ -34,6 +34,7 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_sec_ts_init(void);           /* bsd/dev/board/sec_ts.c */
+extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -98,6 +99,15 @@ hakios_drivers_init(void)
 		hakios_virtio_input_init();  /* boot-arg virtio_input=1: QEMU's pointer and keyboard */
 	}
 	touch_controller_init();        /* boot-arg touchscreen=1: the touch screen, by the driver of the controller the board lists */
+	{
+		/* the Galaxy S10's Mali-G76 (board/mali.c): only with boot-arg mali=N, its first N steps of bring-up */
+		const struct hakios_board *b = hakios_board();
+		uint32_t steps = 0;
+		if (b != NULL && b->name != NULL && strcmp(b->name, "beyond1lte") == 0 &&
+		    PE_parse_boot_argn("mali", &steps, sizeof(steps)) && steps != 0) {
+			hakios_mali_init();
+		}
+	}
 	if (CONFIG_PROFILER) {
 		hakios_prof_start();  /* boot-arg hakios_prof=NAME: a sampling profiler */
 	}

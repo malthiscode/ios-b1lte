@@ -48,6 +48,7 @@
 #include "src/watchdog.c"         /* the hypervisor's watchdog */
 #include "src/exception.c"        /* a fault of the loader into the log instead of onto the screen */
 #include "src/payload.c"          /* the payload: kernel, images and boot arguments, found and taken apart */
+#include "src/payload_partition.c" /* the payload read from the end of a partition, where the UEFI leaves it on disk */
 #include "src/nvram.c"            /* the NVRAM image the kernel is given */
 #include "src/unit.c"             /* this unit's identity: serial numbers, ECID, addresses, from one seed */
 #include "src/window.c"           /* the kernel's memory: the firmware's map and the block chosen from it */
@@ -103,6 +104,9 @@ efi_main(efi_handle image, efi_system_table *st)
 	install_exception_hook();
 	wdt_arm();
 
+#ifdef PAYLOAD_PARTITION
+	payload_from_partition();
+#endif
 	int have_payload = parse_payload(&pi, 0);
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the

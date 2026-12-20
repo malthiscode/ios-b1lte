@@ -198,6 +198,7 @@
 		                                // loader's and the kernel's own requests to the storage (ufs_native=)
 		gic-dist = <0x17A00000>;        // the arm,gic-v3 node's reg: its first entry
 		gic-redist = <0x17A60000>;      // ... its second
+		// gic-cpu = <0x10102000>;      // a GICv2 (arm,gic-400) in place of gic-redist: its CPU interface, reg's second entry
 		gic-redist-size = <0x100000>;   // optional: the redistributors' region; 1 MB (eight cores) if left out
 		gic-redist-stride = <0x20000>;  // optional: the distance between redistributors; as the GIC says if left out
 		uart = <0x09000000>;            // optional: a PL011 for the kernel's serial console (the emulator has one)

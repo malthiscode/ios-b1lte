@@ -14,7 +14,7 @@
  *   PAC* / AUT* (register forms), XPACI/XPACD    nothing (the pointer stays as it is)
  *   PACGA Xd, Xn, Xm                   Xd = Xn ^ Xm (register 31 the zero register, as pacstrip's EOR)
  *   LDRAA/LDRAB                        LDR of 64 bits, with the pre-index writeback
- *   LDAPUR, LDAPURS, STLUR (RCPC2)     the access, with a barrier for the acquire or release order
+ *   LDAPR (RCPC), LDAPUR, LDAPURS, STLUR (RCPC2)   the access, with a barrier for the acquire or release order
  *   FJCVTZS (JSCVT)                    JavaScript's double -> int32, Z when exact
  *   SB                                 nothing (the exception return is a context synchronization)
  *
@@ -42,7 +42,7 @@ enum {
 	EMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_KINDS
 };
 static const char *const emu_names[EMU_KINDS] = {
-	"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPUR/STLUR", "FJCVTZS", "SB"
+	"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPR/LDAPUR/STLUR", "FJCVTZS", "SB"
 };
 static uint64_t emu_count[EMU_KINDS];
 
@@ -191,6 +191,19 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
 		if (instr & (1U << 11)) {
 			set_xreg(ss, rn, address, true);
 		}
+		set_xreg(ss, rd, value, false);
+		set_saved_state_pc(ss, pc + 4);
+		return true;
+	}
+	if ((instr & 0x3ffffc00U) == 0x38bfc000U) {                     /* LDAPR, LDAPRH, LDAPRB (RCPC: not on Samsung's M4) */
+		unsigned size = 1U << (instr >> 30);
+		uint64_t value = 0;
+
+		*kind = EMU_RCPC2;
+		if (user_load((user_addr_t)xreg(ss, rn, true), &value, size) != 0) {
+			return false;
+		}
+		__builtin_arm_dmb(0x9);                                 /* DMB ISHLD: acquire */
 		set_xreg(ss, rd, value, false);
 		set_saved_state_pc(ss, pc + 4);
 		return true;

@@ -122,10 +122,9 @@ def boot_image(duet: bytes, payload: bytes, dtb: bytes, fb: tuple[int, int, int,
         # (S-Boot, as our Mu image boots it: the kernel uncompressed with the payload behind it, an empty RAM disk,
         # no tree: S-Boot gives its own)
         kernel = bytearray(configure(duet, fb, len(payload), payload_base=payload_base, payload_max=payload_max) + payload)
-        # (text_offset as the Mu BootShim S-Boot starts has it: an address in free RAM -- 0 is not RAM there --, and
-        # flags 0; OpenDuet runs wherever it is put)
+        # (text_offset as Samsung's own kernel has it: S-Boot loads at the RAM's base + text_offset; with 0 its own
+        # pages at the base, written after, land on OpenDuet's first instructions. OpenDuet runs wherever it is put)
         struct.pack_into('<Q', kernel, 8, load_at)
-        struct.pack_into('<Q', kernel, 24, 0)
         kernel = bytes(kernel)
         return OcBootImageLib.android_image(kernel, header_version, b'', os_version, cmdline, page, ramdisk=b'')
     if in_ramdisk:

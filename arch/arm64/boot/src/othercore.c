@@ -148,6 +148,9 @@ __asm__ (
         ".balign 64\n"
         ".globl other_cpu_entry\n"
         "other_cpu_entry:\n"                    /* x0 = &other_cpu_start; MMU and caches are off */
+        /* (taken here, not from x0: Samsung's PSCI 0.1 does not hand CPU_ON's context over) */
+        "  adrp x0, other_cpu_start\n"
+        "  add  x0, x0, :lo12:other_cpu_start\n"
         "  msr daifset, #0xf\n"
         /* no instruction or translation of the run before: the core may have kept them through its CPU_OFF */
         "  ic iallu\n"

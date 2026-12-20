@@ -531,6 +531,8 @@ extern volatile bool hakios_buttons_woke;
 extern bool hakios_sleep_alive(bool feed);
 extern void gic_v3_irq_sleep_enter(void);
 extern void gic_v3_irq_sleep_exit(void);
+extern uint32_t gic_v3_irq_sleep_take(void);
+extern uint64_t gic_v3_irq_pending(void);
 extern uint64_t wake_abstime;
 extern void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys);
 
@@ -617,20 +619,16 @@ psci_smp_sleep_boot_cpu(void)
 		 * hypervisor it stays pending until it is, and every WFI after the first ended at once (some 3 million a
 		 * second). Only it gets past the priority mask; anything else counted (it would be a bug).
 		 */
-		iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
-		if ((iar & 0xffffff) < 1020) {
-			__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
-			__builtin_arm_isb(ISB_SY);
-			if ((iar & 0xffffff) != 27) {
-				others++;
-				other = iar & 0xffffff;
-			}
+		iar = gic_v3_irq_sleep_take();
+		if (iar < 1020 && iar != 27) {
+			others++;
+			other = iar;
 		}
 		now = psci_sleep_counter();
 		if (now < next) {
 			/* ended by something else than the timer: what the CPU interface had for it, the first time */
 			if (early++ == 0) {
-				pending = __builtin_arm_rsr64("ICC_HPPIR1_EL1");
+				pending = gic_v3_irq_pending();
 				isr = __builtin_arm_rsr64("ISR_EL1");
 			}
 			continue;

@@ -1,0 +1,29 @@
+/dts-v1/;
+
+// Samsung Galaxy S10 (SM-G973F, beyond1lte). Written by hand; every value is from the phone's live device tree
+// (S-Boot G973FXXUHHXJ1) and is to be checked on the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "beyond1lte";                    // what the loader puts in /chosen/darwin-board
+	description = "Samsung Galaxy S10";
+	soc = "exynos9820";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board.
+	features = <>;
+
+	// The panel: Samsung S6E3HA9 AMOLED 1440x3040, DECON-F in command mode, left running by S-Boot.
+	backlight {
+		type = "soft";
+	};
+
+	loader {
+		fb-base = <0xCA000000>;         // s3cfb.bootloaderfb=0xca000000; 1440x3040, 32 bpp, S-Boot's picture
+		no-hyp-watchdog;                // Samsung's EL2 (UH) has none of Qualcomm's watchdog calls
+	};
+
+	// One core first: CPU0, a Cortex-A55. The others need PSCI ids that are not their MPIDRs.
+	boot {
+		fastboot-product = "beyond1lte"; // (S-Boot has no fastboot: Odin or TWRP flash BOOT)
+		cpus = <1>;
+		bootargs = "console_screen=1";
+	};
+};

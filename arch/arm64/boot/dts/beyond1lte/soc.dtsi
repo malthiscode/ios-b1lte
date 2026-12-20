@@ -1,0 +1,21 @@
+/dts-v1/;
+
+// exynos9820 (Samsung Exynos 9820). Written by hand from the Galaxy S10's live device tree (S-Boot G973FXXUHHXJ1).
+// What every board with this SoC shares: where its blocks are (Documentation/porting.md).
+/ {
+	name = "exynos9820";
+	description = "Samsung Exynos 9820";
+
+	// What the loader (arch/arm64/boot/) tells the kernel of the machine.
+	platform {
+		io-base = <0x10000000>;         // the SoC's peripherals: GIC 0x10101000 .. DECON 0x19030000, PMU 0x15860000
+		io-size = <0x10000000>;
+		psci = "smc";                   // psci node: arm,psci, method smc (cpu_on 0xc4000003)
+		gic-dist = <0x10101000>;        // interrupt-controller@10100000 (arm,gic-400): reg's first entry
+		gic-cpu = <0x10102000>;         // ... its second: GICv2 CPU interface (no redistributors on this SoC)
+		cores = <8>;                    // 4 Cortex-A55, 2 Cortex-A75, 2 Mongoose M4
+		core-shift = <8>;               // A55/A75 MPIDR: core number in Aff1 (0x000 .. 0x500). The M4s are 0x100/0x101
+		                                // and need a PSCI-id table before SMP (OPEN_QUESTIONS)
+		small-cores = <0x0f>;           // the A55s
+	};
+};

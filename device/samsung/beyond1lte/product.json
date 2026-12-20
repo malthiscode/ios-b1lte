@@ -1,0 +1,40 @@
+{
+  "codename": "beyond1lte",
+  "vendor": "samsung",
+  "title": "Galaxy S10",
+  "product": "hakios_beyond1lte",
+  "soc": "exynos9820",
+  "soc_family": "exynos",
+  "gpu": "Mali-G76 MP12",
+  "cpus": 8,
+  "framebuffer": "0xCA000000",
+  "display": {
+    "width": 1440,
+    "height": 3040
+  },
+  "default_defconfig": "phone_first",
+  "boot": {
+    "fastboot_product": "beyond1lte",
+    "header_version": 1,
+    "page": 2048,
+    "ab": false,
+    "dynamic_partitions": false
+  },
+  "payload": {
+    "in_ramdisk": true,
+    "base": "0x8E000000",
+    "max": "0x08000000"
+  },
+  "bootargs": [
+    "-v",
+    "console_screen=1",
+    "console_scale=2",
+    "launchd_unsecure_cache=1"
+  ],
+  "apple": {
+    "name": "iPhone 11",
+    "model": "iPhone12,1",
+    "system": "iOS",
+    "build": "24B119"
+  }
+}

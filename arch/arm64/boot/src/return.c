@@ -162,6 +162,20 @@ __asm__ (
 __attribute__((noreturn)) static void
 jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 {
+	uint64_t sp_now, end;
+
+	__asm__ volatile ("mov %0, sp" : "=r" (sp_now));
+	end = ((sp_now - 0x400) & ~63ULL) + 0x4000;
+	/* the clean below stops at the first page that does not translate: Mu's stack on the S10 ends right above the frame */
+	for (uint64_t page = (sp_now & ~0xfffULL) + 0x1000; page < end; page += 0x1000) {
+		uint64_t par;
+
+		__asm__ volatile ("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r" (par) : "r" (page) : "memory");
+		if (par & 1) {
+			end = page;
+			break;
+		}
+	}
 	__asm__ volatile (
                 "msr daifset, #0xf\n"
                 /* Last thing before the MMU goes off: write this stack back to RAM
@@ -169,7 +183,7 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
                 "mov x2, sp\n"
                 "sub x2, x2, #0x400\n"
                 "bic x2, x2, #63\n"
-                "add x3, x2, #0x4000\n"
+                "mov x3, %2\n"
                 "1: dc cvac, x2\n"
                 "add x2, x2, #64\n"
                 "cmp x2, x3\n"
@@ -186,6 +200,6 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
                 "isb\n"
                 "mov x0, %1\n"
                 "br %0\n"
-                : : "r" (entry), "r" (boot_args_pa) : "x0", "x2", "x3");
+                : : "r" (entry), "r" (boot_args_pa), "r" (end) : "x0", "x2", "x3");
 	__builtin_unreachable();
 }

@@ -179,6 +179,11 @@ static volatile bool ufs_asking;       /* a request is about to be raised, or ra
 static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
 static int ufs_bmajor = -1, ufs_cmajor = -1;
 static bool ufs_ready, ufs_dead;
+/*
+ * ufs_root=NAME: the partition that holds Darwin, by its GPT name; "darwin" when not given. A phone whose
+ * table is not to be changed (the S10: ufs_root=userdata) names one of its own.
+ */
+static char ufs_root_name[36] = "darwin";
 static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
 static uint64_t ufs_async, ufs_async_inline, ufs_queue_most;  /* requests that do not wait (ufs_workers) */
 static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
@@ -1455,7 +1460,7 @@ ufs_bench(__unused void *arg, __unused wait_result_t wr)
 	uint64_t base = 0;
 
 	for (uint32_t i = 0; i < ufs_parts; i++) {
-		if (strcmp((const char *)ufs_page->part[i].name, "darwin") == 0) {
+		if (strcmp((const char *)ufs_page->part[i].name, ufs_root_name) == 0) {
 			part = i;
 		}
 	}
@@ -1556,7 +1561,7 @@ static bool
 ufs_native_map(bool all_units)
 {
 	uint8_t *mine = kalloc_data(4096, Z_WAITOK), *theirs = kalloc_data(BLOCK_MAX_UNITS * 4096, Z_WAITOK);
-	uint32_t units[BLOCK_MAX_UNITS], n = 0, mask = 0, darwin = ufs_entry("darwin");
+	uint32_t units[BLOCK_MAX_UNITS], n = 0, mask = 0, darwin = ufs_entry(ufs_root_name);
 	bool good = mine != NULL && theirs != NULL;
 
 	memset(ufs_lun, 0xff, sizeof(ufs_lun));
@@ -1784,7 +1789,7 @@ ufs_native_check(void)
 		going = ufs_compare(part, 0, 8 << 20, 0, "first 8 MB (geometry, metadata)");
 	}
 	/* darwin: 32 spread megabytes, 256 scattered blocks, 32 pieces that begin and end inside a block */
-	if (going && (part = ufs_entry("darwin")) < BLOCK_MAX_PARTS && ufs_lun[part] != 0xff) {
+	if (going && (part = ufs_entry(ufs_root_name)) < BLOCK_MAX_PARTS && ufs_lun[part] != 0xff) {
 		struct ufs_span s[256];
 		uint64_t bytes = ufs_part_bytes(part), seed = 0x9e3779b97f4a7c15ULL, total = 0;
 
@@ -1854,7 +1859,7 @@ ufs_native_bench(void)
 {
 	static const uint32_t sizes[] = { 4096, 32768, 131072, 524288 };
 	static const uint32_t threads[] = { 1, 2, 4, 8, 16, 31 };
-	uint32_t part = ufs_entry("darwin");
+	uint32_t part = ufs_entry(ufs_root_name);
 
 	if (part >= BLOCK_MAX_PARTS || ufs_lun[part] == 0xff) {
 		printf("ufs: native bench: no darwin\n");
@@ -2010,6 +2015,8 @@ hakios_ufs_init(void)
 	uint32_t check = 0, made = 0;
 	vm_offset_t base;
 
+	(void)PE_parse_boot_arg_str("ufs_root", ufs_root_name, sizeof(ufs_root_name));
+
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
 		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
 	}
@@ -2061,7 +2068,7 @@ hakios_ufs_init(void)
 	ufs_ready = true;
 	/* darwin, iOS's whole storage, as IOKit's disk0 (iokit/Kernel/BoardMedia.cpp: MobileGestalt's disk capacity) */
 	for (uint32_t i = 0; i < ufs_parts; i++) {
-		if (!(ufs_page->part[i].flags & BLOCK_PART_UNIT) && strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
+		if (!(ufs_page->part[i].flags & BLOCK_PART_UNIT) && strcmp((const char *)ufs_page->part[i].name, ufs_root_name) == 0) {
 			(void)hakios_media_publish("disk0", ufs_page->part[i].blocks * ufs_page->part[i].block_size,
 			    ufs_page->part[i].block_size, ufs_bmajor, (int)i);
 			break;
@@ -2091,7 +2098,7 @@ hakios_ufs_init(void)
 		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
 			const char *why = NULL;
 
-			if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
+			if (strcmp((const char *)ufs_page->part[i].name, ufs_root_name) != 0) {
 				continue;
 			}
 			if (i != offered - 1) {

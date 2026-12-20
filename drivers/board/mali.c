@@ -361,7 +361,7 @@ say_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg
 		return EINVAL;
 	}
 	line[length] = 0;
-	printf("%s%s", line, length != 0 && line[length - 1] == '\n' ? "" : "\n");
+	say("%s%s", line, length != 0 && line[length - 1] == '\n' ? "" : "\n");   /* HakiOS port: kept at a panic too */
 	if (line[0] == '!') {                   /* kept, and said again every minute (mali_thread) */
 		lck_mtx_lock(&kept_lock);
 		strlcpy(kept_lines[kept_next % KEPT_LINES], line + 1, sizeof(kept_lines[0]));

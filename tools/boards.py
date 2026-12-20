@@ -86,8 +86,8 @@ CPUFREQ_EXTENT = {'epss': 0x324, 'osm': 0x924}
 
 SOC_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True)},
-    'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
-                 'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
+    'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, False),
+                 'gic_cpu': (U64, False), 'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
                  'ufs': (U64, False),
                  'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False)},
@@ -176,7 +176,8 @@ BOARD_SCHEMA = {
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
-    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
+    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
+               'no_hyp_watchdog': (bool, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -883,6 +884,12 @@ def load(problems=None):
             elif soc['platform'].get('io_base') == 0:
                 problems.add(rel, 'soc.dtsi [platform]: io_base must not be 0 (XNU then takes the '
                                   'machine for one without a SoC)')
+        gic = [key for key in ('gic_redist', 'gic_cpu') if key in soc.get('platform', {})]
+        if 'platform' in soc and len(gic) != 1:
+            # (a GICv3 has redistributors, a GICv2 (GIC-400: Exynos) a memory-mapped CPU interface; the loader tells the
+            # kernel which by the one that is there)
+            problems.add(rel, 'soc.dtsi [platform]: one of gic_redist (GICv3) and gic_cpu (GICv2), not ' +
+                         (' and '.join(gic) or 'neither'))
         cores = soc.get('platform', {}).get('cores')
         if isinstance(cores, int) and not 1 <= cores <= 8:
             # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and HAKIOS's boards have eight)
@@ -1269,13 +1276,14 @@ def platforms_text(socs, boards):
         symbol = 'platform_' + name.replace('-', '_')
         fields = [f'.name = {c_string(name)}',
                   f'.io_base = {platform["io_base"]:#010x}', f'.io_size = {platform["io_size"]:#010x}',
-                  f'.gic_dist = {platform["gic_dist"]:#010x}', f'.gic_redist = {platform["gic_redist"]:#010x}']
-        for key in ('gic_redist_size', 'gic_redist_stride', 'uart', 'ufs'):
+                  f'.gic_dist = {platform["gic_dist"]:#010x}']
+        for key in ('gic_redist', 'gic_cpu', 'gic_redist_size', 'gic_redist_stride', 'uart', 'ufs'):
             if key in platform:
                 fields.append(f'.{key} = {platform[key]:#010x}')
         fields += [f'.psci_hvc = {int(platform["psci"] == "hvc")}',
                    f'.log_other_cpu = {int(loader.get("log_other_cpu", False))}',
                    f'.uefi_charger = {int(loader.get("uefi_charger", False))}',
+                   f'.no_hyp_watchdog = {int(loader.get("no_hyp_watchdog", False))}',
                    f'.cores = {platform["cores"]}', f'.core_shift = {platform["core_shift"]}',
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',

@@ -62,8 +62,8 @@ wdt_arm(void)
 {
 	uint64_t ctl = 0, since = 0;
 
-	if (PLAT == &platform_qemu_virt) {
-		return; /* SMC is not routed anywhere useful on QEMU virt */
+	if (PLAT == &platform_qemu_virt || PLAT->no_hyp_watchdog) {
+		return; /* SMC is not routed anywhere useful on QEMU virt, nor to a Qualcomm hypervisor on another SoC */
 	}
 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
 	uint64_t r_time = smc_call(VIRT_WDT_SET_TIME, WDT_BITE_MS, WDT_BITE_MS, NULL, NULL);

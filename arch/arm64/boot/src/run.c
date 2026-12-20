@@ -724,10 +724,19 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
-	dt_prop_str(&w, "compatible", "arm,gic-v3");
-	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base,
-	    plat->gic_redist_size ? plat->gic_redist_size : 0x100000 };
-	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+	if (plat->gic_cpu != 0) {
+		/* a GICv2: its distributor's 4 KB and its CPU interface's 8 KB (osfmk/arm64/gic_v3_irq.c, its v2 half) */
+		uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x1000, plat->gic_cpu - plat->io_base, 0x2000 };
+
+		dt_prop_str(&w, "compatible", "arm,gic-400");
+		dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+	} else {
+		uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base,
+		    plat->gic_redist_size ? plat->gic_redist_size : 0x100000 };
+
+		dt_prop_str(&w, "compatible", "arm,gic-v3");
+		dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+	}
 	if (plat->gic_redist_stride != 0) {
 		dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
 	}

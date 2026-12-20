@@ -122,6 +122,9 @@ STATIC UINTN mPmu = PMU_PA, mUsbcon = USBCON_PA, mRegs = DWC3_PA;
 STATIC UINT8 *mDma;
 STATIC USB_DESCRIPTORS mSet;
 STATIC BOOLEAN mRunning, mConfigured;
+/* when the device last went on the bus or was reset: not configured 3 s after it, UsbHandleEvent reconnects */
+STATIC UINT64  mRunSince;
+STATIC UINT64 Ticks (VOID);
 STATIC UINT32 mEvPos;
 STATIC struct { BOOLEAN Active; UINT32 Rsc, Len; VOID *Buffer; } mPep[NPEPS];
 enum { EP0_SETUP, EP0_DATA, EP0_STATUS_WAIT, EP0_STATUS };
@@ -176,6 +179,65 @@ MapIo (UINT64 Base, UINT64 Size)
     }
   }
   return gDS->SetMemorySpaceAttributes (Base, Size, EFI_MEMORY_UC);
+}
+
+/*
+ * A trace of what the controller and the host did, as text, into the last 4 KB of Samsung's log_kernel
+ * (0xfd910000, 2 MB): S-Boot keeps it over a reset and TWRP shows it at the end of /proc/last_kmsg.
+ * shortcut: debugging aid for the S10's first USB runs, drop once bulk transfers are known to work.
+ */
+#define TRACE_PA    (0xfd910000ull + 0x1ff000ull)
+#define TRACE_SIZE  0x1000u
+STATIC UINTN mTraceAt;
+STATIC BOOLEAN mTraceOn;
+
+STATIC CHAR16 mTrLine[80];
+STATIC UINTN mTrCol, mTrLines;
+
+STATIC VOID
+TrPut (CHAR8 C)
+{
+  if (mTraceOn && mTraceAt < TRACE_SIZE - 1) {
+    MmioWrite8 (TRACE_PA + mTraceAt++, (UINT8)C);
+  }
+  /* and on the screen, through Mu's console: the first 200 lines (a photo of it is the trace) */
+  if (C != '\n' && mTrCol < ARRAY_SIZE (mTrLine) - 3) {
+    mTrLine[mTrCol++] = (CHAR16)C;
+  } else if (C == '\n') {
+    mTrLine[mTrCol++] = L'\r';
+    mTrLine[mTrCol++] = L'\n';
+    mTrLine[mTrCol] = 0;
+    if (mTrLines++ < 200 && gST != NULL && gST->ConOut != NULL) {
+      gST->ConOut->OutputString (gST->ConOut, mTrLine);
+    }
+    mTrCol = 0;
+  }
+}
+
+STATIC VOID
+Tr (CONST CHAR8 *Text, UINT64 A, UINT64 B)
+{
+  for (; *Text; Text++) {
+    TrPut (*Text);
+  }
+  for (UINT64 V = A, K = 0; K < 2; V = B, K++) {
+    TrPut (' ');
+    for (INT32 Sh = 28; Sh >= 0; Sh -= 4) {
+      TrPut ("0123456789abcdef"[(V >> Sh) & 0xf]);
+    }
+  }
+  TrPut ('\n');
+}
+
+STATIC VOID
+TrInit (VOID)
+{
+  mTraceOn = !EFI_ERROR (MapIo (TRACE_PA, TRACE_SIZE));
+  for (UINTN I = 0; mTraceOn && I < TRACE_SIZE; I++) {
+    MmioWrite8 (TRACE_PA + I, 0);
+  }
+  mTraceAt = 0;
+  Tr ("B2LUSBTRACE", 0, 0);
 }
 
 /* ---- the PHY (b2l_exynos9820_usb.c e9820_phy_on: phy_exynos_usb_v3p1_enable's order, high speed only) ---- */
@@ -259,6 +321,9 @@ StartXfer (INT32 P, UINT64 Pa, UINT32 Len, UINT32 TrbCtl)
   }
   mPep[P].Active = TRUE;
   mPep[P].Rsc = (V >> 16) & 0x7f;
+  if (P >= PEP_OUT) {
+    Tr ("xfer", ((UINT64)P << 24) | Len, Pa);
+  }
   mPep[P].Len = Len;
   return EFI_SUCCESS;
 }
@@ -356,6 +421,8 @@ Setup (CONST UINT8 *S, CONST UINT8 **Data, UINT16 *Len)
   UINT16 Index = S[4] | (S[5] << 8);
   CONST UINT8 *D = NULL;
   UINT16 N = 0;
+
+  Tr ("setup", ((UINT64)Type << 24) | ((UINT64)Req << 16) | ((UINT64)Hi << 8) | Lo, ((UINT64)Index << 16) | (S[6] | (S[7] << 8)));
 
   *Data = NULL;
   *Len = 0;
@@ -466,6 +533,7 @@ BulkComplete (INT32 P)
 
   Flush ((VOID *)T, 64);
   Left = T->Size & 0x00ffffffu;
+  Tr ("done", ((UINT64)P << 24) | Left, T->Ctrl);
   ZeroMem (&D, sizeof (D));
   D.Transfer.Status = XferOk;
   D.Transfer.Endpoint = P == PEP_IN ? 0x81 : 0x01;
@@ -480,6 +548,7 @@ BulkComplete (INT32 P)
 STATIC VOID
 OnReset (VOID)
 {
+  mRunSince = Ticks ();
   BulkDown ();
   for (INT32 P = PEP_OUT; P <= PEP_IN; P++) {
     DepCmd (P, CMD_CLEARSTALL, 0, 0, NULL);
@@ -504,6 +573,7 @@ Poll (VOID)
     Ev = *(volatile UINT32 *)(mDma + mEvPos);
     mEvPos = (mEvPos + 4) % EVT_SIZE;
     Count -= 4;
+    Tr ("ev", Ev, Rd (DSTS));
     if (!(Ev & 1)) {
       INT32 P = (INT32)((Ev >> 1) & 0x1f);
       UINT32 Type = (Ev >> 6) & 0xf, Status = (Ev >> 12) & 0xf;
@@ -617,6 +687,24 @@ AllocatePagesBelow4G (VOID)
   return EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, DMA_PAGES, &A)) ? NULL : (VOID *)(UINTN)A;
 }
 
+STATIC UINT64
+Ticks (VOID)
+{
+  UINT64 V;
+
+  __asm__ volatile ("isb; mrs %0, cntpct_el0" : "=r" (V));
+  return V;
+}
+
+STATIC UINT64
+TickRate (VOID)
+{
+  UINT64 V;
+
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (V));
+  return V != 0 ? V : 26000000;
+}
+
 /* ---- the protocol ---- */
 STATIC EFI_STATUS EFIAPI
 UsbStartEx (USB_DESCRIPTORS *Set)
@@ -639,6 +727,9 @@ UsbStartEx (USB_DESCRIPTORS *Set)
   if (Rd (DCTL) & DCTL_RUN_STOP) {
     StopController ();
   }
+  /* the cable may be in from the start: off the bus long enough for the host to see a detach first */
+  Wr (DCTL, Rd (DCTL) & ~DCTL_RUN_STOP);
+  gBS->Stall (300000);
   S = PhyOn ();
   if (!EFI_ERROR (S)) {
     ZeroMem (mDma, DMA_PAGES * EFI_PAGE_SIZE);
@@ -648,7 +739,9 @@ UsbStartEx (USB_DESCRIPTORS *Set)
     S = CoreInit ();
   }
   DEBUG ((DEBUG_INFO, "B2LUsb: start: %r\n", S));
+  Tr ("start", S, Rd (DSTS));
   mRunning = !EFI_ERROR (S);
+  mRunSince = Ticks ();
   return S;
 }
 
@@ -680,6 +773,14 @@ UsbHandleEvent (UINT32 *Event, UINT64 *Size, USB_EVENT_DATA *Data)
   }
   if (mRunning) {
     Poll ();
+    if (!mConfigured && Ticks () - mRunSince > 3 * TickRate ()) {
+      Tr ("reconnect", Rd (DSTS), Rd (DCTL));
+      /* not configured 3 s after going on the bus: the host missed the attach (cable in from the start); again */
+      Wr (DCTL, Rd (DCTL) & ~DCTL_RUN_STOP);
+      gBS->Stall (300000);
+      Wr (DCTL, Rd (DCTL) | DCTL_RUN_STOP);
+      mRunSince = Ticks ();
+    }
   }
   if (mQTail == mQHead) {
     *Event = EvNone;
@@ -788,6 +889,7 @@ B2LUsbDeviceEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
   EFI_EVENT Exit;
   EFI_STATUS S;
 
+  TrInit ();
   S = MapIo (CMU_FSYS0A_PA, 0x10000);
   if (!EFI_ERROR (S)) {
     S = MapIo (USBCON_PA, 0x10000);

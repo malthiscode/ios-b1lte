@@ -195,6 +195,12 @@ Notre Mu UEFI, le loader et le noyau HakiOS d'oosexgang, identité iPhone12,1, i
 - [x] Programmes de `/hakios` signés ad hoc (launchd refuse un binaire non « plateforme »).
 - [x] Écran de verrouillage de SpringBoard affiché (20 décembre 2026), GPU coupé.
 - [x] Toucher multitouch : pilote `sec_ts.c` (HSI2C 0x104b0000), le minuteur de B2LTouchDxe coupé dans le Mu de HakiOS.
+- [x] Mali-G76 MP12 démarré sous HakiOS (`mali=9`, `drivers/board/mali.c`), service `HakiosMali` porté (`BoardMali.cpp`) ;
+      mmtest : clear et triangle identiques à la référence, 0 faute.
+- [x] Écran de verrouillage dessiné par le GPU (20 décembre 2026) : backboardd sur `mali-metal` (Scion),
+      le bundle StarbiteMetal réétiqueté arm64e (backboardd est arm64e, les cœurs n'ont pas de PAC),
+      backboardd inscrit dans `/var/local/mtl2-clients` et `mtl2-native`.
+- [ ] Cache de shaders persistant : CoreAnimation recompile 24 shaders (24 s) à chaque démarrage (`/var` en RAM).
 - [ ] Boutons, rétroéclairage (`buttons=0 backlight=0` pour l'instant).
 - [ ] Rendu : iOS dessine en 828 x 1792 (iPhone 11, 2x), mis à l'échelle par le processeur (bilinéaire) sur 1440 x 3040.
 - [ ] USB du loader : les commandes fastboot restent sans réponse.

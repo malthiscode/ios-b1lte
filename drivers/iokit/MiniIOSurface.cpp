@@ -2976,6 +2976,8 @@ IOSurfaceRootUserClient::trapDecrementUseCount(void * p1, void * p2, void * p3, 
  * Lock and unlock do not exclude anybody: the memory is shared and always mapped.
  * What matters is the seed, which tells readers that the pixels may have changed.
  */
+extern void HakiosMaliCpuReads(MiniIOSurface * s);    /* BoardMali.cpp */
+
 IOReturn
 IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking)
 {
@@ -2986,6 +2988,11 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 	ref = findRef(sid, false);
 	if (ref != NULL) {
 		struct minisurf_shared * sh = ref->surface->shared();
+		/* the Mali's caches (BoardMali.cpp): a lock or an unlock is the processor's use of the pixels */
+		(void) __atomic_fetch_add(&ref->surface->cpuUses, 1, __ATOMIC_SEQ_CST);
+		if (locking && (options & kSurfaceLockReadOnly)) {
+			HakiosMaliCpuReads(ref->surface);
+		}
 
 		if (!(options & kSurfaceLockReadOnly)) {
 			MiniIOSurface * s = ref->surface;

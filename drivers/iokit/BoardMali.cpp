@@ -333,7 +333,7 @@ b2l_mali_purge(uint64_t want)
  * wrong and nothing here did this. Boot-arg mali_flush=0: not done (for measuring what it costs).
  */
 static uint32_t gMaliFlush = 1;
-static uint32_t gMaliFlushLazy = 0; /* HakiOS port: off, MiniIOSurface does not count CPU uses */     /* B1L-0351: boot-arg b2l_flush_lazy=0: before every job, as until 0350 */
+static uint32_t gMaliFlushLazy = 1; /* HakiOS port: MiniIOSurface counts locks and unlocks (lockCommon) */     /* B1L-0351: boot-arg b2l_flush_lazy=0: before every job, as until 0350 */
 static uint32_t gMaliSnap = 0; /* HakiOS port: off */          /* B1L-0477: boot-arg b2l_snap=0: the window server reads the surfaces themselves */
 static uint32_t gMaliFairMs = 30;       /* B1L-0478: boot-args b2l_fair_ms, b2l_late_free, b2l_keep (see below) */
 static uint32_t gMaliLate = 1;

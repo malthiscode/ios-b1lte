@@ -205,19 +205,8 @@ static void b2l_mali_mem_report(void) {}
 
 /* (every line of the steps to the loader's log as well, as the other drivers do: see hakios.buttons.c) */
 
-static int say(const char *format, ...) __printflike(1, 2);
-
-static int
-say(const char *format, ...)
-{
-	char line[400];
-	va_list list;
-
-	va_start(list, format);
-	vsnprintf(line, sizeof(line), format, list);
-	va_end(list);
-	return printf("%s", line);
-}
+#include "log.h"
+HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())   /* HakiOS port: the steps in the loader's log as well, kept at a panic */
 
 #define STARLTE_SOC_BASE        0x10000000UL    /* where the loader's platform "starlte" says the SoC's registers begin */
 #define B2L_SOC_PMU_PA          0x15860000ULL   /* HakiOS port: the S10's PMU */

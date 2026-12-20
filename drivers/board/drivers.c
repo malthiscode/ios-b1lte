@@ -33,13 +33,20 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_sec_ts_init(void);           /* bsd/dev/board/sec_ts.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
 touch_controller_init(void)
 {
 	int32_t asked = 0;
+	const struct hakios_board *b = hakios_board();
 
+	/* (the Galaxy S10: a Samsung sec_ts on the Exynos's HSI2C, which the board table has no feature for) */
+	if (b != NULL && b->name != NULL && strcmp(b->name, "beyond1lte") == 0) {
+		hakios_sec_ts_init();
+		return;
+	}
 	if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {
 		if (CONFIG_TOUCH_FTS) {
 			hakios_fts_init();

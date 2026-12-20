@@ -196,12 +196,11 @@ static inline bool hakios_acpm_init(__unused int (*f)(const char *, ...)) { retu
 static inline int hakios_acpm_pmic_read(__unused uint32_t t, __unused uint32_t r, __unused uint8_t *v) { return -1; }
 static inline int hakios_acpm_pmic_write(__unused uint32_t t, __unused uint32_t r, __unused uint8_t v) { return -1; }
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
-/* shortcut: HakiOS port, the IOKit service (B2LMaliService.cpp) is not ported yet: step 9 serves nobody; port it next */
-static void HakiosMaliStart(void) { printf("mali: no service in this kernel yet: the GPU is up, nobody draws with it\n"); }
-static uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;
-static struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMaliMade[32];
-static void hakios_mali_scan(__unused uint64_t seq, __unused uint64_t address) {}
-static void b2l_mali_mem_report(void) {}
+extern void HakiosMaliStart(void);                              /* iokit/BoardMali.cpp */
+extern uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;   /* BoardMali.cpp */
+extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMaliMade[32];
+extern void hakios_mali_scan(uint64_t seq, uint64_t address);
+extern void b2l_mali_mem_report(void);
 
 /* (every line of the steps to the loader's log as well, as the other drivers do: see hakios.buttons.c) */
 

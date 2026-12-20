@@ -3463,7 +3463,11 @@ publishAccelerator(IOService * provider)
 		/* (before registerService: whoever finds the service finds it with them) */
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
-			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
+			/* the Galaxy S10's Mali (BoardMali.cpp): with boot-arg b2l_gpu=native|panvk, Scion's iOS 27 driver,
+			 * StarbiteMetal.bundle installed as HakiosMetal.bundle, whose class is HotMTL2Device */
+			char gpu[16] = "";
+			bool mali = PE_parse_boot_arg_str("b2l_gpu", gpu, sizeof(gpu)) && gpu[0] != 0;
+			accelerator->setProperty(kAcceleratorPluginClassNameKey, mali ? "HotMTL2Device" : kAcceleratorPluginClassName);
 			/* the first line to look for in the log of such a boot */
 			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7325 Adreno 642L); "
 			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",

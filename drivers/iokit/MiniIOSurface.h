@@ -170,6 +170,13 @@ public:
 	uint32_t                        kernelHolds;
 	uint64_t                        touched;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
+	/*
+	 * The Galaxy S10's Mali (BoardMali.cpp): the job after which the pixels are drawn (0: none; ~0: the Metal driver has it
+	 * still to send), and what that driver's cache bookkeeping keeps of the surface (zero here: always cleaned).
+	 */
+	volatile uint64_t               maliSeq;
+	uint32_t                        writes, cpuUses, cleanedAt;
+	bool                            cpuMapped, cleanSkipped, flushOnce, flushedOnce, snapSource;
 
 	virtual bool
 	init(void) APPLE_KEXT_OVERRIDE

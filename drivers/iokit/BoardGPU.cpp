@@ -446,11 +446,17 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 	return true;
 }
 
+bool HakiosMaliDrawn(MiniIOSurface * surface, uint64_t milliseconds);   /* BoardMali.cpp */
+
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
 	uint32_t fence = surface->drawn;
 	bool done = true;
+
+	if (surface->maliSeq != 0) {
+		return HakiosMaliDrawn(surface, milliseconds);   /* the S10's Mali drew it (BoardMali.cpp) */
+	}
 
 	if (fence != 0 && gGPULock != NULL) {
 		IOLockLock(gGPULock);

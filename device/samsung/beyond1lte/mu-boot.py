@@ -28,6 +28,7 @@ def main():
     a.add_argument('--entry', action='append', default=[], metavar='NAME=TEXT',
                    help='an entry added to the payload (usb=: the loader stays and takes fastboot commands)')
     a.add_argument('--cmdline-add', default='', metavar='ARGS', help='boot arguments added to the payload\'s cmdline')
+    a.add_argument('--cmdline', metavar='ARGS', help='the payload\'s cmdline replaced by these boot arguments')
     a.add_argument('--file', action='append', default=[], metavar='NAME=PATH',
                    help='the payload entry NAME (ramdisk, resident, ...) made of this file, replaced or added')
     a = a.parse_args()
@@ -49,6 +50,8 @@ def main():
     entries = payload_entries(src[at:at + 8 + size])
     if 'kernel' not in names:
         sys.exit('the payload has no kernel: ' + ', '.join(names))
+    if a.cmdline is not None:
+        entries = [(n, a.cmdline.encode() + b'\0' if n == 'cmdline' else d) for n, d in entries]
     if a.cmdline_add:
         entries = [(n, (d.rstrip(b'\0') + b' ' + a.cmdline_add.encode() + b'\0') if n == 'cmdline' else d)
                    for n, d in entries]

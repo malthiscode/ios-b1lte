@@ -328,9 +328,34 @@ loader_log_line(const char *line)
 	__builtin_arm_wsr64("DAIF", daif);
 }
 
+/*
+ * ramlog=PHYS (the S10: 0xfd910000, Samsung's log_kernel, which S-Boot keeps across a reset and TWRP shows as
+ * /proc/last_kmsg): the log also goes there, from 0x100800 on (S-Boot writes its own from the start), in a ring
+ * of RAMLOG_ROOM followed by a 0, so that a kernel that hangs or resets before a host fetched its log still
+ * leaves it. Mapped once the kernel can map.
+ */
+#define RAMLOG_AT       0x100800u
+#define RAMLOG_ROOM     0xff000u
+static volatile char *loader_ramlog;
+static uint32_t loader_ramlog_at;
+
+static inline void
+loader_ramlog_put(char c)
+{
+	if (loader_ramlog != NULL) {
+		loader_ramlog[RAMLOG_AT + loader_ramlog_at] = c;
+		loader_ramlog_at = (loader_ramlog_at + 1) % RAMLOG_ROOM;
+		loader_ramlog[RAMLOG_AT + loader_ramlog_at] = 0;
+		if (c == '\n') {
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+	}
+}
+
 static void
 loader_log_put_locked(char c)
 {
+	loader_ramlog_put(c);
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
 	}
@@ -1003,6 +1028,40 @@ hv_wdt_pet_init(void)
 	hv_wdt_pet(NULL, NULL);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
+
+__startup_func
+static void
+loader_ramlog_init(void)
+{
+	uint64_t pa = 0, daif;
+	volatile char *at;
+	bool locked;
+
+	if (!PE_parse_boot_argn("ramlog", &pa, sizeof(pa)) || pa == 0) {
+		return;
+	}
+	at = (volatile char *)ml_io_map_wcomb((vm_offset_t)pa, RAMLOG_AT + RAMLOG_ROOM + 1);
+	if (at == NULL) {
+		return;
+	}
+	daif = __builtin_arm_rsr64("DAIF");
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	locked = loader_log_lock_take();
+	/* what was written before: the head as it is (the ring's part of it is left out) */
+	for (uint32_t i = 0; i < loader_log_len && i < LOADER_LOG_HEAD && i + 1 < RAMLOG_ROOM; i++) {
+		at[RAMLOG_AT + i] = loader_log[i];
+	}
+	loader_ramlog_at = loader_log_len < LOADER_LOG_HEAD ? loader_log_len : LOADER_LOG_HEAD;
+	at[RAMLOG_AT + loader_ramlog_at] = 0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	loader_ramlog = at;
+	if (locked) {
+		os_atomic_store(&loader_log_lock, 0, release);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+	printf("hakios: the log is also kept at %#llx (ramlog=)\n", pa);
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_ramlog_init);
 
 /*
  * hakios: a crash report in the loader's log. A process that dies of a signal that would dump core

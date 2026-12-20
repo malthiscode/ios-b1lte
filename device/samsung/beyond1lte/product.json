@@ -30,7 +30,8 @@
     "-v",
     "console_screen=1",
     "console_scale=2",
-    "launchd_unsecure_cache=1"
+    "launchd_unsecure_cache=1",
+    "ramlog=0xfd910000"
   ],
   "apple": {
     "name": "iPhone 11",

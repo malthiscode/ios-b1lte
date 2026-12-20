@@ -72,9 +72,10 @@ def payload_entries(blob: bytes) -> list[tuple[str, bytes]]:
 
 # --- the Android boot image ------------------------------------------------------------------
 def android_image(kernel: bytes, header_version: int = 1, dtb: bytes = b'', os_version: int = 0,
-                  cmdline: str = CMDLINE, page: int = PAGE) -> bytes:
+                  cmdline: str = CMDLINE, page: int = PAGE, ramdisk: bytes = RAMDISK) -> bytes:
     """An Android boot image, header v0 to v4, as mkbootimg makes it. DTB goes into v2's dtb section; v0 and v1 carry
     the trees appended to the kernel (the caller's), v3 and v4 have none: ABL takes them from vendor_boot.
+    RAMDISK is what the bootloader loads as the RAM disk: a dummy, or OpenDuet's payload (Samsung's S-Boot).
     OS_VERSION (os_version_of) and CMDLINE fill the header's own; OpenDuet reads neither. (A Pixel's bootloader takes
     the OS version from the AVB footer instead: OcAvbLib.)"""
     if header_version not in (0, 1, 2, 3, 4):
@@ -86,15 +87,15 @@ def android_image(kernel: bytes, header_version: int = 1, dtb: bytes = b'', os_v
         return data + b'\0' * (-len(data) % page)
     if header_version >= 3:
         # v3/v4: a 4K page, no addresses (ABL places everything), no second stage, no dtb (vendor_boot's)
-        header = struct.pack('<8s4I4I I1536s', b'ANDROID!', len(kernel), len(RAMDISK), os_version,
+        header = struct.pack('<8s4I4I I1536s', b'ANDROID!', len(kernel), len(ramdisk), os_version,
                              1580 + (4 if header_version == 4 else 0), 0, 0, 0, 0, header_version,
                              cmdline.encode()[:1535])
         if header_version == 4:
             header += struct.pack('<I', 0)                   # signature_size: unsigned (an unlocked bootloader)
-        return pad(header, 4096) + pad(kernel, 4096) + pad(RAMDISK, 4096)
+        return pad(header, 4096) + pad(kernel, 4096) + pad(ramdisk, 4096)
     dtb = dtb if header_version == 2 else b''
     sha = hashlib.sha1()
-    for part in (kernel, RAMDISK, b''):
+    for part in (kernel, ramdisk, b''):
         sha.update(part)
         sha.update(struct.pack('<I', len(part)))
     if header_version >= 1:
@@ -102,14 +103,14 @@ def android_image(kernel: bytes, header_version: int = 1, dtb: bytes = b'', os_v
     if header_version >= 2:
         sha.update(dtb)
         sha.update(struct.pack('<I', len(dtb)))
-    header = struct.pack('<8s10I16s512s32s1024s', b'ANDROID!', len(kernel), BASE + KERNEL_OFFSET, len(RAMDISK),
+    header = struct.pack('<8s10I16s512s32s1024s', b'ANDROID!', len(kernel), BASE + KERNEL_OFFSET, len(ramdisk),
                          BASE + RAMDISK_OFFSET, 0, 0, BASE + TAGS_OFFSET, page, header_version, os_version, b'',
                          cmdline.encode()[:511], sha.digest(), b'')
     if header_version >= 1:
         header += struct.pack('<IQI', 0, 0, len(header) + 16 + (12 if header_version >= 2 else 0))
     if header_version >= 2:
         header += struct.pack('<IQ', len(dtb), BASE + DTB_OFFSET)
-    return pad(header, page) + pad(kernel, page) + pad(RAMDISK, page) + (pad(dtb, page) if dtb else b'')
+    return pad(header, page) + pad(kernel, page) + pad(ramdisk, page) + (pad(dtb, page) if dtb else b'')
 
 
 def os_version_of(release: str, patch: str) -> int:

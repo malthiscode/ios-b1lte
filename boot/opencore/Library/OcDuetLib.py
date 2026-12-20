@@ -25,6 +25,7 @@ CONFIG_AT = 0x40
 CONFIG = struct.Struct('<4sIQQQQIIIIQI4xQ')       # OpenDuet.c, struct duet_config
 PAYLOAD_BASE = 0xF0000000                         # HakiOS's loader looks for its payload there (conventions.h)
 PAYLOAD_MAX = 0x04000000
+IN_RAMDISK = 1                                    # OpenDuet.c DUET_IN_RAMDISK: the payload is the boot image's RAM disk
 FLAGS = ['--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-nostdlib', '-fpie', '-mstrict-align',
          '-mgeneral-regs-only', '-O2', '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
          '-Wall', '-Wextra', '-Wno-unused-parameter']     # (the services OpenDuet has not got take parameters they never read)
@@ -86,7 +87,8 @@ def build(out: Path) -> Path:
 
 
 def configure(image: bytes, fb: tuple[int, int, int, int] | None, payload_size: int = 0, uart: int = 0,
-              payload_base: int = PAYLOAD_BASE, payload_max: int = PAYLOAD_MAX, epoch: int | None = None) -> bytes:
+              payload_base: int = PAYLOAD_BASE, payload_max: int = PAYLOAD_MAX, epoch: int | None = None,
+              flags: int = 0) -> bytes:
     """IMAGE with its config block filled in: FB (base, width, height, stride in pixels) or None, the payload that
     follows it, a UART. image_size in the arm64 header is made to cover the payload, so that ABL puts nothing there."""
     if image[CONFIG_AT:CONFIG_AT + 4] != b'ODCF':
@@ -94,7 +96,7 @@ def configure(image: bytes, fb: tuple[int, int, int, int] | None, payload_size: 
     base, width, height, stride = fb or (0, 0, 0, 0)
     # (EPOCH: the time now, unless given; OpenDuet's GetTime counts on from it)
     block = CONFIG.pack(b'ODCF', 1, len(image) if payload_size else 0, payload_base, payload_max, base, width, height,
-                        stride, 32, uart, 0, int(time.time()) if epoch is None else epoch)
+                        stride, 32, uart, flags, int(time.time()) if epoch is None else epoch)
     out = bytearray(image)
     out[CONFIG_AT:CONFIG_AT + CONFIG.size] = block
     struct.pack_into('<Q', out, 16, len(image) + payload_size + (-payload_size % 4096))
@@ -103,14 +105,23 @@ def configure(image: bytes, fb: tuple[int, int, int, int] | None, payload_size: 
 
 def boot_image(duet: bytes, payload: bytes, dtb: bytes, fb: tuple[int, int, int, int] | None,
                header_version: int = 1, payload_base: int = PAYLOAD_BASE, os_version: int = 0,
-               cmdline: str = OcBootImageLib.CMDLINE, page: int = OcBootImageLib.PAGE) -> bytes:
+               cmdline: str = OcBootImageLib.CMDLINE, page: int = OcBootImageLib.PAGE, in_ramdisk: bool = False,
+               payload_max: int = PAYLOAD_MAX) -> bytes:
     """The Android boot image, its kernel gzip(OpenDuet, configured, + the payload). The phone's device trees go
     where its own boot image keeps them: appended to the kernel (v0, v1), the dtb section (v2), or nowhere (v3, v4:
-    ABL takes them from the vendor_boot partition)."""
+    ABL takes them from the vendor_boot partition).
+
+    IN_RAMDISK, for Samsung's S-Boot: the kernel is OpenDuet alone and as it is (S-Boot starts an uncompressed arm64
+    Image), the payload is the RAM disk (S-Boot puts it where /chosen linux,initrd-start says), and no tree goes in: S-Boot
+    gives the one of its dtb partition."""
     if payload and struct.unpack_from('<I', payload)[0] != OcBootImageLib.PAYLOAD_MAGIC:
         raise DuetError('the payload is not an XNUP container')
-    if len(payload) > PAYLOAD_MAX - 0x1000:
-        raise DuetError(f'the payload is {len(payload)} bytes; {PAYLOAD_MAX:#x} is kept for it')
+    if len(payload) > payload_max - 0x1000:
+        raise DuetError(f'the payload is {len(payload)} bytes; {payload_max:#x} is kept for it')
+    if in_ramdisk:
+        kernel = configure(duet, fb, 0, payload_base=payload_base, payload_max=payload_max, flags=IN_RAMDISK)
+        return OcBootImageLib.android_image(kernel, header_version, b'', os_version, cmdline, page,
+                                            ramdisk=payload + b'\0' * (-len(payload) % 16))
     if header_version < 3 and dtb[:4] != b'\xd0\x0d\xfe\xed':
         raise DuetError('the device tree is not a DTB')
     blob = configure(duet, fb, len(payload), payload_base=payload_base) + payload

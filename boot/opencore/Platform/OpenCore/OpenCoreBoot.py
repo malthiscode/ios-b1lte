@@ -149,7 +149,8 @@ def image_of(efi: Path, payload_blob: bytes, out: Path) -> Path:
                                      dtb.read_bytes() if dtb.is_file() else b'', fb,
                                      config['Booter']['Fastboot']['HeaderVersion'], uefi['PayloadBase'],
                                      config['Booter']['Fastboot']['OsVersion'], config['Booter']['Fastboot']['Cmdline'],
-                                     config['Booter']['Fastboot']['PageSize'])
+                                     config['Booter']['Fastboot']['PageSize'],
+                                     config['Booter']['Fastboot']['PayloadInRamDisk'], uefi['PayloadMax'])
         avb = config['Booter']['Fastboot']['Avb']
         if avb['Footer']:
             image = OcAvbLib.hash_footer(image, avb['PartitionSize'], avb['Properties'], avb['KernelCmdline'])

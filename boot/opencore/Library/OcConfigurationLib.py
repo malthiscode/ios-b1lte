@@ -43,7 +43,8 @@ UEFI_DIR = 'OC/UEFI'
 DUET = 'OC/UEFI/OpenDuet.bin'
 BOOT_DTB = 'OC/UEFI/device-tree.dtb'
 PAYLOAD_BASE = 0xF0000000           # where HakiOS's loader looks for its payload (its conventions.h)
-PAYLOAD_ROOM = 0x04000000 - 0x1000  # what OpenDuet keeps for it there (OcDuetLib.PAYLOAD_MAX, less its headers)
+PAYLOAD_MAX = 0x04000000    # OcDuetLib.PAYLOAD_MAX
+PAYLOAD_ROOM = PAYLOAD_MAX - 0x1000  # what OpenDuet keeps for it there (OcDuetLib.PAYLOAD_MAX, less its headers)
 LOGS = 'OC/Logs'
 
 # A first boot: the kernel's log and launchd's picker on the screen. thermal=0: HakiOS's thermal limiter is on by
@@ -62,7 +63,7 @@ FLASH_WRITE_NEEDS = ('var_apfs=1', 'root_apfs=')
 SCHEMA = {
     'Booter': {
         'Fastboot': {'Product': (str, ''), 'HeaderVersion': (int, 1), 'OsVersion': (int, 0),
-                     'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048),
+                     'Cmdline': (str, 'opencore'), 'PageSize': (int, 2048), 'PayloadInRamDisk': (bool, False),
                      'Avb': {'Footer': (bool, False), 'PartitionSize': (int, 0), 'Properties': (dict, {}),
                              'KernelCmdline': [(str, '')]}},
         'Loader': {'Path': (str, LOADER), 'FramebufferBase': (int, 0)},
@@ -86,7 +87,7 @@ SCHEMA = {
                                          'Android', 'Fingerprint')},
     },
     'UEFI': {'Driver': (str, DUET), 'DeviceTree': (str, BOOT_DTB), 'DeviceTreeFrom': (str, ''),
-             'PayloadBase': (int, PAYLOAD_BASE),
+             'PayloadBase': (int, PAYLOAD_BASE), 'PayloadMax': (int, PAYLOAD_MAX),
              'Output': {'Width': (int, 0), 'Height': (int, 0), 'Stride': (int, 0)}},
 }
 
@@ -360,7 +361,8 @@ def check_config(config: dict) -> tuple[list[str], list[str]]:
         if path.startswith(('/', '\\')) or ':' in path[:3] or '..' in path.replace('\\', '/').split('/'):
             errors.append(f'{where}: {path} is outside the EFI folder; paths are from it (OC/...)')
     base = config['UEFI']['PayloadBase']
-    if base <= 0 or base % 0x200000 or base + 0x04000000 > 1 << 39:
+    room = config['UEFI']['PayloadMax']
+    if base <= 0 or base % 0x200000 or base + room > 1 << 39:
         errors.append(f'UEFI > PayloadBase: {base:#x}; a 2 MiB-aligned address under 512 GiB is needed (HakiOS\'s '
                       f'loader looks at {PAYLOAD_BASE:#x})')
     elif base != PAYLOAD_BASE:
@@ -403,7 +405,8 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
     uefi = config['UEFI']
     paths = {'Booter > Loader > Path': config['Booter']['Loader']['Path'], 'Kernel > Path': config['Kernel']['Path'],
              'UEFI > Driver': uefi['Driver'], 'DeviceTree > Board': config['DeviceTree']['Board']}
-    if config['Booter']['Fastboot']['HeaderVersion'] < 3:       # (v3, v4: ABL takes the trees from vendor_boot)
+    # (v3, v4: ABL takes the trees from vendor_boot; a payload in the ramdisk: S-Boot gives its own, from dtb)
+    if config['Booter']['Fastboot']['HeaderVersion'] < 3 and not config['Booter']['Fastboot']['PayloadInRamDisk']:
         paths['UEFI > DeviceTree'] = uefi['DeviceTree']
     for key, path in paths.items():
         if not (efi / path).is_file():
@@ -440,7 +443,7 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
         if blob[:4] != b'\xd0\x0d\xfe\xed':
             errors.append(f'UEFI > DeviceTree: {uefi["DeviceTree"]} is not a device tree')
         else:
-            clash = payload_clash(blob, uefi['PayloadBase'])
+            clash = payload_clash(blob, uefi['PayloadBase'], uefi['PayloadMax'])
             if clash:
                 errors.append(f'UEFI > PayloadBase: {uefi["PayloadBase"]:#x} is in the phone\'s reserved region {clash}')
         if uefi['DeviceTreeFrom'] == 'live' and config['Booter']['Fastboot']['HeaderVersion'] < 3:
@@ -486,9 +489,10 @@ def check_files(efi: Path, config: dict) -> tuple[list[str], list[str]]:
             if root is None:
                 warnings.append('Kernel > Resident: no RAM disk beside it; the resident image is the root alone (md0)')
     total = sum(p.stat().st_size for p in parts if p.is_file())
-    if total > PAYLOAD_ROOM:
+    room = config['UEFI']['PayloadMax'] - 0x1000
+    if total > room:
         errors.append(f'the loader, kernel and RAM disk are {total >> 20} MiB together; OpenDuet keeps '
-                      f'{PAYLOAD_ROOM >> 20} MiB for them')
+                      f'{room >> 20} MiB for them')
     if root is not None and root.stat().st_size <= 60 << 20:
         with open(root, 'rb') as f:
             f.seek(32)

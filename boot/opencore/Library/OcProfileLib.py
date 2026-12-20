@@ -213,7 +213,7 @@ def profile(dump: Path) -> dict:
     entry = dict(known(name))
     manifest_dev = hakios_lib.device_manifest(hakios_lib.find(None), name)
     if manifest_dev:
-        for k in ('title', 'vendor', 'soc', 'framebuffer', 'cpus', 'display', 'bootargs', 'boot', 'apple'):
+        for k in ('title', 'vendor', 'soc', 'framebuffer', 'cpus', 'display', 'bootargs', 'boot', 'apple', 'payload'):
             if k in manifest_dev and (k not in entry or k in ('bootargs', 'display', 'boot')):
                 entry[k] = manifest_dev[k]
     if entry.get('framebuffer') and 'framebuffer' not in p['display']:
@@ -310,7 +310,7 @@ def profile_from_product(codename: str, hakios: Path | None = None, soc_override
     hakios = hakios_lib.find(hakios)
     entry = dict(known(name))
     manifest_dev = hakios_lib.device_manifest(hakios, name)
-    for k in ('title', 'vendor', 'soc', 'framebuffer', 'cpus', 'display', 'bootargs', 'boot', 'apple'):
+    for k in ('title', 'vendor', 'soc', 'framebuffer', 'cpus', 'display', 'bootargs', 'boot', 'apple', 'payload'):
         if k in manifest_dev:
             entry[k] = manifest_dev[k]
     if not entry and soc_override:

@@ -29,10 +29,16 @@ struct duet_config {
 	uint64_t fb_base;               /* the framebuffer the phone's bootloader left lit; 0: no screen */
 	uint32_t fb_width, fb_height, fb_stride, fb_bpp;        /* pixels, pixels, pixels a line, bits a pixel */
 	uint64_t uart_base;             /* a PL011's registers; 0: the tree's, if it has one */
-	uint32_t flags, pad;
+	uint32_t flags, pad;            /* DUET_IN_RAMDISK */
 	uint64_t epoch;                 /* seconds since 1970 when OpenCore packed the image; 0: no clock */
 };
 extern struct duet_config duet_config;
+/*
+ * The payload is the boot image's RAM disk, where the tree's /chosen linux,initrd-start says the bootloader put it: for a
+ * bootloader that loads the kernel of a boot image only so far (Samsung's S-Boot), not the whole XNUP behind OpenDuet.
+ * (After HakiOS UEFI's OpenDuet, oosexgang/xnu-uefi, which does the same for MediaTek's LK.)
+ */
+#define DUET_IN_RAMDISK 1
 
 extern uint8_t _head[], _image_end[];
 void duet_mmu_on(uint64_t table, uint64_t tcr, uint64_t mair);
@@ -438,6 +444,7 @@ static int psci_hvc;
 static int hyp_watchdog;
 static uint64_t usb_dwc3[4];            /* the USB controllers (snps,dwc3) the tree has on: their registers */
 static unsigned usb_dwc3_count;
+static uint64_t initrd_base, initrd_end;        /* /chosen's linux,initrd-start and -end: where the bootloader put the RAM disk */
 static uint64_t ufs_hc;                 /* the UFS host controller (qcom,ufshc, its first reg), not disabled */           /* the tree has Qualcomm's hypervisor watchdog (qcom,hh-watchdog, qcom,gh-watchdog) */
 
 static void add_range(struct range *list, unsigned *count, uint64_t base, uint64_t size)
@@ -554,6 +561,13 @@ static void read_tree(const uint8_t *dtb)
 					    bytes_same(value + at, "qcom,gh-watchdog", 17)) {
 						hyp_watchdog = 1;
 					}
+				}
+			} else if (depth == 1 && bytes_same(names[1], "chosen", 7) && (len == 4 || len == 8) &&
+			    starts(prop, "linux,initrd-")) {
+				if (bytes_same(prop + 13, "start", 6)) {
+					initrd_base = cells(value, len / 4);
+				} else if (bytes_same(prop + 13, "end", 4)) {
+					initrd_end = cells(value, len / 4);
 				}
 			} else if (bytes_same(prop, "status", 7) && depth >= 0) {
 				node_off[depth] |= bytes_same(value, "disabled", 9);
@@ -2499,12 +2513,42 @@ void duet_main(const uint8_t *dtb, uint8_t *base)
 	if (ram_count == 0) {
 		fail("the tree has no memory node", 0);
 	}
+	if (c->flags & DUET_IN_RAMDISK) {
+		/* (read with the MMU off: it must be in the RAM, and aligned) */
+		if (initrd_base == 0 || initrd_end < initrd_base + 8) {
+			fail("the bootloader gave no RAM disk (linux,initrd-start), where the payload is", initrd_base);
+		}
+		if ((initrd_base & 15) || !touches_ram(initrd_base, initrd_base + 8)) {
+			fail("the RAM disk is not at an address of the RAM", initrd_base);
+		}
+		payload = (const uint8_t *)(uintptr_t)initrd_base;
+		if (*(const uint32_t *)payload != PAYLOAD_MAGIC) {
+			fail("the RAM disk is not the payload, at", initrd_base);
+		}
+		payload_size = 8 + (uint64_t)*(const uint32_t *)(payload + 4);
+		if (payload_size > initrd_end - initrd_base) {
+			fail("the RAM disk was cut short, its bytes", initrd_end - initrd_base);
+		}
+		say("payload in the RAM disk at", initrd_base);
+	}
 	for (unsigned i = 0; i < ram_count; i++) {
 		usable[usable_count].base = (ram[i].base + PAGE - 1) & ~(PAGE - 1);
 		usable[usable_count++].end = ram[i].end & ~(PAGE - 1);
 	}
 	for (unsigned i = 0; i < reserved_count; i++) {
+		/* (the RAM disk itself, which some bootloaders reserve, is free once the payload is copied from it) */
+		if ((c->flags & DUET_IN_RAMDISK) && reserved[i].base >= (initrd_base & ~(PAGE - 1)) &&
+		    reserved[i].end <= ((initrd_end + PAGE - 1) & ~(PAGE - 1))) {
+			continue;
+		}
 		subtract(reserved[i].base, reserved[i].end);
+	}
+	/* (the screen, where the tree does not reserve it -- S-Boot's at 0xCA000000 is in the middle of a bank: nobody's memory) */
+	if (c->fb_base) {
+		subtract(c->fb_base, c->fb_base + (uint64_t)c->fb_stride * c->fb_height * (c->fb_bpp / 8));
+	}
+	if ((c->flags & DUET_IN_RAMDISK) && !is_usable(initrd_base, initrd_base + payload_size)) {
+		fail("the RAM disk is in memory the tree reserves", initrd_base);
 	}
 	say("RAM ranges", ram_count);
 	say("reserved regions", reserved_count);

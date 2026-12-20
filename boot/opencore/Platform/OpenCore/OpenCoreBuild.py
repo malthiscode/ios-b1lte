@@ -95,11 +95,12 @@ def avb_of(p: dict) -> dict:
 
 def make_config(p: dict, args: list[str], dtb_from: str, firmware: list[dict], resident: bool = False) -> dict:
     screen = OcRamDiskLib.screen_of(p['display'].get('width'), p['display'].get('height'), C.console_scale(args))
+    payload = p['known'].get('payload', {})   # (a Samsung's S-Boot: the payload as the ramdisk, at its own base)
     return {
         'Booter': {
             'Fastboot': {'Product': p['codename'], 'HeaderVersion': header_version(p), 'OsVersion': p['boot']['os_version'],
                          'Cmdline': OcBootImage.CMDLINE, 'PageSize': p['boot'].get('page') or OcBootImage.PAGE,
-                         'Avb': avb_of(p)},
+                         'Avb': avb_of(p), 'PayloadInRamDisk': bool(payload.get('in_ramdisk'))},
             'Loader': {'Path': C.LOADER, 'FramebufferBase': p['display'].get('framebuffer', 0)},
         },
         'DeviceTree': {'Board': f'{C.DEVICE_TREE}/board.dts', 'SoC': f'{C.DEVICE_TREE}/soc.dtsi'},
@@ -121,7 +122,8 @@ def make_config(p: dict, args: list[str], dtb_from: str, firmware: list[dict], r
                       'Vendor': p.get('vendor') or '', 'SoC': p['soc'] or '', 'SoCName': p['soc_name'],
                       'Android': p['android'], 'Fingerprint': p['fingerprint']},
         },
-        'UEFI': {'Driver': C.DUET, 'DeviceTree': C.BOOT_DTB, 'DeviceTreeFrom': dtb_from, 'PayloadBase': C.PAYLOAD_BASE,
+        'UEFI': {'Driver': C.DUET, 'DeviceTree': C.BOOT_DTB, 'DeviceTreeFrom': dtb_from, 'PayloadBase': OcProfileLib.number(payload.get('base', C.PAYLOAD_BASE)),
+                 'PayloadMax': OcProfileLib.number(payload.get('max', C.PAYLOAD_MAX)),
                  'Output': {'Width': p['display'].get('width', 0), 'Height': p['display'].get('height', 0),
                             'Stride': p['display'].get('width', 0)}},
         '#Generated': {'Version': __version__, 'Made': datetime.datetime.now().isoformat(timespec='seconds'),

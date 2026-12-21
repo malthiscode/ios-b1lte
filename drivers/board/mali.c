@@ -1313,12 +1313,26 @@ step_job_tables(void)
 	return run_write_job(job_page, FIRST_JOB_GPU, "second job, through the GPU's page tables");
 }
 
+static bool b2l_gic_spi(unsigned intid, bool on);
+static uint32_t mali_irq;
+#define MALI_JOB_INTID  320
+
 /* 9: there for programs. */
 static bool
 step_serve(void)
 {
 	say("mali: 9: HakiosMali started: programs can draw with the GPU (Mesa's panfrost; drivers/gpu/hakios.mali.cpp)\n");
 	reached = 9;                            /* (the user client asks hakios_mali_ready()) */
+	{
+		/* HakiOS port: boot-arg mali_irq=N (1 by default): a job's end on the GPU's interrupt, not polled every 50 us */
+		uint32_t want = 1;
+
+		(void)PE_parse_boot_argn("mali_irq", &want, sizeof(want));
+		if (want >= 1 && want <= 2 && b2l_gic_spi(MALI_JOB_INTID, true)) {
+			mali_irq = want;
+		}
+		say("mali: a job's end %s\n", mali_irq == 0 ? "polled" : "on the interrupt (GIC INTID 320)");
+	}
 	HakiosMaliStart();
 	return true;
 }
@@ -1416,10 +1430,24 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
  * spent). The interrupt: the S10's DTS (mali@18500000, "JOB" = SPI 0x120), GIC INTID 320, turned on in the GIC only
  * while this is set; sleh_irq calls b2l_mali_job_irq(). The header's SPI 282 is the S9+'s 9810, not this SoC.
  */
-static bool b2l_gic_spi(__unused unsigned intid, __unused bool on) { return false; }   /* HakiOS port: jobs polled, no GIC hook yet */
-#define MALI_JOB_INTID  320
-
 void b2l_mali_job_irq(void);
+/* HakiOS port: the line attached through HakiOS's GIC code (osfmk/arm64/gic_v3_irq.c, a GIC-400 here), level-triggered */
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_detach(uint32_t intid);
+static void
+mali_job_line(__unused void *context, __unused uint32_t intid)
+{
+	b2l_mali_job_irq();
+}
+static bool
+b2l_gic_spi(unsigned intid, bool on)
+{
+	if (!on) {
+		gic_v3_spi_detach(intid);
+		return true;
+	}
+	return gic_v3_spi_attach(intid, false, mali_job_line, NULL) == KERN_SUCCESS;
+}
 void
 b2l_mali_job_irq(void)
 {

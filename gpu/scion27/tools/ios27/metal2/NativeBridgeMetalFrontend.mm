@@ -322,6 +322,19 @@ static void recycleStandaloneTexture(NmbTexture *handle,const NmbTextureDescript
  }
  for(NmbTexture *old:evicted)nmb_texture_release(old);
 }
+// Textures mali-metal refused as not supported, by their whole descriptor: asked again (every frame), refused at once,
+// counted, not logged and not asked of the driver (16 kept, the oldest forgotten).
+static bool notSupported() {return strncmp(nmb_last_error(),"mali-metal: not supported",25)==0;}
+static NmbTextureDescriptor gRefusedTextures[16];static unsigned gRefusedTextureCount;
+static bool knownRefusedTexture(const NmbTextureDescriptor &req) {
+ std::lock_guard<std::mutex> lock(gTexturePoolLock);
+ for(unsigned i=0;i<gRefusedTextureCount && i<16;i++)if(memcmp(&gRefusedTextures[i],&req,sizeof(req))==0)return true;
+ return false;
+}
+static void rememberRefusedTexture(const NmbTextureDescriptor &req) {
+ std::lock_guard<std::mutex> lock(gTexturePoolLock);
+ gRefusedTextures[gRefusedTextureCount++%16]=req;
+}
 #include "LazySurface.h"
 @implementation NBTexture
 - (NmbTexture *)handle {return _lazySurface?[self lazyPin]:_handle;}
@@ -2204,11 +2217,15 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
  NmbTextureDescriptor req;if(!textureDescriptor(d,&req))return nil;
+ if(knownRefusedTexture(req)){noteFormat((uint32_t)req.format,false);return nil;}
  NmbTexture *handle=takePooledTexture(req);
  if(!handle) {
   handle=nmb_texture_new(gDevice,&req);
-  if(!handle){drainTexturePool();handle=nmb_texture_new(gDevice,&req);}
+  // only memory comes back from draining the pool: a "not supported" texture is refused again, and the pool's
+  // textures are made anew the next frame (SpringBoard, every frame: a Depth32Float_Stencil8 target, format 260)
+  if(!handle && !notSupported()){drainTexturePool();handle=nmb_texture_new(gDevice,&req);}
   noteFormat((uint32_t)req.format,handle!=nullptr);
+  if(!handle && notSupported())rememberRefusedTexture(req);
  }
  if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;

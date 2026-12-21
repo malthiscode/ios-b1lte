@@ -61,3 +61,26 @@ What they hold:
 
 The switch is per process and does not exist yet in the frontend (M1, see the design doc §7): until a process is
 named in `/var/local/mtl2-native`, nothing changes; a refusal sends that process back to metal2vulkan.
+
+## Shader cache (S10, HakiOS)
+
+Compiled AIR shaders are kept by key (`mm_air_cache_key`: the GPU, the function and its constants, the linked stage,
+the vertex layout, the colour formats; blend state is not in it) as `<key>.bin` files (`mmshade1`, version 8). There
+are three places, looked at in this order (`src/air.c`, `mm_cache_load`):
+
+1. the process's memory (every entry read or written once);
+2. the writable directory `<the frontend's cache>/mali-metal`, on the phone `/var/local/m2v-cache/u501/mali-metal`.
+   `/private/var` is a memory filesystem that init rebuilds at every boot, so this directory starts empty;
+3. the image's read-only directory: `mali-metal-cache` beside `libmali_metal.dylib`
+   (`/hakios/lib/HakiosMetal.bundle/mali-metal-cache`), or `$MALI_METAL_CACHE_RO` (set and empty: none).
+
+Do not list entries in `etc/var.skel`: init reads only its first 16 KB. To rebuild the image's directory on the Mac:
+
+    make OUT=out/host-nosan SAN= out/host-nosan/bin/mm-pipelines     # in mali-metal
+    MM_PIPELINES_CACHE=/tmp/c out/host-nosan/bin/mm-pipelines \
+        <root>/System/Library/Frameworks/QuartzCore.framework/default.metallib JOURNAL
+    cp /tmp/c/mali-metal/*.bin <tree>/lib/HakiosMetal.bundle/mali-metal-cache/   # then codesign -f -s - the bundle
+
+`JOURNAL` holds the phone's pipeline journal lines (`SWEET_MTL2_LOG_PIPELINES=1`, the `R` lines) or lines written by
+hand in the same form. `mm-cachekeys` prints the keys without compiling. On the phone, each compile line
+(`B2L compiled ...`) ends with how many entries came from the image's directory.

@@ -594,7 +594,7 @@ public:
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
-	bool            fPipeScaled, fScanoutOK;
+	bool            fPipeScaled, fScanoutOK, fDecon;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
@@ -652,6 +652,7 @@ public:
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
+	void flipStartDecon(void);
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
@@ -1041,6 +1042,74 @@ mapPhysical(uint64_t phys, uint64_t length, IOOptionBits cache)
 }
 
 /*
+ * Flipping on the Exynos 9820 (the S10, boot-arg fb_decon, 1 by default where the board names no Qualcomm pipe). Its display
+ * (DECON-F at 0x19030000, command mode, the panel's TE as trigger, left running by the bootloader) reads the picture through
+ * a DMA channel whose base register (+0x40 in its 4 KB block) holds the picture's physical address: the firmware's
+ * framebuffer at boot. A flip writes the new address there and asks DECON to take it at the next frame
+ * (SHADOW_REG_UPDATE_REQ, +0x60: the global and window bits, which clear once taken) -- what our ios-27 kernel's
+ * B2LFramebuffer.cpp (B1L-0096..0098) did on this phone, layout from Samsung's dpu20 (regs-decon.h, regs-dpp.h). No
+ * channel is assumed: the one holding the framebuffer's address is looked for. DECON has no scaler we drive, so a frame of
+ * the window server's is shown as it is only at the panel's own size; others are scaled here into a back buffer, as before
+ * but behind the panel's readout no more.
+ */
+static TUNABLE(uint32_t, gDeconFlip, "fb_decon", 1);
+#define DECON_PA                0x19030000ULL
+#define DECON_UPDATE_REQ        (0x0060 / 4)
+#define DECON_UPDATE_BITS       ((1u << 31) | 0x3fu)
+static volatile uint32_t * gDecon, * gDeconBase;
+static uint32_t gDeconSrcSize;
+
+static bool
+deconStart(uint64_t panel)
+{
+	static const uint64_t areas[] = { 0x19020000ULL /* DPP */, 0x19070000ULL /* DMA */ };
+
+	gDecon = (volatile uint32_t *) mapPhysical(DECON_PA, 0x10000, kIOMapInhibitCache);
+	if (gDecon == NULL) {
+		return false;
+	}
+	for (unsigned a = 0; a < sizeof(areas) / sizeof(areas[0]) && gDeconBase == NULL; a++) {
+		volatile uint32_t * r = (volatile uint32_t *) mapPhysical(areas[a], 0x8000, kIOMapInhibitCache);
+
+		for (uint32_t off = 0x40; r != NULL && off < 0x8000; off += 0x1000) {
+			if (r[off / 4] == (uint32_t) panel) {
+				gDeconBase = &r[off / 4];
+				printf("MiniIOMobileFramebuffer: flipping: the panel's picture %#llx is read through %#llx\n",
+				    (unsigned long long) panel, (unsigned long long) (areas[a] + off));
+				break;
+			}
+		}
+	}
+	if (gDeconBase == NULL) {
+		printf("MiniIOMobileFramebuffer: flipping: no DMA channel of DECON reads the framebuffer at %#llx: off\n",
+		    (unsigned long long) panel);
+		return false;
+	}
+	gDeconSrcSize = gDeconBase[(0x10 - 0x40) / 4];        /* IDMA_SRC_SIZE: height << 16 | width (a row, in pixels) */
+	printf("MiniIOMobileFramebuffer: flipping: DECON update %#x, the channel's source size %#x\n", gDecon[DECON_UPDATE_REQ],
+	    gDeconSrcSize);
+	return (gDeconSrcSize & 0xffff) != 0;
+}
+
+/* ADDRESS (rows of BYTES_PER_ROW) read from the next frame on */
+static void
+deconFlush(uint64_t address, uint32_t bytesPerRow)
+{
+	__builtin_arm_dsb(0xf); /* (the frame in memory before DECON is told to fetch it) */
+	gDeconBase[(0x10 - 0x40) / 4] = (gDeconSrcSize & 0xffff0000u) | (bytesPerRow / 4);
+	gDeconBase[0] = (uint32_t) address;
+	__builtin_arm_dsb(0xf);
+	gDecon[DECON_UPDATE_REQ] = gDecon[DECON_UPDATE_REQ] | DECON_UPDATE_BITS;
+	__builtin_arm_dsb(0xf);
+}
+
+static inline bool
+deconTaken(void)
+{
+	return (gDecon[DECON_UPDATE_REQ] & DECON_UPDATE_BITS) == 0;
+}
+
+/*
  * Flipping's buffers and registers (gFlip), once the panel's geometry is known. Off -- frames written into the one buffer
  * as before -- unless the board names the pipe, the control path and the reservation, and the pipe is seen fetching the
  * firmware's framebuffer (so that what is written there is what this driver takes it for).
@@ -1054,6 +1123,10 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+	if (gFlip && gDeconFlip && (board == NULL || board->display.scanout_pipe == 0) && vinfo.v_physaddr != 0) {
+		flipStartDecon();
+		return;
+	}
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
 		return;
@@ -1061,14 +1134,14 @@ IOMobileFramebuffer::flipStart(void)
 	/* the display block's registers have a clock only once it is turned on (the firmware takes it away: a read of the
 	 * pipe without it was an SError, 205615-run.log): the panel scan's own start turns it on, as display_probe does */
 	if (!hakios_display_scan_start()) {
-		IOLog("MiniIOMobileFramebuffer: flipping: the display block's registers have no clock: off\n");
+		printf("MiniIOMobileFramebuffer: flipping: the display block's registers have no clock: off\n");
 		return;
 	}
 	frame = ((size_t) fPanelHeight * fRowBytes + 0xfffff) & ~(size_t) 0xfffff;
 	count = (unsigned) (board->display.flip_region / frame);
 	count = count > FLIP_BUFFERS ? FLIP_BUFFERS : count;
 	if (count < 2) {
-		IOLog("MiniIOMobileFramebuffer: flipping: the reservation of %#x bytes holds %u frames of %zu: off\n", board->display.flip_region,
+		printf("MiniIOMobileFramebuffer: flipping: the reservation of %#x bytes holds %u frames of %zu: off\n", board->display.flip_region,
 		    count, frame);
 		return;
 	}
@@ -1080,7 +1153,7 @@ IOMobileFramebuffer::flipStart(void)
 	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block) */
 	fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
 	if (fPipeRegs == NULL || fCtlRegs == NULL) {
-		IOLog("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
+		printf("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
 		return;
 	}
 	{
@@ -1089,7 +1162,7 @@ IOMobileFramebuffer::flipStart(void)
 		hakios_mmio_watch(NULL, 0);
 
 		if (fetched != (uint32_t) vinfo.v_physaddr) {
-			IOLog("MiniIOMobileFramebuffer: flipping: the pipe at %#x fetches %#x, not the framebuffer at %#llx: off\n",
+			printf("MiniIOMobileFramebuffer: flipping: the pipe at %#x fetches %#x, not the framebuffer at %#llx: off\n",
 			    board->display.scanout_pipe, fetched, (unsigned long long) vinfo.v_physaddr);
 			return;
 		}
@@ -1117,7 +1190,7 @@ IOMobileFramebuffer::flipStart(void)
 		fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
 		fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
 		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
-			IOLog("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
+			printf("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
 			    (unsigned long long) fFlipPhys[i], scanSlots != 0 ? ": the window server's frames shown as they are, and the firmware's "
 			    "buffer" : ": off");
 			OSSafeReleaseNULL(fFlipMemory[i]);
@@ -1156,17 +1229,76 @@ IOMobileFramebuffer::flipStart(void)
 			fPipeSaved[i] = fPipeRegs[at[i] / 4];
 			hakios_mmio_watch(NULL, 0);
 		}
-		IOLog("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
+		printf("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
 		    "%#x, scaler %#x\n", fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[12]);
 	}
 	fScanoutOK = scanSlots != 0;
-	IOLog("MiniIOMobileFramebuffer: flipping: %u frames of %zu KB at %#llx %#llx %#llx, shown through the pipe at %#x (its flush bit "
+	printf("MiniIOMobileFramebuffer: flipping: %u frames of %zu KB at %#llx %#llx %#llx, shown through the pipe at %#x (its flush bit "
 	    "%u in the control path at %#x)\n", count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
 	    (unsigned long long) (count > 2 ? fFlipPhys[2] : 0), board->display.scanout_pipe, fFlipBit, board->display.ctl0);
 	if (fIntfRegs != NULL) {
-		IOLog("MiniIOMobileFramebuffer: flipping: the interface's interrupt status %#x before the first flip\n", fIntfRegs[INTF_INTR_STATUS / 4]);
+		printf("MiniIOMobileFramebuffer: flipping: the interface's interrupt status %#x before the first flip\n", fIntfRegs[INTF_INTR_STATUS / 4]);
 		fIntfRegs[INTF_INTR_CLEAR / 4] = 1;
 	}
+}
+
+/* flipStart() on the S10: DECON's channel found, two more buffers of the panel's size below 4 GB */
+void
+IOMobileFramebuffer::flipStartDecon(void)
+{
+	const size_t frame = ((size_t) fPanelHeight * fRowBytes + 0xfffff) & ~(size_t) 0xfffff;
+	unsigned count = FLIP_BUFFERS, scanSlots;
+
+	if (!deconStart(vinfo.v_physaddr)) {
+		return;
+	}
+	/* the window server's frames shown as they are only at the panel's size: DECON does not stretch them here */
+	scanSlots = gScanout && fWidth == fPanelWidth && fHeight == fPanelHeight ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
+	fFlipPhys[0] = vinfo.v_physaddr;
+	fFlipVirt[0] = fBase;
+	/*
+	 * The loader's low-DMA window (boot-args lowdma=, lowdma_mb=: memory below 4 GB it keeps out of the kernel's, for the
+	 * Wi-Fi and the sound, neither of which runs on the S10 here) holds the other buffers: by the time the display starts,
+	 * no 17 MB below 4 GB in one piece is left to allocate.
+	 */
+	uint64_t lowdma = 0, lowdmaMB = 0;
+	(void) PE_parse_boot_argn("lowdma", &lowdma, sizeof(lowdma));
+	(void) PE_parse_boot_argn("lowdma_mb", &lowdmaMB, sizeof(lowdmaMB));
+	for (unsigned i = 1; i < count; i++) {
+		if (lowdma != 0 && (uint64_t) i * frame <= (lowdmaMB << 20) && lowdma + (uint64_t) i * frame <= 0x100000000ULL) {
+			fFlipPhys[i] = lowdma + (uint64_t) (i - 1) * frame;
+			fFlipVirt[i] = (uint8_t *) mapPhysical(fFlipPhys[i], frame, kIOMapWriteCombineCache);
+		} else {
+			fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
+			fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+			fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
+		}
+		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
+			printf("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)\n", frame >> 10, i,
+			    (unsigned long long) fFlipPhys[i]);
+			OSSafeReleaseNULL(fFlipMemory[i]);
+			fFlipVirt[i] = NULL;
+			fFlipPhys[i] = 0;
+			count = i;
+			break;
+		}
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			memcpy(fFlipVirt[i] + (size_t) y * fRowBytes, fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+		}
+	}
+	if (count < 2) {
+		return;
+	}
+	fDecon = true;
+	fFlipBytes = frame;
+	fFlipCount = count;
+	fFront = 0;
+	fPending = FLIP_NONE;
+	fScanoutOK = scanSlots != 0;
+	printf("MiniIOMobileFramebuffer: flipping through DECON: %u frames of %zu KB at %#llx %#llx %#llx; the window server's frames "
+	    "shown as they are: %s\n", count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
+	    (unsigned long long) (count > 2 ? fFlipPhys[2] : 0), fScanoutOK ? "yes" : "no (not the panel's size), scaled here");
 }
 
 /* a register of the scanout pipe written, watched for a bus that does not answer (board/adreno.c) */
@@ -1193,7 +1325,7 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 	/* enable, Y/RGB filter bilinear (3 << 16), blend (bit 31), not a DX format (bit 14), alpha on (bit 10) filtered bilinear (1 << 29) */
 	const uint32_t op = 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29;
 
-	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
+	if (fDecon || (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride)) {
 		return;
 	}
 	for (uint32_t i = 0; i < 4; i++) {
@@ -1230,7 +1362,7 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 void
 IOMobileFramebuffer::pipeUnscaled(void)
 {
-	if (!fPipeScaled) {
+	if (fDecon || !fPipeScaled) {
 		return;
 	}
 	pipeWrite(SSPP_SRC_SIZE, fPipeSaved[0], "source size");
@@ -1254,13 +1386,13 @@ IOMobileFramebuffer::pollFlipSettle(void)
 {
 	MiniIOSurface * drop = NULL;
 
-	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || fCtlRegs == NULL) {
+	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || (fCtlRegs == NULL && !fDecon)) {
 		return false;
 	}
 	IOLockLock(fFlipLock);
 	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
 		hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
-		const bool taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+		const bool taken = fDecon ? deconTaken() : (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
 		hakios_mmio_watch(NULL, 0);
 		if (taken) {
 			if (fFrontSurface != NULL) {
@@ -1298,7 +1430,7 @@ IOMobileFramebuffer::flipSettle(void)
 
 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
 			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
-			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+			taken = fDecon ? deconTaken() : (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
 			hakios_mmio_watch(NULL, 0);
 			if (!taken) {
 				delay_for_interval(100, NSEC_PER_USEC);
@@ -1386,7 +1518,11 @@ void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
 	pipeUnscaled();
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	if (fDecon) {
+		deconFlush(fFlipPhys[buffer], fRowBytes);
+	} else {
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1411,7 +1547,11 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	if (fDecon) {
+		deconFlush(address, s->info.bytesPerRow);
+	} else {
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}

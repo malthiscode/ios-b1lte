@@ -720,6 +720,12 @@ reboot_thread(void *arg, __unused wait_result_t wr)
 {
 	IOSleep(500);           /* the answer goes out first */
 	to_recovery = arg != NULL;
+	/*
+	 * HakiOS port: the PMU reset at once. reboot_kernel()'s way (every process stopped, the disks synced, then
+	 * PE_halt_restart) never got there on this port: the phone stayed on iOS. Nothing here is written to flash but
+	 * through the root's own mount (/var is in memory).
+	 */
+	(void)b2l_halt_restart(kPERestartCPU);
 	reboot_kernel(RB_AUTOBOOT, NULL);
 }
 

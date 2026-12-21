@@ -1951,6 +1951,7 @@ hakios_mali_frame(void)
 }
 static bool gov_on;
 static unsigned gov_level, gov_cap = GOV_LEVELS - 1, gov_down, gov_failed;
+static uint64_t s10_gpu_busy;   /* the GPU's jobs, absolute time summed at their ends (s10_gov) */
 static uint64_t gov_since, gov_busy;
 static uint32_t gov_switches, gov_ups, gov_downs, gov_capped;
 
@@ -2360,6 +2361,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_unlock(&mali_queue_lock);
 		wakeup((caddr_t)&mali_done_seq);
 		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
+		__atomic_add_fetch(&s10_gpu_busy, ended - job_began, __ATOMIC_RELAXED);   /* (s10_gov) */
 		gov_window(ended, ended - job_began);
 	}
 }
@@ -2605,15 +2607,14 @@ s10_acpm_parse(struct s10_acpm *a)
 	return 0;
 }
 
-/* the highest level of vclk IDX's fvmap strictly below BELOW kHz (levels highest first, checked as B2LACPM.h does), or 0 */
+/* vclk IDX's fvmap levels, highest first, into RATE[] (checked as B2LACPM.h does): how many, 0 when none */
 static uint32_t
-s10_acpm_level_below(const struct s10_acpm *a, uint32_t idx, uint32_t below)
+s10_acpm_table(const struct s10_acpm *a, uint32_t idx, uint32_t rate[S10_ACPM_MAX_LV])
 {
 	if (a->fvmap == 0 || idx >= 16 || !s10_acpm_in(a->fvmap + 24u * idx, 24)) {
 		return 0;
 	}
 	uint32_t h = a->fvmap + 24u * idx, n = a->sram[h + 1], o = (uint32_t)a->sram[h + 20] | ((uint32_t)a->sram[h + 21] << 8);
-	uint32_t previous = UINT32_MAX;
 
 	if (n < 2 || n > S10_ACPM_MAX_LV || !s10_acpm_in(a->fvmap + o, 8u * n)) {
 		return 0;
@@ -2621,15 +2622,23 @@ s10_acpm_level_below(const struct s10_acpm *a, uint32_t idx, uint32_t below)
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t r = s10_acpm_rd(a, a->fvmap + o + 8 * i), v = s10_acpm_rd(a, a->fvmap + o + 8 * i + 4);
 
-		if (r < 100000 || r > 3500000 || v < 400000 || v > 1300000 || r >= previous) {
+		if (r < 100000 || r > 3500000 || v < 400000 || v > 1300000 || (i > 0 && r >= rate[i - 1])) {
 			return 0;       /* not a table */
 		}
-		previous = r;
+		rate[i] = r;
 	}
+	return n;
+}
+
+/* the highest level of vclk IDX's fvmap strictly below BELOW kHz, or 0 */
+static uint32_t
+s10_acpm_level_below(const struct s10_acpm *a, uint32_t idx, uint32_t below)
+{
+	uint32_t rate[S10_ACPM_MAX_LV], n = s10_acpm_table(a, idx, rate);
+
 	for (uint32_t i = 0; i < n; i++) {
-		uint32_t r = s10_acpm_rd(a, a->fvmap + o + 8 * i);
-		if (r < below) {
-			return r;
+		if (rate[i] < below) {
+			return rate[i];
 		}
 	}
 	return 0;
@@ -2706,6 +2715,227 @@ s10_measure_khz(void)
 	return t1 > t0 && frq >= 1000 ? (c1 - c0) * (frq / 1000) / (t1 - t0) : 0;
 }
 
+/*
+ * The old port's thermal throttle (B2LCPU.cpp b2l_thermal_thread, B2LThermal.h), on with s10_dvfs, s10_thermal=0 to
+ * leave it off: once a second the TMU's zones (the hottest valid sensor of each; read only, the TMU is ACPM's), and per
+ * group one fvmap level down at or above s10_thr_hi (83 C, Samsung's S10 control temperature) unless the last step is
+ * already cooling it, to the floor at once at s10_thr_crit (95 C), one level back up at or below s10_thr_lo (80 C),
+ * never above the rate s10_dvfs asked for. The A55s go only between that rate and the floor (at crit). Every step logged,
+ * the zones every 10 s.
+ */
+#define S10_TMU_TOP_PA  0x10090000ULL
+#define S10_TMU_SUB_PA  0x100A0000ULL
+#define S10_TMU_SIZE    0x800u
+
+static struct s10_acpm s10_thr_acpm;
+static uint32_t s10_thr_target[4];      /* kHz asked at boot per group (0: not asked), A55 A75 M4 G3D */
+static volatile uint8_t *s10_tmu[2];
+
+/* the hottest valid sensor of SENSORS in block B, millidegrees, or INT32_MIN (B2LThermal.h: the 9820's map) */
+static int32_t
+s10_zone_mc(unsigned b, uint32_t sensors)
+{
+	uint32_t t0 = *(volatile uint32_t *)(s10_tmu[b] + 0);
+	int32_t best = INT32_MIN;
+
+	for (unsigned s = 0; s < 16; s++) {
+		if (!(sensors & (1u << s))) {
+			continue;
+		}
+		uint32_t code = (*(volatile uint32_t *)(s10_tmu[b] + 0x84u + (s / 2) * 4u) >> ((s % 2) * 16u)) & 0x1ff;
+		uint32_t trim = *(volatile uint32_t *)(s10_tmu[b] + s * 4u);
+		int32_t e1 = (int32_t)(trim & 0x1ff), e2 = (int32_t)((trim >> 9) & 0x1ff), mc;
+
+		if (e1 == 0) {
+			e1 = 55;
+		}
+		mc = ((t0 >> 23) & 1) && e2 > e1 ? (int32_t)(((int64_t)((int32_t)code - e1) * 60000) / (e2 - e1)) + 25000 :
+		    ((int32_t)code - e1 + 25) * 1000;
+		if (code != 0 && code != 0x1ff && mc >= 10000 && mc <= 120000 && mc > best) {
+			best = mc;
+		}
+	}
+	return best;
+}
+
+/* one step of one group (B2LThermal.h b2l_thr_step): levels index the fvmap, 0 the fastest */
+static uint32_t
+s10_thr_step(uint32_t lv, uint32_t base, uint32_t floor, int32_t mc, int32_t prev, int32_t hi, int32_t lo, int32_t crit)
+{
+	if (mc >= crit) {
+		return floor;
+	}
+	if (mc >= hi) {
+		return lv < floor && mc >= prev ? lv + 1 : (lv < floor ? lv : floor);
+	}
+	return mc <= lo && lv > base ? lv - 1 : lv;
+}
+
+extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/machine_routines.c (patches/0002) */
+
+/*
+ * And the load (s10_gov, on with s10_dvfs, s10_gov=0 to leave the rates where the throttle puts them): every
+ * S10_GOV_MS each group's busiest core (ml_cpu_idle_time) and the GPU's share of time in jobs: above 70 % the group goes
+ * straight to the fastest level the throttle allows, below 30 % one level slower, down to its slowest fvmap level. The
+ * throttle above caps it once a second. Changes are counted and logged every 10 s with the temperatures.
+ */
+#define S10_GOV_MS      30u
+#define S10_GOV_UP      70u
+#define S10_GOV_DOWN    30u
+
+static void
+s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	static const uint32_t idx[4] = { 2, 3, 4, 10 }, floor_khz[4] = { 1000000, 1000000, 1000000, 400000 };
+	static const char *const name[4] = { "A55", "A75", "M4", "G3D" };
+	static const struct { uint8_t block; uint16_t sensors; } zone[4] = {   /* little, mid, big, g3d (S10 DTB) */
+		{ 0, 0x010 }, { 0, 0x020 }, { 0, 0x7c0 }, { 1, 0x21e },
+	};
+	static uint32_t rate[4][S10_ACPM_MAX_LV];
+	uint32_t n[4], base[4], floor[4], cap[4], lv[4], changes[4] = { 0 }, load[4] = { 0 }, gov = 1;
+	int32_t prev[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN }, mc[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN };
+	int hi = 83, lo = 80, crit = 95;
+	uint64_t idle_before[16] = { 0 }, then = mach_absolute_time(), gpu_before = 0;
+	const ml_topology_info_t *topology = ml_get_topology_info();
+
+	(void)PE_parse_boot_argn("s10_thr_hi", &hi, sizeof(hi));
+	(void)PE_parse_boot_argn("s10_thr_lo", &lo, sizeof(lo));
+	(void)PE_parse_boot_argn("s10_thr_crit", &crit, sizeof(crit));
+	(void)PE_parse_boot_argn("s10_gov", &gov, sizeof(gov));
+	for (unsigned c = 0; c < 4; c++) {
+		n[c] = s10_thr_target[c] ? s10_acpm_table(&s10_thr_acpm, idx[c], rate[c]) : 0;
+		if (n[c] == 0 && s10_thr_target[c]) {
+			/* no fvmap: a ladder down from the rate asked; ACPM rounds each request to a level of its own */
+			static const uint32_t pct[6] = { 100, 88, 76, 64, 52, 45 };
+			n[c] = 6;
+			for (unsigned k = 0; k < 6; k++) {
+				rate[c][k] = s10_thr_target[c] / 100 * pct[k] / 1000 * 1000;
+			}
+		}
+		base[c] = floor[c] = 0;
+		while (n[c] && base[c] + 1 < n[c] && rate[c][base[c]] > s10_thr_target[c]) {
+			base[c]++;
+		}
+		floor[c] = base[c];
+		while (n[c] && floor[c] + 1 < n[c] && rate[c][floor[c]] > floor_khz[c]) {
+			floor[c]++;
+		}
+		cap[c] = lv[c] = base[c];
+		say("s10_thermal: %s: %u levels, %u kHz, throttled down to %u kHz, idle down to %u kHz (hot %d C, cool %d C, "
+		    "critical %d C; s10_gov=%u)\n", name[c], n[c], n[c] ? rate[c][base[c]] : 0, n[c] ? rate[c][floor[c]] : 0,
+		    n[c] ? rate[c][n[c] - 1] : 0, hi, lo, crit, gov);
+	}
+	for (unsigned tick = 0;; tick++) {
+		const unsigned per_second = 1000 / S10_GOV_MS;
+
+		delay(S10_GOV_MS * 1000);
+		/* the load of each group's busiest core, and of the GPU */
+		uint64_t now = mach_absolute_time(), span = now - then, gpu = __atomic_load_n(&s10_gpu_busy, __ATOMIC_RELAXED);
+		uint32_t busy[4] = { 0 };
+		bool seen[4] = { false, false, false, true };
+
+		for (unsigned i = 0; span && i < topology->num_cpus && i < 16; i++) {
+			uint32_t core = (topology->cpus[i].phys_id >> 8) & 0xff, g = core < 4 ? 0 : (core < 6 ? 1 : 2);
+			uint64_t idle = 0, used;
+
+			if (!ml_cpu_idle_time((int)i, &idle)) {
+				continue;
+			}
+			used = span > idle - idle_before[i] ? span - (idle - idle_before[i]) : 0;
+			idle_before[i] = idle;
+			seen[g] = true;
+			uint32_t pc = used >= span ? 100 : (uint32_t)(100 * used / span);
+			busy[g] = pc > busy[g] ? pc : busy[g];
+		}
+		busy[3] = span == 0 ? 0 : (gpu - gpu_before >= span ? 100 : (uint32_t)(100 * (gpu - gpu_before) / span));
+		gpu_before = gpu;
+		then = now;
+		/* once a second, the temperatures: each group's cap */
+		if (tick % per_second == 0) {
+			int32_t hottest = INT32_MIN;
+
+			for (unsigned z = 0; z < 4; z++) {
+				mc[z] = s10_zone_mc(zone[z].block, zone[z].sensors);
+				if (z < 3 && mc[z] > hottest) {
+					hottest = mc[z];
+				}
+			}
+			for (unsigned c = 0; c < 4; c++) {
+				int32_t m = mc[c];
+				uint32_t next;
+
+				if (n[c] == 0 || m == INT32_MIN) {
+					continue;
+				}
+				if (c < 3 && hottest >= crit * 1000) {
+					m = hottest;
+				}
+				next = c == 0 ? (m >= crit * 1000 ? floor[c] : (m <= lo * 1000 ? base[c] : cap[c])) :
+				    s10_thr_step(cap[c], base[c], floor[c], m, prev[c], hi * 1000, lo * 1000, crit * 1000);
+				prev[c] = m;
+				if (next != cap[c]) {
+					say("s10_thermal: %s at %d.%d C: at most %u kHz (level %u)\n", name[c], m / 1000, (m % 1000) / 100,
+					    rate[c][next], next);
+					cap[c] = next;
+				}
+			}
+		}
+		for (unsigned c = 0; c < 4; c++) {
+			uint32_t want = lv[c];
+
+			if (n[c] == 0) {
+				continue;
+			}
+			load[c] = (load[c] * 3 + busy[c]) / 4;      /* (seen over ~100 ms) */
+			if (!gov || !seen[c] || busy[c] >= S10_GOV_UP) {
+				want = cap[c];
+			} else if (load[c] < S10_GOV_DOWN && lv[c] + 1 < n[c]) {
+				want = lv[c] + 1;
+			}
+			if (want < cap[c]) {
+				want = cap[c];
+			}
+			if (want != lv[c] && s10_acpm_send_rate(&s10_thr_acpm, idx[c], rate[c][want]) == 0) {
+				lv[c] = want;
+				changes[c]++;
+			}
+		}
+		if (tick % (10 * per_second) == 0) {
+			say("s10_thermal: big %d mid %d little %d g3d %d C; kHz A55 %u A75 %u M4 %u G3D %u (at most %u %u %u %u); "
+			    "load %u %u %u %u %%; %u %u %u %u changes in 10 s\n",
+			    mc[2] == INT32_MIN ? -1 : mc[2] / 1000, mc[1] == INT32_MIN ? -1 : mc[1] / 1000,
+			    mc[0] == INT32_MIN ? -1 : mc[0] / 1000, mc[3] == INT32_MIN ? -1 : mc[3] / 1000,
+			    n[0] ? rate[0][lv[0]] : 0, n[1] ? rate[1][lv[1]] : 0, n[2] ? rate[2][lv[2]] : 0, n[3] ? rate[3][lv[3]] : 0,
+			    n[0] ? rate[0][cap[0]] : 0, n[1] ? rate[1][cap[1]] : 0, n[2] ? rate[2][cap[2]] : 0, n[3] ? rate[3][cap[3]] : 0,
+			    load[0], load[1], load[2], load[3], changes[0], changes[1], changes[2], changes[3]);
+			memset(changes, 0, sizeof(changes));
+		}
+	}
+}
+
+static void
+s10_thermal_start(const struct s10_acpm *a)
+{
+	uint32_t on = 1;
+	thread_t thread;
+
+	(void)PE_parse_boot_argn("s10_thermal", &on, sizeof(on));
+	if (!on) {
+		say("s10_thermal=0: no throttling\n");
+		return;
+	}
+	s10_tmu[0] = (volatile uint8_t *)ml_io_map(S10_TMU_TOP_PA, S10_TMU_SIZE);
+	s10_tmu[1] = (volatile uint8_t *)ml_io_map(S10_TMU_SUB_PA, S10_TMU_SIZE);
+	if (s10_tmu[0] == NULL || s10_tmu[1] == NULL) {
+		say("s10_thermal: the TMU not mapped: no throttling\n");
+		return;
+	}
+	s10_thr_acpm = *a;     /* (its sequence numbers go on from the boot's requests) */
+	if (kernel_thread_start(s10_thermal_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 static void
 s10_dvfs(void)
 {
@@ -2739,7 +2969,9 @@ s10_dvfs(void)
 			say("s10_dvfs: %s: %u kHz is no rate of it: not sent\n", name[c], khz[c]);
 			continue;
 		}
-		say("s10_dvfs: %s (vclk %u) asked for %u kHz: %d\n", name[c], 2 + c, khz[c], s10_acpm_send_rate(&a, 2 + c, khz[c]));
+		int sent = s10_acpm_send_rate(&a, 2 + c, khz[c]);
+		say("s10_dvfs: %s (vclk %u) asked for %u kHz: %d\n", name[c], 2 + c, khz[c], sent);
+		s10_thr_target[c] = sent == 0 ? khz[c] : 0;
 		delay(20000);
 	}
 	if (which & 1) {
@@ -2753,9 +2985,12 @@ s10_dvfs(void)
 		if (g == 0) {
 			say("s10_dvfs: G3D: no fvmap level below %u kHz (fvmap %#x): not sent\n", gpu_below, a.fvmap);
 		} else {
-			say("s10_dvfs: G3D (vclk 10) asked for %u kHz, the level under %u: %d\n", g, gpu_below, s10_acpm_send_rate(&a, 10, g));
+			int sent = s10_acpm_send_rate(&a, 10, g);
+			say("s10_dvfs: G3D (vclk 10) asked for %u kHz, the level under %u: %d\n", g, gpu_below, sent);
+			s10_thr_target[3] = sent == 0 ? g : 0;
 		}
 	}
+	s10_thermal_start(&a);
 }
 
 /* From hakios_input_init() (drivers/input/hakios.input.c), while the system starts: the steps go on in a thread. */

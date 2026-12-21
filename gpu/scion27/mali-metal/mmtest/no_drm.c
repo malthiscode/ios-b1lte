@@ -38,6 +38,14 @@ starbite_drm_import_host(int fd, void *addr, uint64_t size, uint32_t *handle)
 }
 
 int
+starbite_drm_surface(int fd, struct starbite_drm_surface *surface)
+{
+   (void)fd, (void)surface;
+   errno = ENODEV;
+   return -1;
+}
+
+int
 drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 {
    (void)fd, (void)flags, (void)handle;
@@ -58,6 +66,23 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_
                uint32_t *first_signaled)
 {
    (void)fd, (void)handles, (void)num_handles, (void)timeout_nsec, (void)flags, (void)first_signaled;
+   errno = ENODEV;
+   return -1;
+}
+
+/* hakios-drm's cache maintenance (the phone's shim); on the host the caller's own clean stands */
+int hakios_drm_cache_clean(const void *address, uint64_t size);
+int
+hakios_drm_cache_clean(const void *address, uint64_t size)
+{
+   (void)address, (void)size;
+   return -1;
+}
+
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+   (void)fd, (void)prime_fd, (void)handle;
    errno = ENODEV;
    return -1;
 }

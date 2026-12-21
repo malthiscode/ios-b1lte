@@ -1076,6 +1076,61 @@ mm_lower_tex_queries(nir_shader *nir, const char *entry, int *table, uint32_t *t
 }
 
 
+/* The shader cache's key of a render function (mm_compile_air's, and mm-cachekeys' on the host): everything the
+ * binary depends on. `linked` is the other function of the pipeline (a vertex function's fragment function, for its
+ * noperspective inputs; a fragment function's vertex function), vs_layout the vertex function's varying layout (a
+ * fragment function's), rt_formats the targets' formats (a fragment function's, or NULL). */
+void
+mm_air_cache_key(uint64_t gpu_id, const struct mm_air_function *fn, const struct mm_air_function *linked,
+                 const struct pan_varying_layout *vs_layout, const enum pipe_format *rt_formats, uint8_t out[32])
+{
+   const mesa_shader_stage stage = fn->stage;
+   const struct mm_air_function *vs_fn = linked;
+   const uint32_t noperspective = stage == MESA_SHADER_VERTEX ? mm_noperspective_mask(fn, vs_fn) : 0;
+   struct mesa_blake3 b;
+   const uint32_t sizes[3] = {MM_CACHE_VERSION, sizeof(struct pan_shader_info), sizeof(struct pan_varying_layout)};
+   _mesa_blake3_init(&b);
+   _mesa_blake3_update(&b, "mali-metal air", 14);
+   _mesa_blake3_update(&b, sizes, sizeof(sizes));
+   _mesa_blake3_update(&b, &gpu_id, sizeof(gpu_id));
+   _mesa_blake3_update(&b, &stage, sizeof(stage));
+   _mesa_blake3_update(&b, fn->entry, strlen(fn->entry) + 1);
+   _mesa_blake3_update(&b, fn->bitcode, fn->size);
+   if (fn->specialized) {
+      _mesa_blake3_update(&b, "specialized", 11);
+      _mesa_blake3_update(&b, fn->fc_hash, sizeof(fn->fc_hash));
+   } else {
+      for (unsigned i = 0; i < fn->num_constants; i++) {
+         _mesa_blake3_update(&b, &fn->constants[i].index, sizeof(fn->constants[i].index));
+         _mesa_blake3_update(&b, &fn->constants[i].bits, sizeof(fn->constants[i].bits));
+      }
+   }
+   if (stage == MESA_SHADER_VERTEX)
+      _mesa_blake3_update(&b, &noperspective, sizeof(noperspective));
+   if (stage == MESA_SHADER_FRAGMENT) {
+      /* the targets' formats: a framebuffer fetch converts from them in the binary */
+      enum pipe_format formats[MM_MAX_COLORS] = {0};
+      if (rt_formats)
+         memcpy(formats, rt_formats, sizeof(formats));
+      _mesa_blake3_update(&b, formats, sizeof(formats));
+      _mesa_blake3_update(&b, vs_layout, sizeof(*vs_layout));
+      for (unsigned i = 0; i < vs_fn->info.num_varyings; i++) {
+         const struct air_varying *v = &vs_fn->info.varyings[i];
+         _mesa_blake3_update(&b, v->name ? v->name : "", v->name ? strlen(v->name) + 1 : 1);
+         _mesa_blake3_update(&b, &v->slot, sizeof(v->slot));
+      }
+   }
+   _mesa_blake3_final(&b, out);
+}
+
+/* The function's AIR (the host's cache tools). */
+const void *
+mm_air_function_bitcode(const struct mm_air_function *f, size_t *size)
+{
+   *size = f->size;
+   return f->bitcode;
+}
+
 #include <mach/mach.h>
 /* B2L: this thread's user and kernel CPU time in ms (the kernel's share is the trapped instructions' cost) */
 static void
@@ -1111,40 +1166,7 @@ mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const st
 
    /* The key: everything the binary depends on. */
    blake3_hash key;
-   struct mesa_blake3 b;
-   const uint32_t sizes[3] = {MM_CACHE_VERSION, sizeof(struct pan_shader_info), sizeof(struct pan_varying_layout)};
-   _mesa_blake3_init(&b);
-   _mesa_blake3_update(&b, "mali-metal air", 14);
-   _mesa_blake3_update(&b, sizes, sizeof(sizes));
-   _mesa_blake3_update(&b, &gpu_id, sizeof(gpu_id));
-   _mesa_blake3_update(&b, &stage, sizeof(stage));
-   _mesa_blake3_update(&b, fn->entry, strlen(fn->entry) + 1);
-   _mesa_blake3_update(&b, fn->bitcode, fn->size);
-   if (fn->specialized) {
-      _mesa_blake3_update(&b, "specialized", 11);
-      _mesa_blake3_update(&b, fn->fc_hash, sizeof(fn->fc_hash));
-   } else {
-      for (unsigned i = 0; i < fn->num_constants; i++) {
-         _mesa_blake3_update(&b, &fn->constants[i].index, sizeof(fn->constants[i].index));
-         _mesa_blake3_update(&b, &fn->constants[i].bits, sizeof(fn->constants[i].bits));
-      }
-   }
-   if (stage == MESA_SHADER_VERTEX)
-      _mesa_blake3_update(&b, &noperspective, sizeof(noperspective));
-   if (stage == MESA_SHADER_FRAGMENT) {
-      /* the targets' formats: a framebuffer fetch converts from them in the binary */
-      enum pipe_format formats[MM_MAX_COLORS] = {0};
-      if (rt_formats)
-         memcpy(formats, rt_formats, sizeof(formats));
-      _mesa_blake3_update(&b, formats, sizeof(formats));
-      _mesa_blake3_update(&b, vs_layout, sizeof(*vs_layout));
-      for (unsigned i = 0; i < vs_fn->info.num_varyings; i++) {
-         const struct air_varying *v = &vs_fn->info.varyings[i];
-         _mesa_blake3_update(&b, v->name ? v->name : "", v->name ? strlen(v->name) + 1 : 1);
-         _mesa_blake3_update(&b, &v->slot, sizeof(v->slot));
-      }
-   }
-   _mesa_blake3_final(&b, key);
+   mm_air_cache_key(gpu_id, fn, vs_fn, vs_layout, rt_formats, key);
 
    struct util_dynarray binary;
    util_dynarray_init(&binary, NULL);

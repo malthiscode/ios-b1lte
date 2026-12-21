@@ -266,6 +266,8 @@ mm_b2l_import_surface(uint32_t id, const void *base)
    return 0;
 }
 
+int hakios_drm_cache_clean(const void *address, uint64_t size); /* hakios-drm's xf86drm.h; the host's starbite-drm has none */
+
 static void
 b2l_cache_clean(const void *cpu, uint64_t size)
 {

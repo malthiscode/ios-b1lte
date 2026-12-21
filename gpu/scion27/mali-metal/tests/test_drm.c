@@ -1485,3 +1485,28 @@ mm_test_drm(void)
    test_switches();
    test_log_copy();
 }
+
+/* hakios-drm's cache maintenance (the phone's shim); on the host the caller's own clean stands */
+int hakios_drm_cache_clean(const void *address, uint64_t size);
+int
+hakios_drm_cache_clean(const void *address, uint64_t size)
+{
+   (void)address, (void)size;
+   return -1;
+}
+
+int
+starbite_drm_surface(int fd, struct starbite_drm_surface *surface)
+{
+   (void)fd, (void)surface;
+   errno = ENODEV;
+   return -1;
+}
+
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+   (void)fd, (void)prime_fd, (void)handle;
+   errno = ENODEV;
+   return -1;
+}

@@ -30,6 +30,23 @@ XNU's 50 us least, and the kernel refused the request. With the I/O thread refus
 System sounds (keyboard clicks, the lock sound) obey Silent Mode. While it is on (Control Center, the bell),
 they are written as silence ("peak 0%").
 
+## Microphone (s10_mic=1, off by default)
+
+```
+Voice Memos ── audiomxd ──> HakiosAudio.driver (device "Codec")
+        │  read() of 48 kHz s16 mono, only while something records
+        ▼
+  /dev/hakios-mic (drivers/board/s10_mic.c)
+        ▲  the ring, +80 MB of lowdma=
+  digital microphone -> CS47L93 IN3L -> AIF1 -> ABOX UAIF0 -> NSRC0 -> SIFM0 -> WDMA1
+```
+
+The old port brought the codec up on the phone (ID 6371, FLL1 locked, IN3L on) but **never recorded any sound**. The
+capture behind it is the Galaxy S9's and had not run on an S10 when this was written.
+
+The loader's low-DMA window (`lowdma=0xc1000000 lowdma_mb=128`): display 0 to 34 MB, speaker ring at 64 MB (128 KB),
+microphone ring at 80 MB, Wi-Fi at 96 MB (708 KB). Nothing enforces that split.
+
 ## Brightness
 
 ```
@@ -49,6 +66,7 @@ Control Center slider (DisplayModule) ── needs CBBrightnessControlAvailable 
 ## Boot-args
 
 `s10_audio=1` (the speaker sink), `s10_audio_max=N` (the ceiling, 1/8 dB under the top, at least 24),
+`s10_mic=1` (the microphone), `s10_mic_stage=N` (its bring-up, 1 to 5),
 `s10_audio_stage=6` (the audible 1 kHz bring-up beep; 7, the default, is silent), `s10_backlight=1` (the DCS
 backend), `bl_trace=1` (every brightness key set or asked for, with its value, from libhakios-brightness).
 
@@ -60,6 +78,9 @@ backend), `bl_trace=1` (every brightness key set or asked for, with its value, f
   "AudioQueueStart: 0", "hakios: audio: playing" and "B2L AUDIO: ios-play amp=on ... lost=0". For audiomxd's
   own errors, add `/hakios/bin/oslog (process=="audiomxd")&&(messageType==16||messageType==17) &`. init splits a
   line on spaces and has no quoting, so the predicate cannot contain spaces.
+- Microphone: "s10_mic: ready" at boot, then record in Voice Memos, or a line of rc.jobs `/hakios/bin/record_test 5`.
+  Expect "s10_mic: listening ... it writes" and, at the end, "s10_mic: stopped: ... peak N": a peak well above 0 that
+  follows the voice is the proof.
 - Brightness: with `bl_trace=1`, moving the slider gives "BrightnessSystem set DisplayBrightness ... Brightness =",
   then `sysctl hw.backlight.level` on the USB console changes and "s10_backlight: AOR" lines follow.
 - A library put into the image must be signed (`ldid -Cadhoc -S`; `otool -l` shows LC_CODE_SIGNATURE).

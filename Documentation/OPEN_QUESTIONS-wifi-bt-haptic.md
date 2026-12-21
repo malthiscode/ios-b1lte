@@ -1,7 +1,7 @@
 # Galaxy S10: Wi-Fi, Bluetooth and haptics, open questions
 
-First run on the phone (boot-hw1): the motor works; the BCM4375 runs both its firmwares, but Wi-Fi had no DMA memory
-and bluetoothd never opened the Bluetooth channel. Both are changed since and not run yet. The hardware sequences are
+On the phone (boot-hw2): the motor works, Wi-Fi networks and Bluetooth devices are listed, headphones connect without
+sound, and joining a network failed. The causes found since are fixed and not run yet. The hardware sequences are
 the old iOS port's (beyond2lte-ios-refactor, branch ios-27), where they ran; what follows is what changed with
 HakiOS, or what nobody checked.
 
@@ -24,9 +24,9 @@ HakiOS, or what nobody checked.
 
 - The old port carried H4 bytes on a kernel control of its own name with transport-encoding 1 (H4) and a BlueTool
   stand-in; HakiOS's bt_host.c uses H4BC (transport-encoding 3, Skywalk channel). The BCM4375 behind H4BC is new.
-- On boot-hw1 bluetoothd never sent the chip a byte: BlueTool's stand-in answers its "boot" by kern.hakios.bt_state, which
-  only bt_wcn6750.c set, so every boot was "the kernel's controller is not there". So the quirks have not been tried on
-  the BCM4375 at all.
+- Headphones without sound (boot-hw2): the image had no BTAudioHALPlugin.driver, the audio server's side of Bluetooth
+  (darwin/tools/select-system.py leaves it in now). Whether that is all is not known: no log of that connection was kept.
+  The "bt: link ... asks for a channel of" lines tell whether SDP and AVDTP happen.
 - bt_quirks stays at 0xff. 0x40 (BT_Q_SCAN) is what makes a scan happen: bluetoothd scans an iPhone12,1's chip with
   0xfe37/0xfe29, which it carries out as HCI's 0x2041/0x2042; without it, 0x01 answers them "done" and nothing scans.
   Whether the BCM4375 itself knows 0xfe37/0xfe29 (then neither would be needed) is not known; the old port's bluetoothd
@@ -45,7 +45,11 @@ HakiOS, or what nobody checked.
 - The rings and buffers are at +96 MB of the loader's low-DMA window (lowdma=), as the old port kept them below 4 GB
   (0x83f2c000). The ring descriptors have 64-bit addresses, so the chip may reach memory above 4 GB; whether the
   Exynos root complex lets it was not tried. The window mapped cacheable by io_map() is new on this kernel. Its other
-  users: the display (0 to 34 MB), the sound (a page at 64 MB); nothing enforces that split.
+  users: the display (0 to 34 MB), the sound (128 KB at 64 MB, the microphone at 80 MB); nothing enforces that split.
+- Joining: WPA2 with a passphrase and open networks only. A WPA2/WPA3 network is joined as WPA2; a WPA3-only one, or one
+  that requires protected frames, is refused with the reason said ("B2L WIFI JOIN: the access point: ...").
+- Automatic joins: a scan's result gives our channel flags, not the ones asked for. The old port found that iOS 26 drops
+  such results from its automatic scans ("All scan results are filtered out"); not checked on 27.2.
 - The PCIe link bring-up assumes the clocks, power domains and PHY isolation as S-Boot and the old loader left them.
   HakiOS's loader is different; the CMU/PMU audit lines at the start of the log tell. A PCIe access to an endpoint
   that is not there can be an SError (a panic): the driver only reads the endpoint after the ELBI link-up bit.

@@ -40,3 +40,10 @@
 - SpringBoard was seen at 100% of a core, its footprint growing to 3 GB within about 10 minutes, with mtl2.log refusing
   the same texture (format 260, 636x199) again and again. That is GPU work, not these drivers'. It ends in a
   SpringBoard/backboardd restart (boot spinner) after some use.
+
+## Microphone (s10_mic=1, not run yet)
+- WDMA1's CTRL0 fields (format, burst, bit 5) are RDMA0's: Samsung's header names only ENABLE for a WDMA.
+- NSRC0's sample bank is given a size of 512 bytes and keeps its start; the old port set a start too (an inference).
+- UAIF0's CTRL1 word (0x0984f000), the pins' functions and the route are the old port's; none has carried a sample.
+- The codec, its clock and its 1.2 V stay on for the whole run: the battery's share is not measured.
+- The +8 dB on IN3L is the old port's guess; nobody has heard it.

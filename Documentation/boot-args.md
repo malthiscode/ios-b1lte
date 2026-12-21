@@ -364,6 +364,13 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_audio_stage` | s10_audio_stage=N the old port's bring-up stages: 1 read only, 2 + amplifier IDs, 3 + ABOX read, 4 + amplifier set-up, 5 + UAIF1 clock check (undone), 6 + a 1 kHz beep (undone), 7 (default) the path kept for Darwin |
 | `s10_audio_max` | s10_audio_max=N the loudest, eighths of a dB under 0 dB (default 48, at least 24) |
 
+### `bsd/dev/board/s10_mic.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_mic` | s10_mic=1 on (default off: nothing read or written) |
+| `s10_mic_stage` | s10_mic_stage=N for bring-up: 1 read only, 2 + the codec powered and its ID read, 3 + its clocks, 4 + the microphone, 5 (default) + AIF1 and /dev/hakios-mic. 2 is undone afterwards, as is a failure. |
+
 ### `bsd/dev/board/s10_haptic.c`
 
 | Argument | What the source says |

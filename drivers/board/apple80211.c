@@ -161,27 +161,33 @@ struct apple80211_scan_result {
 	uint8_t elements[1024];
 };
 
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
+/*
+ * ASSOCIATE (20): 656 bytes as iOS 27.2's IO80211 fills it (24B119, at 0x28cd1c600): the kinds of authentication are of 32
+ * bits, so that all from them on is 4 bytes further than in Darwin 16.5's 592 bytes, which set_join() moves into this form.
+ * Of what follows the key (the RSN element wifid built, flags) nothing is used.
+ */
 struct apple80211_assoc {
 	uint32_t version;
-	uint16_t mode, auth_lower, auth_upper, unused_0;
+	uint16_t mode, unused_0;
+	uint32_t auth_lower, auth_upper;
 	uint32_t ssid_length;
 	uint8_t ssid[32];
 	uint8_t bssid[6], unused_1[2];
 	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
 	uint16_t key_flags, key_index;
 	uint8_t key[64];
-	uint8_t rest[0x250 - 0x88];
+	uint8_t rest[0x290 - 0x8c];
 };
 
+#define ASSOC_16_5_LENGTH       592
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
 
 /*
  * The kind of authentication a join asks for (auth_upper), a bit each. 2 and 8 are WPA and WPA2 with a passphrase
  * (apple80211_var.h), what the station does. The others below were read out of IO80211 and eapolclient of iOS 16.7 by
- * the OnePlus Nord 2 port; that Darwin 26 and 27 number them the same is not known. The layout of the request itself
- * is the same there up to the key (its kind at 0x40, the passphrase at 0x48).
+ * the OnePlus Nord 2 port; iOS 27.2's IO80211 has the same numbers (0x1000, 0x400, 0x4000, 0x8000 and so on), and 0x10000
+ * and 0x20000 besides, which are not known.
  */
 #define AUTH_UPPER_PASSPHRASE   (0x2u | 0x8u)
 
@@ -225,8 +231,9 @@ struct apple80211_link_changed {
 	uint8_t unused_3[4];
 };
 
-_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
-    "the association request as Darwin 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc) == 656 && offsetof(struct apple80211_assoc, ssid_length) == 0x10 &&
+    offsetof(struct apple80211_assoc, bssid) == 0x34 && offsetof(struct apple80211_assoc, key) == 0x4c,
+    "the association request as iOS 27.2 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as Darwin 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as Darwin 16.5 has it");
@@ -693,6 +700,15 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
+	if (request->req_len == ASSOC_16_5_LENGTH) {    /* (two halves where the words are now, and no padding) */
+		uint32_t halves = asked->auth_lower;
+		uint16_t lower = asked->unused_0;
+
+		memmove(&asked->ssid_length, &asked->auth_upper, offsetof(struct apple80211_assoc, rest) -
+		    offsetof(struct apple80211_assoc, ssid_length));
+		asked->auth_lower = lower;
+		asked->auth_upper = halves & 0xffff;
+	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
 	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
 	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
@@ -881,7 +897,23 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		lck_mtx_lock(&apple80211_lock);
 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		lck_mtx_unlock(&apple80211_lock);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+		{
+			/*
+			 * iOS 27.2's IO80211 (__dispatchAsyncAssocEvent, 0x28cd26b9c) takes the outcome from the event's data: ten
+			 * tries of 52 bytes, the result at 532 (as ASSOCIATE_RESULT: 1 is joined) and at 536 whether it is there. It
+			 * fills its buffer with 0xaa first, so that an event without data was a join that failed, whatever the
+			 * station had done. (Found by the S10's first port; an older Darwin asks for the result and reads no data.)
+			 */
+			uint32_t done[544 / 4] = { 0 };
+
+			lck_mtx_lock(&apple80211_lock);
+			done[532 / 4] = join_result;
+			lck_mtx_unlock(&apple80211_lock);
+			done[536 / 4] = 1;
+			printf("apple80211: the join's outcome told to Darwin: %u (1 joined, 21 a wrong passphrase, 9 no answer, 2 failed)\n",
+			    done[532 / 4]);
+			post(EVENT_ASSOC_DONE, done, sizeof(done));
+		}
 		break;
 	case HAKIOS_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,

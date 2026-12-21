@@ -61,3 +61,15 @@ HakiOS, or what nobody checked.
 - HakiOS's sta.h adds quality() and the state's noise/rate/country fields; the old driver fills none (quality is
   NULL), so Settings shows no rate.
 - No standing network from a file (wifi.c's fw/network): only what Darwin asks for is joined.
+
+## boot-hw4: joined without internet, recordings of 0:00
+
+- **Wi-Fi.** Seen: deauthentications with reason 15 (4-way handshake timeout) about every 14 s, each followed by the
+  firmware joining again by itself, no key message answered, iOS's scans refused (-25, -16). Changed: key messages are
+  answered after the join too, `roam_off` is set, and a lost network stops the radio. Not known: what ended the first
+  association (the join is not in the log), whether an address was ever given, and why configd was started again once.
+- **Microphone.** Seen: 19.73 s of 19.80 s of sound reached iOS (peak 1928 of 32768), and the waveform followed the
+  voice. Voice Memos taps the input itself, converts the rate and gives the buffers to `RCAssetWriter`; its errors
+  ("writeFromBuffer failed", "Failed to convert") go to iOS's own log, which the console does not show. Not known: which
+  of them happens. The size of the .m4a or .qta file left on the phone separates an empty file from one written and
+  then badly registered. The system image leaves out no audio converter and nothing of Voice Memos.

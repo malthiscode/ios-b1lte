@@ -50,6 +50,20 @@ mali-metal reads from, in order: the process's memory; `/var/local/m2v-cache/u50
 (`init/init.c`, `skeleton[16384]`). How to rebuild the image's entries on the Mac is in `gpu/scion27/mali-metal/README.md`
 (beyond2lte-ios-refactor). After changing them, re-sign the bundle with `codesign -f -s -`.
 
+## Depth and stencil
+
+RenderBox (SwiftUI's renderer, in SpringBoard, the widget renderer, Settings) draws with a memoryless
+Depth32Float_Stencil8 texture. While mali-metal refused it, RenderBox asked again without end: 485 of 485 and 499 of 499
+stack samples of one SpringBoard thread (boot-hw1, boot-hw2), a whole core. mali-metal now keeps depth and stencil in the
+tile buffer: cleared or undefined at the start of a pass; loading, storing or sampling them is refused by name.
+`mmtest depth W H` checks it on the GPU.
+
+## Wallpaper
+
+With `metal=1` PosterBoard keeps Mercury, which opened Metal and then made no texture and no pipeline (boot-hw2).
+`poster_collections=1` takes the collections poster instead, with the system's own default wallpaper (7565, iOS 17), which
+CoreAnimation draws. It is there for this screen class (414w-896h@2x). The owner saw the wallpaper with it on boot-hw4.
+
 ## What to measure
 
 | log line | what it tells |

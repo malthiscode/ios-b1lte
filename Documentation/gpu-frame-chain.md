@@ -1,0 +1,50 @@
+# GPU frame chain (Galaxy S10, iOS 27 userland)
+
+How a frame gets from Core Animation to the panel, where its time goes, and what to set and measure. Userland
+sources are in beyond2lte-ios-refactor (branch ios-27, `gpu/scion27`); kernel sources are here.
+
+## The path
+
+1. **Core Animation** (backboardd, and apps through CA's server) encodes Metal command buffers. Metal is
+   `/hakios/lib/HakiosMetal.bundle`: the frontend `StarbiteMetal` plus the native driver `libmali_metal.dylib`
+   (mali-metal). It turns passes and draws into Bifrost job chains. Pipelines compile AIR -> NIR -> Bifrost on the
+   CPU, on first use (see the shader cache below).
+2. **Submit**: `BoardMali.cpp` (`kPanfrostSubmit`) hands the chains to `drivers/board/mali.c`. Each surface buffer
+   in the job records its sequence number (`maliSeq`). The job ends on the GPU interrupt.
+3. **Swap**: `MiniIOMobileFramebuffer.cpp` waits for the surface's GPU work (`MiniIOSurfaceDrawn` ->
+   `HakiosMaliDrawn`). CA draws 828x1792, so the kernel scales it on the CPU into a 1440x3040 buffer in the lowdma
+   window. Then `deconFlush` points DECON at it. DECON scans out only a panel-sized buffer; it has no scaler of its
+   own here (the QSEED code is for the Qualcomm DPU).
+
+## Clocks (boot-arg `s10_dvfs`, off by default)
+
+HakiOS sets no Exynos clock: `cpufreq.c` is for the Snapdragons' EPSS, and `mali.c` keeps the G3D at S-Boot's
+260 MHz. The old port measured A55 1053, A75 1222, M4 1378 MHz as S-Boot leaves them; after its ACPM requests they
+were 1456, 2210 and 2080, with the GPU just under 650 MHz. `s10_dvfs=` in `drivers/board/mali.c` sends the same
+requests on ACPM channel 5.
+
+| boot-arg | meaning |
+|---|---|
+| `s10_dvfs=1` / `2` / `3` | CPU clusters / GPU / both |
+| `s10_cpu_khz0=` `1=` `2=` | A55, A75, M4 rates (default 1456000, 2210000, 2080000) |
+| `s10_gpu_khz=` | the GPU gets the highest fvmap level strictly below this (default 650001) |
+
+Nothing throttles, so watch the temperature. Only 6 of the 8 cores start today; the two M4 cores are not brought up.
+
+## Shader cache
+
+mali-metal reads from, in order: the process's memory; `/var/local/m2v-cache/u501/mali-metal` (writable, but
+`/private/var` is a memory filesystem, empty at every boot); and `/hakios/lib/HakiosMetal.bundle/mali-metal-cache`
+(read-only, in the image). Do not put entries in `etc/var.skel`: init reads only its first 16 KB
+(`init/init.c`, `skeleton[16384]`). How to rebuild the image's entries on the Mac is in `gpu/scion27/mali-metal/README.md`
+(beyond2lte-ios-refactor). After changing them, re-sign the bundle with `codesign -f -s -`.
+
+## What to measure
+
+| log line | what it tells |
+|---|---|
+| `mali-metal: B2L compiled vertex/fragment NAME in N ms (... M of them from DIR)` | a compile on the phone. M counts the hits from the image's cache |
+| backboardd `frame timing ... compiles ... slowest` | frames held by compiles |
+| `s10_dvfs=N: ACPM channel 5: parse 0 ...`, `this core now at ~N MHz`, `G3D (vclk 10) asked for N kHz: 0` | the clock requests and the measured result |
+| `N frames in N ms, N us each in the driver`, `fps:` | the CPU scaling cost per frame, and frame rate |
+| SpringBoard in `ps` (CPU, memory) | the Depth32Float_Stencil8 refusals (`F tex xN` row) |

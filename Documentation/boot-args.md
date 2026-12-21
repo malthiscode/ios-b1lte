@@ -379,6 +379,15 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_bt_delay` | s10_bt_delay=S seconds before the chip is touched (default 20) |
 | `s10_bt_fw` | s10_bt_fw=NAME the patch in fw/ (default bcm4375B1_semco.hcd) |
 
+### `iokit/Kernel/S10Wifi.cpp`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_wifi` | s10_wifi=1 (Galaxy S10 only, default off): the BCM4375 on PCIe0, firmware from fw/bcm4375-*, behind en0 and the station boundary |
+| `s10_wifi_country` | s10_wifi_country=XX the regulatory country given to the firmware (default FR) |
+| `b2l_wifi` | b2l_wifi=0 with s10_wifi=1: read only (the old port's switch) |
+| `b2l_wifi_nowrite` | b2l_wifi_nowrite=1 with s10_wifi=1: read only (the old port's switch) |
+
 ### `bsd/dev/board/torch.c`
 
 | Argument | What the source says |

@@ -40,6 +40,7 @@ extern void hakios_s10_audio_init(void);        /* bsd/dev/board/s10_audio.c */
 extern void hakios_s10_backlight_init(void);    /* bsd/dev/board/s10_backlight.c */
 extern void hakios_s10_haptic_init(void);       /* bsd/dev/board/s10_haptic.c */
 extern void hakios_s10_bt_init(void);           /* bsd/dev/board/s10_bt.c */
+extern void hakios_s10_wifi_init(void);         /* iokit/Kernel/S10Wifi.cpp */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -145,6 +146,7 @@ hakios_drivers_init(void)
 	if (CONFIG_WIFI_WCN6750) {
 		hakios_wifi_init();  /* boot-arg wifi=1 */
 	}
+	hakios_s10_wifi_init();        /* boot-arg s10_wifi=1: the Galaxy S10's BCM4375 on PCIe, behind en0 */
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
 	}

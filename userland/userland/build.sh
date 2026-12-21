@@ -672,6 +672,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 	# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
 	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
 fi
+# ... and the Galaxy S10's BCM4375 (iokit/Kernel/S10Wifi.cpp, s10_wifi=1): the phone's Wi-Fi firmware, NVRAM and CLM
+# blob, named bcm4375-fw.bin, bcm4375-nvram.txt and bcm4375-clm.blob in ../fw-wifi (the vendor's, not in the repository)
+for f in ../fw-wifi/bcm4375-*; do
+	[ -f "$f" ] || continue
+	mkdir -p root/fw
+	install -m 0644 "$f" root/fw/
+done
 # ... and the vibration motor's waveforms, the phone's /vendor/firmware/aw8697_haptic.bin, from ../fw-haptic
 # (bsd/dev/board/haptic.c, haptic=3; 3.6 KB, the vendor's and not in the repository either)
 if [ -f ../fw-haptic/aw8697_haptic.bin ]; then

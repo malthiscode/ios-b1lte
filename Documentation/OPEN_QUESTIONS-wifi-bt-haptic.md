@@ -1,6 +1,7 @@
 # Galaxy S10: Wi-Fi, Bluetooth and haptics, open questions
 
-Nothing in s10_haptic.c, s10_bt.c or S10Wifi.cpp has run on the phone under HakiOS yet. The hardware sequences are
+First run on the phone (boot-hw1): the motor works; the BCM4375 runs both its firmwares, but Wi-Fi had no DMA memory
+and bluetoothd never opened the Bluetooth channel. Both are changed since and not run yet. The hardware sequences are
 the old iOS port's (beyond2lte-ios-refactor, branch ios-27), where they ran; what follows is what changed with
 HakiOS, or what nobody checked.
 
@@ -23,9 +24,14 @@ HakiOS, or what nobody checked.
 
 - The old port carried H4 bytes on a kernel control of its own name with transport-encoding 1 (H4) and a BlueTool
   stand-in; HakiOS's bt_host.c uses H4BC (transport-encoding 3, Skywalk channel). The BCM4375 behind H4BC is new.
-- bt_host.c's default quirks (bt_quirks) answer every vendor command (OGF 0x3f) in the kernel and rewrite Broadcom's
-  multi-core scan as HCI extended scan. Written for non-Broadcom chips; the BCM4375 is Broadcom. If scanning or
-  pairing fails, try bt_quirks without BT_Q_SCAN (0x40) first.
+- On boot-hw1 bluetoothd never sent the chip a byte: BlueTool's stand-in answers its "boot" by kern.hakios.bt_state, which
+  only bt_wcn6750.c set, so every boot was "the kernel's controller is not there". So the quirks have not been tried on
+  the BCM4375 at all.
+- bt_quirks stays at 0xff. 0x40 (BT_Q_SCAN) is what makes a scan happen: bluetoothd scans an iPhone12,1's chip with
+  0xfe37/0xfe29, which it carries out as HCI's 0x2041/0x2042; without it, 0x01 answers them "done" and nothing scans.
+  Whether the BCM4375 itself knows 0xfe37/0xfe29 (then neither would be needed) is not known; the old port's bluetoothd
+  took another path (H4, vendor commands sent to the chip, only the ones it refused answered). 0x01 also keeps the
+  audio routing commands (SCO, A2DP) from the chip: calls or headphones may need some of them.
 - The UART stays at 115200 (the old port's choice; 0xfc18 is answered in the kernel and never reaches the chip). The
   old port played A2DP at that speed; HakiOS may need more. Not changed.
 - The address written is the loader's /chosen mac-address-bluetooth0 (Write_BD_ADDR 0xfc01, reversed to HCI order as
@@ -36,6 +42,10 @@ HakiOS, or what nobody checked.
 
 ## Wi-Fi (s10_wifi=1)
 
+- The rings and buffers are at +96 MB of the loader's low-DMA window (lowdma=), as the old port kept them below 4 GB
+  (0x83f2c000). The ring descriptors have 64-bit addresses, so the chip may reach memory above 4 GB; whether the
+  Exynos root complex lets it was not tried. The window mapped cacheable by io_map() is new on this kernel. Its other
+  users: the display (0 to 34 MB), the sound (a page at 64 MB); nothing enforces that split.
 - The PCIe link bring-up assumes the clocks, power domains and PHY isolation as S-Boot and the old loader left them.
   HakiOS's loader is different; the CMU/PMU audit lines at the start of the log tell. A PCIe access to an endpoint
   that is not there can be an SError (a panic): the driver only reads the endpoint after the ELBI link-up bit.

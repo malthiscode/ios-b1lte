@@ -78,6 +78,8 @@ struct mo_res_cache {
    uint64_t zeroed, zeroed_bytes, overwritten;
 };
 
+enum { MO_WARM_MAX = 512 };
+
 struct NmbDevice {
    struct mm_fake_gpu *fake;
    struct mm_gpu *gpu;
@@ -130,7 +132,13 @@ struct NmbDevice {
 #if defined(__APPLE__)
    dispatch_queue_t pressure_q;
    dispatch_source_t pressure;
+   /* B2L: the archive-miss warmer (mo_warm_miss): its serial queue, made at the first miss, and the pipelines it took */
+   dispatch_queue_t warm_q;
 #endif
+   pthread_mutex_t warm_lock;
+   bool warm_stop;
+   unsigned warm_n;
+   uint64_t warm_seen[MO_WARM_MAX];
 };
 
 static double mo_now(void);
@@ -235,6 +243,7 @@ struct NmbFunction {
    enum mm_builtin_shader kind;
    uint64_t type;
    struct mm_air_function *air; /* NULL: a built-in function */
+   unsigned refs;               /* holders past the frontend's (the archive-miss warmer's jobs) */
 };
 
 /* The call a refusal below this point belongs to (mm_set_refusal_hook), for errors raised in src/air.c and the
@@ -940,6 +949,7 @@ mmd_device_open(const char *loader, const char *cache)
    d->res_cache.limit = MM_RES_CACHE_LIMIT_DEFAULT;
    pthread_mutex_init(&d->trim_lock, NULL);
    pthread_cond_init(&d->trim_cond, NULL);
+   pthread_mutex_init(&d->warm_lock, NULL);
    {
       const char *e = getenv("MM_IDLE_TRIM_MS");
       d->idle_trim_ms = e ? (unsigned)strtoul(e, NULL, 10) : 3000;
@@ -1423,10 +1433,12 @@ mm_objects_gpu(struct NmbDevice *d)
 }
 
 static void mo_gpu_blit_destroy(NmbDevice *d);
+static void mo_warm_stop(NmbDevice *d);
 
 static void
 mo_device_destroy(NmbDevice *d)
 {
+   mo_warm_stop(d);
    mo_trim_stop(d);
    mo_gpu_blit_destroy(d);
    mmd_texture_release(d->null_texture);
@@ -1439,6 +1451,7 @@ mo_device_destroy(NmbDevice *d)
    pthread_mutex_destroy(&d->life_lock);
    pthread_mutex_destroy(&d->trim_lock);
    pthread_cond_destroy(&d->trim_cond);
+   pthread_mutex_destroy(&d->warm_lock);
    free(d->ft);
    free(d);
 }
@@ -3655,8 +3668,10 @@ mmd_function_new_with_descriptor(NmbLibrary *l, const char *name, const char *sp
 void
 mmd_function_release(NmbFunction *f)
 {
-   if (f)
-      mm_air_function_destroy(f->air);
+   /* refs counts the holders past the first: the last release (fetch 0) frees */
+   if (!f || __atomic_fetch_sub(&f->refs, 1, __ATOMIC_ACQ_REL) != 0)
+      return;
+   mm_air_function_destroy(f->air);
    free(f);
 }
 
@@ -3893,6 +3908,104 @@ mo_archive_missed(const char *call, const struct NmbPipelineOptions *options)
              "in the shader cache; %s)", (unsigned long long)options->flags, why);
 }
 
+/* B2L: the archive-miss warmer. CoreAnimation asks its precompiled pipelines (QuartzCore's *_lph functions: blits,
+ * paths, blurs, glass, fixed_vert_lph_gen) with 0x4 only and, on the miss, goes on without them: never compiled, they
+ * missed on every boot (keys1, 20 Dec: 143 misses of 27 pairs in 5 min from backboardd, none ever served). A miss is
+ * compiled once here, on a serial utility queue, into the shader cache, and the pipeline dropped: the next lookup hits.
+ * Its refusals stay quiet (mm_set_refusal_quiet), its outcome is one log line. */
+struct mo_warm_job {
+   NmbDevice *d;
+   struct NmbRenderPipelineDescriptor desc;
+};
+
+static void
+mo_warm_run(void *arg)
+{
+   struct mo_warm_job *j = arg;
+   NmbDevice *d = j->d;
+   pthread_mutex_lock(&d->warm_lock);
+   const bool stop = d->warm_stop;
+   pthread_mutex_unlock(&d->warm_lock);
+   if (!stop) {
+      mm_set_refusal_quiet(true);
+      const double t0 = mo_now();
+      NmbRenderPipeline *rp = mmd_render_pipeline_new(d, &j->desc);
+      mm_log("mali-metal: B2L warmed render pipeline (%s, %s) for the next archive lookup in %.0f ms: %s",
+             mm_air_function_name(j->desc.vertex->air), mm_air_function_name(j->desc.fragment->air),
+             (mo_now() - t0) * 1e3, rp ? "in the shader cache" : mm_last_error());
+      mmd_render_pipeline_release(rp);
+      mm_set_call(NULL);
+      mm_set_refusal_quiet(false);
+   }
+   mmd_function_release(j->desc.vertex);
+   mmd_function_release(j->desc.fragment);
+   free(j);
+}
+
+static void
+mo_warm_miss(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
+{
+#if defined(__APPLE__)
+   if (getenv("MM_NO_WARM") || !desc->vertex || !desc->fragment || !desc->vertex->air || !desc->fragment->air ||
+       desc->vertex_linked.function_count || desc->vertex_linked.private_function_count ||
+       desc->vertex_linked.binary_function_count || desc->vertex_linked.group_count ||
+       desc->fragment_linked.function_count || desc->fragment_linked.private_function_count ||
+       desc->fragment_linked.binary_function_count || desc->fragment_linked.group_count)
+      return;
+   /* once a process for each (functions, descriptor): what failed is not tried again */
+   struct NmbRenderPipelineDescriptor plain = *desc;
+   plain.vertex = plain.fragment = NULL;
+   uint64_t id = mm_air_function_identity(desc->vertex->air) * 31 + mm_air_function_identity(desc->fragment->air);
+   const unsigned char *p = (const unsigned char *)&plain;
+   for (size_t i = 0; i < sizeof(plain); i++)
+      id = (id ^ p[i]) * 0x100000001b3ull;
+   struct mo_warm_job *j = NULL;
+   pthread_mutex_lock(&d->warm_lock);
+   bool seen = d->warm_stop || d->warm_n >= MO_WARM_MAX;
+   for (unsigned i = 0; !seen && i < d->warm_n; i++)
+      seen = d->warm_seen[i] == id;
+   if (!seen && !d->warm_q) {
+      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+      d->warm_q = dispatch_queue_create("mali-metal.archive-warm", attr);
+      seen = !d->warm_q;
+   }
+   if (!seen && (j = calloc(1, sizeof(*j)))) {
+      d->warm_seen[d->warm_n++] = id;
+      j->d = d;
+      j->desc = *desc;
+      __atomic_add_fetch(&desc->vertex->refs, 1, __ATOMIC_ACQ_REL);
+      __atomic_add_fetch(&desc->fragment->refs, 1, __ATOMIC_ACQ_REL);
+      dispatch_async_f(d->warm_q, j, mo_warm_run);
+   }
+   pthread_mutex_unlock(&d->warm_lock);
+#else
+   (void)d;
+   (void)desc;
+#endif
+}
+
+static void
+mo_warm_noop(void *arg)
+{
+   (void)arg;
+}
+
+/* The device goes: the jobs not started are dropped, the one running finishes first. */
+static void
+mo_warm_stop(NmbDevice *d)
+{
+   pthread_mutex_lock(&d->warm_lock);
+   d->warm_stop = true;
+   pthread_mutex_unlock(&d->warm_lock);
+#if defined(__APPLE__)
+   if (d->warm_q) {
+      dispatch_sync_f(d->warm_q, NULL, mo_warm_noop);
+      dispatch_release(d->warm_q);
+      d->warm_q = NULL;
+   }
+#endif
+}
+
 /* newRenderPipelineStateWithDescriptor:options:...: the reflection options ask nothing the ABI returns. */
 NmbRenderPipeline *
 mmd_render_pipeline_new_with_options(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc,
@@ -3904,8 +4017,10 @@ mmd_render_pipeline_new_with_options(NmbDevice *d, const struct NmbRenderPipelin
    NmbRenderPipeline *rp = mmd_render_pipeline_new(d, desc);
    const bool missed = mm_cache_only_missed();
    mm_set_cache_only(false);
-   if (!rp && missed)
+   if (!rp && missed) {
       mo_archive_missed("render_pipeline_new_with_options", options);
+      mo_warm_miss(d, desc);
+   }
    return rp;
 }
 

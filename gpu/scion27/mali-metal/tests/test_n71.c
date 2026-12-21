@@ -573,6 +573,7 @@ test_archive_miss(void)
       CHECK(false, "a cache directory");
       return;
    }
+   setenv("MM_NO_WARM", "1", 1); /* the cold-cache counts below: no warmer compiling behind them (test_archive_warm) */
    NmbDevice *dev = mmd_device_open("fake", dir);
    if (!dev)
       return;
@@ -631,6 +632,59 @@ test_archive_miss(void)
 
    mm_set_refusal_hook(NULL);
    mmd_binary_archive_release(a);
+   mmd_library_release(vl);
+   mmd_library_release(fl);
+   mmd_device_release(dev);
+   cache_rm(dir);
+   unsetenv("MM_NO_WARM");
+}
+
+/* B2L: a lookup-only miss is compiled behind the caller into the shader cache (CoreAnimation never asks its
+ * precompiled pipelines without 0x4): a later lookup hits with no plain creation in between, and no refusal mark;
+ * the functions released right after the miss stay alive for the warmer (ASan). */
+static void
+test_archive_warm(void)
+{
+   char dir[] = "/tmp/mm-n71w-XXXXXX";
+   if (!mkdtemp(dir)) {
+      CHECK(false, "a cache directory");
+      return;
+   }
+   NmbDevice *dev = mmd_device_open("fake", dir);
+   if (!dev)
+      return;
+   NmbLibrary *vl = mmd_library_new(dev, mm_tint_vs_bc, mm_tint_vs_bc_size, true);
+   NmbLibrary *fl = mmd_library_new(dev, mm_txs_fs_bc, mm_txs_fs_bc_size, true);
+   NmbBinaryArchive *a = mmd_binary_archive_new(dev, NULL);
+   NmbBinaryArchive *const archives[1] = {a};
+   const struct NmbPipelineOptions lookup = {.flags = 4, .archives = archives, .archive_count = 1};
+   mm_set_refusal_hook(n71_on_refusal);
+   n71_refusal.calls = 0;
+   NmbRenderPipeline *rp = txs_pipeline(dev, vl, fl, &lookup);
+   CHECK(!rp && strstr(mmd_last_error(), "binary archive miss"), "cold: a miss (%s)", mmd_last_error());
+   unsigned tries = 0;
+   while (!rp && tries++ < 200) { /* 20 s at most */
+      usleep(100 * 1000);
+      rp = txs_pipeline(dev, vl, fl, &lookup);
+   }
+   CHECK(rp && n71_refusal.calls == 0, "warmed: the lookup hits after %u tries, no refusal (%s)", tries,
+         mmd_last_error());
+   mmd_render_pipeline_release(rp);
+   /* a miss queued as the device goes: dropped or finished, nothing left running (ASan, the queue drained) */
+   NmbLibrary *cl = mmd_library_new(dev, mm_tri_fs_bc, mm_tri_fs_bc_size, true);
+   NmbFunction *vs = mmd_function_new(vl, "mm_tint_vs"), *fs = cl ? mmd_function_new(cl, "mm_tri_fs") : NULL;
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   rpd->vertex = vs;
+   rpd->fragment = fs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+   rp = vs && fs ? mmd_render_pipeline_new_with_options(dev, rpd, &lookup) : NULL;
+   mmd_render_pipeline_release(rp);
+   free(rpd);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mm_set_refusal_hook(NULL);
+   mmd_binary_archive_release(a);
+   mmd_library_release(cl);
    mmd_library_release(vl);
    mmd_library_release(fl);
    mmd_device_release(dev);
@@ -763,6 +817,7 @@ mm_test_n71(void)
    test_texture_sizes();
    test_own_samplers();
    test_archive_miss();
+   test_archive_warm();
    test_mipmaps();
    test_null_textures();
    test_varying_holes();

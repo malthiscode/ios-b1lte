@@ -211,6 +211,9 @@ void mm_set_error(const char *fmt, ...);
  * (its name without the nmb_/mmd_ prefix, set by mm_set_call just before; NULL when the encoder refused below a call).
  * The frontend's dispatch (tools/ios27/metal/gen-native-dispatch.py) installs it; nothing else does. */
 void mm_set_refusal_hook(void (*hook)(const char *call, const char *reason));
+/* B2L: this thread's refusals stay errors and never reach the hook (the archive-miss warmer's thread, objects.c: a
+ * compile nobody asked for must not send the process to metal2vulkan). */
+void mm_set_refusal_quiet(bool on);
 /* Lines the driver must say whether or not MM_VERBOSE is set (the report of a job the GPU did not finish, once a
  * process): to the hook, one line a call without its newline; standard error when none is installed. The frontend's
  * dispatch installs its console. */
@@ -320,6 +323,8 @@ unsigned mm_air_function_constant_count(const struct mm_air_function *);
 void mm_air_function_destroy(struct mm_air_function *);
 uint64_t mm_air_function_type(const struct mm_air_function *); /* MTLFunctionType: 1 vertex, 2 fragment, 3 kernel */
 const char *mm_air_function_name(const struct mm_air_function *);
+/* B2L: 64 bits of what the shader cache's key takes from the function (entry, AIR, constants or their values). */
+uint64_t mm_air_function_identity(const struct mm_air_function *);
 /* A function's own sampler (`constexpr sampler`), in Metal's vocabulary (MTLSamplerDescriptor's values). */
 struct mm_own_sampler {
    uint32_t min_filter, mag_filter, mip_filter, address[3], compare, max_anisotropy, border_color;

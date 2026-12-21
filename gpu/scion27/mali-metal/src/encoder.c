@@ -58,6 +58,13 @@ mm_last_error(void)
 
 static _Thread_local const char *mm_call;
 static void (*mm_refusal)(const char *call, const char *reason);
+static _Thread_local bool mm_refusal_quiet;
+
+void
+mm_set_refusal_quiet(bool on)
+{
+   mm_refusal_quiet = on;
+}
 
 void
 mm_set_refusal_hook(void (*hook)(const char *call, const char *reason))
@@ -116,7 +123,7 @@ mm_set_error(const char *fmt, ...)
    /* A refusal (something this driver does not do, as opposed to a failure such as running out of memory): the
     * frontend's hook logs it once and keeps the process on metal2vulkan from its next launch (NATIVE-METAL.md, §7). */
    static const char refused[] = "mali-metal: not supported";
-   if (mm_refusal && !strncmp(mm_error, refused, sizeof(refused) - 1))
+   if (mm_refusal && !mm_refusal_quiet && !strncmp(mm_error, refused, sizeof(refused) - 1))
       mm_refusal(mm_call, mm_error);
    mm_call = NULL;
 }

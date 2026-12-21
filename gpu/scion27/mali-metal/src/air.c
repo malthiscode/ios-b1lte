@@ -603,6 +603,29 @@ mm_air_function_name(const struct mm_air_function *f)
 }
 
 uint64_t
+mm_air_function_identity(const struct mm_air_function *f)
+{
+   struct mesa_blake3 b;
+   blake3_hash h;
+   uint64_t id = 0;
+   if (!f)
+      return 0;
+   _mesa_blake3_init(&b);
+   _mesa_blake3_update(&b, f->entry, strlen(f->entry) + 1);
+   _mesa_blake3_update(&b, f->bitcode, f->size);
+   if (f->specialized)
+      _mesa_blake3_update(&b, f->fc_hash, sizeof(f->fc_hash));
+   else
+      for (unsigned i = 0; i < f->num_constants; i++) {
+         _mesa_blake3_update(&b, &f->constants[i].index, sizeof(f->constants[i].index));
+         _mesa_blake3_update(&b, &f->constants[i].bits, sizeof(f->constants[i].bits));
+      }
+   _mesa_blake3_final(&b, h);
+   memcpy(&id, h, sizeof(id));
+   return id;
+}
+
+uint64_t
 mm_air_function_type(const struct mm_air_function *f)
 {
    switch (f->stage) {

@@ -99,8 +99,9 @@ key_is(CFTypeRef key, CFStringRef name)
 static void
 trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 {
-	char k[96] = "?", line[256];
+	char k[96] = "?", v[200] = "", line[400];
 	double number = 0;
+	CFStringRef description;
 
 	if (!trace) {
 		return;
@@ -111,8 +112,16 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 	if (number_of(value, &number)) {
 		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s = %g\n", process, class_names[which], what, k, number);
 	} else {
-		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s%s\n", process, class_names[which], what, k,
-		    value != NULL ? " (not a number)" : "");
+		/* (what it is instead, on one line: Darwin 27 sets DisplayBrightness as a dictionary) */
+		if (value != NULL && (description = CFCopyDescription(value)) != NULL) {
+			CFStringGetCString(description, v, sizeof(v), kCFStringEncodingUTF8);
+			CFRelease(description);
+			for (char *c = v; *c != '\0'; c++) {
+				*c = *c == '\n' || *c == '\t' ? ' ' : *c;
+			}
+		}
+		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s%s%s\n", process, class_names[which], what, k,
+		    value != NULL ? " (not a number) " : "", v);
 	}
 	say(line);
 }

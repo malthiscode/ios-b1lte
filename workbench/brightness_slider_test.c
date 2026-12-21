@@ -138,6 +138,9 @@ CFEqual(CFTypeRef a, CFTypeRef b)
 	return x->type == TYPE_STRING ? strcmp(x->string, y->string) == 0 : x->number == y->number;
 }
 
+/* (only the trace asks for one: none here) */
+static CFStringRef CFCopyDescription(CFTypeRef object) { (void)object; return NULL; }
+
 static Boolean
 CFStringGetCString(CFStringRef string, char *out, CFIndex size, CFStringEncoding encoding)
 {

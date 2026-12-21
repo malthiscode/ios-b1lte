@@ -60,6 +60,7 @@ extern "C" {
 #include "../../bsd/sys/board/net.h"
 #include "../../bsd/dev/board/s10_wpa.h"  /* WPA2-PSK on the host (ios-pipa lx_wpa, MIT) */
 #include "../../bsd/dev/board/board.h"
+#include "../../bsd/dev/board/time.h"
 extern void loader_log_line(const char *line);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 }
@@ -2174,6 +2175,48 @@ b2l_rsn_ie(const struct hakios_sta_bss *bss, uint8_t ie[22], bool *tkipGroup)
 	return sizeof(base);
 }
 
+/* What the access point asks of a station, said, and whether we can: CCMP or a TKIP group, a passphrase (AKM 2), frames
+ * not protected. SAE, PSK-SHA256 and required protection are not done here; one that offers AKM 2 too is joined. */
+static bool
+b2l_join_possible(const struct hakios_sta_bss *bss, bool psk)
+{
+	uint32_t akms = 0;
+	unsigned caps = 0;
+	bool rsn = false, wpa1 = false, privacy = (bss->capability & 0x10) != 0;
+	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
+	    at += 2 + bss->elements[at + 1]) {
+		const uint8_t *e = bss->elements + at + 2;
+		unsigned len = bss->elements[at + 1], p = 6;
+		if (bss->elements[at] == 0xdd && len >= 4 && e[0] == 0x00 && e[1] == 0x50 && e[2] == 0xf2 && e[3] == 1) {
+			wpa1 = true;
+		}
+		if (bss->elements[at] != 0x30 || rsn || len < 8) {
+			continue;
+		}
+		rsn = true;
+		p += 2 + 4u * (e[6] | (unsigned)e[7] << 8);             /* past the pairwise ciphers */
+		if (p + 2 > len) {
+			continue;
+		}
+		unsigned n = e[p] | (unsigned)e[p + 1] << 8;
+		p += 2;
+		for (; n > 0 && p + 4 <= len; n--, p += 4) {
+			if (e[p] == 0x00 && e[p + 1] == 0x0f && e[p + 2] == 0xac && e[p + 3] < 32) {
+				akms |= 1u << e[p + 3];
+			}
+		}
+		caps = n == 0 && p + 2 <= len ? e[p] | (unsigned)e[p + 1] << 8 : 0;
+	}
+	const char *why = psk && !rsn ? (wpa1 ? "only the first WPA" : "no WPA2 at all, and a passphrase was given") :
+	    psk && !(akms & 1u << 2) ? ((akms & (1u << 8 | 1u << 24)) ? "WPA3 only (SAE), which this driver does not do" :
+	    "no passphrase authentication of WPA2") : psk && (caps & 0x40) ? "protected management frames required, not done here" :
+	    !psk && privacy ? "it is not open, and no key was given" : nullptr;
+	b2l_diag_record("B2L WIFI JOIN: the access point: %s, authentications %#x (bit 2 WPA2-PSK, 6 PSK-SHA256, 8 SAE), protected "
+	    "frames %s: %s\n", rsn ? "RSN" : wpa1 ? "WPA" : privacy ? "WEP or unknown" : "open", akms,
+	    (caps & 0x40) ? "required" : (caps & 0x80) ? "possible" : "no", why ? why : "it can be joined");
+	return why == nullptr;
+}
+
 static int
 b2l_sta_join(const struct hakios_sta_join *what)
 {
@@ -2211,8 +2254,14 @@ b2l_sta_join(const struct hakios_sta_join *what)
 		return ENXIO;
 	}
 	bool psk = what->security == HAKIOS_STA_WPA2_PSK, tkipGroup = false;
+	if (!b2l_join_possible(&best, psk)) {
+		return ENOTSUP;
+	}
 	uint8_t ie[22];
 	unsigned ieLen = b2l_rsn_ie(&best, ie, &tkipGroup);
+	uint64_t began = now_us();
+	unsigned messages = 0;
+	const char *step = "the radio takes the request", *because = "";
 	struct s10_wpa *wpa = d->wpa;
 	bzero(wpa, sizeof(*wpa));
 	if (psk) {
@@ -2259,6 +2308,9 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	    psk ? (tkipGroup ? "WPA2-PSK (TKIP group)" : "WPA2-PSK") : "open", best.frequency, best.rssi, rInfra, rAuth, rWsec,
 	    rWpa, rIe, rSsid);
 	int error = rSsid ? EIO : 0;
+	if (!error) {
+		step = "association (see the EVENT lines for the radio's status and reason)";
+	}
 	for (unsigned ms = 0; !error && ms < 10000 && !d->linkUp; ms += 20) {
 		IOLockLock(g_wifi_lock);
 		b2l_wifi_poll(d);
@@ -2270,6 +2322,8 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	}
 	if (!error) {
 		uint8_t bssid[6];
+		b2l_diag_record("B2L WIFI JOIN: associated after %llu ms\n", (now_us() - began) / 1000);
+		step = "the transmit ring";
 		IOLockLock(g_wifi_lock);
 		if (b2l_wifi_ioctl(d, 23, nullptr, 0, bssid, 6, nullptr) == 0) {   /* WLC_GET_BSSID */
 			memcpy(d->joined.bssid, bssid, 6);
@@ -2288,6 +2342,9 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	}
 	/* the four-way handshake */
 	bool keys = !psk;
+	if (!error) {
+		step = "the handshake: message 1 awaited";
+	}
 	for (unsigned ms = 0; !error && !keys && ms < 8000; ms += 5) {
 		if (ms % 1000 == 0) {             /* build 168: does the dongle take the RX buffers, and answer? */
 			b2l_diag_record("B2L WIFI RINGS: rxpost w/r=%u/%u flow w/r=%u/%u txcpl w/r=%u/%u rxcpl w/r=%u/%u ctrlcpl w=%u\n",
@@ -2311,7 +2368,18 @@ b2l_sta_join(const struct hakios_sta_join *what)
 		const char *why = "";
 		int r = s10_wpa_message(wpa, d->eapol, d->eapolLen, reply, &replyLen, &why);
 		d->eapolHave = false;
-		b2l_diag_record("B2L WIFI WPA: message -> %d %s\n", r, why);
+		messages++;
+		b2l_diag_record("B2L WIFI WPA: message %u after %llu ms -> %d (%s) %s\n", messages, (now_us() - began) / 1000, r,
+		    r == S10_WPA_ANSWER ? "1 of 4, answered with 2" : r == S10_WPA_KEYS ? "3 of 4, answered with 4" :
+		    r == S10_WPA_GROUP ? "a group key" : r == S10_WPA_NOTHING ? "not for us" : "refused", why);
+		if (r == S10_WPA_ANSWER) {
+			step = "the handshake: message 2 sent, 3 awaited (the access point says nothing to a wrong passphrase)";
+		} else if (r == S10_WPA_KEYS) {
+			step = "the keys into the radio";
+		} else if (r == S10_WPA_BAD) {
+			step = "the handshake: a message refused";
+			because = why;
+		}
 		if (r == S10_WPA_BAD) {
 			error = !strncmp(why, "its signature", 13) ? EAUTH : EPROTO;   /* a wrong passphrase */
 		} else if (r == S10_WPA_ANSWER) {
@@ -2349,7 +2417,8 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	}
 	d->joining = false;
 	if (error) {
-		b2l_diag_record("B2L WIFI JOIN: failed, error %d\n", error);
+		b2l_diag_record("B2L WIFI JOIN: failed after %llu ms, error %d, at: %s%s%s; link %s, %u key messages\n",
+		    (now_us() - began) / 1000, error, step, because[0] ? ": " : "", because, d->linkUp ? "up" : "down", messages);
 		b2l_unjoin(d, true);
 		bzero(wpa, sizeof(*wpa));
 		return error;

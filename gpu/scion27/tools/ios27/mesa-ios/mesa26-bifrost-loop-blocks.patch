@@ -1,0 +1,55 @@
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -4763,7 +4763,13 @@
+    ralloc_free(ctx);
+ }
+ 
+-/* Find all predecessors of b that are dominated by b. */
++/* Find all predecessors of b that are dominated by b: the natural loop of the header b.
++ *
++ * Starbite: a walk back from b through the predecessors, staying among the blocks b
++ * dominates. It finds the same set as Mesa's fixpoint, which swept every block's successors
++ * num_blocks - 1 times for each loop header (O(headers x blocks^2)): 94% of a 25 s compile
++ * of CoreAnimation's generic fragment shader (thousands of blocks) on the Mac, in
++ * bi_register_allocate's spill cost. */
+ static void
+ find_all_dominated_predecessors(const bi_context *ctx, bi_block *b,
+                                 BITSET_WORD *out, BITSET_WORD *dominators)
+@@ -4774,20 +4780,26 @@
+ 
+    BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
+ 
+-   /* If the CFG was one long chain, we would require |blocks|-1 iters to
+-    * propagate the in_loop info all the way through.
+-    */
+-   for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
+-      bi_foreach_block(ctx, block) {
+-         bi_foreach_successor(block, succ) {
+-            if ((succ == b || BITSET_TEST(out, succ->index)) &&
+-                BITSET_TEST(dominators, block->index)) {
+-               BITSET_SET(out, block->index);
+-               break;
+-            }
++   bi_block **stack = malloc(sizeof(bi_block *) * (ctx->num_blocks + 1));
++   unsigned top = 0;
++   stack[top++] = b;
++
++   while (top) {
++      bi_block *blk = stack[--top];
++
++      bi_foreach_predecessor(blk, pred) {
++         unsigned i = (*pred)->index;
++
++         if (BITSET_TEST(dominators, i) && !BITSET_TEST(out, i)) {
++            BITSET_SET(out, i);
++            /* the header's own predecessors are already being walked */
++            if (*pred != b)
++               stack[top++] = *pred;
+          }
+       }
+    }
++
++   free(stack);
+ }
+ 
+ void

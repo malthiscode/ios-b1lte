@@ -13,7 +13,11 @@ SB=${SB:-$(cd "$(dirname "$0")/../../.." && pwd)}
 # shim of that day, except for the two braces mesa26-panvk-batch-stats.patch restores in panvk_vX_cmd_query.c.
 PATCHES="mesa26-panvk-ios mesa26-panvk-null-vs mesa26-panvk-shader-size-cap mesa26-bifrost-ra-multispill mesa26-bifrost-v6-clper-read-invocation mesa26-panvk-host-images mesa26-panvk-spare-slabs
 	mesa26-panvk-tiler-heap-halves mesa26-panvk-batch-stats mesa26-panvk-cpu-desc-copy mesa26-panvk-cpu-minmax mesa26-panvk-cpu-direct
-	mesa26-panvk-compile-budget mesa26-panvk-fp16-knob mesa26-panvk-cache-id mesa26-panvk-alloc-fail"
+	mesa26-panvk-compile-budget mesa26-panvk-fp16-knob mesa26-panvk-cache-id mesa26-panvk-alloc-fail mesa26-bifrost-loop-blocks"
+# mesa26-bifrost-loop-blocks (21 December): bi_find_loop_blocks finds a loop's blocks by a walk back through the predecessors
+# instead of Mesa's fixpoint (num_blocks - 1 sweeps of every block per loop header). The same blocks, so the same code, byte for
+# byte (mali-metal's cache files do not move); CoreAnimation's generic fragment shader (fixed_frag_lph_cpf, 263 KB of code) went
+# from 25.8 s to 5.8 s on the Mac (mm-pipelines), 94% of it was in that one function, under bi_register_allocate's spill cost.
 # mesa26-panvk-alloc-fail (10 December, on: a crash fix): when the kernel refuses a buffer (StarbiteMali's per-client cap) PanVK
 # marks the command buffer in error but some recording paths then wrote through the NULL CPU pointer of the failed allocation;
 # backboardd died so at libvulkan_panfrost+0x3225c (vkCmdDrawIndexed's indirect record) on phone 1, 9-10 December. The draws

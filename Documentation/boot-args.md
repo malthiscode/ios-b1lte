@@ -368,25 +368,25 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `s10_haptic` | s10_haptic=1 (Galaxy S10 only, default off): the MAX77705 motor driver fed by PWM timer 1 plays what Darwin writes to /dev/hakios-haptic |
+| `s10_haptic` | s10_haptic=1 on (default off: nothing read or written) |
 | `s10_haptic_test` | s10_haptic_test=1 a 300 ms pulse once the motor is ready (default 0) |
 
 ### `bsd/dev/board/s10_bt.c`
 
 | Argument | What the source says |
 | --- | --- |
-| `s10_bt` | s10_bt=1 (Galaxy S10 only, default off): the BCM4375's Bluetooth on UART_BT, patched from fw/, handed to bluetoothd (bt_host.c) |
-| `s10_bt_delay` | s10_bt_delay=S seconds before the chip is touched (default 20) |
-| `s10_bt_fw` | s10_bt_fw=NAME the patch in fw/ (default bcm4375B1_semco.hcd) |
+| `s10_bt` | s10_bt=1 on (default off: nothing read or written) |
+| `s10_bt_delay` | s10_bt_delay=S seconds after the drivers start before the chip is touched (default 20; s10_wifi brings WLAN up first, as the old port waited for it) |
+| `s10_bt_fw` | s10_bt_fw=NAME the patch's name in fw/ (default bcm4375B1_semco.hcd) |
 
 ### `iokit/Kernel/S10Wifi.cpp`
 
 | Argument | What the source says |
 | --- | --- |
-| `s10_wifi` | s10_wifi=1 (Galaxy S10 only, default off): the BCM4375 on PCIe0, firmware from fw/bcm4375-*, behind en0 and the station boundary |
-| `s10_wifi_country` | s10_wifi_country=XX the regulatory country given to the firmware (default FR) |
 | `b2l_wifi` | b2l_wifi=0 with s10_wifi=1: read only (the old port's switch) |
-| `b2l_wifi_nowrite` | b2l_wifi_nowrite=1 with s10_wifi=1: read only (the old port's switch) |
+| `b2l_wifi_nowrite` | b2l_wifi_nowrite=1 the same |
+| `s10_wifi` | HakiOS: boot-arg s10_wifi=1 on the Galaxy S10 only; everything on a thread of its own, never on the boot path |
+| `s10_wifi_country` | s10_wifi_country=XX the regulatory country given to the firmware (default FR, the old port's) |
 
 ### `bsd/dev/board/torch.c`
 

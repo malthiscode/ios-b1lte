@@ -6,10 +6,15 @@
  * firmware download, msgbuf rings, scans, WPA2-PSK joins and iOS 27's event layouts), unchanged but for: its firmware
  * comes from fw/ of the small image (bcm4375-fw.bin, bcm4375-nvram.txt, bcm4375-clm.blob: the phone's
  * /vendor/firmware files, userland/fw-wifi/, never in the repository) and not from the old seed's copy; its address
- * is the loader's /chosen mac-address-wifi0 and its country boot-arg s10_wifi_country (default FR), no wifi.conf;
- * its log goes to the loader's log too; it is started by hakios_s10_wifi_init() on a thread of its own, never on the
- * boot path, and only with boot-arg s10_wifi=1 on beyond1lte. The old switches b2l_wifi=0 / b2l_wifi_nowrite=1
- * still make it read only. The log keeps the old prefix "B2L WIFI", to compare with the old port's logs.
+ * is the loader's /chosen mac-address-wifi0, no wifi.conf; its log goes to the loader's log too; it is started by
+ * hakios_s10_wifi_init() on a thread of its own, never on the boot path. The log keeps the old prefix "B2L WIFI", to
+ * compare with the old port's logs.
+ *
+ * Boot-args:
+ *   s10_wifi=1            on, Galaxy S10 only (default off: nothing read or written)
+ *   s10_wifi_country=XX   the regulatory country given to the firmware (default FR, the old port's)
+ *   b2l_wifi=0            with s10_wifi=1: read only (the old port's switch)
+ *   b2l_wifi_nowrite=1    the same
  *
  * The old port's notes follow.
  *
@@ -37,7 +42,7 @@
  * CON (function 1 = output), PUD and DRV (exynos9810_bank_type_off,
  * field widths {4,1,4,4,2,4}).
  *
- * Kill switches: b2l_wifi=0 (read only), b2l_wifi_nowrite=1 (same).
+ * Kill switches: see Boot-args above.
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>

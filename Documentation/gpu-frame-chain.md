@@ -29,7 +29,18 @@ requests on ACPM channel 5.
 | `s10_cpu_khz0=` `1=` `2=` | A55, A75, M4 rates (default 1456000, 2210000, 2080000) |
 | `s10_gpu_khz=` | the GPU gets the highest fvmap level strictly below this (default 650001) |
 
-Nothing throttles, so watch the temperature. Only 6 of the 8 cores start today; the two M4 cores are not brought up.
+With `s10_dvfs` on, a thread also throttles on the TMU and follows the load (`s10_thermal=0` turns both off):
+
+| boot-arg | meaning |
+|---|---|
+| `s10_thr_hi=` `s10_thr_lo=` `s10_thr_crit=` | degrees C: one level down from 83 (unless already cooling), back up at 80, the floor at 95 |
+| `s10_gov=0` | no load governor: each group stays at its thermal cap |
+
+The governor looks every 30 ms. A group whose busiest core is 70 % busy or more goes to its cap at once; under 30 % it
+goes one level slower. The GPU follows its share of time in jobs. Log: `s10_thermal: ... at most N kHz` at each cap
+change, and every 10 s the temperatures, rates, loads and the number of changes.
+
+Only 6 of the 8 cores start today; the two M4 cores are not brought up.
 
 ## Shader cache
 

@@ -39,6 +39,7 @@ extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
 extern void hakios_s10_audio_init(void);        /* bsd/dev/board/s10_audio.c */
 extern void hakios_s10_backlight_init(void);    /* bsd/dev/board/s10_backlight.c */
 extern void hakios_s10_haptic_init(void);       /* bsd/dev/board/s10_haptic.c */
+extern void hakios_s10_bt_init(void);           /* bsd/dev/board/s10_bt.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -179,6 +180,7 @@ hakios_drivers_init(void)
 	if (CONFIG_BT_WCN6750) {
 		hakios_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
 	}
+	hakios_s10_bt_init();          /* boot-arg s10_bt=1: the Galaxy S10's BCM4375, for bluetoothd */
 
 	/* storage that is not the phone's own */
 	if (CONFIG_VIRTIO_BLK) {

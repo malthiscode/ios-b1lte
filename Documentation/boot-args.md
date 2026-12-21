@@ -371,6 +371,14 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_haptic` | s10_haptic=1 (Galaxy S10 only, default off): the MAX77705 motor driver fed by PWM timer 1 plays what Darwin writes to /dev/hakios-haptic |
 | `s10_haptic_test` | s10_haptic_test=1 a 300 ms pulse once the motor is ready (default 0) |
 
+### `bsd/dev/board/s10_bt.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_bt` | s10_bt=1 (Galaxy S10 only, default off): the BCM4375's Bluetooth on UART_BT, patched from fw/, handed to bluetoothd (bt_host.c) |
+| `s10_bt_delay` | s10_bt_delay=S seconds before the chip is touched (default 20) |
+| `s10_bt_fw` | s10_bt_fw=NAME the patch in fw/ (default bcm4375B1_semco.hcd) |
+
 ### `bsd/dev/board/torch.c`
 
 | Argument | What the source says |

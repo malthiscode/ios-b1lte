@@ -200,6 +200,10 @@ Notre Mu UEFI, le loader et le noyau HakiOS d'oosexgang, identité iPhone12,1, i
 - [x] Écran de verrouillage dessiné par le GPU (20 décembre 2026) : backboardd sur `mali-metal` (Scion),
       le bundle StarbiteMetal réétiqueté arm64e (backboardd est arm64e, les cœurs n'ont pas de PAC),
       backboardd inscrit dans `/var/local/mtl2-clients` et `mtl2-native`.
+- [x] Fond d'écran affiché (21 décembre 2026) avec `poster_collections=1`, vu par le propriétaire sur boot-hw4.
+- [x] `mali-metal` dessine avec profondeur et stencil dans la mémoire de tuile (testé sur le GPU, 0 pixel faux) : le refus
+      faisait tourner sans fin un fil de SpringBoard. Gain au déverrouillage pas encore mesuré.
+- [ ] Heure de l'écran de verrouillage : toujours absente sur boot-hw4.
 - [ ] Cache de shaders persistant : CoreAnimation recompile 24 shaders (24 s) à chaque démarrage (`/var` en RAM).
 - [ ] Boutons, rétroéclairage (`buttons=0 backlight=0` pour l'instant).
 - [ ] Rendu : iOS dessine en 828 x 1792 (iPhone 11, 2x), mis à l'échelle par le processeur (bilinéaire) sur 1440 x 3040.

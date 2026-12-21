@@ -364,6 +364,13 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_audio_stage` | s10_audio_stage=N the old port's bring-up stages: 1 read only, 2 + amplifier IDs, 3 + ABOX read, 4 + amplifier set-up, 5 + UAIF1 clock check (undone), 6 + a 1 kHz beep (undone), 7 (default) the path kept for Darwin |
 | `s10_audio_max` | s10_audio_max=N the loudest, eighths of a dB under 0 dB (default 48, at least 24) |
 
+### `bsd/dev/board/s10_haptic.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_haptic` | s10_haptic=1 (Galaxy S10 only, default off): the MAX77705 motor driver fed by PWM timer 1 plays what Darwin writes to /dev/hakios-haptic |
+| `s10_haptic_test` | s10_haptic_test=1 a 300 ms pulse once the motor is ready (default 0) |
+
 ### `bsd/dev/board/torch.c`
 
 | Argument | What the source says |

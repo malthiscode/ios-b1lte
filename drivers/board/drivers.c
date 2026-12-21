@@ -38,6 +38,7 @@ extern void hakios_sec_keys_init(void);         /* bsd/dev/board/sec_keys.c */
 extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
 extern void hakios_s10_audio_init(void);        /* bsd/dev/board/s10_audio.c */
 extern void hakios_s10_backlight_init(void);    /* bsd/dev/board/s10_backlight.c */
+extern void hakios_s10_haptic_init(void);       /* bsd/dev/board/s10_haptic.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -153,6 +154,7 @@ hakios_drivers_init(void)
 	/* sound, and the parts that are looked at or switched by hand */
 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
 	hakios_s10_audio_init();       /* boot-arg s10_audio=1: the Galaxy S10's loudspeaker, a sink of /dev/hakios-audio */
+	hakios_s10_haptic_init();      /* boot-arg s10_haptic=1: the Galaxy S10's motor, for /dev/hakios-haptic */
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
 	}

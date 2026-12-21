@@ -34,8 +34,9 @@
 - Control Center's DisplayModule learns whether its brightness slider may be used only from CoreBrightness's
   CBBrightnessControlAvailable notification. libhakios-brightness answers true. How Darwin would compute it itself (an
   AppleARMBacklight service, as the old port published under AppleCLCD with N104's /backlight values) is not ported.
-- backboardd's BrightnessSystem is set "DisplayBrightness" as something other than a number (bl_trace=1). Its form was
-  not seen while this was written, so the kernel is not told it. Nothing is invented for it.
+- Only the dictionary's Brightness is taken; Commit/CommitType (a drag's steps vs its end) are not looked at: every
+  step goes to the panel.
+- Keyboard clicks were not confirmed by ear (the lock sound was); with Silent Mode on, system sounds are silence.
 - SpringBoard was seen at 100% of a core, its footprint growing to 3 GB within about 10 minutes, with mtl2.log refusing
   the same texture (format 260, 636x199) again and again. That is GPU work, not these drivers'. It ends in a
   SpringBoard/backboardd restart (boot spinner) after some use.

@@ -654,6 +654,8 @@ hakios_als_report(uint32_t millilux, const char *source)
 
 SYSCTL_NODE(_hw, OID_AUTO, backlight, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the panel's light");
 
+extern const char *hakios_backlight_external;
+
 static int
 sysctl_level SYSCTL_HANDLER_ARGS
 {
@@ -684,15 +686,18 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		ambient_mlx = value;
 		ambient_source = "virtual";
 	}
+	if (hakios_backlight_external != NULL) {
+		shown_level = user_level;       /* no thread here moves it: what the slider set is on the panel */
+	}
 	bl_poke();
 	return 0;
 }
 
-SYSCTL_PROC(_hw_backlight, OID_AUTO, level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_PROC(_hw_backlight, OID_AUTO, level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
     __DEVOLATILE(void *, &user_level), 0, sysctl_level, "IU", "the slider, 0 to 1000");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &automatic), 0, sysctl_level, "IU", "automatic brightness");
-SYSCTL_PROC(_hw_backlight, OID_AUTO, power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_PROC(_hw_backlight, OID_AUTO, power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
     __DEVOLATILE(void *, &power), 0, sysctl_level, "IU", "the display: 0 off, 1 on, 2 dimmed");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, lux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &ambient_mlx), 0, sysctl_level, "IU", "ambient light, thousandths of a lux");
@@ -705,11 +710,18 @@ SYSCTL_UINT(_hw_backlight, OID_AUTO, cap, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLAT
 SYSCTL_INT(_hw_backlight, OID_AUTO, offset, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &auto_offset), 0,
     "the user's move of the automatic curve");
 
+/* a board driver outside this file that drives the panel from hw.backlight.* (s10_backlight.c): its name */
+const char *hakios_backlight_external;
+
 static int
 sysctl_names SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	const char *name = arg2 == 0 ? bl_backend_names[profile.backend] : ambient_source;
+
+	if (arg2 == 0 && profile.backend == BL_NONE && hakios_backlight_external != NULL) {
+		name = hakios_backlight_external;
+	}
 
 	return SYSCTL_OUT(req, name, strlen(name) + 1);
 }

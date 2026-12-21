@@ -34,7 +34,10 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_sec_ts_init(void);           /* bsd/dev/board/sec_ts.c */
+extern void hakios_sec_keys_init(void);         /* bsd/dev/board/sec_keys.c */
 extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
+extern void hakios_s10_audio_init(void);        /* bsd/dev/board/s10_audio.c */
+extern void hakios_s10_backlight_init(void);    /* bsd/dev/board/s10_backlight.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -46,6 +49,7 @@ touch_controller_init(void)
 	/* (the Galaxy S10: a Samsung sec_ts on the Exynos's HSI2C, which the board table has no feature for) */
 	if (b != NULL && b->name != NULL && strcmp(b->name, "beyond1lte") == 0) {
 		hakios_sec_ts_init();
+		hakios_sec_keys_init();
 		return;
 	}
 	if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {
@@ -130,6 +134,7 @@ hakios_drivers_init(void)
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
 	}
+	hakios_s10_backlight_init();    /* boot-arg s10_backlight=1: the Galaxy S10's panel, from hw.backlight.* */
 	if (CONFIG_QCOM_THERMAL) {
 		hakios_thermal_init();  /* boot-arg thermal=N: held back when hot, hw.thermal.* */
 	}
@@ -147,6 +152,7 @@ hakios_drivers_init(void)
 
 	/* sound, and the parts that are looked at or switched by hand */
 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
+	hakios_s10_audio_init();       /* boot-arg s10_audio=1: the Galaxy S10's loudspeaker, a sink of /dev/hakios-audio */
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
 	}

@@ -55,6 +55,13 @@ beside the code, so the file named in each heading has the full explanation.
 | `bl_max` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
 | `bl_min` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
 
+### `bsd/dev/board/s10_backlight.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_backlight` | s10_backlight=1 (Galaxy S10 only, default off): hw.backlight.level / power to the S6E3HA9 panel's AOR by DCS through DSIM0 |
+| `s10_backlight_delay` | s10_backlight_delay=S seconds before the first DSIM access (default 2) |
+
 ### `bsd/dev/board/buttons.c`
 
 | Argument | What the source says |
@@ -348,6 +355,14 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `speaker_probe` | ---- speaker_probe=N: a look ------------------------------------------------------------------------ |
+
+### `bsd/dev/board/s10_audio.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_audio` | s10_audio=1 (Galaxy S10 only, default off): the loudspeaker (ABOX RDMA0 -> UAIF1 -> CS35L40 bot@40) as the sink of /dev/hakios-audio |
+| `s10_audio_stage` | s10_audio_stage=N the old port's bring-up stages: 1 read only, 2 + amplifier IDs, 3 + ABOX read, 4 + amplifier set-up, 5 + UAIF1 clock check (undone), 6 + a 1 kHz beep (undone), 7 (default) the path kept for Darwin |
+| `s10_audio_max` | s10_audio_max=N the loudest, eighths of a dB under 0 dB (default 48, at least 24) |
 
 ### `bsd/dev/board/torch.c`
 

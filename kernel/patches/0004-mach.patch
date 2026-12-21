@@ -572,6 +572,28 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -405,6 +405,18 @@ thread_policy_set_internal(
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
+ 
++		/*
++		 * HakiOS: Darwin's user space asks for 50 us in ticks of Apple's 24 MHz timebase (the audio server's I/O
++		 * thread: 1200). On a 26 MHz timebase (Exynos) that is 46 us, under the 50 us least, and the refusal left
++		 * the I/O thread without its real-time policy and no sound started. The least is given instead (and as
++		 * the constraint, if that was as short): 4 us more.
++		 */
++		if (info->computation < min_rt_quantum && info->computation != 0 && info->constraint >= info->computation) {
++			info->computation = min_rt_quantum;
++			if (info->constraint < min_rt_quantum) {
++				info->constraint = min_rt_quantum;
++			}
++		}
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
+ 		    info->computation < min_rt_quantum) {
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c

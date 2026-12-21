@@ -124,14 +124,74 @@ trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
 	}
 }
 
-/* ... of a frame on its way out: the start of it is enough */
+/*
+ * What kinds of frames go and come on en0, counted for the log's line (net_thread), to see where a network that is
+ * joined stops: at DHCP, at the names, at the connections. Kinds alone, never an address, a name or what they carry.
+ * [0] in, [1] out. (The S10's first port, B1L-0208.)
+ */
+static struct {
+	uint64_t arp[2], dhcp[2], dns[2], tcp[2], syn[2], rst[2], udp[2], ipv6[2], other[2], foreign;
+} kinds;
+
 static void
-trace_packet(mbuf_t packet, size_t length)
+count_frame(bool out, const uint8_t *own, const uint8_t *frame, size_t length)
 {
-	uint8_t start[192];
+	static const char *const dhcp_names[] = { "?", "DISCOVER", "OFFER", "REQUEST", "DECLINE", "ACK", "NAK", "RELEASE", "INFORM" };
+	static unsigned dhcp_said;
+	const uint8_t *end = frame + length, *ip = frame + ETHER_HDR_LEN, *l4, *option;
+	unsigned type, from, to;
+
+	if (length < ETHER_HDR_LEN) {
+		return;
+	}
+	if (out && memcmp(frame + 6, own, 6) != 0 && kinds.foreign++ == 0) {
+		printf("net: A FRAME LEAVES WITH A SENDER THAT IS NOT THE LINK'S ADDRESS: an access point drops those\n");
+	}
+	type = frame[12] << 8 | frame[13];
+	if (type != ETHERTYPE_IP || length < ETHER_HDR_LEN + 20) {
+		(type == ETHERTYPE_ARP ? kinds.arp : type == ETHERTYPE_IPV6 ? kinds.ipv6 : kinds.other)[out]++;
+		return;
+	}
+	l4 = ip + 4 * (ip[0] & 0xf);
+	if (ip[9] == IPPROTO_TCP && l4 + 14 <= end) {
+		kinds.tcp[out]++;
+		kinds.syn[out] += (l4[13] & 0x02) != 0;
+		kinds.rst[out] += (l4[13] & 0x04) != 0;
+		return;
+	}
+	if (ip[9] != IPPROTO_UDP || l4 + 8 > end) {
+		kinds.other[out]++;
+		return;
+	}
+	from = l4[0] << 8 | l4[1];
+	to = l4[2] << 8 | l4[3];
+	if (from == 53 || to == 53) {
+		kinds.dns[out]++;
+	} else if ((from == 67 || from == 68) && (to == 67 || to == 68)) {
+		kinds.dhcp[out]++;
+		/* its message type: option 53, after BOOTP's 236 bytes and the four of the cookie */
+		for (option = l4 + 8 + 240; dhcp_said < 60 && option + 2 < end && option[0] != 255;
+		    option += option[0] == 0 ? 1 : 2 + option[1]) {
+			if (option[0] == 53) {
+				dhcp_said++;
+				printf("net: DHCP %s: %s\n", out ? "asked" : "answered", dhcp_names[option[2] <= 8 ? option[2] : 0]);
+				break;
+			}
+		}
+	} else {
+		kinds.udp[out]++;
+	}
+}
+
+/* ... of a frame on its way out: the start of it is enough (a DHCP message's type is within it) */
+static void
+trace_packet(mbuf_t packet, size_t length, const uint8_t *own)
+{
+	uint8_t start[320];
 	size_t have = length < sizeof(start) ? length : sizeof(start);
 
-	if ((net_trace || net_names) && mbuf_copydata(packet, 0, have, start) == 0) {
+	if (mbuf_copydata(packet, 0, have, start) == 0) {
+		count_frame(true, own, start, have);
 		trace_frame("out", start, have, length);
 	}
 }
@@ -148,7 +208,7 @@ net_output(ifnet_t ifp, mbuf_t packet)
 
 	if (length <= HAKIOS_NET_FRAME_MAX && n->up) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
-		trace_packet(packet, length);
+		trace_packet(packet, length, n->link->address);
 		lck_mtx_lock(&n->tx_lock);
 		sent = n->link->transmit(packet, length);
 		lck_mtx_unlock(&n->tx_lock);
@@ -178,6 +238,7 @@ hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
 	if (n == NULL) {
 		return;
 	}
+	count_frame(false, n->link->address, frame, length);
 	trace_frame("in ", frame, length, length);
 	if (length < ETHER_HDR_LEN || length > HAKIOS_NET_FRAME_MAX || mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
 		n->count.dropped_in++;
@@ -231,6 +292,15 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	}
 	switch (command) {
 	case SIOCSIFADDR:
+		/* (whether an address came, and whether it is one DHCP gave or one the system made up for want of it) */
+		if (ifaddr_address_family((ifaddr_t)data) == AF_INET) {
+			struct sockaddr_in in = { 0 };
+
+			if (ifaddr_address((ifaddr_t)data, (struct sockaddr *)&in, sizeof(in)) == 0) {
+				printf("net: en%u is given an IPv4 address%s\n", n->unit, in.sin_addr.s_addr == 0 ? " of zeros" :
+				    (ntohl(in.sin_addr.s_addr) >> 16) == 0xa9fe ? ": A LINK-LOCAL ONE (no DHCP answer)" : "");
+			}
+		}
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		break;
 	case SIOCSIFFLAGS:
@@ -317,13 +387,18 @@ net_thread(void *parameter, __unused wait_result_t result)
 
 	for (unsigned tick = 1;; tick++) {
 		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
-		/* about once a minute, if anything has moved since */
+		/* every few seconds while frames move, about 20 s while they do not */
 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
-		if (tick % 8192 == 0 && total != said) {
+		if (tick % 2048 == 0 && total != said) {
 			said = total;
 			printf("net: en%u so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
 			    n->unit, n->count.sent, n->count.sent_bytes, n->count.received, n->count.received_bytes,
 			    n->count.dropped_out, n->count.dropped_in);
+			printf("net: kinds, out/in: arp %llu/%llu dhcp %llu/%llu dns %llu/%llu tcp %llu/%llu (syn %llu/%llu rst %llu/%llu) "
+			    "udp %llu/%llu ipv6 %llu/%llu other %llu/%llu; a foreign sender %llu\n", kinds.arp[1], kinds.arp[0],
+			    kinds.dhcp[1], kinds.dhcp[0], kinds.dns[1], kinds.dns[0], kinds.tcp[1], kinds.tcp[0], kinds.syn[1],
+			    kinds.syn[0], kinds.rst[1], kinds.rst[0], kinds.udp[1], kinds.udp[0], kinds.ipv6[1], kinds.ipv6[0],
+			    kinds.other[1], kinds.other[0], kinds.foreign);
 		}
 		/*
 		 * While frames come, ask again soon: a TCP sender waits for the acknowledgements this brings in,

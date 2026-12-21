@@ -634,19 +634,25 @@ trb_pa(int p)
 	return dma_pa + TRB_OFF(p);
 }
 
-/* ---- the log's way out: a ring the log fills (under its lock) and the poll empties ---- */
+/* ---- the log's way out: a ring the log fills (from any core: console_write() taps before its lock) and the poll empties ---- */
 
+/*
+ * A place is taken before it is written: with a plain store two cores could put ring_head back behind ring_tail, and the
+ * poll then sent the same megabyte for 4 GB with every new line dropped.
+ * shortcut: the poll can pass a place just taken and send the old character there; a lock if that is ever seen.
+ */
 static void
 tap(char c)
 {
-	uint32_t h = ring_head, t = os_atomic_load(&ring_tail, acquire);
+	uint32_t h = os_atomic_load(&ring_head, relaxed);
 
-	if (h - t >= RING_SIZE) {
-		ring_dropped++;
-		return;
-	}
+	do {
+		if (h - os_atomic_load(&ring_tail, acquire) >= RING_SIZE) {
+			ring_dropped++;
+			return;
+		}
+	} while (!os_atomic_cmpxchgv(&ring_head, h, h + 1, &h, acq_rel));
 	ring[h & (RING_SIZE - 1)] = c;
-	os_atomic_store(&ring_head, h + 1, release);
 }
 
 static void

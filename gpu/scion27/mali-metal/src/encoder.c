@@ -1064,7 +1064,7 @@ mm_device_new(struct mm_gpu *gpu)
    pthread_mutex_init(&dev->tables_lock, NULL);
    pthread_mutex_init(&dev->code_lock, NULL);
    dev->locks = true;
-   if (!(dev->codes = _mesa_hash_table_u64_create(NULL))) {
+   if (!(dev->codes = _mesa_hash_table_u64_create(NULL)) || !(dev->entries = _mesa_hash_table_u64_create(NULL))) {
       mm_set_error("mali-metal: out of memory");
       mm_device_destroy(dev);
       return NULL;
@@ -1098,6 +1098,11 @@ mm_device_destroy(struct mm_device *dev)
    if (dev->locks)
       mm_bo_cache_finish(&dev->bo_cache);
    _mesa_hash_table_u64_destroy(dev->codes);
+   if (dev->entries) {
+      hash_table_u64_foreach(dev->entries, e)
+         free(e.data);
+      _mesa_hash_table_u64_destroy(dev->entries);
+   }
    for (unsigned i = 0; i < dev->frame_shader_count; i++)
       free(dev->frame_shaders[i]);
    free(dev->frame_shaders);

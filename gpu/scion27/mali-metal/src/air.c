@@ -671,10 +671,64 @@ mm_cache_path(const struct mm_device *dev, const blake3_hash key, char *out, siz
    snprintf(out, size, "%s/%s.bin", dev->cache, hex);
 }
 
+/* B2L: the process's copy of an entry (dev->entries), by the key's first 8 bytes, the whole key checked */
+struct mm_mem_entry {
+   blake3_hash key;
+   struct pan_shader_info info;
+   struct pan_varying_layout layout;
+   uint32_t size;
+   uint8_t code[];
+};
+
+static void
+mm_mem_entry_put(struct mm_device *dev, const blake3_hash key, const struct pan_shader_info *info,
+                 const struct pan_varying_layout *layout, const void *code, uint32_t size)
+{
+   uint64_t k;
+   memcpy(&k, key, sizeof(k));
+   struct mm_mem_entry *e = malloc(sizeof(*e) + size);
+   if (!e)
+      return;
+   memcpy(e->key, key, sizeof(blake3_hash));
+   e->info = *info;
+   e->layout = *layout;
+   e->size = size;
+   memcpy(e->code, code, size);
+   /* the newest wins: a store after an upgrade (P7) replaces the entry read before it */
+   pthread_mutex_lock(&dev->code_lock);
+   struct mm_mem_entry *old = _mesa_hash_table_u64_search(dev->entries, k);
+   _mesa_hash_table_u64_insert(dev->entries, k, e);
+   pthread_mutex_unlock(&dev->code_lock);
+   free(old);
+}
+
+static bool
+mm_mem_entry_get(struct mm_device *dev, const blake3_hash key, struct pan_shader_info *info,
+                 struct pan_varying_layout *layout, struct util_dynarray *code)
+{
+   uint64_t k;
+   memcpy(&k, key, sizeof(k));
+   pthread_mutex_lock(&dev->code_lock);
+   const struct mm_mem_entry *e = _mesa_hash_table_u64_search(dev->entries, k);
+   const bool hit = e && !memcmp(e->key, key, sizeof(blake3_hash));
+   if (hit) {
+      *info = e->info;
+      *layout = e->layout;
+      util_dynarray_append_array(code, uint8_t, e->code, e->size);
+      dev->entry_hits++;
+   }
+   pthread_mutex_unlock(&dev->code_lock);
+   return hit;
+}
+
 static bool
 mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_info *info,
               struct pan_varying_layout *layout, struct util_dynarray *code)
 {
+   if (mm_mem_entry_get(dev, key, info, layout, code)) {
+      dev->cache_hits++;
+      return true;
+   }
    if (!dev->cache[0])
       return false;
    char path[600];
@@ -702,6 +756,7 @@ mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_in
    }
    if (ok) {
       util_dynarray_append_array(code, uint8_t, code_bytes, h.code_size);
+      mm_mem_entry_put(dev, key, info, layout, code_bytes, h.code_size);
       dev->cache_hits++;
    } else {
       memset(info, 0, sizeof(*info));
@@ -715,6 +770,7 @@ static void
 mm_cache_store(struct mm_device *dev, const blake3_hash key, const struct pan_shader_info *info,
                const struct pan_varying_layout *layout, const struct util_dynarray *code)
 {
+   mm_mem_entry_put(dev, key, info, layout, code->data, (uint32_t)code->size);
    if (!dev->cache[0])
       return;
    struct mm_cache_header h = {

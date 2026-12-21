@@ -78,7 +78,7 @@ struct mo_res_cache {
    uint64_t zeroed, zeroed_bytes, overwritten;
 };
 
-enum { MO_WARM_MAX = 512 };
+enum { MO_WARM_MAX = 4096 }; /* the distinct pipelines a process may warm (CoreAnimation asks ~30) */
 
 struct NmbDevice {
    struct mm_fake_gpu *fake;

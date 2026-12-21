@@ -117,6 +117,11 @@ struct mm_device {
    uint64_t payload_reuses;
    struct hash_table_u64 *codes;
    uint64_t code_bytes, code_bytes_shared;
+   /* B2L: shader cache entries already read or written by this process, by key (src/air.c mm_cache_load): a pipeline
+    * made again (Core Animation's purge_pipeline_state, then the same state) costs no file read nor checksum.
+    * Under code_lock; freed with the device. */
+   struct hash_table_u64 *entries;
+   unsigned entry_hits;
 };
 
 /* Words of driver-reserved FAU (push uniforms) at the start of every vertex shader: viewport scale (0..2) and

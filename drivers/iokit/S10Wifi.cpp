@@ -1389,6 +1389,8 @@ struct b2l_wifi_dongle {
 	uint8_t eapol[640];          /* MESSAGE_MOST in b2l_wpa.c */
 	struct hakios_sta_bss joined;
 	struct s10_wpa *wpa;
+	uint8_t rsn[22];             /* the RSN element asked with: message 2 of every handshake carries it */
+	uint8_t pairwise[32];        /* the pairwise key in the radio */
 	uint64_t iocPa, respPa, evtPa;
 	uint16_t transId;
 	uint32_t respId;
@@ -2156,6 +2158,50 @@ b2l_unjoin(b2l_wifi_dongle *d, bool disassoc)
 	}
 }
 
+/*
+ * The EAPOL message waiting: answered, and the keys it brings put into the radio. The same during the join and
+ * after it: an access point repeats message 3 when message 4 is lost, and may start a whole handshake again; left
+ * without an answer it sends the station away (reason 15).
+ */
+static int
+b2l_key_message(b2l_wifi_dongle *d, int *error, const char **why)
+{
+	struct s10_wpa *wpa = d->wpa;
+	uint8_t reply[S10_WPA_REPLY_MOST];
+	unsigned replyLen = 0;
+	int r = s10_wpa_message(wpa, d->eapol, d->eapolLen, reply, &replyLen, why);
+
+	d->eapolHave = false;
+	*error = 0;
+	b2l_diag_record("B2L WIFI WPA: %s -> %d (%s) %s\n", d->joinedUp ? "a message after the join" : "a message of the join", r,
+	    r == S10_WPA_ANSWER ? "1 of 4, answered with 2" : r == S10_WPA_KEYS ? "3 of 4, answered with 4" :
+	    r == S10_WPA_GROUP ? "a group key" : r == S10_WPA_NOTHING ? "not for us" : "refused", *why);
+	if (r == S10_WPA_ANSWER) {
+		b2l_eapol_send(d, reply, replyLen, false);
+	} else if (r == S10_WPA_KEYS || r == S10_WPA_GROUP) {
+		int rp = 0;
+		b2l_eapol_send(d, reply, replyLen, true);     /* message 4 out before the keys are in */
+		IOLockLock(g_wifi_lock);
+		/* (a key already in is not put in again: that would start its packet numbers over) */
+		if (r == S10_WPA_KEYS && memcmp(d->pairwise, wpa->pairwise, 16)) {
+			rp = b2l_wifi_set_key(d, 0, wpa->pairwise, 16, 4, wpa->peer, nullptr);
+			if (rp == 0) {
+				memcpy(d->pairwise, wpa->pairwise, 16);
+			}
+		}
+		int rg = b2l_wifi_set_key(d, wpa->group_index, wpa->group, wpa->group_length, wpa->group_length == 32 ? 2u : 4u,
+		    nullptr, wpa->group_counter);
+		IOLockUnlock(g_wifi_lock);
+		b2l_diag_record("B2L WIFI WPA: keys in: pairwise=%d group=%d (index %u)\n", rp, rg, wpa->group_index);
+		*error = rp || rg ? EIO : 0;
+		if (r == S10_WPA_KEYS) {
+			read_random(wpa->own_nonce, sizeof(wpa->own_nonce));   /* a fresh one for the next handshake */
+		}
+	}
+	memset(reply, 0, sizeof(reply));
+	return r;
+}
+
 /* The RSN element we ask with (and put in message 2): CCMP pairwise, PSK, the access point's group cipher. */
 static unsigned
 b2l_rsn_ie(const struct hakios_sta_bss *bss, uint8_t ie[22], bool *tkipGroup)
@@ -2257,13 +2303,14 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	if (!b2l_join_possible(&best, psk)) {
 		return ENOTSUP;
 	}
-	uint8_t ie[22];
+	uint8_t *ie = d->rsn;
 	unsigned ieLen = b2l_rsn_ie(&best, ie, &tkipGroup);
 	uint64_t began = now_us();
 	unsigned messages = 0;
 	const char *step = "the radio takes the request", *because = "";
 	struct s10_wpa *wpa = d->wpa;
 	bzero(wpa, sizeof(*wpa));
+	bzero(d->pairwise, sizeof(d->pairwise));
 	if (psk) {
 		if (what->passphrase_length) {
 			s10_wpa_pmk(what->passphrase, what->passphrase_length, what->ssid, what->ssid_length, wpa->pmk);
@@ -2301,12 +2348,13 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	int rWsec = b2l_wifi_set_int(d, 134, psk ? (tkipGroup ? 6u : 4u) : 0u);   /* WLC_SET_WSEC */
 	int rWpa = b2l_wifi_set_int(d, 165, psk ? 0x80u : 0u);            /* WLC_SET_WPA_AUTH: WPA2_AUTH_PSK */
 	int rIe = b2l_wifi_iovar(d, true, "wpaie", psk ? ie : nullptr, psk ? ieLen : 0, nullptr, 0);
+	int rRoam = b2l_wifi_iovar_int(d, "roam_off", 1);     /* wifid chooses the access point: the keys and the flowring are for one */
 	d->linkUp = 0;
 	int rSsid = b2l_wifi_ioctl(d, 26, &join, 52, nullptr, 0, nullptr);   /* WLC_SET_SSID with join params */
 	IOLockUnlock(g_wifi_lock);
-	b2l_diag_record("B2L WIFI JOIN: %s, %u MHz, rssi %d: infra=%d auth=%d wsec=%d wpa_auth=%d wpaie=%d set_ssid=%d\n",
+	b2l_diag_record("B2L WIFI JOIN: %s, %u MHz, rssi %d: infra=%d auth=%d wsec=%d wpa_auth=%d wpaie=%d roam_off=%d set_ssid=%d\n",
 	    psk ? (tkipGroup ? "WPA2-PSK (TKIP group)" : "WPA2-PSK") : "open", best.frequency, best.rssi, rInfra, rAuth, rWsec,
-	    rWpa, rIe, rSsid);
+	    rWpa, rIe, rRoam, rSsid);
 	int error = rSsid ? EIO : 0;
 	if (!error) {
 		step = "association (see the EVENT lines for the radio's status and reason)";
@@ -2363,54 +2411,19 @@ b2l_sta_join(const struct hakios_sta_join *what)
 			IOSleep(5);
 			continue;
 		}
-		uint8_t reply[S10_WPA_REPLY_MOST];
-		unsigned replyLen = 0;
 		const char *why = "";
-		int r = s10_wpa_message(wpa, d->eapol, d->eapolLen, reply, &replyLen, &why);
-		d->eapolHave = false;
+		int r = b2l_key_message(d, &error, &why);
 		messages++;
-		b2l_diag_record("B2L WIFI WPA: message %u after %llu ms -> %d (%s) %s\n", messages, (now_us() - began) / 1000, r,
-		    r == S10_WPA_ANSWER ? "1 of 4, answered with 2" : r == S10_WPA_KEYS ? "3 of 4, answered with 4" :
-		    r == S10_WPA_GROUP ? "a group key" : r == S10_WPA_NOTHING ? "not for us" : "refused", why);
 		if (r == S10_WPA_ANSWER) {
 			step = "the handshake: message 2 sent, 3 awaited (the access point says nothing to a wrong passphrase)";
-		} else if (r == S10_WPA_KEYS) {
+		} else if (r == S10_WPA_KEYS || r == S10_WPA_GROUP) {
 			step = "the keys into the radio";
+			keys = error == 0;
 		} else if (r == S10_WPA_BAD) {
 			step = "the handshake: a message refused";
 			because = why;
-		}
-		if (r == S10_WPA_BAD) {
 			error = !strncmp(why, "its signature", 13) ? EAUTH : EPROTO;   /* a wrong passphrase */
-		} else if (r == S10_WPA_ANSWER) {
-			b2l_eapol_send(d, reply, replyLen, false);
-		} else if (r == S10_WPA_KEYS || r == S10_WPA_GROUP) {
-			bool sent = b2l_eapol_send(d, reply, replyLen, true);     /* message 4 out before the keys are in */
-			b2l_step("message 4 out, pairwise key next", sent, d->txBusy[1]);
-			IOLockLock(g_wifi_lock);
-			int rp = r == S10_WPA_KEYS ? b2l_wifi_set_key(d, 0, wpa->pairwise, 16, 4, wpa->peer, nullptr) : 0;
-			IOLockUnlock(g_wifi_lock);
-			b2l_step("pairwise key in, group key next", rp, 0);
-			IOLockLock(g_wifi_lock);
-			int rg = b2l_wifi_set_key(d, wpa->group_index, wpa->group, wpa->group_length, wpa->group_length == 32 ? 2u : 4u,
-			    nullptr, wpa->group_counter);
-			IOLockUnlock(g_wifi_lock);
-			b2l_step("group key in", rg, (int)wpa->group_index);
-			for (int k = 0; k < 10 && g_steps < 12; k++) {   /* build 179: a heartbeat while frames flow, keys in, link not up */
-				b2l_diag_record("B2L WIFI BEAT %d: rx=%u bad=%u repost=%u rxpost w/r=%u/%u rxcpl w/r=%u/%u ctrlcpl w/r=%u/%u events=%u\n", k,
-				    g_rxn, g_rxbad, g_repost, D_TCM32(d, d->ring[BCMPCIE_RING_RXPOST].widx), D_TCM32(d, d->ring[BCMPCIE_RING_RXPOST].ridx),
-				    D_TCM32(d, d->ring[BCMPCIE_RING_RX_CPL].widx), d->ring[BCMPCIE_RING_RX_CPL].rd,
-				    D_TCM32(d, d->ring[BCMPCIE_RING_CTRL_CPL].widx), d->ring[BCMPCIE_RING_CTRL_CPL].rd, d->events);
-				IOLockLock(g_wifi_lock);
-				b2l_wifi_cons_dump(d, "beat");
-				IOLockUnlock(g_wifi_lock);
-				IOSleep(6000);
-			}
-			b2l_diag_record("B2L WIFI WPA: keys in: pairwise=%d group=%d (index %u)\n", rp, rg, wpa->group_index);
-			keys = rp == 0 && rg == 0;
-			error = keys ? 0 : EIO;
 		}
-		memset(reply, 0, sizeof(reply));
 	}
 	if (!error && !keys) {
 		error = ETIMEDOUT;
@@ -2423,9 +2436,7 @@ b2l_sta_join(const struct hakios_sta_join *what)
 		bzero(wpa, sizeof(*wpa));
 		return error;
 	}
-	/* rekeys of the group key keep arriving: the poll thread answers them with the same state */
-	wpa->rsn = nullptr;
-	wpa->rsn_length = 0;   /* a message 1 after the join copies no IE from nullptr */
+	/* handshake messages keep arriving: the poll thread answers them with the same state */
 	b2l_step("joined, link up next", 0, 0);
 	IOLockLock(g_wifi_lock);
 	int pm = b2l_wifi_set_int(d, 86, 0);   /* build 198: WLC_SET_PM PM_OFF, the PCIe link never sleeps */
@@ -2442,6 +2453,9 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	}
 	b2l_step("link up done, frames to the stack next", 0, 0);
 	d->joinedUp = true;
+	if (!d->linkUp) {
+		d->lost = true;           /* it went down before joinedUp said to watch for that */
+	}
 	b2l_diag_record("B2L WIFI JOIN: joined, frames pass\n");
 	return 0;
 }
@@ -2786,25 +2800,14 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 		if (d->lost) {
 			d->lost = false;
 			b2l_diag_record("B2L WIFI JOIN: the link went down\n");
-			b2l_unjoin(d, false);
+			/* (told to stop: left alone the firmware joins again by itself, without keys, and refuses every scan) */
+			b2l_unjoin(d, true);
 			hakios_sta_lost(ECONNRESET);
 		}
 		if (d->joinedUp && d->eapolHave) {
-			uint8_t reply[S10_WPA_REPLY_MOST];
-			unsigned replyLen = 0;
 			const char *why = "";
-			int r = s10_wpa_message(d->wpa, d->eapol, d->eapolLen, reply, &replyLen, &why);
-			d->eapolHave = false;
-			b2l_diag_record("B2L WIFI WPA: rekey message -> %d %s\n", r, why);
-			if (r == S10_WPA_GROUP) {
-				b2l_eapol_send(d, reply, replyLen, true);
-				IOLockLock(g_wifi_lock);
-				int rg = b2l_wifi_set_key(d, d->wpa->group_index, d->wpa->group, d->wpa->group_length,
-				    d->wpa->group_length == 32 ? 2u : 4u, nullptr, d->wpa->group_counter);
-				IOLockUnlock(g_wifi_lock);
-				b2l_diag_record("B2L WIFI WPA: new group key in: %d\n", rg);
-			}
-			memset(reply, 0, sizeof(reply));
+			int error;
+			b2l_key_message(d, &error, &why);
 		}
 		IOSleep(50);
 	}

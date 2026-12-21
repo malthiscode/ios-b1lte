@@ -99,6 +99,10 @@ trace_packet(char way, const uint8_t *p, unsigned n)
 	say("bt: %c#%u %u bytes: %s%s\n", way, said, n, line, n > 24 ? "..." : "");
 }
 
+int board_bt_state;             /* (include/board/bt.h) */
+SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &board_bt_state, 0,
+    "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
+
 static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
 static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
 
@@ -873,6 +877,7 @@ board_bt_start(const struct board_bt_controller *given)
 		return ENOMEM;
 	}
 	thread_deallocate(thread);
+	board_bt_state = 2;
 	say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
 	    "(bt_quirks=%#x)\n", controller->name, quirks);
 	return 0;

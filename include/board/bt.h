@@ -22,6 +22,13 @@ struct board_bt_controller {
 	void (*kick)(void);
 };
 
+/*
+ * sysctl kern.hakios.bt_state, how far the controller is: 0 none, 1 a driver is bringing it up (the driver says so), 2 it is
+ * Darwin's (board_bt_start), 3 identified only, -1 its bring-up failed. BlueTool's stand-in (darwin/userland/inject_bluetool.c)
+ * answers bluetoothd's "boot" by it: without 2, bluetoothd takes the boot for failed and never opens the channel.
+ */
+extern int board_bt_state;
+
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);
 

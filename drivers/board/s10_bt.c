@@ -397,12 +397,14 @@ s10_bt_thread(__unused void *arg, __unused wait_result_t w)
 	sleep_ms(delay * 1000);
 	if (!bring_up()) {
 		power_off();
+		board_bt_state = -1;
 		thread_terminate(current_thread());
 		return;
 	}
 	if ((error = board_bt_start(&s10_bcm4375)) != 0) {
 		hakios_say("s10_bt: not handed to Darwin (errno %d): chip off\n", error);
 		power_off();
+		board_bt_state = -1;
 	}
 	thread_terminate(current_thread());
 }
@@ -428,8 +430,11 @@ hakios_s10_bt_init(void)
 		hakios_say("s10_bt: not mapped: off\n");
 		return;
 	}
+	board_bt_state = 1;
 	if (kernel_thread_start(s10_bt_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "s10-bt");
 		thread_deallocate(thread);
+	} else {
+		board_bt_state = -1;
 	}
 }

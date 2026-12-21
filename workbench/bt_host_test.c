@@ -125,6 +125,7 @@ static void
 started(void)
 {
 	CHECK(board_bt_start(&controller_model) == 0 && registered.ctl_connect != NULL, "started: %s", log_text);
+	CHECK(board_bt_state == 2, "BlueTool's stand-in is told %d", board_bt_state);
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------- */

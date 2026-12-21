@@ -99,6 +99,44 @@ trace_packet(char way, const uint8_t *p, unsigned n)
 	say("bt: %c#%u %u bytes: %s%s\n", way, said, n, line, n > 24 ? "..." : "");
 }
 
+/*
+ * The steps from a device to its sound, said after the trace above has run out: links made and lost, and each L2CAP
+ * channel asked for, by what it is for, with its answer (Core 5.4, Vol 3 A 4.2, 4.3). Never what a packet carries. A
+ * headset's sound wants SDP and two of AVDTP.
+ */
+static void
+note_link(bool to_device, const uint8_t *p, unsigned n)
+{
+	static unsigned said;
+
+	if (said >= 400) {
+		return;
+	}
+	if (p[0] == BT_H4_EVENT && n >= 7 && p[1] == 0x03) {                    /* Connection Complete */
+		say("bt: link %#x made: status %#x\n", (p[4] | p[5] << 8) & 0xfff, p[3]);
+	} else if (p[0] == BT_H4_EVENT && n >= 7 && p[1] == 0x05) {             /* Disconnection Complete */
+		say("bt: link %#x lost: status %#x, reason %#x\n", (p[4] | p[5] << 8) & 0xfff, p[3], p[6]);
+	} else if (p[0] == BT_H4_EVENT && n >= 4 && (p[1] == 0x06 || p[1] == 0x36)) {   /* Authentication, Simple Pairing Complete */
+		say("bt: %s: status %#x\n", p[1] == 0x06 ? "authentication" : "pairing", p[3]);
+	} else if (p[0] == BT_H4_ACL && n >= 17 && (p[2] & 0x30) != 0x10 && p[7] == 1 && p[8] == 0 && (p[9] == 2 || p[9] == 3)) {
+		unsigned first = p[13] | p[14] << 8, second = p[15] | p[16] << 8;
+
+		if (p[9] == 2) {                /* Connection Request: PSM, source channel */
+			say("bt: link %#x: the %s asks for a channel of %s (PSM %#x)\n", (p[1] | p[2] << 8) & 0xfff,
+			    to_device ? "phone" : "device", first == 0x01 ? "SDP" : first == 0x03 ? "RFCOMM (calls)" :
+			    first == 0x17 ? "AVRCP" : first == 0x19 ? "AVDTP (sound)" : "another kind", first);
+		} else if (n >= 21) {           /* Connection Response: channels, result, status */
+			say("bt: link %#x: the %s answers: result %u (0 made, 1 pending), channels %#x %#x\n",
+			    (p[1] | p[2] << 8) & 0xfff, to_device ? "phone" : "device", p[17] | p[18] << 8, first, second);
+		} else {
+			return;
+		}
+	} else {
+		return;
+	}
+	said++;
+}
+
 int board_bt_state;             /* (include/board/bt.h) */
 SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &board_bt_state, 0,
     "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
@@ -733,6 +771,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			trace_packet('>', to_controller, (unsigned)n);
+			note_link(true, to_controller, (unsigned)n);
 			{
 				uint16_t asked = 0;
 				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
@@ -784,6 +823,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		    k++) {
 			received++;
 			trace_packet('<', from_controller, (unsigned)length);
+			note_link(false, from_controller, (unsigned)length);
 			for (unsigned slot = 0; slot < PENDING; slot++) {
 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,
 				    pending[slot].asked)) {

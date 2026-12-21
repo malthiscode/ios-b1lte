@@ -2782,6 +2782,7 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/mach
 #define S10_GOV_MS      30u
 #define S10_GOV_UP      70u
 #define S10_GOV_DOWN    30u
+#define S10_GOV_GPU_HOLD 10u    /* the GPU: 300 ms in a row below it before a slower level, or it changes 14 times a second between frames */
 
 static void
 s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
@@ -2792,7 +2793,7 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 		{ 0, 0x010 }, { 0, 0x020 }, { 0, 0x7c0 }, { 1, 0x21e },
 	};
 	static uint32_t rate[4][S10_ACPM_MAX_LV];
-	uint32_t n[4], base[4], floor[4], cap[4], lv[4], changes[4] = { 0 }, load[4] = { 0 }, gov = 1;
+	uint32_t n[4], base[4], floor[4], cap[4], lv[4], changes[4] = { 0 }, load[4] = { 0 }, gpu_quiet = 0, gov = 1;
 	int32_t prev[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN }, mc[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN };
 	int hi = 83, lo = 80, crit = 95;
 	uint64_t idle_before[16] = { 0 }, then = mach_absolute_time(), gpu_before = 0;
@@ -2887,9 +2888,12 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 				continue;
 			}
 			load[c] = (load[c] * 3 + busy[c]) / 4;      /* (seen over ~100 ms) */
+			if (c == 3) {
+				gpu_quiet = load[c] < S10_GOV_DOWN ? gpu_quiet + 1 : 0;
+			}
 			if (!gov || !seen[c] || busy[c] >= S10_GOV_UP) {
 				want = cap[c];
-			} else if (load[c] < S10_GOV_DOWN && lv[c] + 1 < n[c]) {
+			} else if (load[c] < S10_GOV_DOWN && lv[c] + 1 < n[c] && (c != 3 || gpu_quiet >= S10_GOV_GPU_HOLD)) {
 				want = lv[c] + 1;
 			}
 			if (want < cap[c]) {

@@ -39,7 +39,7 @@ typedef uint32_t CFStringEncoding;
 typedef const void *CFTypeRef, *CFAllocatorRef;
 typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
 
-enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_ARRAY };
+enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_ARRAY, TYPE_DICTIONARY };
 struct test_cf {
 	CFTypeID type;
 	double number;                  /* a boolean's value, a number's */
@@ -54,6 +54,15 @@ struct test_array {
 	CFTypeRef items[4];
 };
 typedef const struct test_array *CFArrayRef;
+
+/* a dictionary of up to four string keys and their objects (the type first, as the array's) */
+struct test_dictionary {
+	CFTypeID type;
+	int count;
+	const char *keys[4];
+	CFTypeRef values[4];
+};
+typedef const struct test_dictionary *CFDictionaryRef;
 
 typedef struct {
 	CFIndex location, length;
@@ -76,6 +85,22 @@ static CFTypeRef CFRetain(CFTypeRef object) { return object; }
 static CFTypeID CFArrayGetTypeID(void) { return TYPE_ARRAY; }
 static CFIndex CFArrayGetCount(CFArrayRef array) { return array->count; }
 static CFRange CFRangeMake(CFIndex location, CFIndex length) { CFRange r = { location, length }; return r; }
+
+static CFTypeID CFDictionaryGetTypeID(void) { return TYPE_DICTIONARY; }
+
+/* the object for KEY (a CFSTR()), matched by its contents; NULL if the dictionary has none */
+static CFTypeRef
+CFDictionaryGetValue(CFDictionaryRef dictionary, const void *key)
+{
+	const struct test_cf *wanted = key;
+
+	for (int i = 0; i < dictionary->count; i++) {
+		if (strcmp(dictionary->keys[i], wanted->string) == 0) {
+			return dictionary->values[i];
+		}
+	}
+	return NULL;
+}
 
 /* whether a string in RANGE of ARRAY has the same contents as VALUE (CFSTR()s are distinct objects) */
 static Boolean
@@ -378,7 +403,7 @@ static id the_client = (id)(void *)&classes[0];
 
 /* the slider set to VALUE through the client's -setProperty:forKey:, as Control Center sets it */
 static void
-set(const char *key, struct test_cf *value)
+set(const char *key, const void *value)
 {
 	set_fn method = (set_fn)classes[CLIENT].methods[0].imp;
 	CFStringRef k = CFSTR(key);
@@ -532,6 +557,44 @@ scenario_auto(void)
 	CFRelease(one);
 }
 
+/*
+ * Darwin 27 sets DisplayBrightness as a dictionary: its Brightness is the level, and one without a Brightness, or
+ * whose Brightness is not a number, writes nothing (CoreBrightness's own setter is called with it in all three).
+ */
+static void
+scenario_dictionary(void)
+{
+	struct test_cf *brightness = number(0.54), *commit = number(0), *commit_type = number(0), *not_a_number = number(NAN);
+	struct test_dictionary whole = { TYPE_DICTIONARY, 3, { "Brightness", "Commit", "CommitType" },
+	    { brightness, commit, commit_type } };
+	struct test_dictionary no_brightness = { TYPE_DICTIONARY, 1, { "Commit" }, { commit } };
+	struct test_dictionary nan_brightness = { TYPE_DICTIONARY, 1, { "Brightness" }, { not_a_number } };
+	int writes;
+
+	*sysctl_value("hw.backlight.level") = 77;
+	set("DisplayBrightness", &whole);
+	CHECK(*sysctl_value("hw.backlight.level") == 540, "a dictionary's Brightness 0.54: level %d, not 540",
+	    *sysctl_value("hw.backlight.level"));
+
+	*sysctl_value("hw.backlight.level") = 77;
+	writes = sysctl_writes();
+	set("DisplayBrightness", &no_brightness);
+	CHECK(*sysctl_value("hw.backlight.level") == 77 && sysctl_writes() == writes,
+	    "a dictionary without Brightness: level %d, the kernel told", *sysctl_value("hw.backlight.level"));
+
+	*sysctl_value("hw.backlight.level") = 77;
+	writes = sysctl_writes();
+	set("DisplayBrightness", &nan_brightness);
+	CHECK(*sysctl_value("hw.backlight.level") == 77 && sysctl_writes() == writes,
+	    "a dictionary whose Brightness is not a number: level %d, the kernel told", *sysctl_value("hw.backlight.level"));
+
+	CFRelease(brightness);
+	CFRelease(commit);
+	CFRelease(commit_type);
+	CFRelease(not_a_number);
+	CHECK(numbers_made == 0, "%d numbers made and not released", numbers_made);
+}
+
 /* what is asked of the client: the kernel's for our two keys, CoreBrightness's for any other */
 static void
 scenario_copy(void)
@@ -567,6 +630,7 @@ main(int argc, char **argv)
 		{ "level", scenario_level },
 		{ "not_a_number", scenario_not_a_number },
 		{ "auto", scenario_auto },
+		{ "dictionary", scenario_dictionary },
 		{ "copy", scenario_copy },
 		{ "notify", scenario_notify },
 	};

@@ -20,3 +20,22 @@
   display-off; turning the panel fully dark needs a command the old port never validated.
 - Top luminance is set by the bootloader's gamma (old shortcut); if 1060 nits looks too dim, the gamma would need driving.
 - Assumes S-Boot leaves DSIM0 in command mode (checked at start; the driver stops if not).
+
+## Darwin 27 (iPhone12,1) on top of these drivers
+- Real-time threads: Darwin asks for them in ticks of Apple's 24 MHz timebase (audiomxd's I/O thread: 1200 = 50 us).
+  The S10 counts at 26 MHz, so the kernel now raises a computation under its 50 us least to that least
+  (kernel/patches/0004-mach.patch, thread_policy.c). Every other request is still read in 26 MHz ticks, 8% shorter than
+  Darwin meant. Should the board scale all time constraints by 26/24? Nothing seen breaks from it so far.
+- Silent mode: Control Center showed "Silent Mode: On", and system sounds (keyboard clicks, lock sound) were written as
+  silence (peak 0%). The S10 has no ringer switch. Where Darwin 27 keeps that state for an iPhone 11 without its switch
+  service is not known, so nothing forces it.
+- The first write of each play loses about 24 ms ("the sink was full"): the HAL writes further ahead than the 170 ms
+  RDMA ring holds. The sink drops those frames and does not wait.
+- Control Center's DisplayModule learns whether its brightness slider may be used only from CoreBrightness's
+  CBBrightnessControlAvailable notification. libhakios-brightness answers true. How Darwin would compute it itself (an
+  AppleARMBacklight service, as the old port published under AppleCLCD with N104's /backlight values) is not ported.
+- backboardd's BrightnessSystem is set "DisplayBrightness" as something other than a number (bl_trace=1). Its form was
+  not seen while this was written, so the kernel is not told it. Nothing is invented for it.
+- SpringBoard was seen at 100% of a core, its footprint growing to 3 GB within about 10 minutes, with mtl2.log refusing
+  the same texture (format 260, 636x199) again and again. That is GPU work, not these drivers'. It ends in a
+  SpringBoard/backboardd restart (boot spinner) after some use.

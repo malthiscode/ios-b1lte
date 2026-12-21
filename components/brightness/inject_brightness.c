@@ -11,7 +11,8 @@
  * inject.conf), and replaces -setProperty:forKey: and -copyPropertyForKey: of both classes, whichever of
  * them the process has:
  *
- *   set DisplayBrightness          hw.backlight.level = value x 1000, then CoreBrightness's own as before
+ *   set DisplayBrightness          hw.backlight.level = value x 1000, then CoreBrightness's own as before (the
+ *                                  value, or Darwin 27's dictionary's Brightness)
  *   set DisplayBrightnessAuto      hw.backlight.auto
  *   copy DisplayBrightness         the light on the panel now (it moves when the brightness is automatic)
  *   copy DisplayBrightnessAuto     the kernel's switch
@@ -132,6 +133,10 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 {
 	double number;
 
+	/* (Darwin 27's backboardd is set { Brightness = 0.54; Commit = 0; CommitType = 0; }: the level is its Brightness) */
+	if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		value = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness"));
+	}
 	if (!number_of(value, &number)) {
 		return;
 	}

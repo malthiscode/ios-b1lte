@@ -646,7 +646,7 @@ out:
 enum { FMT_RGBA16F = 115, FMT_R32F = 55, LOAD_LOAD = 1, LOAD_DONT_CARE = 0, STORE_DONT_CARE = 0 };
 
 static NmbRenderPipeline *
-feature_pipeline(NmbDevice *dev, NmbFunction *vs, NmbFunction *fs, bool three)
+feature_pipeline_zs(NmbDevice *dev, NmbFunction *vs, NmbFunction *fs, bool three, uint64_t zs_format)
 {
    struct NmbRenderPipelineDescriptor *d = calloc(1, sizeof(*d));
    if (!d)
@@ -654,6 +654,7 @@ feature_pipeline(NmbDevice *dev, NmbFunction *vs, NmbFunction *fs, bool three)
    d->vertex = vs;
    d->fragment = fs;
    d->colors[0] = (struct NmbColorAttachment){.format = FMT_BGRA8, .write_mask = 0xf};
+   d->depth_format = d->stencil_format = zs_format;
    if (three) {
       d->colors[1] = (struct NmbColorAttachment){.format = FMT_RGBA16F, .write_mask = 0xf};
       d->colors[2] = (struct NmbColorAttachment){.format = FMT_R32F, .write_mask = 0xf};
@@ -665,6 +666,12 @@ feature_pipeline(NmbDevice *dev, NmbFunction *vs, NmbFunction *fs, bool three)
    NmbRenderPipeline *p = mmd_render_pipeline_new(dev, d);
    free(d);
    return p;
+}
+
+static NmbRenderPipeline *
+feature_pipeline(NmbDevice *dev, NmbFunction *vs, NmbFunction *fs, bool three)
+{
+   return feature_pipeline_zs(dev, vs, fs, three, 0);
 }
 
 /* The background a loaded target starts with: not the clear colour, not the pattern, different in every pixel. */
@@ -928,6 +935,107 @@ out:
    return rc;
 }
 
+/* `mmtest depth W H`: a pass with a memoryless Depth32Float_Stencil8 (RenderBox's), depth cleared to 0.5, stencil to 3.
+ * Each draw's depth is its viewport's near plane (the shaders write z 0):
+ *   red    everywhere,   z 0.75, less:              hidden by the clear
+ *   green  the triangle, z 0.25, less, writes depth, stencil becomes 5
+ *   blue   everywhere,   z 0.4,  less:              only outside the triangle
+ *   yellow the left half, stencil == 5:             only inside the triangle */
+static int
+cmd_depth(NmbDevice *dev, NmbQueue *q, uint32_t w, uint32_t h, bool fake)
+{
+   static const float tri[] = {-1, 1, 0, 0, 1, 1, 1, 0, -1, -1, 0, 1};
+   static const float full[] = {-1, 1, 0, 0, 3, 1, 2, 0, -1, -3, 0, 2};
+   static const float offset[2] = {0, 0};
+   static const double black[4] = {0, 0, 0, 1};
+   enum { ALWAYS = 7, LESS = 1, EQUAL = 2, REPLACE = 2 };
+   const struct NmbStencil keep = {.compare = ALWAYS, .read_mask = 0xff, .write_mask = 0xff};
+   struct NmbStencil mark = keep, five = keep;
+   mark.pass = REPLACE;
+   five.compare = EQUAL;
+   const struct NmbDepthStencilDescriptor states[3] = {{LESS, 1, keep, keep}, {LESS, 1, mark, mark}, {ALWAYS, 0, five, five}};
+   const struct {
+      const float *v;
+      double z;
+      unsigned state;
+      float tint[4];
+      uint64_t width;
+   } draws[4] = {{full, 0.75, 0, {1, 0, 0, 1}, w}, {tri, 0.25, 1, {0, 1, 0, 1}, w},
+                 {full, 0.4, 0, {0, 0, 1, 1}, w}, {full, 0.9, 2, {1, 1, 0, 1}, w / 2}};
+   int f = 0;
+   unsigned bad = 0;
+   struct target t;
+   uint32_t white[16];
+   memset(white, 0xff, sizeof(white));
+   if (!target_new(dev, w, h, &t)) {
+      fprintf(stderr, "mali-metal: target: %s\n", mmd_last_error());
+      return 1;
+   }
+   NmbLibrary *lv = mmd_library_new(dev, mm_tint_vs_bc, mm_tint_vs_bc_size, true);
+   NmbLibrary *lf = mmd_library_new(dev, mm_tint_fs_bc, mm_tint_fs_bc_size, true);
+   NmbFunction *vs = lv ? mmd_function_new(lv, "mm_tint_vs") : NULL, *fs = lf ? mmd_function_new(lf, "mm_tint_fs") : NULL;
+   NmbRenderPipeline *rp = vs && fs ? feature_pipeline_zs(dev, vs, fs, false, 260) : NULL;
+   struct NmbTextureDescriptor td = {.type = 2, .format = FMT_RGBA8, .width = 4, .height = 4, .levels = 1, .samples = 1};
+   NmbTexture *tex = mmd_texture_new(dev, &td);
+   struct NmbTextureDescriptor zd = {.type = 2, .format = 260, .width = w, .height = h, .levels = 1, .samples = 1,
+                                     .usage = 4, .options = 3 << 4 /* memoryless */};
+   NmbTexture *zs = mmd_texture_new(dev, &zd);
+   struct NmbSamplerDescriptor sd = {.normalized = 1, .lod_max = 1000};
+   NmbSampler *smp = mmd_sampler_new(dev, &sd);
+   NmbDepthStencil *ds[3];
+   for (unsigned i = 0; i < 3; i++)
+      f |= !(ds[i] = mmd_depth_stencil_new(dev, &states[i]));
+   const uint64_t region[6] = {0, 0, 0, 4, 4, 1};
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   f = f || !rp || !tex || !zs || !smp || !cb || !mmd_texture_replace(tex, region, 0, 0, white, 16, 0, sizeof(white));
+   struct NmbRenderPassDescriptor pass = {.width = w, .height = h};
+   pass.colors[0] = (struct NmbPassAttachment){.texture = t.tex, .load = LOAD_CLEAR, .store = STORE_STORE};
+   memcpy(pass.colors[0].clear, black, sizeof(black));
+   pass.depth = (struct NmbPassAttachment){.texture = zs, .load = LOAD_CLEAR, .store = STORE_DONT_CARE, .clear = {0.5}};
+   pass.stencil = (struct NmbPassAttachment){.texture = zs, .load = LOAD_CLEAR, .store = STORE_DONT_CARE, .clear = {3}};
+   NmbEncoder *enc = f ? NULL : mmd_render_encoder_new(cb, &pass);
+   f = f || !enc || !mmd_render_set_pipeline(enc, rp) || !mmd_encoder_set_texture(enc, 2, tex, 0) ||
+       !mmd_encoder_set_sampler(enc, 2, smp, 0) || !mmd_encoder_set_bytes(enc, 1, offset, sizeof(offset), 1) ||
+       !mmd_render_set_stencil_reference(enc, 5, 5);
+   for (unsigned i = 0; i < 4 && !f; i++) {
+      const double vp[6] = {0, 0, w, h, draws[i].z, 1};
+      const uint64_t sc[4] = {0, 0, draws[i].width, h};
+      f = !mmd_render_set_viewport(enc, vp) || !mmd_render_set_scissor(enc, sc) ||
+          !mmd_render_set_depth_stencil(enc, ds[draws[i].state]) ||
+          !mmd_encoder_set_bytes(enc, 1, draws[i].v, sizeof(tri), 0) ||
+          !mmd_encoder_set_bytes(enc, 2, draws[i].tint, sizeof(draws[i].tint), 0) ||
+          !mmd_render_draw(enc, PRIM_TRIANGLE, 0, 3, 1, 0);
+   }
+   f = f || !mmd_encoder_end(enc);
+   if (f)
+      fprintf(stderr, "mali-metal: depth: %s\n", mmd_last_error());
+   else
+      f = run(cb);
+   target_read(&t);
+   for (uint32_t y = 0; y < h && !f; y++)
+      for (uint32_t x = 0; x < w; x++) {
+         const bool in = (x + 0.5) / w + (y + 0.5) / h < 1.0;
+         const uint32_t want = !in ? 0xff0000ffu : x < w / 2 ? 0xffffff00u : 0xff00ff00u; /* BGRA8 words */
+         bad += ((uint32_t *)t.mem)[y * (t.pitch / 4) + x] != want;
+      }
+   printf("mali-metal: depth %ux%u (Depth32Float_Stencil8, memoryless): %u pixels differ, faults %d%s\n", w, h, bad, f,
+          fake ? " (fake GPU: nothing executes)" : "");
+   drm_report(dev, fake);
+   mmd_command_buffer_release(cb);
+   for (unsigned i = 0; i < 3; i++)
+      mmd_depth_stencil_release(ds[i]);
+   mmd_render_pipeline_release(rp);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mmd_library_release(lv);
+   mmd_library_release(lf);
+   mmd_sampler_release(smp);
+   mmd_texture_release(zs);
+   mmd_texture_release(tex);
+   target_free(&t);
+   return f || (!fake && bad);
+}
+
 static int
 usage(void)
 {
@@ -936,7 +1044,7 @@ usage(void)
                    "       mmtest [--backend panfrost|fake] [--verbose] [--target buffer|texture] clear W H R G B A [out.bgra]\n"
                    "       mmtest [--backend panfrost|fake] [--verbose] [--target buffer|texture] [--cache DIR] [--builtin|--m2|--hole]\n"
                    "              triangle W H [out.bgra]\n"
-                   "       mmtest [--backend panfrost|fake] [--verbose] [--target buffer|texture] features W H\n"
+                   "       mmtest [--backend panfrost|fake] [--verbose] [--target buffer|texture] features|depth W H\n"
                    "       mmtest --reference triangle W H out.bgra\n"
                    "       mmtest [--backend panfrost|fake] [--target buffer|texture] stress W H PASSES [MAXDRAWS [IDLE_US\n"
                    "              [TRIM_EVERY [SEED]]]] (defaults 300 2000 8 1)\n"
@@ -1029,6 +1137,8 @@ main(int argc, char **argv)
                       left > 6 ? (uint32_t)strtoul(argv[i + 6], NULL, 0) : 1, fake);
    } else if (strcmp(cmd, "features") == 0 && left == 2 && dims(argv[i], argv[i + 1], &w, &h)) {
       rc = cmd_features(dev, q, w, h, fake);
+   } else if (strcmp(cmd, "depth") == 0 && left == 2 && dims(argv[i], argv[i + 1], &w, &h)) {
+      rc = cmd_depth(dev, q, w, h, fake);
    } else {
       rc = usage();
    }

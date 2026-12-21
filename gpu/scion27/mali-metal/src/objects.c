@@ -404,9 +404,7 @@ struct NmbEncoder {
    uint32_t scissor[4];
    uint32_t cull_mode, winding, fill_mode; /* setCullMode:, setFrontFacingWinding:, setTriangleFillMode: */
    bool scissor_empty;                      /* setScissorRect: of width or height 0: draws are skipped */
-   /* State that only acts on a depth/stencil attachment (none can be made yet: such a pass refuses at
-    * render_encoder_new), recorded, so the calls are not refusals and the draw can use them the day the attachment
-    * exists; and the blend colour, which each draw passes to its fragment function's FAU (a blend shader reads it). */
+   /* State that only acts on a depth/stencil attachment, which each draw passes on; and the blend colour, which each draw passes to its fragment function's FAU (a blend shader reads it). */
    struct mmt_depth_stencil_state ds;
    bool ds_set;
    uint32_t stencil_ref[2]; /* front, back */
@@ -1751,7 +1749,7 @@ static const struct {
    {1001, "Apple1"}, {1002, "Apple2"}, {1003, "Apple3"}, {3001, "Common1"}, {3002, "Common2"},
 };
 static const char mo_waived[] =
-   "depth and stencil attachments; MSAA targets and resolve; texture arrays and cube textures (3D: sampled and blitted, "
+   "depth and stencil loaded, stored or sampled; MSAA targets and resolve; texture arrays and cube textures (3D: sampled and blitted, "
    "not rendered into); compressed formats (PVRTC, ETC2, ASTC); kernel texture writes, SIMD-group functions; occlusion "
    "queries; visibility results; YCbCr planes";
 
@@ -2157,12 +2155,42 @@ mo_ycc_elsewhere(const struct NmbTextureDescriptor *desc, const char *call)
 static NmbTexture *mo_texture_new_held(NmbDevice *d, const struct NmbTextureDescriptor *desc);
 static uint8_t *mo_texture_cpu(const NmbTexture *t);
 
+/* Metal's depth and stencil formats the driver draws with: Depth16Unorm, Depth32Float, Stencil8, Depth32Float_Stencil8 */
+static bool
+mo_has_depth(uint64_t format)
+{
+   return format == 250 || format == 252 || format == 260;
+}
+
+static bool
+mo_has_stencil(uint64_t format)
+{
+   return format == 253 || format == 260;
+}
+
 /* newTextureWithDescriptor: in the driver's own memory; a held format (mo_held_format) in the format it is held in */
 NmbTexture *
 mmd_texture_new(NmbDevice *d, const struct NmbTextureDescriptor *desc)
 {
    if (mo_ycc_elsewhere(desc, "texture_new"))
       return NULL;
+   const uint64_t storage = desc ? (desc->options >> 4) & 0xf : 0;
+   if (desc && (mo_has_depth(desc->format) || mo_has_stencil(desc->format)) && desc->type == 2 && desc->samples <= 1 &&
+       desc->levels <= 1 && desc->array_length <= 1 && desc->width && desc->height &&
+       (storage == 3 /* memoryless */ || storage == 2 /* private */)) {
+      /* depth and stencil live in the tile buffer: no memory and no image. RenderBox's are memoryless; a private one is
+       * taken too, and a pass that loads or stores it is refused (mmd_render_encoder_new) */
+      NmbTexture *z = calloc(1, sizeof(*z));
+      if (!z) {
+         MMD_REFUSE("mali-metal: out of memory");
+         return NULL;
+      }
+      z->device = d;
+      z->refs = 1;
+      z->desc = *desc;
+      z->desc.samples = z->desc.array_length = z->desc.levels = z->desc.depth = 1;
+      return z;
+   }
    if (desc && desc->format >= 576 && desc->format <= 579) {
       MMD_REFUSE("mali-metal: not supported: a texture of format %llu without memory (Metal makes R10Unorm_X6 and "
                  "RG10Unorm_X12 over an IOSurface's plane or a buffer only)", (unsigned long long)desc->format);
@@ -3232,6 +3260,11 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
       MMD_REFUSE("mali-metal: a view of no texture");
       return NULL;
    }
+   if (!t->image) {
+      MMD_REFUSE("mali-metal: not supported: a view of a depth/stencil texture (format %llu)",
+                 (unsigned long long)t->desc.format);
+      return NULL;
+   }
    const uint64_t first = whole ? 0 : levels[0], count = whole ? t->desc.levels : levels[1];
    /* held formats (mo_held_format) on both sides of a view: a held format views RGBA16Float memory (a held texture's or
     * an RGBA16Float one's, as the frontend's DEXR does), and a held texture is viewed only as RGBA16Float or held */
@@ -3368,6 +3401,10 @@ mo_texture_region(const char *call, const NmbTexture *t, const uint64_t region[6
 {
    if (mo_texture_held(t, call, "the CPU's access to"))
       return false;
+   if (!t->image) {
+      MO_REFUSE(call, "mali-metal: a depth/stencil texture has no memory to read or write");
+      return false;
+   }
    uint32_t bw, bh;
    const uint64_t x = region[0], y = region[1], z = region[2], w = region[3], h = region[4],
                   bb = mo_block(t->desc.format, &bw, &bh);
@@ -3773,10 +3810,14 @@ mo_render_pipeline(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
       MO_REFUSE("render_pipeline_new", "mali-metal: not supported: a render pipeline without colour attachment 0");
       return NULL;
    }
-   if (desc->depth_format || desc->stencil_format || desc->samples > 1 || desc->vertex_linked.function_count ||
-       desc->fragment_linked.function_count) {
-      MO_REFUSE("render_pipeline_new", "mali-metal: not supported: this render pipeline (M2: no depth/stencil, one sample, no linked "
-                 "functions)");
+   if ((desc->depth_format && !mo_has_depth(desc->depth_format)) ||
+       (desc->stencil_format && !mo_has_stencil(desc->stencil_format)) || desc->samples > 1 ||
+       desc->vertex_linked.function_count || desc->fragment_linked.function_count) {
+      MO_REFUSE("render_pipeline_new", "mali-metal: not supported: this render pipeline (depth format %llu, stencil format %llu, "
+                 "%llu samples, %llu/%llu linked functions; one sample, no linked functions)",
+                 (unsigned long long)desc->depth_format, (unsigned long long)desc->stencil_format,
+                 (unsigned long long)desc->samples, (unsigned long long)desc->vertex_linked.function_count,
+                 (unsigned long long)desc->fragment_linked.function_count);
       return NULL;
    }
    struct mm_pipeline_desc pd = {
@@ -5678,13 +5719,33 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
          return NULL;
       }
    }
-   if (!desc->colors[0].texture || desc->depth.texture || desc->stencil.texture || desc->visibility ||
-       desc->samples > 1 || desc->array_length > 1) {
-      MMD_REFUSE("mali-metal: not supported: this render pass (M2: colour attachments 0..%u with 0 set, no "
-                 "depth/stencil, no visibility buffer, one sample, one layer)", MM_MAX_COLORS - 1);
+   if (!desc->colors[0].texture || desc->visibility || desc->samples > 1 || desc->array_length > 1) {
+      MMD_REFUSE("mali-metal: not supported: this render pass (M2: colour attachments 0..%u with 0 set, no visibility "
+                 "buffer, one sample, one layer)", MM_MAX_COLORS - 1);
       return NULL;
    }
    struct mm_pass_desc pd = {.width = (uint32_t)desc->width, .height = (uint32_t)desc->height};
+   for (unsigned i = 0; i < 2; i++) {
+      const struct NmbPassAttachment *z = i ? &desc->stencil : &desc->depth;
+      if (!z->texture)
+         continue;
+      const uint64_t format = z->texture->desc.format;
+      if (!(i ? mo_has_stencil(format) : mo_has_depth(format)) || z->load == 1 /* load */ || z->store != 0) {
+         MMD_REFUSE("mali-metal: not supported: %s attachment of format %llu, load %llu, store %llu (in the tile buffer "
+                    "only: clear or don't care, not stored)", i ? "a stencil" : "a depth", (unsigned long long)format,
+                    (unsigned long long)z->load, (unsigned long long)z->store);
+         return NULL;
+      }
+      if (i) {
+         pd.zs.stencil_format = (uint32_t)format;
+         pd.zs.clear_stencil = z->load == 2;
+         pd.zs.stencil = (uint8_t)(uint32_t)z->clear[0];
+      } else {
+         pd.zs.depth_format = (uint32_t)format;
+         pd.zs.clear_depth = z->load == 2;
+         pd.zs.depth = (float)z->clear[0];
+      }
+   }
    for (unsigned i = 0; i < MM_MAX_COLORS; i++) {
       const struct NmbPassAttachment *c = &desc->colors[i];
       if (!c->texture)
@@ -5928,6 +5989,11 @@ mmd_encoder_set_texture(NmbEncoder *e, uint32_t stage, NmbTexture *t, uint32_t i
       return false;
    }
    /* an XR texture over a buffer is read (and, by a kernel that may write it, written) through its shadow */
+   if (t && !t->image) {
+      MMD_REFUSE("mali-metal: not supported: a depth/stencil texture read by a shader (format %llu)",
+                 (unsigned long long)t->desc.format);
+      return false;
+   }
    if (t && !mo_xr_note(e, t, true, e->compute && (t->desc.usage & 2 /* MTLTextureUsageShaderWrite */), false))
       return false;
    if (t)
@@ -6016,7 +6082,7 @@ mmd_depth_stencil_new(NmbDevice *d, const struct NmbDepthStencilDescriptor *desc
    ok = ok && mmt_depth_stencil_translate((uint32_t)desc->compare, desc->write != 0, mo_stencil_enabled(f),
                                           (uint32_t)f->compare, (uint32_t)f->failure, (uint32_t)f->depth_failure,
                                           (uint32_t)f->pass, (uint8_t)f->read_mask, (uint8_t)f->write_mask,
-                                          mo_stencil_enabled(b), (uint32_t)b->compare, (uint32_t)b->failure,
+                                          mo_stencil_enabled(f) || mo_stencil_enabled(b), (uint32_t)b->compare, (uint32_t)b->failure,
                                           (uint32_t)b->depth_failure, (uint32_t)b->pass, (uint8_t)b->read_mask,
                                           (uint8_t)b->write_mask, 0, 0, 0, false, false, 0 /* clip */, &st);
    if (!ok) {
@@ -6040,8 +6106,7 @@ mmd_depth_stencil_release(NmbDepthStencil *ds)
    free(ds);
 }
 
-/* setDepthStencilState: (nil: the default, no test, no writes). Metal applies it only with a depth or stencil
- * attachment; a pass with one refuses at render_encoder_new until mali-metal draws into one, so here it is recorded. */
+/* setDepthStencilState: (nil: the default, no test, no writes). A pass without depth or stencil ignores it. */
 bool
 mmd_render_set_depth_stencil(NmbEncoder *e, NmbDepthStencil *ds)
 {
@@ -6061,7 +6126,7 @@ mmd_render_set_stencil_reference(NmbEncoder *e, uint32_t front, uint32_t back)
    return true;
 }
 
-/* setDepthBias:slopeScale:clamp: acts on depth only: recorded, as the depth/stencil state. */
+/* setDepthBias:slopeScale:clamp: acts on depth only, as the depth/stencil state. */
 bool
 mmd_render_set_depth_bias(NmbEncoder *e, float bias, float slope_scale, float clamp)
 {
@@ -6198,6 +6263,10 @@ mo_draw(NmbEncoder *e, struct mm_draw *d, uint32_t instances, uint32_t base_inst
       }
    }
    memcpy(d->blend_color, e->blend_color, sizeof(d->blend_color));
+   d->ds = e->ds_set ? &e->ds : NULL;
+   d->stencil_ref[0] = (uint8_t)e->stencil_ref[0];
+   d->stencil_ref[1] = (uint8_t)e->stencil_ref[1];
+   memcpy(d->depth_bias, e->depth_bias, sizeof(d->depth_bias));
    for (unsigned s = 0; s < rp->slots; s++) {
       const uint32_t idx = rp->slot_buffer[s];
       d->vertex_buffers[s] = e->vb[idx];

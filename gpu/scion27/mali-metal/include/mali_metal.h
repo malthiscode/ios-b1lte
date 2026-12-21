@@ -387,6 +387,8 @@ void mm_pipeline_counts(const struct mm_pipeline *, uint32_t *fs_textures, uint3
 
 /* ---- the render-pass encoder ----------------------------------------------------------------------------------- */
 
+struct mmt_depth_stencil_state; /* tables/include/mmt_tables.h */
+
 /* A colour attachment: its image (NULL: none), load and store actions, clear colour. A memoryless image takes a
  * clear or don't-care load and a don't-care store only (Metal's rule). */
 struct mm_pass_color {
@@ -395,8 +397,18 @@ struct mm_pass_color {
    float clear[4];
 };
 
+/* Depth and stencil that live in the tile buffer only: Metal formats (0: none), cleared or undefined at the start of the
+ * pass, never read from or written to memory. */
+struct mm_pass_zs {
+   uint32_t depth_format, stencil_format;
+   bool clear_depth, clear_stencil;
+   float depth;
+   uint8_t stencil;
+};
+
 struct mm_pass_desc {
-   struct mm_pass_color colors[MM_MAX_COLORS]; /* attachment 0 must be set; no depth or stencil (M2) */
+   struct mm_pass_color colors[MM_MAX_COLORS]; /* attachment 0 must be set */
+   struct mm_pass_zs zs;
    uint32_t width, height;
 };
 
@@ -438,6 +450,10 @@ struct mm_draw {
    bool cull_front, cull_back, front_ccw;
    /* setBlendColor: (FAU words 0-3 of the fragment function, read by a blend shader) */
    float blend_color[4];
+   /* The depth/stencil state (NULL: no test, no writes), used in a pass with depth or stencil only */
+   const struct mmt_depth_stencil_state *ds;
+   uint8_t stencil_ref[2]; /* front, back */
+   float depth_bias[3];    /* bias, slope scale, clamp */
    /* Optional bitmask of valid indices in buffers[0..1] (objects.c's fast path avoids copying/scanning unused slots). */
    bool buffer_mask_valid;
    uint32_t buffer_mask[2];

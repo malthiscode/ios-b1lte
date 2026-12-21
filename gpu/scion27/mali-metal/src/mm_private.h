@@ -164,6 +164,7 @@ struct mm_pipeline {
    struct pan_varying_layout vs_layout;
    /* Packed once: the VS RSD, the FS RSD + BLEND, the varying ATTRIBUTE records (VS then FS). */
    uint64_t vs_rsd, fs_rsd, varyings;
+   uint32_t fs_state[16 + 4 * MM_MAX_COLORS]; /* fs_rsd's words, which a draw with depth/stencil state starts from */
    uint64_t blend_shader[MM_MAX_COLORS]; /* an attachment's blend shader (BLEND_MODE_SHADER), 0: none */
    uint32_t vs_varying_count, fs_varying_count;
    unsigned present;        /* PAN_VARY_* buffers the draw provides */

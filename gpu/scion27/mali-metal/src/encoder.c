@@ -1878,6 +1878,79 @@ mm_blend_shader_locked(struct mm_device *dev, const struct pan_blend_shader_key 
    return code;
 }
 
+/* The RENDERER_STATE fields a depth/stencil state changes, alone in a descriptor (ds NULL: no test, no writes). The fields
+ * are the pipeline's only through this function, so a draw's state is its pipeline's words with these exchanged. */
+static void
+mm_pack_ds_fields(const struct pan_shader_info *fs, const struct mm_draw *d, struct mali_renderer_state_packed *out)
+{
+   const struct mmt_depth_stencil_state *ds = d ? d->ds : NULL;
+   struct MALI_MULTISAMPLE_MISC ms = {.depth_function = MALI_FUNC_ALWAYS};
+   struct MALI_STENCIL_MASK_MISC sm = {.stencil_mask_front = 0xFF, .stencil_mask_back = 0xFF};
+   struct MALI_STENCIL side[2] = {{.mask = 0xFF}, {.mask = 0xFF}};
+   if (ds) {
+      struct mali_multisample_misc_packed msp = {{ds->multisample_misc}};
+      struct mali_stencil_mask_misc_packed smp = {{ds->stencil_mask_misc}};
+      struct mali_stencil_packed front = {{ds->stencil_front}}, back = {{ds->stencil_back}};
+      pan_unpack(&msp, MULTISAMPLE_MISC, m);
+      pan_unpack(&smp, STENCIL_MASK_MISC, s);
+      pan_unpack(&front, STENCIL, f);
+      pan_unpack(&back, STENCIL, b);
+      ms = m, sm = s, side[0] = f, side[1] = b;
+   }
+   const bool writes = ds && (ds->depth_write_enable || ds->stencil_enable);
+   const bool passes = !ds || (!ds->depth_test_enable &&
+                               (!ds->stencil_enable || (side[0].compare_function == MALI_FUNC_ALWAYS &&
+                                                        side[1].compare_function == MALI_FUNC_ALWAYS)));
+   const struct pan_earlyzs_state earlyzs = pan_earlyzs_get(pan_earlyzs_analyze(fs, PAN_ARCH), writes, false, passes,
+                                                            PAN_EARLYZS_ZS_TILEBUF_NOT_READ);
+   const bool bias = d && (d->depth_bias[0] != 0 || d->depth_bias[1] != 0);
+   pan_pack(out, RENDERER_STATE, cfg) {
+      cfg.properties.pixel_kill_operation = earlyzs.kill;
+      cfg.properties.zs_update_operation = earlyzs.update;
+      cfg.multisample_misc.depth_function = ms.depth_function;
+      cfg.multisample_misc.depth_write_mask = ms.depth_write_mask;
+      cfg.stencil_mask_misc.stencil_enable = sm.stencil_enable;
+      cfg.stencil_mask_misc.stencil_mask_front = sm.stencil_mask_front;
+      cfg.stencil_mask_misc.stencil_mask_back = sm.stencil_mask_back;
+      cfg.stencil_mask_misc.front_facing_depth_bias = bias;
+      cfg.stencil_mask_misc.back_facing_depth_bias = bias;
+      cfg.stencil_front = side[0];
+      cfg.stencil_back = side[1];
+      if (ds) {
+         cfg.stencil_front.reference_value = d->stencil_ref[0];
+         cfg.stencil_back.reference_value = d->stencil_ref[1];
+      }
+      if (bias) { /* a float depth buffer's units, as panvk */
+         cfg.depth_units = d->depth_bias[0];
+         cfg.depth_factor = d->depth_bias[1];
+         cfg.depth_bias_clamp = d->depth_bias[2];
+      }
+   }
+}
+
+/* The fragment state a draw uses: the pipeline's own, or in a pass with depth or stencil a copy with the draw's state */
+static uint64_t
+mm_draw_fs_state(struct mm_pass *pass, const struct mm_draw *d)
+{
+   const struct mm_pipeline *p = d->pipeline;
+   if (!pan_fb_has_zs(&pass->layout) || (!d->ds && d->depth_bias[0] == 0 && d->depth_bias[1] == 0))
+      return p->fs_rsd;
+   /* shortcut: one copy a draw (up to 128 bytes), keep the last one if a pass ever has thousands of these draws */
+   struct pan_ptr t = pan_pool_alloc_desc_aggregate(&pass->pool.base, PAN_DESC(RENDERER_STATE),
+                                                    PAN_DESC_ARRAY(p->rt_count, BLEND));
+   if (!t.cpu)
+      return 0;
+   struct mali_renderer_state_packed none, now;
+   mm_pack_ds_fields(&p->fs.info, NULL, &none);
+   mm_pack_ds_fields(&p->fs.info, d, &now);
+   uint32_t w[ARRAY_SIZE(p->fs_state)];
+   memcpy(w, p->fs_state, sizeof(w));
+   for (unsigned i = 0; i < ARRAY_SIZE(now.opaque); i++)
+      w[i] ^= none.opaque[i] ^ now.opaque[i];
+   memcpy(t.cpu, w, pan_size(RENDERER_STATE) + p->rt_count * pan_size(BLEND));
+   return t.gpu;
+}
+
 static bool
 mm_pack_fs_state(struct mm_pipeline *p)
 {
@@ -1973,6 +2046,8 @@ mm_pack_fs_state(struct mm_pipeline *p)
             writes ? pan_blend_type_from_nir(fs->bifrost.blend[rt].type) : MALI_REGISTER_FILE_FORMAT_F32;
       }
    }
+   static_assert(sizeof(p->fs_state) == pan_size(RENDERER_STATE) + MM_MAX_COLORS * pan_size(BLEND), "fs_state");
+   memcpy(p->fs_state, t.cpu, pan_size(RENDERER_STATE) + p->rt_count * pan_size(BLEND));
    p->fs_rsd = t.gpu;
    return true;
 }
@@ -2305,7 +2380,7 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
    mm_pool_init(&pass->pool, dev->gpu, 64 * 1024, false, "mm-pass");
    pass->pool.cache = &dev->bo_cache;
 
-   /* The layout, as panvk's CmdBeginRendering: the colour targets, no depth, a tile buffer budget from the model (the
+   /* The layout, as panvk's CmdBeginRendering: the colour targets, depth and stencil, a tile buffer budget from the model (the
     * targets' bytes a pixel choose the tile size: 16 bytes of BGRA8 + RGBA16F + R32F give 16x16 tiles). */
    pass->layout = (struct pan_fb_layout){
       .width_px = width,
@@ -2314,8 +2389,9 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
       .tiling_area_px = pan_fb_bbox_from_xywh(0, 0, width, height),
       .sample_count = 1,
       .rt_count = rt_count,
-      .z_format = PIPE_FORMAT_NONE,
-      .s_format = PIPE_FORMAT_NONE,
+      .z_format = desc->zs.depth_format == 250 /* MTLPixelFormatDepth16Unorm */ ? PIPE_FORMAT_Z16_UNORM
+                  : desc->zs.depth_format ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_NONE,
+      .s_format = desc->zs.stencil_format ? PIPE_FORMAT_S8_UINT : PIPE_FORMAT_NONE,
       .tile_rt_budget_B = pan_query_optimal_tib_size(PAN_ARCH, dev->model),
       .tile_z_budget_B = pan_query_optimal_z_tib_size(PAN_ARCH, dev->model),
    };
@@ -2351,6 +2427,14 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
          pass->store.rts[rt] = pan_fb_store_iview(&c->image->view);
       if (c->load == MM_LOAD_LOAD || c->store == MM_STORE_STORE)
          mm_pass_use_image(pass, c->image, c->store == MM_STORE_STORE, MM_USE_TARGET, rt);
+   }
+   if (desc->zs.depth_format && desc->zs.clear_depth) {
+      pass->load.z.in_bounds_load = pass->load.z.border_load = PAN_FB_LOAD_CLEAR;
+      pass->load.z.clear.depth = desc->zs.depth;
+   }
+   if (desc->zs.stencil_format && desc->zs.clear_stencil) {
+      pass->load.s.in_bounds_load = pass->load.s.border_load = PAN_FB_LOAD_CLEAR;
+      pass->load.s.clear.stencil = desc->zs.stencil;
    }
    GENX(pan_align_fb_tiling_area)(&pass->layout, &pass->store);
 
@@ -2901,6 +2985,10 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
       }
    }
 
+   const uint64_t fs_state = mm_draw_fs_state(pass, d);
+   if (!fs_state)
+      return false;
+
    memcpy(pan_section_ptr(vertex.cpu, COMPUTE_JOB, INVOCATION), &invocation, pan_size(INVOCATION));
    pan_section_pack(vertex.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
       cfg.job_task_split = 5;
@@ -2959,7 +3047,7 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
       cfg.cull_back_face = d->cull_back;
       cfg.front_face_ccw = d->front_ccw;
       cfg.position = positions;
-      cfg.state = p->fs_rsd;
+      cfg.state = fs_state;
       cfg.viewport = viewport.gpu;
       cfg.varyings = p->fs_varying_count ? p->varyings + pan_size(ATTRIBUTE) * p->vs_varying_count : 0;
       cfg.varying_buffers = cfg.varyings ? vary_bufs.gpu : 0;
@@ -3134,7 +3222,8 @@ mm_pass_end(struct mm_pass *pass, uint64_t *vtc_jc, uint64_t *frag_jc)
    }
 
    /* The framebuffer descriptor and its render target, by Mesa's own emitter (as panvk_vX_cmd_buffer.c). */
-   const unsigned fbd_size = ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET)) +
+   const unsigned zs_size = pan_fb_has_zs(&pass->layout) ? pan_size(ZS_CRC_EXTENSION) : 0;
+   const unsigned fbd_size = ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET)) + zs_size +
                              pass->layout.rt_count * pan_size(RENDER_TARGET);
    pass->fbd = pan_pool_alloc_aligned(&pass->pool.base, fbd_size, pan_alignment(FRAMEBUFFER));
    pass->frag_job = pan_pool_alloc_desc(&pass->pool.base, FRAGMENT_JOB);
@@ -3158,8 +3247,8 @@ mm_pass_end(struct mm_pass *pass, uint64_t *vtc_jc, uint64_t *frag_jc)
    };
    const struct pan_fb_descs descs = {
       .fbd = pass->fbd.cpu,
-      .zs_crc = NULL,
-      .rts = (void *)((char *)pass->fbd.cpu + ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET))),
+      .zs_crc = zs_size ? (void *)((char *)pass->fbd.cpu + pan_size(FRAMEBUFFER)) : NULL,
+      .rts = (void *)((char *)pass->fbd.cpu + ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET)) + zs_size),
    };
    const uint64_t tagged_fbd = pass->fbd.gpu | GENX(pan_emit_fb_desc)(&info, &descs);
 

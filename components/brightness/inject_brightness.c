@@ -15,6 +15,12 @@
  *   set DisplayBrightnessAuto      hw.backlight.auto
  *   copy DisplayBrightness         the light on the panel now (it moves when the brightness is automatic)
  *   copy DisplayBrightnessAuto     the kernel's switch
+ *   copy CBBrightnessControlAvailable    true
+ *
+ * and in the client, -registerNotificationBlock:forProperties: tells a block that asks for
+ * CBBrightnessControlAvailable that it is true, at once. Control Center's brightness slider (DisplayModule) learns
+ * whether it may be used only from that notification; CoreBrightness says true only of a backlight of Apple's, so
+ * without this the slider stayed greyed.
  *
  * so the kernel decides, and every process sees the same values. Nothing else is touched. A method that is
  * not there, or whose types are not the expected ones, is left alone and said so on standard error. A class
@@ -36,12 +42,14 @@
 
 typedef signed char (*set_fn)(id, SEL, id, id);
 typedef id (*copy_fn)(id, SEL, id);
+typedef void (*register_fn)(id, SEL, id, id);
 
 /* the two classes: client (any process) and server (backboardd) */
 enum { CLIENT, SERVER, CLASSES };
 static const char *const class_names[CLASSES] = { "BrightnessSystemClient", "BrightnessSystem" };
 static set_fn original_set[CLASSES];
 static copy_fn original_copy[CLASSES];
+static register_fn original_register;   /* the client's -registerNotificationBlock:forProperties: */
 static bool trace;
 static char process[64] = "?";
 
@@ -156,6 +164,9 @@ from_kernel(CFTypeRef key)
 		}
 		return CFRetain(value ? kCFBooleanTrue : kCFBooleanFalse);
 	}
+	if (key_is(key, CFSTR("CBBrightnessControlAvailable"))) {
+		return CFRetain(kCFBooleanTrue);        /* (this library runs only where the kernel has a backlight) */
+	}
 	return NULL;
 }
 
@@ -180,6 +191,26 @@ copy_property(int which, id self, SEL selector, id key)
 	theirs = original_copy[which](self, selector, key);
 	trace_key("copy", which, (CFTypeRef)key, (CFTypeRef)theirs);
 	return theirs;
+}
+
+/* a block's layout (clang's ABI): what calls it */
+struct block_layout {
+	void *isa;
+	int flags, reserved;
+	void (*invoke)(void *block, id key, id value);
+};
+
+static void
+client_register(id self, SEL selector, id block, id properties)
+{
+	CFArrayRef keys = (CFArrayRef)properties;
+
+	original_register(self, selector, block, properties);
+	if (block != NULL && keys != NULL && CFGetTypeID(keys) == CFArrayGetTypeID() &&
+	    CFArrayContainsValue(keys, CFRangeMake(0, CFArrayGetCount(keys)), CFSTR("CBBrightnessControlAvailable"))) {
+		trace_key("notify", CLIENT, CFSTR("CBBrightnessControlAvailable"), kCFBooleanTrue);
+		((struct block_layout *)block)->invoke(block, (id)CFSTR("CBBrightnessControlAvailable"), (id)kCFBooleanTrue);
+	}
 }
 
 static signed char client_set(id s, SEL c, id v, id k) { return set_property(CLIENT, s, c, v, k); }
@@ -216,7 +247,9 @@ hook(int which)
 	Class cls = __atomic_load_n(&looked[which], __ATOMIC_ACQUIRE) ? NULL : objc_getClass(class_names[which]);
 	Method set = cls ? class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:")) : NULL;
 	Method copy = cls ? class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:")) : NULL;
-	char set_types[32] = "?", copy_types[32] = "?", line[256];
+	Method reg = cls && which == CLIENT ? class_getInstanceMethod(cls, sel_registerName("registerNotificationBlock:forProperties:")) :
+	    NULL;
+	char set_types[32] = "?", copy_types[32] = "?", reg_types[32] = "?", line[320];
 
 	if (cls == NULL) {
 		return;                 /* (this process has not got that half, or not yet) */
@@ -232,9 +265,15 @@ hook(int which)
 		original_copy[which] = (copy_fn)method_getImplementation(copy);
 		method_setImplementation(copy, copy_imps[which]);
 	}
-	snprintf(line, sizeof(line), "hakios-brightness: %s: %s: setProperty:forKey: %s (%s), copyPropertyForKey: %s (%s)\n",
+	if (reg != NULL && types_of(reg, reg_types, sizeof(reg_types)) && strcmp(reg_types, "v@:@?@") == 0) {
+		original_register = (register_fn)method_getImplementation(reg);
+		method_setImplementation(reg, (IMP)client_register);
+	}
+	snprintf(line, sizeof(line), "hakios-brightness: %s: %s: setProperty:forKey: %s (%s), copyPropertyForKey: %s (%s)%s%s%s%s\n",
 	    process, class_names[which], original_set[which] ? "ours" : "LEFT ALONE", set_types,
-	    original_copy[which] ? "ours" : "LEFT ALONE", copy_types);
+	    original_copy[which] ? "ours" : "LEFT ALONE", copy_types,
+	    which == CLIENT ? ", registerNotificationBlock:forProperties: " : "",
+	    which != CLIENT ? "" : original_register ? "ours (" : "LEFT ALONE (", which == CLIENT ? reg_types : "", which == CLIENT ? ")" : "");
 	say(line);
 }
 

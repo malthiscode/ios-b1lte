@@ -39,13 +39,25 @@ typedef uint32_t CFStringEncoding;
 typedef const void *CFTypeRef, *CFAllocatorRef;
 typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
 
-enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING };
+enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_ARRAY };
 struct test_cf {
 	CFTypeID type;
 	double number;                  /* a boolean's value, a number's */
 	const char *string;
 };
 typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef;
+
+/* an array of up to four objects (CFGetTypeID reads its first field, so that is the type) */
+struct test_array {
+	CFTypeID type;
+	int count;
+	CFTypeRef items[4];
+};
+typedef const struct test_array *CFArrayRef;
+
+typedef struct {
+	CFIndex location, length;
+} CFRange;
 
 #define kCFAllocatorDefault     NULL
 #define kCFStringEncodingUTF8   0x08000100
@@ -60,6 +72,26 @@ static CFTypeID CFStringGetTypeID(void) { return TYPE_STRING; }
 static CFTypeID CFGetTypeID(CFTypeRef object) { return ((const struct test_cf *)object)->type; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
 static CFTypeRef CFRetain(CFTypeRef object) { return object; }
+
+static CFTypeID CFArrayGetTypeID(void) { return TYPE_ARRAY; }
+static CFIndex CFArrayGetCount(CFArrayRef array) { return array->count; }
+static CFRange CFRangeMake(CFIndex location, CFIndex length) { CFRange r = { location, length }; return r; }
+
+/* whether a string in RANGE of ARRAY has the same contents as VALUE (CFSTR()s are distinct objects) */
+static Boolean
+CFArrayContainsValue(CFArrayRef array, CFRange range, const void *value)
+{
+	const struct test_cf *wanted = value;
+
+	for (CFIndex i = range.location; i < range.location + range.length && i < array->count; i++) {
+		const struct test_cf *item = array->items[i];
+
+		if (item->type == TYPE_STRING && wanted->type == TYPE_STRING && strcmp(item->string, wanted->string) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static int numbers_made;                /* CFNumberCreate()s less CFRelease()s of them */
 
@@ -138,7 +170,7 @@ struct test_method {
 };
 struct test_class {
 	const char *name;
-	struct test_method methods[2];
+	struct test_method methods[3];
 };
 
 /* what CoreBrightness's own methods were last given */
@@ -146,7 +178,7 @@ static struct {
 	int calls;
 	id self, value, key;
 } their_set;
-static int their_copies;
+static int their_copies, their_registers;
 
 static signed char
 their_set_property(id self, SEL selector, id value, id key)
@@ -167,10 +199,18 @@ their_copy_property(id self, SEL selector, id key)
 	return (id)(void *)number(0.25);
 }
 
+static void
+their_register(id self, SEL selector, id block, id properties)
+{
+	(void)self, (void)selector, (void)block, (void)properties;
+	their_registers++;
+}
+
 static struct test_class classes[] = {
 	{ "BrightnessSystemClient", {
 		{ "setProperty:forKey:", "B32@0:8@16@24", (IMP)their_set_property },
 		{ "copyPropertyForKey:", "@24@0:8@16", (IMP)their_copy_property },
+		{ "registerNotificationBlock:forProperties:", "v32@0:8@?16@24", (IMP)their_register },
 	} },
 	/* (backboardd's: a build whose setter returns nothing is not CoreBrightness's as this library knows it) */
 	{ "BrightnessSystem", {
@@ -197,8 +237,9 @@ static IMP method_getImplementation(Method m) { return m->imp; }
 static Method
 class_getInstanceMethod(Class cls, SEL sel)
 {
-	for (unsigned i = 0; i < 2; i++) {
-		if (strcmp(cls->methods[i].name, (const char *)sel) == 0) {
+	for (unsigned i = 0; i < 3; i++) {
+		/* (an entry the class does not have is all zeros: no name) */
+		if (cls->methods[i].name != NULL && strcmp(cls->methods[i].name, (const char *)sel) == 0) {
 			return &cls->methods[i];
 		}
 	}
@@ -298,6 +339,8 @@ sysctl_writes(void)
 
 /* ---- the C library of Darwin's that Linux's has not got -------------------------------------------------------- */
 
+/* (on a Mac the SDK's own getprogname() and strlcpy() are there, and the library uses them) */
+#ifndef __APPLE__
 static const char *getprogname(void) { return "SpringBoard"; }
 
 static size_t
@@ -314,6 +357,7 @@ test_strlcpy(char *out, const char *in, size_t size)
 	return n;
 }
 #define strlcpy test_strlcpy
+#endif
 
 /* (what the library says, to standard error as there; glibc's write() would have its answer looked at) */
 static ssize_t
@@ -365,7 +409,55 @@ scenario_hooked(void)
 	CHECK(classes[SERVER].methods[0].imp == (IMP)their_set_property && original_set[SERVER] == NULL,
 	    "a setter of other types replaced");
 	CHECK(classes[SERVER].methods[1].imp == copy_imps[SERVER], "the server's copier is not ours");
+	CHECK(classes[CLIENT].methods[2].imp == (IMP)client_register && original_register == (register_fn)their_register,
+	    "the client's notification registration not ours, or its original not kept");
 	CHECK(load_image_func != NULL, "classes loaded later not looked for");
+}
+
+/* a block as the library calls one: what it was called with is kept */
+static struct {
+	int calls;
+	const char *key;
+	id value;
+} block_calls;
+
+static void
+fake_invoke(void *block, id key, id value)
+{
+	(void)block;
+	block_calls.calls++;
+	block_calls.key = ((const struct test_cf *)key)->string;
+	block_calls.value = value;
+}
+
+static struct block_layout fake_block = { NULL, 0, 0, fake_invoke };
+
+/* registrations: the block is called once, with the brightness's availability, only when its keys ask for it */
+static void
+scenario_notify(void)
+{
+	register_fn method = (register_fn)classes[CLIENT].methods[2].imp;
+	SEL sel = sel_registerName("registerNotificationBlock:forProperties:");
+	copy_fn copy = (copy_fn)classes[CLIENT].methods[1].imp;
+	struct test_array both = { TYPE_ARRAY, 2, { (CFTypeRef)CFSTR("DisplayBrightness"), (CFTypeRef)CFSTR("CBBrightnessControlAvailable") } };
+	struct test_array one = { TYPE_ARRAY, 1, { (CFTypeRef)CFSTR("DisplayBrightness") } };
+	int before;
+	id answer;
+
+	their_registers = 0;
+	block_calls.calls = 0;
+	method(the_client, sel, (id)&fake_block, (id)&both);
+	CHECK(their_registers == 1, "CoreBrightness's registration called %d times, not once", their_registers);
+	CHECK(block_calls.calls == 1 && strcmp(block_calls.key, "CBBrightnessControlAvailable") == 0 &&
+	    block_calls.value == (id)kCFBooleanTrue, "the block: %d calls", block_calls.calls);
+
+	before = block_calls.calls;
+	method(the_client, sel, (id)&fake_block, (id)&one);
+	CHECK(their_registers == 2, "CoreBrightness's registration not called again (%d)", their_registers);
+	CHECK(block_calls.calls == before, "the block called for keys not asking for the availability");
+
+	answer = copy(the_client, sel_registerName("copyPropertyForKey:"), (id)(void *)CFSTR("CBBrightnessControlAvailable"));
+	CHECK(answer == (id)kCFBooleanTrue, "copying the availability did not give true");
 }
 
 /* a level of the slider, 0 to 1, is the kernel's level, 0 to 1000; beyond either end is that end */
@@ -473,6 +565,7 @@ main(int argc, char **argv)
 		{ "not_a_number", scenario_not_a_number },
 		{ "auto", scenario_auto },
 		{ "copy", scenario_copy },
+		{ "notify", scenario_notify },
 	};
 
 	if (argc < 2) {

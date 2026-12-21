@@ -132,8 +132,8 @@ struct NmbDevice {
 #if defined(__APPLE__)
    dispatch_queue_t pressure_q;
    dispatch_source_t pressure;
-   /* B2L: the archive-miss warmer (mo_warm_miss): its serial queue, made at the first miss, and the pipelines it took */
-   dispatch_queue_t warm_q;
+   /* B2L: the archive-miss warmer (mo_warm_miss): its jobs' group, made at the first miss, and the pipelines it took */
+   dispatch_group_t warm_q;
 #endif
    pthread_mutex_t warm_lock;
    bool warm_stop;
@@ -3911,7 +3911,8 @@ mo_archive_missed(const char *call, const struct NmbPipelineOptions *options)
 /* B2L: the archive-miss warmer. CoreAnimation asks its precompiled pipelines (QuartzCore's *_lph functions: blits,
  * paths, blurs, glass, fixed_vert_lph_gen) with 0x4 only and, on the miss, goes on without them: never compiled, they
  * missed on every boot (keys1, 20 Dec: 143 misses of 27 pairs in 5 min from backboardd, none ever served). A miss is
- * compiled once here, on a serial utility queue, into the shader cache, and the pipeline dropped: the next lookup hits.
+ * compiled once here, at utility QoS (the jobs run side by side), into the shader cache, and the pipeline dropped: the
+ * next lookup hits.
  * Its refusals stay quiet (mm_set_refusal_quiet), its outcome is one log line. */
 struct mo_warm_job {
    NmbDevice *d;
@@ -3965,8 +3966,7 @@ mo_warm_miss(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
    for (unsigned i = 0; !seen && i < d->warm_n; i++)
       seen = d->warm_seen[i] == id;
    if (!seen && !d->warm_q) {
-      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
-      d->warm_q = dispatch_queue_create("mali-metal.archive-warm", attr);
+      d->warm_q = dispatch_group_create();
       seen = !d->warm_q;
    }
    if (!seen && (j = calloc(1, sizeof(*j)))) {
@@ -3975,7 +3975,10 @@ mo_warm_miss(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
       j->desc = *desc;
       __atomic_add_fetch(&desc->vertex->refs, 1, __ATOMIC_ACQ_REL);
       __atomic_add_fetch(&desc->fragment->refs, 1, __ATOMIC_ACQ_REL);
-      dispatch_async_f(d->warm_q, j, mo_warm_run);
+      /* concurrent, not one serial queue: CoreAnimation's generic fixed_frag_lph_cpf takes ~25 s on an x86 host
+       * (minutes on the phone) and, first in line, held back every other warm-up (boot3, 21 Dec: no backboardd job
+       * ever finished) */
+      dispatch_group_async_f(d->warm_q, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), j, mo_warm_run);
    }
    pthread_mutex_unlock(&d->warm_lock);
 #else
@@ -3984,13 +3987,7 @@ mo_warm_miss(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
 #endif
 }
 
-static void
-mo_warm_noop(void *arg)
-{
-   (void)arg;
-}
-
-/* The device goes: the jobs not started are dropped, the one running finishes first. */
+/* The device goes: the jobs not started are dropped, those running finish first. */
 static void
 mo_warm_stop(NmbDevice *d)
 {
@@ -3999,7 +3996,7 @@ mo_warm_stop(NmbDevice *d)
    pthread_mutex_unlock(&d->warm_lock);
 #if defined(__APPLE__)
    if (d->warm_q) {
-      dispatch_sync_f(d->warm_q, NULL, mo_warm_noop);
+      dispatch_group_wait(d->warm_q, DISPATCH_TIME_FOREVER);
       dispatch_release(d->warm_q);
       d->warm_q = NULL;
    }

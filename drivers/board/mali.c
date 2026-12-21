@@ -167,6 +167,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <stdarg.h>
@@ -2420,9 +2421,12 @@ hakios_mali_wait(uint64_t seq, uint64_t timeout_ns)
 /* ---- the run ---- */
 
 /* The steps, then, if they all went, once a minute what the GPU has done. */
+static void s10_dvfs(void);
+
 static void
 mali_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	s10_dvfs();      /* boot-arg s10_dvfs=N: the clocks the old port asked for (off unless set) */
 	say("mali: the Galaxy S9's Mali-G72: steps 1 to %u of %u (mali=%u)\n", last_step, STEPS, last_step);
 	for (step = 1; step <= last_step; step++) {
 		say("mali: step %u: %s\n", step, steps[step - 1].name);
@@ -2497,6 +2501,259 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 				    last_failure.fault_address >= gMaliMade[i].address &&
 				    last_failure.fault_address < gMaliMade[i].address + gMaliMade[i].size ? "  <- the fault" : "");
 			}
+		}
+	}
+}
+
+/*
+ * boot-arg s10_dvfs=N: the clocks the old port (beyond2lte-ios-refactor, platform/s10/kernel/B2LCPU.cpp, b2l_dvfs_start)
+ * asked of the APM firmware at every boot, which this kernel never asks: N's bit 0 the processor's three groups, bit 1 the
+ * GPU. 0 or none (the default): nothing is sent, the clocks stay as S-Boot left them.
+ *
+ * Why (21 December): the old kernel's own measures, before and after its requests (log-0438): A55 1053 -> 1456 MHz, A75
+ * 1222 -> 2210, M4 1378 -> 2080; and the G3D from S-Boot's 260 MHz to the fvmap level just under 650 MHz. Here every
+ * group stays at S-Boot's rate (cpufreq=0: board/cpufreq.c is the Snapdragons' EPSS, nothing for the Exynos) and the GPU
+ * at 260 MHz (mali_pll=0, ACPM "later", never): shader compiles, all on the processor, and every frame's GPU time pay
+ * for it. Nothing throttles here as the old port's thermal thread did: watch the temperature when this is on.
+ *
+ * How: ACPM's DVFS channel (Samsung's acpm_ipc.c / acpm_dvfs.c): a {vclk index | seq << 16, rate kHz, FREQ_REQ, 0} request
+ * on IPC channel 5 of the APM's SRAM (0x02039000, framework at +0x7000), the mailbox at 0x15900000 rung; the firmware
+ * picks the PLL and the voltage from its own table (fvmap, read here for the GPU's level). The S10's device tree: cpufreq
+ * cal-ids 0x0b040002/3/4 (vclk 2, 3, 4), the G3D's 0x0b04000a (vclk 10). Every offset read from the SRAM is checked
+ * against the mapping; the only writes are the request slot, the queue's front and the doorbell.
+ *   s10_cpu_khz0= / 1= / 2=   the A55, A75, M4 rates (1456000, 2210000, 2080000: the old port's)
+ *   s10_gpu_khz=KHZ           the G3D: the highest fvmap level strictly below it (650001: the old port's)
+ */
+#define S10_ACPM_MBOX_PA        0x15900000ULL
+#define S10_ACPM_MBOX_SIZE      0x1000u
+#define S10_ACPM_SRAM_PA        0x02039000ULL
+#define S10_ACPM_SRAM_SIZE      0x30000u
+#define S10_ACPM_INITDATA       0x7000u
+#define S10_ACPM_FVMAP_OFF      0xa400u
+#define S10_ACPM_DVFS_CH        5u
+#define S10_ACPM_INTGR0         0x08u
+#define S10_ACPM_MAX_LV         48u
+
+struct s10_acpm {
+	volatile uint8_t *sram, *mbox;
+	uint32_t id, elem, len, type;
+	uint32_t tx_base, tx_front, tx_rear;
+	uint32_t seq, fvmap;
+};
+
+static uint32_t
+s10_acpm_rd(const struct s10_acpm *a, uint32_t off)
+{
+	return *(volatile const uint32_t *)(a->sram + off);
+}
+
+static void
+s10_acpm_wr(struct s10_acpm *a, uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(a->sram + off) = v;
+}
+
+static bool
+s10_acpm_in(uint32_t off, uint32_t bytes)
+{
+	return off < S10_ACPM_SRAM_SIZE && bytes <= S10_ACPM_SRAM_SIZE - off && !(off & 3);
+}
+
+/* the DVFS channel's queue and the DVFS plugin's fvmap, as B2LACPM.h's b2l_acpm_parse_ch finds them; 0 when sound */
+static int
+s10_acpm_parse(struct s10_acpm *a)
+{
+	const uint32_t f = S10_ACPM_INITDATA;
+	uint32_t plugins = s10_acpm_rd(a, f + 0), nplugins = s10_acpm_rd(a, f + 4);
+	uint32_t chans = s10_acpm_rd(a, f + 8), ap_max = s10_acpm_rd(a, f + 24);
+
+	if (ap_max <= S10_ACPM_DVFS_CH || ap_max > 32 || !s10_acpm_in(chans, 72u * ap_max)) {
+		return -1;
+	}
+	uint32_t c = chans + 72u * S10_ACPM_DVFS_CH, ci = c + 16;
+	a->id = s10_acpm_rd(a, c);
+	a->type = s10_acpm_rd(a, c + 12);
+	a->len = s10_acpm_rd(a, ci + 36);
+	a->elem = s10_acpm_rd(a, ci + 40);
+	a->tx_rear = s10_acpm_rd(a, ci + 0);
+	a->tx_front = s10_acpm_rd(a, ci + 4);
+	a->tx_base = s10_acpm_rd(a, ci + 8);
+	if (a->id >= 16 || a->elem < 16 || a->elem > 64 || (a->elem & 3) || a->len < 1 || a->len > 64 ||
+	    (a->type != 1 && a->type != 2) || !s10_acpm_in(a->tx_rear, 4) || !s10_acpm_in(a->tx_front, 4) ||
+	    !s10_acpm_in(a->tx_base, a->elem * a->len)) {
+		return -2;
+	}
+	a->fvmap = 0;
+	if (nplugins != 0 && nplugins <= 32 && s10_acpm_in(plugins, 48u * nplugins)) {
+		for (uint32_t i = 0; i < nplugins && a->fvmap == 0; i++) {
+			uint32_t p = plugins + 48u * i, base = s10_acpm_rd(a, p + 4) & ~1u, name = s10_acpm_rd(a, p + 44);
+
+			if (a->sram[p + 32] != 1 || a->sram[p + 40] != 1 || name == 0 || name >= S10_ACPM_SRAM_SIZE - 36) {
+				continue;
+			}
+			for (uint32_t k = 0; k + 4 <= 32 && a->sram[name + k] != 0; k++) {
+				if ((a->sram[name + k] | 0x20) == 'd' && (a->sram[name + k + 1] | 0x20) == 'v' &&
+				    (a->sram[name + k + 2] | 0x20) == 'f' && (a->sram[name + k + 3] | 0x20) == 's') {
+					if (base < S10_ACPM_SRAM_SIZE && s10_acpm_in(base + S10_ACPM_FVMAP_OFF, 24u * 16u)) {
+						a->fvmap = base + S10_ACPM_FVMAP_OFF;
+					}
+					break;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+/* the highest level of vclk IDX's fvmap strictly below BELOW kHz (levels highest first, checked as B2LACPM.h does), or 0 */
+static uint32_t
+s10_acpm_level_below(const struct s10_acpm *a, uint32_t idx, uint32_t below)
+{
+	if (a->fvmap == 0 || idx >= 16 || !s10_acpm_in(a->fvmap + 24u * idx, 24)) {
+		return 0;
+	}
+	uint32_t h = a->fvmap + 24u * idx, n = a->sram[h + 1], o = (uint32_t)a->sram[h + 20] | ((uint32_t)a->sram[h + 21] << 8);
+	uint32_t previous = UINT32_MAX;
+
+	if (n < 2 || n > S10_ACPM_MAX_LV || !s10_acpm_in(a->fvmap + o, 8u * n)) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t r = s10_acpm_rd(a, a->fvmap + o + 8 * i), v = s10_acpm_rd(a, a->fvmap + o + 8 * i + 4);
+
+		if (r < 100000 || r > 3500000 || v < 400000 || v > 1300000 || r >= previous) {
+			return 0;       /* not a table */
+		}
+		previous = r;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t r = s10_acpm_rd(a, a->fvmap + o + 8 * i);
+		if (r < below) {
+			return r;
+		}
+	}
+	return 0;
+}
+
+/* one request: the queue's slot at front, front moved on, the doorbell (fire and forget, as Linux on this channel) */
+static int
+s10_acpm_send_rate(struct s10_acpm *a, uint32_t idx, uint32_t khz)
+{
+	uint32_t cmd[4] = { idx, khz, 0 /* FREQ_REQ */, 0 };
+	uint32_t slot, front = 0, next = 0;
+	uint64_t deadline;
+
+	if (++a->seq >= 64) {
+		a->seq = 1;
+	}
+	cmd[0] = (cmd[0] & 0xffffu) | (a->seq << 16);
+	if (a->type == 2 && a->len == 1) {
+		slot = a->tx_base;      /* (the one-slot buffer S-Boot leaves at front = rear = 0: written in place, B1L-0014) */
+	} else {
+		front = s10_acpm_rd(a, a->tx_front);
+		if (front >= a->len) {
+			return -1;
+		}
+		next = front + 1 < a->len ? front + 1 : 0;
+		nanoseconds_to_deadline(15 * NSEC_PER_MSEC, &deadline);
+		while (next == s10_acpm_rd(a, a->tx_rear)) {
+			if (mach_absolute_time() > deadline) {
+				return -2;
+			}
+			delay(10);
+		}
+		slot = a->tx_base + a->elem * front;
+	}
+	for (uint32_t i = 0; i < a->elem / 4; i++) {
+		s10_acpm_wr(a, slot + 4 * i, i < 4 ? cmd[i] : 0);
+	}
+	__builtin_arm_dsb(0xf);
+	if (!(a->type == 2 && a->len == 1)) {
+		s10_acpm_wr(a, a->tx_front, next);
+		__builtin_arm_dsb(0xf);
+	}
+	*(volatile uint32_t *)(a->mbox + S10_ACPM_INTGR0) = (1u << a->id) << 16;
+	delay(500);
+	return 0;
+}
+
+/* this core's clock, kHz: its cycle counter over 200 us of the system timer (B2LCPU.cpp's b2l_measure_cpu_khz) */
+static uint64_t
+s10_measure_khz(void)
+{
+	boolean_t ints = ml_set_interrupts_enabled(FALSE);
+	uint64_t pmcr = __builtin_arm_rsr64("PMCR_EL0"), enabled = __builtin_arm_rsr64("PMCNTENSET_EL0");
+	uint64_t filter = __builtin_arm_rsr64("PMCCFILTR_EL0");
+
+	__builtin_arm_wsr64("PMCCFILTR_EL0", 0);
+	__builtin_arm_wsr64("PMCR_EL0", (pmcr | 1ULL | 4ULL) & ~(2ULL | 8ULL));
+	__builtin_arm_wsr64("PMCNTENSET_EL0", 1ULL << 31);
+	__builtin_arm_isb(15);
+	uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0"), span = frq / 5000;
+	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0"), c0 = __builtin_arm_rsr64("PMCCNTR_EL0"), t1;
+	do {
+		__builtin_arm_isb(15);
+		t1 = __builtin_arm_rsr64("CNTVCT_EL0");
+	} while (t1 - t0 < span);
+	uint64_t c1 = __builtin_arm_rsr64("PMCCNTR_EL0");
+	if (!(enabled & (1ULL << 31))) {
+		__builtin_arm_wsr64("PMCNTENCLR_EL0", 1ULL << 31);
+	}
+	__builtin_arm_wsr64("PMCR_EL0", pmcr);
+	__builtin_arm_wsr64("PMCCFILTR_EL0", filter);
+	__builtin_arm_isb(15);
+	ml_set_interrupts_enabled(ints);
+	return t1 > t0 && frq >= 1000 ? (c1 - c0) * (frq / 1000) / (t1 - t0) : 0;
+}
+
+static void
+s10_dvfs(void)
+{
+	static const char *const name[3] = { "A55", "A75", "M4" };
+	uint32_t which = 0, khz[3] = { 1456000, 2210000, 2080000 }, gpu_below = 650001;
+	struct s10_acpm a = { 0 };
+	int e;
+
+	if (!PE_parse_boot_argn("s10_dvfs", &which, sizeof(which)) || which == 0) {
+		return;
+	}
+	(void)PE_parse_boot_argn("s10_cpu_khz0", &khz[0], sizeof(khz[0]));
+	(void)PE_parse_boot_argn("s10_cpu_khz1", &khz[1], sizeof(khz[1]));
+	(void)PE_parse_boot_argn("s10_cpu_khz2", &khz[2], sizeof(khz[2]));
+	(void)PE_parse_boot_argn("s10_gpu_khz", &gpu_below, sizeof(gpu_below));
+	a.sram = (volatile uint8_t *)ml_io_map(S10_ACPM_SRAM_PA, S10_ACPM_SRAM_SIZE);
+	a.mbox = (volatile uint8_t *)ml_io_map(S10_ACPM_MBOX_PA, S10_ACPM_MBOX_SIZE);
+	if (a.sram == NULL || a.mbox == NULL) {
+		say("s10_dvfs: the APM's SRAM or mailbox not mapped: nothing sent\n");
+		return;
+	}
+	e = s10_acpm_parse(&a);
+	say("s10_dvfs=%u: ACPM channel %u: parse %d, id %u type %u elem %u len %u, fvmap at %#x; this core at ~%llu MHz\n", which,
+	    S10_ACPM_DVFS_CH, e, a.id, a.type, a.elem, a.len, a.fvmap, s10_measure_khz() / 1000);
+	if (e != 0) {
+		return;
+	}
+	a.seq = 40;
+	for (uint32_t c = 0; (which & 1) && c < 3; c++) {
+		if (khz[c] < 200000 || khz[c] > 2800000) {
+			say("s10_dvfs: %s: %u kHz is no rate of it: not sent\n", name[c], khz[c]);
+			continue;
+		}
+		say("s10_dvfs: %s (vclk %u) asked for %u kHz: %d\n", name[c], 2 + c, khz[c], s10_acpm_send_rate(&a, 2 + c, khz[c]));
+		delay(20000);
+	}
+	if (which & 1) {
+		delay(50000);
+		say("s10_dvfs: this core now at ~%llu MHz (the old port measured A55 1456, A75 2210, M4 2080 after the same requests)\n",
+		    s10_measure_khz() / 1000);
+	}
+	if (which & 2) {
+		uint32_t g = s10_acpm_level_below(&a, 10, gpu_below);
+
+		if (g == 0) {
+			say("s10_dvfs: G3D: no fvmap level below %u kHz (fvmap %#x): not sent\n", gpu_below, a.fvmap);
+		} else {
+			say("s10_dvfs: G3D (vclk 10) asked for %u kHz, the level under %u: %d\n", g, gpu_below, s10_acpm_send_rate(&a, 10, g));
 		}
 	}
 }

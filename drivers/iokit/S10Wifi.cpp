@@ -51,7 +51,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <kern/thread.h>
-#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <vm/memory_types.h>
 #include <IOKit/IOLocks.h>
 #include <stdarg.h>
 extern "C" {
@@ -190,6 +190,7 @@ b2l_diag_record(const char *format, ...)
 extern "C" {
 void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 void read_random(void *buffer, u_int numBytes);
+vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 }
 /* HakiOS: the phone's firmware, NVRAM and CLM from fw/ of the small image (userland/fw-wifi/bcm4375-*, never in the
  * repository); the image keeps them, so nothing is released. No wifi.conf: the address is the loader's
@@ -1345,8 +1346,7 @@ out:
  * Build 151: msgbuf host side (bcmdhd_101_16 dhd_msgbuf.c / dhd_pcie.c),
  * polled, for shared version 7 with indices in TCM (no DMA_INDEX, 4-byte
  * slots) and D2H XOR-checksum sync (flags 0x30040007 at build 150).
- * Rings live in one 64 KiB physically contiguous DMA block below 4 GiB,
- * used only through an uncached mapping.  Then ioctls: version, CLM,
+ * Rings live in the loader's low-DMA window (b2l_wifi_lowdma).  Then ioctls: version, CLM,
  * MAC, country, up, and WPA2-PSK through the in-dongle supplicant.
  * --------------------------------------------------------------------- */
 #define B2L_WIFI_PCIE2_REGS       0x18003000u
@@ -1831,7 +1831,6 @@ b2l_sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), voi
 #define B2L_TX_ID0                0x4000u
 #define B2L_FLOW_ID               2u             /* BCMPCIE_H2D_COMMON_MSGRINGS: the first flowring */
 static IOLock *g_data_lock;
-static IOBufferMemoryDescriptor *g_data_md;
 
 /* build 176: 175 got through messages 1-4; the freeze follows message 4 (177: and the keys). The steps after it, 6 s apart
  * (the log writer flushes every 5 s), the first time only */
@@ -1850,35 +1849,6 @@ b2l_step(const char *what, int a, int b)
 		b2l_diag_record("B2L WIFI STEP: %s (%d, %d)\n", what, a, b);
 		IOSleep(6000);
 	}
-}
-
-/* build 170: the bus address of a byte of the data block, page by page (never base + offset on trust) */
-static uint64_t
-b2l_data_pa(b2l_wifi_dongle *d, uint32_t off)
-{
-	IOByteCount len = 0;
-	addr64_t pa = g_data_md ? g_data_md->getPhysicalSegment(off, &len, kIOMemoryMapperNone) : 0;
-	return pa ? (uint64_t)pa : d->dataPa + off;
-}
-
-/* build 170: does a block's physical address follow its virtual one? */
-static unsigned
-b2l_dma_check(IOBufferMemoryDescriptor *md, uint64_t base, uint32_t size, const char *what)
-{
-	unsigned bad = 0;
-	for (uint32_t off = 0; off < size; off += 0x1000u) {
-		IOByteCount len = 0;
-		addr64_t pa = md->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
-		if ((uint64_t)pa != base + off) {
-			if (!bad) {
-				b2l_diag_record("B2L WIFI DMA: %s not contiguous: offset %#x at %#llx, expected %#llx\n", what, off,
-				    (uint64_t)pa, base + off);
-			}
-			bad++;
-		}
-	}
-	b2l_diag_record("B2L WIFI DMA: %s %#x bytes from %#llx, %u pages out of place\n", what, size, base, bad);
-	return bad;
 }
 
 /* build 170: the endpoint's view of PCIe errors (status, device status, AER) */
@@ -1909,7 +1879,7 @@ b2l_pcie_errs(b2l_wifi_dongle *d, const char *when)
 static void
 b2l_data_post_rx(b2l_wifi_dongle *d, unsigned i)
 {
-	uint64_t pa = b2l_data_pa(d, B2L_DATA_RX_OFF + i * B2L_RX_BUF);
+	uint64_t pa = d->dataPa + B2L_DATA_RX_OFF + i * B2L_RX_BUF;
 	uint32_t it[8] = { 0 };
 	it[0] = 0x11;                     /* MSG_TYPE_RXBUF_POST */
 	it[1] = B2L_RX_ID0 + i;
@@ -1943,7 +1913,7 @@ b2l_data_send_locked(b2l_wifi_dongle *d, const uint8_t *frame, size_t length, mb
 		memcpy(buf, frame, length);
 	}
 	FlushPoC_DcacheRegion((vm_offset_t)buf, length);
-	uint64_t pa = b2l_data_pa(d, B2L_DATA_TX_OFF + i * B2L_DATA_BUF) + 14;
+	uint64_t pa = d->dataPa + B2L_DATA_TX_OFF + i * B2L_DATA_BUF + 14;
 	uint32_t it[12] = { 0 };
 	static unsigned shown;
 	it[0] = 0x0f;                     /* MSG_TYPE_TX_POST, if_id 0 */
@@ -2471,6 +2441,38 @@ static struct hakios_net_link b2l_wifi_link = {
 	"bcm4375", 0, { 0 }, true, false, b2l_link_transmit, b2l_link_poll,
 };
 
+/*
+ * HakiOS: the chip's DMA memory is in the loader's low-DMA window (boot-args lowdma=, lowdma_mb=), which the kernel does not
+ * manage: nothing below 4 GB is left in one piece to allocate (hw1: "DMA alloc failed"). The display has the window's first
+ * 34 MB and s10_audio.c a page at 64 MB. Mapped cacheable, with the explicit cache maintenance the old port's rings had:
+ * ml_io_map_wcomb() makes this memory Device, which bzero, memcpy and unaligned reads fault on. Never freed.
+ */
+#define B2L_WIFI_LOWDMA_OFFSET    0x6000000ULL
+#define B2L_WIFI_LOWDMA_SIZE      (B2L_WIFI_DMA_SIZE + B2L_DATA_SIZE)
+
+static volatile uint8_t *
+b2l_wifi_lowdma(uint64_t *pa)
+{
+	uint64_t base = 0, mb = 0;
+
+	PE_parse_boot_argn("lowdma", &base, sizeof(base));
+	PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb));
+	if (base == 0 || B2L_WIFI_LOWDMA_OFFSET + B2L_WIFI_LOWDMA_SIZE > (mb << 20) ||
+	    base + B2L_WIFI_LOWDMA_OFFSET + B2L_WIFI_LOWDMA_SIZE > 0x100000000ULL) {
+		b2l_diag_record("B2L WIFI DMA: no room in the loader's window (lowdma=%#llx lowdma_mb=%llu)\n", base, mb);
+		return nullptr;
+	}
+	*pa = base + B2L_WIFI_LOWDMA_OFFSET;
+	vm_offset_t va = io_map(*pa, B2L_WIFI_LOWDMA_SIZE, VM_WIMG_COPYBACK, VM_PROT_READ | VM_PROT_WRITE, false);
+	if (va == 0) {
+		return nullptr;
+	}
+	bzero((void *)va, B2L_WIFI_LOWDMA_SIZE);
+	FlushPoC_DcacheRegion(va, B2L_WIFI_LOWDMA_SIZE);
+	b2l_diag_record("B2L WIFI DMA: %#x bytes at %#llx, in the loader's window\n", B2L_WIFI_LOWDMA_SIZE, *pa);
+	return (volatile uint8_t *)va;
+}
+
 bool
 B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8_t *tcm,
     uint32_t ramtop, uint32_t sh)
@@ -2501,26 +2503,14 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 		return false;
 	}
 
-	/* 2. one DMA block, cacheable, with explicit maintenance around every
+	/* 2. the DMA memory, cacheable, with explicit maintenance around every
 	 *    exchange (build 151: an uncached alias of cacheable memory read
 	 *    zeros both ways; pcie0 is cache-coherent in the DT) */
-	IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, B2L_WIFI_DMA_SIZE, 0x00000000fffff000ULL);
-	IOMemoryMap *map = nullptr;
-	if (!bmd || bmd->prepare() != kIOReturnSuccess) {
-		b2l_diag_record("B2L WIFI MSGBUF: DMA alloc failed\n");
-		if (bmd) {
-			bmd->release();
-		}
+	uint64_t pa = 0;
+	volatile uint8_t *va = b2l_wifi_lowdma(&pa);
+	if (!va) {
+		b2l_diag_record("B2L WIFI MSGBUF: no DMA memory\n");
 		return false;
-	}
-	bzero(bmd->getBytesNoCopy(), B2L_WIFI_DMA_SIZE);
-	FlushPoC_DcacheRegion((vm_offset_t)bmd->getBytesNoCopy(), B2L_WIFI_DMA_SIZE);
-	uint64_t pa = bmd->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-	volatile uint8_t *va = (volatile uint8_t *)bmd->getBytesNoCopy();
-	if (!va || !pa) {
-		b2l_diag_record("B2L WIFI MSGBUF: DMA map failed pa=%#llx\n", pa);
-		goto out;
 	}
 	{
 	/* ring layout: ctrl sub 64x40, rxpost 64x32, ctrl cpl 64x24, tx cpl 64x24, rx cpl 64x40 */
@@ -2551,28 +2541,9 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 
 	/* 3. host_cap (dhd_set_host_cap): version 7, host ready, no OOB DW, no trap on UR */
 	D_TCM32(d, sh + 84) = 7u | 0x400u | 0x1000u | 0x800000u;
-	/* build 171: host SCB offload (dhd_alloc_host_scbs). A firmware with PCIE_SHARED2_HSCB keeps its
-	 * station records in host memory at host_scb_addr; without it, data frames have nowhere to go */
-	{
-		uint32_t flags2 = D_TCM32(d, sh + 80), scbSize = D_TCM32(d, sh + 72);
-		bool scbOk = false;
-		if ((flags2 & 0x800u) && scbSize && scbSize <= 0x100000u) {
-			IOBufferMemoryDescriptor *sm = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-			    kIODirectionInOut | kIOMemoryPhysicallyContiguous, scbSize, 0x00000000fffff000ULL);
-			if (sm && sm->prepare() == kIOReturnSuccess) {
-				uint64_t spa = sm->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-				bzero(sm->getBytesNoCopy(), scbSize);
-				FlushPoC_DcacheRegion((vm_offset_t)sm->getBytesNoCopy(), scbSize);
-				D_TCM32(d, sh + 64) = (uint32_t)spa;
-				D_TCM32(d, sh + 68) = (uint32_t)(spa >> 32);
-				D_TCM32(d, sh + 84) |= 0x02000000u;   /* HOSTCAP_HSCB */
-				scbOk = spa != 0;
-				b2l_diag_record("B2L WIFI HSCB: %#x bytes at %#llx\n", scbSize, spa);
-			}
-		}
-		b2l_diag_record("B2L WIFI SHARED2: flags2=%#x host_scb_size=%#x hscb=%s\n", flags2, scbSize,
-		    scbOk ? "given" : (flags2 & 0x800u) ? "FAILED" : "not asked");
-	}
+	/* build 171: a firmware with PCIE_SHARED2_HSCB would want host memory for its station records; 18.41.117 does not
+	 * (flags2 0x40801001, host_scb_size 0) */
+	b2l_diag_record("B2L WIFI SHARED2: flags2=%#x host_scb_size=%#x\n", D_TCM32(d, sh + 80), D_TCM32(d, sh + 72));
 	/* 4. ring descriptors (RING_MAX_ITEMS, RING_ITEM_LEN, RING_BUF_ADDR) and indices */
 	for (unsigned i = 0; i < 5; i++) {
 		b2l_wifi_ring *g = &d->ring[i];
@@ -2668,22 +2639,15 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 		b2l_diag_record("B2L WIFI STA: no memory\n");
 		goto out;
 	}
-	/* build 163: the data path's DMA block (flowring, RX and TX buffers), cacheable like the first */
+	/* build 163: the data path's DMA memory (flowring, RX and TX buffers), after the rings' */
 	{
-		IOBufferMemoryDescriptor *db = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, B2L_DATA_SIZE, 0x00000000fffff000ULL);
 		d->wpa = (struct s10_wpa *)IOMallocZeroData(sizeof(struct s10_wpa));
 		g_data_lock = IOLockAlloc();
 		g_unjoin_lock = IOLockAlloc();
-		if (db && db->prepare() == kIOReturnSuccess && d->wpa && g_data_lock) {
-			d->data = (volatile uint8_t *)db->getBytesNoCopy();
-			d->dataPa = db->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-			g_data_md = db;
-			b2l_dma_check(db, d->dataPa, B2L_DATA_SIZE, "data block");
-			b2l_dma_check(bmd, pa, B2L_WIFI_DMA_SIZE, "ring block");
+		if (d->wpa && g_data_lock && g_unjoin_lock) {
+			d->data = va + B2L_WIFI_DMA_SIZE;
+			d->dataPa = pa + B2L_WIFI_DMA_SIZE;
 			b2l_pcie_errs(d, "boot");
-			bzero((void *)d->data, B2L_DATA_SIZE);
-			FlushPoC_DcacheRegion((vm_offset_t)d->data, B2L_DATA_SIZE);
 			d->h2dw = h2dw;
 			d->h2dr = h2dr;
 			d->rxOffset = D_TCM32(d, sh + 36);            /* dma_rxoffset */
@@ -2694,7 +2658,7 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 			b2l_diag_record("B2L WIFI DATA: rxbufpost_sz status=%d value=%u, posting %u\n", rq, want, d->rxLen);
 			b2l_wifi_ring *f = &d->ring[BCMPCIE_RING_FLOW];
 			f->va = d->data + B2L_DATA_FLOW_OFF;
-			f->pa = b2l_data_pa(d, B2L_DATA_FLOW_OFF);
+			f->pa = d->dataPa + B2L_DATA_FLOW_OFF;
 			f->max = 64;
 			f->len = 48;                                  /* host_txbuf_post_v1 */
 			f->widx = h2dw + B2L_FLOW_ID * 4;
@@ -2708,8 +2672,6 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 			for (unsigned i = 0; i < d->rxCount; i++) {
 				b2l_data_post_rx(d, i);
 			}
-		} else {
-			d->data = nullptr;
 		}
 		b2l_diag_record("B2L WIFI DATA: block at %#llx (%s), %u RX buffers posted, rx offset %u\n", d->dataPa,
 		    d->data ? "ok" : "FAILED", d->data ? d->rxCount : 0, d->rxOffset);
@@ -2779,8 +2741,6 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 	}
 	}
 out:
-	/* The DMA block stays allocated: the firmware keeps the rings. */
-	(void)map;
 	return false;
 }
 

@@ -122,6 +122,7 @@ struct mm_device {
     * Under code_lock; freed with the device. */
    struct hash_table_u64 *entries;
    unsigned entry_hits;
+   unsigned ro_hits;     /* entries found in the image's read-only directory (src/air.c mm_cache_ro_dir) */
 };
 
 /* Words of driver-reserved FAU (push uniforms) at the start of every vertex shader: viewport scale (0..2) and
@@ -275,6 +276,8 @@ bool mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *
 /* src/frame.c: the pre-frame DRAW for the pass's colour loads (none: dcd_pointer 0) */
 bool mm_pass_frame_shaders(struct mm_pass *pass, struct pan_fb_frame_shaders *out);
 /* src/shaders.c */
+const char *mm_cache_ro_dir(void);
+void mm_cache_ro_override(const char *dir); /* tests */ /* the image's read-only shader cache directory, or NULL (src/air.c) */
 bool mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const struct pan_varying_layout *vs_layout,
                         struct pan_varying_layout *vs_layout_out, const float solid[4], struct mm_shader *out);
 /* src/air.c: a vertex function (vs_fn: its fragment function, or NULL -- what it reads without perspective), or a

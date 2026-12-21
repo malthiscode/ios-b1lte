@@ -20,6 +20,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -721,18 +722,55 @@ mm_mem_entry_get(struct mm_device *dev, const blake3_hash key, struct pan_shader
    return hit;
 }
 
-static bool
-mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_info *info,
-              struct pan_varying_layout *layout, struct util_dynarray *code)
+/*
+ * B2L: the image's own entries, read-only, after the process's cache directory: <the directory libmali_metal.dylib is in>/
+ * mali-metal-cache (on the phone /hakios/lib/HakiosMetal.bundle/mali-metal-cache), or $MALI_METAL_CACHE_RO. The writable
+ * directory is under /private/var, a memory filesystem the phone's init fills from etc/var.skel at every boot -- and init
+ * reads the first 16 KB of var.skel only (hakios-s10 init/init.c, mount_writable: "142 directories, 49 files" from a var.skel
+ * of 345 cache lines): none of the precompiled entries listed there reached /var. The image's directory needs neither
+ * var.skel nor RAM. Found once, at the first look-up.
+ */
+static char mm_ro_dir[512];
+static pthread_once_t mm_ro_once = PTHREAD_ONCE_INIT;
+
+static void
+mm_cache_ro_find(void)
 {
-   if (mm_mem_entry_get(dev, key, info, layout, code)) {
-      dev->cache_hits++;
-      return true;
+   const char *env = getenv("MALI_METAL_CACHE_RO");
+   if (env) {
+      if (*env && strlen(env) < sizeof(mm_ro_dir))
+         strcpy(mm_ro_dir, env);
+      return; /* (set and empty: none) */
    }
-   if (!dev->cache[0])
-      return false;
-   char path[600];
-   mm_cache_path(dev, key, path, sizeof(path));
+   Dl_info di;
+   if (!dladdr((const void *)mm_cache_ro_find, &di) || !di.dli_fname)
+      return;
+   const char *slash = strrchr(di.dli_fname, '/');
+   if (!slash)
+      return;
+   snprintf(mm_ro_dir, sizeof(mm_ro_dir), "%.*s/mali-metal-cache", (int)(slash - di.dli_fname), di.dli_fname);
+}
+
+/* tests: another directory (NULL: none) in place of the one found */
+void
+mm_cache_ro_override(const char *dir)
+{
+   pthread_once(&mm_ro_once, mm_cache_ro_find);
+   snprintf(mm_ro_dir, sizeof(mm_ro_dir), "%s", dir ? dir : "");
+}
+
+const char *
+mm_cache_ro_dir(void)
+{
+   pthread_once(&mm_ro_once, mm_cache_ro_find);
+   return mm_ro_dir[0] ? mm_ro_dir : NULL;
+}
+
+/* one entry file, checked whole (magic, version, sizes, key, the sum of what follows); the code into `code` */
+static bool
+mm_cache_read(const char *path, const blake3_hash key, struct pan_shader_info *info, struct pan_varying_layout *layout,
+              void **code_out, uint32_t *code_size)
+{
    FILE *f = fopen(path, "rb");
    if (!f)
       return false;
@@ -754,16 +792,47 @@ mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_in
       _mesa_blake3_final(&b, sum);
       ok = !memcmp(sum, h.sum, sizeof(sum));
    }
-   if (ok) {
-      util_dynarray_append_array(code, uint8_t, code_bytes, h.code_size);
-      mm_mem_entry_put(dev, key, info, layout, code_bytes, h.code_size);
-      dev->cache_hits++;
-   } else {
+   if (!ok) {
+      free(code_bytes);
       memset(info, 0, sizeof(*info));
       memset(layout, 0, sizeof(*layout));
+      return false;
    }
-   free(code_bytes);
-   return ok;
+   *code_out = code_bytes;
+   *code_size = h.code_size;
+   return true;
+}
+
+static bool
+mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_info *info,
+              struct pan_varying_layout *layout, struct util_dynarray *code)
+{
+   if (mm_mem_entry_get(dev, key, info, layout, code)) {
+      dev->cache_hits++;
+      return true;
+   }
+   char path[600], hex[BLAKE3_HEX_LEN];
+   void *bytes = NULL;
+   uint32_t size = 0;
+   bool ok = false;
+   if (dev->cache[0]) {
+      mm_cache_path(dev, key, path, sizeof(path));
+      ok = mm_cache_read(path, key, info, layout, &bytes, &size);
+   }
+   const char *ro = ok ? NULL : mm_cache_ro_dir();
+   if (ro) {
+      _mesa_blake3_format(hex, key);
+      snprintf(path, sizeof(path), "%s/%s.bin", ro, hex);
+      ok = mm_cache_read(path, key, info, layout, &bytes, &size);
+      dev->ro_hits += ok;
+   }
+   if (!ok)
+      return false;
+   util_dynarray_append_array(code, uint8_t, bytes, size);
+   mm_mem_entry_put(dev, key, info, layout, bytes, size);
+   dev->cache_hits++;
+   free(bytes);
+   return true;
 }
 
 static void
@@ -1422,9 +1491,10 @@ mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const st
          b2l_thread_times(&user, &sys);
          if (b2l_said++ < 200)
             mm_log("mali-metal: B2L compiled %s %s in %.0f ms (this thread: %.0f ms user, %.0f ms in the kernel; "
-                   "bitcode %zu B, code %u B; %u compiles, %u cache hits)",
+                   "bitcode %zu B, code %u B; %u compiles, %u cache hits, %u of them from %s)",
                    stage == MESA_SHADER_VERTEX ? "vertex" : "fragment", fn->entry, ms, user - b2l_user0, sys - b2l_sys0,
-                   (size_t)fn->size, (unsigned)binary.size, dev->air_compiles, dev->cache_hits);
+                   (size_t)fn->size, (unsigned)binary.size, dev->air_compiles, dev->cache_hits, dev->ro_hits,
+                   mm_cache_ro_dir() ? mm_cache_ro_dir() : "no image directory");
       }
       goto compiled;
    fail_ctx:

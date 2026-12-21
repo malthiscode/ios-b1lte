@@ -325,6 +325,33 @@ test_device_buffers(void)
    CHECK(vok && cached && mm_compile_air(mdev, v0, f0, NULL, &layout, NULL, &again) && mdev->cache_hits == hits + 1 &&
             again.table_ubo == vsh.table_ubo && again.device_buffers == vsh.device_buffers,
          "the cached binary's trailer keeps the table and the buffers: %s", mm_last_error());
+   /* the image's read-only directory (mm_cache_ro_dir): another process, its own cache empty, finds both entries there
+    * and compiles nothing; its own directory gets no copies */
+   if (vok && fok && cached) {
+      char rw[] = "/tmp/mm-ro-XXXXXX", ro[600];
+      snprintf(ro, sizeof(ro), "%s/mali-metal", cdir);
+      if (mkdtemp(rw)) {
+         struct mm_device *other = mm_device_new(&fg->gpu);
+         mm_device_set_cache(other, rw);
+         mm_cache_ro_override(ro);
+         struct mm_shader v2, f2;
+         struct pan_varying_layout layout2;
+         const bool both = mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v2) &&
+                           mm_compile_air(other, f0, v0, &layout2, NULL, rts, &f2);
+         CHECK(both && other->ro_hits == 2 && other->air_compiles == 0 && v2.table_ubo == vsh.table_ubo &&
+                  f2.device_buffers == fsh.device_buffers,
+               "a process with an empty cache takes both shaders from the image's read-only directory (%u found there, "
+               "%u compiled): %s", other->ro_hits, other->air_compiles, mm_last_error());
+         mm_cache_ro_override(NULL);
+         struct mm_shader v3;
+         CHECK(mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v3) && other->ro_hits == 2,
+               "an entry read once is the process's own after that (no second read of the image)");
+         mm_device_destroy(other);
+         char cmd[96];
+         snprintf(cmd, sizeof(cmd), "rm -rf %s", rw);
+         CHECK(system(cmd) == 0, "the second cache directory removed");
+      }
+   }
    /* a device buffer declared and never read: no table (QuartzCore's fixed_frag_lph_cph; a "broken trailer" else) */
    struct mm_air_library *ul = mm_air_library_new(mm_devbuf_unused_fs_bc, mm_devbuf_unused_fs_bc_size, true);
    struct mm_air_function *uf = ul ? mm_air_function_new(ul, "mm_devbuf_unused_fs") : NULL;

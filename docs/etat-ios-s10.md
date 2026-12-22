@@ -1,6 +1,7 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 14 h 45. Image sur le téléphone : `boot-hw10`.
+Mis à jour le 22 décembre 2026, 15 h 10. Image sur le téléphone : `boot-hw11`, qui a planté après 11 minutes.
+Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Signe | Sens |
@@ -14,14 +15,15 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Chantier | But | État |
 |---|---|---|
-| Mémoire du GPU | ne plus refuser de mémoire aux dessins : éléments manquants, sans doute le fond d'écran | 🔄 priorité GPU |
-| Garder les données après un redémarrage | réglages, Wi-Fi, appairages, photos, icônes et shaders conservés | 🔄 test d'écriture dans `boot-hw10` |
-| Safari et Wi-Fi | ouvrir des pages, tester vraiment le Wi-Fi | 🔄 correction de Safari installée, à tester |
-| Écran de verrouillage | horloge visible, fond d'écran dès le démarrage | 🔄 toujours absents dans `boot-hw9` |
+| Plantage de `boot-hw11` | le GPU lit une image déjà libérée, puis les adresses mémoire du noyau s'épuisent | 🔄 priorité absolue, causes trouvées |
+| Garder les données après un redémarrage | réglages, Wi-Fi, appairages, photos, icônes et shaders conservés | 🔄 test d'écriture réussi, données relues après redémarrage ; volume réel en préparation |
+| Wi-Fi et Réglages | fenêtre du mot de passe rapide, connexion automatique, icônes blanches | 🔄 Réglages se bloque 5 fois 10 s à l'ouverture de la page Wi-Fi |
+| Écran de verrouillage | horloge visible, fond d'écran dès le démarrage | 🔄 à revoir dans la prochaine image |
 | Shaders | ne plus rien compiler pendant l'usage | 🔄 les générer sur le Mac plutôt que les récolter sur le téléphone |
-| Dictaphone | des enregistrements qui se relisent | 🔄 le son arrive à iOS, le fichier est vide |
+| Batterie et heure | niveau affiché, heure juste sans internet | 🔄 pilote écrit, dans la prochaine image |
 | Appareil photo | reprendre celui de l'ancien noyau | pilote écrit, premier essai à faire |
-| Vidéo matérielle, modem, capteurs, batterie | savoir ce qui est faisable, et comment | recherche finie, rien d'écrit encore |
+| Photos | ne plus se fermer à l'ouverture | 🔄 une image de taille nulle provoque l'arrêt |
+| Vidéo matérielle, modem, capteurs | savoir ce qui est faisable, et comment | recherche finie, rien d'écrit encore |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
@@ -38,7 +40,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Horloge interne | ✅ | iOS la lit à 24 MHz depuis `boot-hw9` ; avant, des attentes ne duraient rien |
 | Garder ses données après un redémarrage | 🔄 | réglages, photos, icônes et shaders sont encore en mémoire vive, donc perdus |
 | Vraie veille écran éteint | ⬜ | |
-| Batterie : niveau affiché | ⬜ | un des prochains chantiers rapides, en lecture seule |
+| Batterie : niveau affiché | 🔄 | pilote écrit, jamais essayé |
 | Code de verrouillage | ⬜ | |
 
 ### Écran et graphismes
@@ -60,7 +62,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Wi-Fi : trouver et rejoindre un réseau | 🟡 | marche (ouverts et WPA2), mais peine encore à se connecter |
+| Wi-Fi : trouver et rejoindre un réseau | 🟡 | connexion rapide une fois le mot de passe tapé ; la fenêtre du mot de passe tarde, pas de connexion automatique |
 | Wi-Fi : internet | ✅ | 24 Mo reçus et l'heure réglée par le réseau, d'après le journal |
 | Wi-Fi : tenue et débit | 🟡 | des paquets perdus à l'envoi pendant un gros téléchargement |
 | Wi-Fi : réseaux WPA3 seulement | ⬜ | refusés |
@@ -79,7 +81,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Haut-parleur | ✅ | sons du système |
 | Clic du clavier | ⬜ | muet, cause inconnue |
 | Micro | ✅ | la courbe suit la voix |
-| Enregistrer dans Dictaphone | 🟡 | le fichier est vide à la relecture |
+| Enregistrer dans Dictaphone | ✅ | enregistre et relit ; perdu au redémarrage |
 | Vibrations | ✅ | |
 
 ### Photo et vidéo
@@ -89,7 +91,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Caméra arrière | 🔄 | pilote écrit, jamais essayé sur ce port |
 | Autres caméras | ⬜ | téléobjectif et grand-angle répondaient sur l'ancien noyau |
 | Lampe torche | 🟡 | allumer, éteindre et régler l'intensité marchent ; le panneau est lent et incomplet au début |
-| Décodage vidéo matériel | ⬜ | faisable d'après un pilote qui marche sur le Galaxy S9 |
+| Décodage vidéo matériel | ⬜ | les vidéos sont décodées par le processeur ; faisable d'après un pilote qui marche sur le Galaxy S9 |
 
 ### Boutons, capteurs et prises
 
@@ -109,9 +111,11 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Réglages | 🔄 | se figeait ; l'horloge corrigée devrait l'arranger, à confirmer |
-| Safari | 🔄 | correction installée depuis `boot-hw7`, à tester |
-| Safari dessiné par le GPU | ⬜ | après la correction du plantage |
+| Réglages | 🔄 | se fige à l'ouverture de la page Wi-Fi ; des icônes restent blanches |
+| Photos | 🔄 | se ferme dès l'ouverture |
+| News | 🟡 | présente, mais cachée hors États-Unis, Royaume-Uni, Australie et Canada (très probable) |
+| Safari | ✅ | Google s'affiche |
+| Safari dessiné par le GPU | ✅ | vu dans le journal du 22 décembre |
 | Météo, Bourse | 🟡 | s'ouvrent, contenu pas vérifié |
 | App Store et compte Apple | ⬜ | pas essayés sur ce port |
 

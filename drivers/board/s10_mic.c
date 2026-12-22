@@ -40,6 +40,7 @@
 #include "board.h"
 #include "log.h"
 #include "time.h"
+#include "s10_acpm.h"
 #include "s10_mic_calc.h"
 
 static LCK_GRP_DECLARE(s10_mic_group, "s10-mic");
@@ -64,121 +65,26 @@ bits(volatile uint8_t *base, uint32_t offset, uint32_t mask, uint32_t value)
 	wr(base, offset, (rd(base, offset) & ~mask) | value);
 }
 
-/* ---- the PMIC, through the APM (B2LACPM.h, B2LCPU.cpp's b2l_acpm_xfer and b2l_pmic_rw) --------------------------- */
+/* ---- the PMIC, through the APM (s10_acpm.h) ------------------------------------------------------------------------ */
 
-#define ACPM_MBOX_PA    0x15900000ULL
-#define ACPM_SRAM_PA    0x02039000ULL
-#define ACPM_SRAM_SIZE  0x30000u
-#define ACPM_INITDATA   0x7000u
-#define ACPM_PMIC_CH    2u                      /* the device tree's acpm-ipc-channel; the clocks have channel 5 (mali.c) */
-#define ACPM_INTGR0     0x08u
-#define ACPM_INTCR1     0x20u
 #define PMIC_TYPE       1u                      /* the S2MPS19's PMIC block */
 #define PMIC_L18CTRL    0x57u                   /* LDO18M: enable [7:6], 700 mV + 12.5 mV a step [5:0] */
 #define PMIC_L18_ON     0xc0u
 #define PMIC_L18_1V2    40u
 
-static struct {
-	volatile uint8_t *sram, *mbox;
-	uint32_t id, elem, len, seq;
-	uint32_t tx_base, tx_front, tx_rear, rx_base, rx_front, rx_rear;
-} acpm;
-
-static bool
-acpm_in(uint32_t offset, uint32_t bytes)
-{
-	return offset < ACPM_SRAM_SIZE && bytes <= ACPM_SRAM_SIZE - offset && (offset & 3) == 0;
-}
-
-static bool
-acpm_open(void)
-{
-	uint32_t channels, count, c;
-
-	acpm.sram = (volatile uint8_t *)ml_io_map(ACPM_SRAM_PA, ACPM_SRAM_SIZE);
-	acpm.mbox = (volatile uint8_t *)ml_io_map(ACPM_MBOX_PA, 0x1000);
-	if (acpm.sram == NULL || acpm.mbox == NULL) {
-		return false;
-	}
-	channels = rd(acpm.sram, ACPM_INITDATA + 8);
-	count = rd(acpm.sram, ACPM_INITDATA + 24);
-	if (count <= ACPM_PMIC_CH || count > 32 || !acpm_in(channels, 72 * count)) {
-		return false;
-	}
-	c = channels + 72 * ACPM_PMIC_CH;
-	acpm.id = rd(acpm.sram, c);
-	acpm.tx_rear = rd(acpm.sram, c + 16);
-	acpm.tx_front = rd(acpm.sram, c + 20);
-	acpm.tx_base = rd(acpm.sram, c + 24);
-	acpm.rx_rear = rd(acpm.sram, c + 40);
-	acpm.rx_front = rd(acpm.sram, c + 44);
-	acpm.rx_base = rd(acpm.sram, c + 48);
-	acpm.len = rd(acpm.sram, c + 52);
-	acpm.elem = rd(acpm.sram, c + 56);
-	if (acpm.id >= 16 || acpm.elem < 16 || acpm.elem > 64 || (acpm.elem & 3) || acpm.len < 2 || acpm.len > 64 ||
-	    !acpm_in(acpm.tx_rear, 4) || !acpm_in(acpm.tx_front, 4) || !acpm_in(acpm.tx_base, acpm.elem * acpm.len) ||
-	    !acpm_in(acpm.rx_rear, 4) || !acpm_in(acpm.rx_front, 4) || !acpm_in(acpm.rx_base, acpm.elem * acpm.len)) {
-		return false;
-	}
-	/* (replies the bootloader left are dropped: one could carry a number of ours) */
-	if (rd(acpm.sram, acpm.rx_front) < acpm.len) {
-		wr(acpm.sram, acpm.rx_rear, rd(acpm.sram, acpm.rx_front));
-	}
-	return true;
-}
+static struct s10_acpm acpm;
 
 /* One register of the PMIC read (write false: into *value) or written; 0, or below 0 when the APM does not answer. */
 static int
 pmic(uint32_t reg, bool write, uint8_t *value)
 {
-	uint32_t front = rd(acpm.sram, acpm.tx_front), next = front + 1 == acpm.len ? 0 : front + 1, slot;
-	uint64_t until = now_us() + 15000;
-	uint32_t command[2] = { PMIC_TYPE << 8 | reg, (write ? 1u : 0u) | (uint32_t)*value << 8 };
+	uint32_t answer[3];
+	int error = s10_acpm_pmic(&acpm, PMIC_TYPE, reg, write ? S10_PMIC_WRITE : S10_PMIC_READ, *value, answer);
 
-	if (front >= acpm.len) {
-		return -1;
+	if (error == 0 && !write) {
+		*value = (uint8_t)(answer[0] >> 8);
 	}
-	while (next == rd(acpm.sram, acpm.tx_rear)) {
-		if (now_us() > until) {
-			return -2;
-		}
-		sleep_us(10);
-	}
-	acpm.seq = acpm.seq >= 63 ? 1 : acpm.seq + 1;
-	command[0] |= acpm.seq << 16;
-	slot = acpm.tx_base + acpm.elem * front;
-	for (uint32_t i = 0; i < acpm.elem / 4; i++) {
-		wr(acpm.sram, slot + 4 * i, i < 2 ? command[i] : 0);
-	}
-	wr(acpm.sram, acpm.tx_front, next);
-	wr(acpm.mbox, ACPM_INTGR0, (1u << acpm.id) << 16);
-	for (until = now_us() + 50000; now_us() < until; sleep_us(10)) {
-		uint32_t got = rd(acpm.sram, acpm.rx_front), taken = rd(acpm.sram, acpm.rx_rear);
-
-		if (got >= acpm.len || taken >= acpm.len) {
-			return -3;
-		}
-		for (uint32_t i = taken; i != got; i = (i + 1) % acpm.len) {
-			uint32_t at = acpm.rx_base + acpm.elem * i, answer;
-
-			if (((rd(acpm.sram, at) >> 16) & 0x3f) != acpm.seq) {
-				continue;
-			}
-			answer = rd(acpm.sram, at + 4);
-			wr(acpm.sram, acpm.rx_rear, (i + 1) % acpm.len);        /* (older ones, late, go with it) */
-			if (rd(acpm.sram, acpm.rx_front) == (i + 1) % acpm.len) {
-				wr(acpm.mbox, ACPM_INTCR1, 1u << acpm.id);
-			}
-			if ((answer >> 24) != 0) {
-				return -5;
-			}
-			if (!write) {
-				*value = (uint8_t)(answer >> 8);
-			}
-			return 0;
-		}
-	}
-	return -4;
+	return error;
 }
 
 /* ---- the codec's SPI, by hand: mode 0, the most significant bit first --------------------------------------------- */
@@ -628,7 +534,7 @@ s10_mic_thread(__unused void *arg, __unused wait_result_t wr_)
 	(void)PE_parse_boot_argn("s10_mic_stage", &stage, sizeof(stage));
 	peric = (volatile uint8_t *)ml_io_map(PERIC0_PIN_PA, 0x1000);
 	pmu = (volatile uint8_t *)ml_io_map(PMU_PA, 0x3000);
-	if (peric == NULL || pmu == NULL || !acpm_open()) {
+	if (peric == NULL || pmu == NULL || !s10_acpm_open(&acpm)) {
 		hakios_say("s10_mic: the registers or the APM's channel are not there: no microphone\n");
 		return;
 	}

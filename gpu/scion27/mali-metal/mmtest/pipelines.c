@@ -958,7 +958,7 @@ replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
 }
 
 static int
-sweep_functions(NmbLibrary *lib)
+sweep_functions(NmbDevice *dev, NmbLibrary *lib)
 {
    const uint32_t n = mmd_library_function_count(lib);
    unsigned made[4] = {0}, refused = 0, failed = 0;
@@ -968,6 +968,14 @@ sweep_functions(NmbLibrary *lib)
       mmd_library_function_name(lib, i, name, sizeof(name));
       const double t0 = now_ms();
       NmbFunction *fn = mmd_function_new(lib, name);
+      if (fn && mmd_function_type(fn) == 3) { /* a kernel is its whole pipeline: compiled here */
+         NmbComputePipeline *cp = mmd_compute_pipeline_new(dev, fn);
+         if (!cp) {
+            mmd_function_release(fn);
+            fn = NULL;
+         }
+         mmd_compute_pipeline_release(cp);
+      }
       total += now_ms() - t0;
       if (getenv("MM_PIPELINES_LIST"))
          printf("%llu %s\n", fn ? (unsigned long long)mmd_function_type(fn) : 0ull, name);
@@ -1031,7 +1039,7 @@ main(int argc, char **argv)
       rc = replay_journal(dev, lib, text);
       free(text);
    } else {
-      rc = sweep_functions(lib);
+      rc = sweep_functions(dev, lib);
    }
    if (cache && *cache) {
       struct NmbShaderCacheStats c;

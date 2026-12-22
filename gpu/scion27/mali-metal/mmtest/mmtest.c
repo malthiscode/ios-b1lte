@@ -1036,6 +1036,75 @@ cmd_depth(NmbDevice *dev, NmbQueue *q, uint32_t w, uint32_t h, bool fake)
    return f || (!fake && bad);
 }
 
+/* Kernels that write textures (shaders/mm_texw.metal, compiled by Apple's metal): a BGRA8 fill, a copy of it into
+ * RGBA16Float and of that into RGBA8, and an R32Uint texture read and written in place twice, all in one encoder. */
+static int
+cmd_texw(NmbDevice *dev, NmbQueue *q, uint32_t w, uint32_t h, const char *lib, bool fake)
+{
+   static const char *const names[3] = {"texw_fill", "texw_copy", "texw_add"};
+   static const uint64_t formats[4] = {80 /* BGRA8 */, 115 /* RGBA16Float */, FMT_RGBA8, 53 /* R32Uint */};
+   static const struct { unsigned kernel; int in, out; } steps[5] = {{0, -1, 0}, {1, 0, 1}, {1, 1, 2}, {2, -1, 3}, {2, -1, 3}};
+   const uint64_t region[6] = {0, 0, 0, w, h, 1}, grid[3] = {(w + 7) / 8, (h + 7) / 8, 1}, group[3] = {8, 8, 1};
+   NmbComputePipeline *cp[3] = {NULL};
+   NmbTexture *tex[4] = {NULL};
+   uint32_t *px = calloc((size_t)w * h, 4);
+   unsigned bad[2] = {0};
+   int f = !px;
+   FILE *in = fopen(lib, "rb");
+   static char bytes[65536];
+   const size_t size = in ? fread(bytes, 1, sizeof(bytes), in) : 0;
+   if (in)
+      fclose(in);
+   NmbLibrary *l = size ? mmd_library_new(dev, bytes, size, false) : NULL;
+   for (unsigned i = 0; i < 3 && l; i++) {
+      NmbFunction *fn = mmd_function_new(l, names[i]);
+      cp[i] = fn ? mmd_compute_pipeline_new(dev, fn) : NULL;
+      if (!cp[i])
+         fprintf(stderr, "mali-metal: %s: %s\n", names[i], mmd_last_error());
+      f |= !cp[i];
+      mmd_function_release(fn);
+   }
+   for (unsigned i = 0; i < 4; i++) {
+      const struct NmbTextureDescriptor td = {.type = 2, .format = formats[i], .width = w, .height = h, .levels = 1,
+                                              .samples = 1, .usage = 3};
+      f |= !(tex[i] = mmd_texture_new(dev, &td));
+   }
+   f = f || !l || !mmd_texture_replace(tex[3], region, 0, 0, px, 4 * w, 0, 4ull * w * h);
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   NmbEncoder *enc = f ? NULL : mmd_compute_encoder_new(cb);
+   f = f || !enc;
+   for (unsigned i = 0; i < 5 && !f; i++) {
+      static const unsigned slot[3] = {0, 3, 1};
+      f = !mmd_compute_set_pipeline(enc, cp[steps[i].kernel]) ||
+          (steps[i].in >= 0 && !mmd_encoder_set_texture(enc, 0, tex[steps[i].in], 0)) ||
+          !mmd_encoder_set_texture(enc, 0, tex[steps[i].out], slot[steps[i].kernel]) ||
+          !mmd_compute_dispatch(enc, grid, group, false);
+   }
+   f = f || !mmd_encoder_end(enc);
+   if (f)
+      fprintf(stderr, "mali-metal: texw: %s\n", mmd_last_error());
+   else
+      f = run(cb);
+   for (unsigned k = 0; k < 2 && !f; k++) {
+      f = !mmd_texture_get_bytes(tex[2 + k], px, 4 * w, 0, 4ull * w * h, region, 0, 0);
+      for (uint32_t y = 0; y < h && !f; y++)
+         for (uint32_t x = 0; x < w; x++) /* two bgra copies: red is red again in RGBA8 */
+            bad[k] += px[y * w + x] !=
+                      (k ? 2 * (y * w + x) : 0xff000000u | ((x ^ y) & 255) << 16 | (y & 255) << 8 | (x & 255));
+   }
+   printf("mali-metal: texw %ux%u: %u pixels differ written and copied, %u read and written in place, faults %d%s\n", w, h,
+          bad[0], bad[1], f, fake ? " (fake GPU: nothing executes)" : "");
+   drm_report(dev, fake);
+   mmd_command_buffer_release(cb);
+   for (unsigned i = 0; i < 3; i++)
+      mmd_compute_pipeline_release(cp[i]);
+   for (unsigned i = 0; i < 4; i++)
+      mmd_texture_release(tex[i]);
+   mmd_library_release(l);
+   free(px);
+   return f || (!fake && (bad[0] || bad[1]));
+}
+
 static int
 usage(void)
 {
@@ -1045,6 +1114,7 @@ usage(void)
                    "       mmtest [--backend panfrost|fake] [--verbose] [--target buffer|texture] [--cache DIR] [--builtin|--m2|--hole]\n"
                    "              triangle W H [out.bgra]\n"
                    "       mmtest [--backend panfrost|fake] [--verbose] [--target buffer|texture] features|depth W H\n"
+                   "       mmtest [--backend panfrost|fake] [--verbose] texw W H mm_texw.metallib\n"
                    "       mmtest --reference triangle W H out.bgra\n"
                    "       mmtest [--backend panfrost|fake] [--target buffer|texture] stress W H PASSES [MAXDRAWS [IDLE_US\n"
                    "              [TRIM_EVERY [SEED]]]] (defaults 300 2000 8 1)\n"
@@ -1139,6 +1209,8 @@ main(int argc, char **argv)
       rc = cmd_features(dev, q, w, h, fake);
    } else if (strcmp(cmd, "depth") == 0 && left == 2 && dims(argv[i], argv[i + 1], &w, &h)) {
       rc = cmd_depth(dev, q, w, h, fake);
+   } else if (strcmp(cmd, "texw") == 0 && left == 3 && dims(argv[i], argv[i + 1], &w, &h)) {
+      rc = cmd_texw(dev, q, w, h, argv[i + 2], fake);
    } else {
       rc = usage();
    }

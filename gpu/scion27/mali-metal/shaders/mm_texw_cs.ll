@@ -1,4 +1,4 @@
-; mm_texw_cs: a kernel that writes a texture, which mali-metal refuses by name (v6 attribute images).
+; mm_texw_cs: a kernel that writes a texture (an attribute image).
 ; hakios-metal/tools/kernels/tex_fill.ll (ours, MIT), its function renamed; its own notes follow.
 ;
 ; tex_fill, the AIR side: a kernel that only WRITES a texture, written as the

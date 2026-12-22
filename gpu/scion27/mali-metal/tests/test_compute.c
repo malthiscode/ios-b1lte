@@ -249,15 +249,14 @@ test_compute_abi(void)
    NmbComputePipeline *sp = pipeline_of(dev, mm_sample_cs_bc, mm_sample_cs_bc_size, "mm_sample_cs");
    CHECK(sp && cs_refusal.calls == 0, "mm_sample_cs (a texture and a sampler): %s", mmd_last_error());
 
-   CHECK(!pipeline_of(dev, mm_texw_cs_bc, mm_texw_cs_bc_size, "mm_texw_cs") && cs_refusal.calls == 1 &&
-            !strcmp(cs_refusal.call, "compute_pipeline_new") && strstr(cs_refusal.reason, "texture writes"),
-         "a kernel that writes a texture is refused by name: %s", cs_refusal.reason);
-   CHECK(!pipeline_of(dev, mm_ballot_cs_bc, mm_ballot_cs_bc_size, "mm_ballot_cs") && cs_refusal.calls == 2 &&
+   NmbComputePipeline *wp = pipeline_of(dev, mm_texw_cs_bc, mm_texw_cs_bc_size, "mm_texw_cs");
+   CHECK(wp && cs_refusal.calls == 0, "mm_texw_cs (a texture it writes): %s", mmd_last_error());
+   CHECK(!pipeline_of(dev, mm_ballot_cs_bc, mm_ballot_cs_bc_size, "mm_ballot_cs") && cs_refusal.calls == 1 &&
             strstr(cs_refusal.reason, "SIMD-group"),
          "a SIMD-group function is refused by name: %s", cs_refusal.reason);
    NmbLibrary *vl = mmd_library_new(dev, mm_tri_vs_bc, mm_tri_vs_bc_size, true);
    NmbFunction *vf = vl ? mmd_function_new(vl, "mm_tri_vs") : NULL;
-   CHECK(vf && !mmd_compute_pipeline_new(dev, vf) && cs_refusal.calls == 3 && strstr(cs_refusal.reason, "not a kernel"),
+   CHECK(vf && !mmd_compute_pipeline_new(dev, vf) && cs_refusal.calls == 2 && strstr(cs_refusal.reason, "not a kernel"),
          "a vertex function is not a kernel: %s", cs_refusal.reason);
    mmd_function_release(vf);
    mmd_library_release(vl);
@@ -268,7 +267,7 @@ test_compute_abi(void)
    CHECK(cp64 && mmd_compute_pipeline_max_threads(cp64) == 64, "maxTotalThreadsPerThreadgroup 64: %s",
          mmd_last_error());
    desc.indirect = 1;
-   CHECK(!mmd_compute_pipeline_new_with_descriptor(dev, &desc, NULL) && cs_refusal.calls == 4 &&
+   CHECK(!mmd_compute_pipeline_new_with_descriptor(dev, &desc, NULL) && cs_refusal.calls == 3 &&
             strstr(cs_refusal.reason, "indirect command buffers"),
          "indirect command buffers refused by name");
    NmbBinaryArchive *ar = mmd_binary_archive_new(dev, NULL);
@@ -277,7 +276,7 @@ test_compute_abi(void)
    const uint64_t w0[10] = {0};
    uint64_t w[10];
    memcpy(w, w0, sizeof(w));
-   CHECK(mmd_device_work_stats(dev, w) && w[0] >= 5 && w[4] >= 3, "work stats count compute pipelines (%llu made, %llu "
+   CHECK(mmd_device_work_stats(dev, w) && w[0] >= 5 && w[4] >= 2, "work stats count compute pipelines (%llu made, %llu "
          "failed)", (unsigned long long)w[0], (unsigned long long)w[4]);
 
    /* a command buffer: a compute pass of two dispatches, then one of the sampling kernel */
@@ -326,6 +325,61 @@ test_compute_abi(void)
       free(text);
    }
    mmd_command_buffer_release(cb);
+
+   /* a texture written, written again, then sampled in one encoder: the last dispatch gets a pass of its own */
+   struct NmbTextureDescriptor wd = {.type = 2, .format = 73 /* RGBA8Uint */, .width = 24, .height = 8, .levels = 1,
+                                     .samples = 1, .usage = 3};
+   NmbTexture *wt = mmd_texture_new(dev, &wd);
+   cb = mmd_command_buffer_new(q);
+   e = mmd_compute_encoder_new(cb);
+   const uint64_t t248[3] = {24, 8, 1};
+   CHECK(e && mmd_compute_set_pipeline(e, wp) && mmd_encoder_set_texture(e, 0, wt, 0) &&
+            mmd_encoder_set_bytes(e, 0, &c, 4, 0) && mmd_compute_dispatch(e, t248, l8, true) &&
+            mmd_encoder_set_texture(e, 0, NULL, 0) && mmd_compute_dispatch(e, t248, l8, true),
+         "a kernel writes a texture, then none: %s", mmd_last_error());
+   CHECK(mmd_compute_set_pipeline(e, sp) && mmd_encoder_set_texture(e, 0, wt, 0) &&
+            mmd_encoder_set_sampler(e, 0, smp, 0) && mmd_encoder_set_buffer(e, 0, out, 0, 0) &&
+            mmd_compute_dispatch(e, t88, l44, true) && mmd_encoder_end(e),
+         "and the sampling kernel reads it: %s", mmd_last_error());
+   const unsigned wsubs = f->nr_submits;
+   CHECK(mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 && f->nr_submits == wsubs + 2,
+         "written then sampled: two submissions (%u)", f->nr_submits - wsubs);
+   if (f->nr_submits > wsubs) {
+      char *text = NULL;
+      CHECK(mm_test_decode(f, f->submits[wsubs].vtc_jc, &text), "pandecode of the writes:\n%s", text ? text : "");
+      if (text && getenv("MM_TEST_DUMP"))
+         mm_test_dump("texw", text);
+      free(text);
+      const void *job = cpu_of(f, f->submits[wsubs].vtc_jc, pan_size(COMPUTE_JOB));
+      pan_section_unpack(job, COMPUTE_JOB, HEADER, hdr);
+      for (unsigned i = 0; i < 2; i++) {
+         if (i)
+            job = cpu_of(f, hdr.next, pan_size(COMPUTE_JOB));
+         pan_section_unpack(job, COMPUTE_JOB, DRAW, draw);
+         const struct mali_attribute_packed *at = cpu_of(f, draw.attributes, pan_size(ATTRIBUTE));
+         const struct mali_attribute_buffer_packed *ab =
+            cpu_of(f, draw.attribute_buffers, 3 * pan_size(ATTRIBUTE_BUFFER));
+         if (!at || !ab) {
+            CHECK(false, "dispatch %u has its attribute records", i);
+            continue;
+         }
+         pan_unpack(at, ATTRIBUTE, a);
+         pan_unpack(&ab[0], ATTRIBUTE_BUFFER, b);
+         struct mali_attribute_buffer_continuation_3d_packed dims;
+         memcpy(&dims, &ab[1], sizeof(dims));
+         pan_unpack(&dims, ATTRIBUTE_BUFFER_CONTINUATION_3D, d3);
+         CHECK(i ? b.pointer == 0 && b.size == 0
+                 : a.buffer_index == 0 && !a.offset_enable &&
+                      a.format == GENX(pan_format_from_pipe_format)(PIPE_FORMAT_R8G8B8A8_UINT)->hw &&
+                      b.type == MALI_ATTRIBUTE_TYPE_3D_LINEAR && b.pointer && b.stride == 4 && d3.s_dimension == 24 &&
+                      d3.t_dimension == 8 && d3.r_dimension == 1 && d3.row_stride >= 96 &&
+                      b.size == d3.row_stride * 8,
+               "dispatch %u: %s", i, i ? "an unbound texture has a record of no bytes" : "the texture's records");
+      }
+   }
+   mmd_command_buffer_release(cb);
+   mmd_texture_release(wt);
+   mmd_compute_pipeline_release(wp);
 
    mmd_sampler_release(smp);
    mmd_texture_release(tex);

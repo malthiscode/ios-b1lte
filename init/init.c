@@ -1064,7 +1064,6 @@ static int host_rtc_offset_known;
 #define IMAGE_ID_KEPT   "/private/var/db/hakios-image-id"
 #define LS_DAEMONS      "/private/var/mobile/Containers/Data/InternalDaemon"
 /* the Mali driver that made the shader cache kept on the volume, and that cache (one directory a user) */
-#define DRIVER          "/lib/HakiosMetal.bundle/libmali_metal.dylib"
 #define DRIVER_KEPT     "/private/var/db/hakios-driver-id"
 #define SHADER_CACHE    "/private/var/local/m2v-cache"
 #define DRIVER_REFUSED  "/private/var/local/mtl2-native-refused"        /* the programs the driver refused */
@@ -1256,16 +1255,21 @@ remove_tree(const char *path, int depth)
 /*
  * What the volume on the flash must not bring into this boot, as var_store leaves it out of the store (its SKIP, which
  * says why): the widgets' state, with which SpringBoard stood at the boot logo, and the trash launchd's boot task fills
- * at every boot. And the shaders another driver compiled: its cache's keys do not name the driver's build.
+ * at every boot. The programs the driver refused: a mark stays after a power cut in a program's first seconds, and sends
+ * it to the slow driver for good. And the shaders another build of any of the graphics libraries compiled: the caches'
+ * keys do not name the build.
  */
 static void
 drop_stale_var(void)
 {
 	static const char *const stale[] = { "/private/var/mobile/Library/chronod", "/private/var/dirs_cleaner",
-		                             "/private/var/mobile/dirs_cleaner" };
+		                             "/private/var/mobile/dirs_cleaner", DRIVER_REFUSED };
+	static const char *const drivers[] = { "/lib/HakiosMetal.bundle/libmali_metal.dylib",
+		                               "/lib/HakiosMetal.bundle/StarbiteMetal",
+		                               "/lib/HakiosMetal.bundle/libvulkan_panfrost.dylib" };
 	static unsigned char buf[65536];
 	uint64_t h = 0xcbf29ce484222325ULL, kept = 0;
-	ssize_t n;
+	ssize_t n = 0;
 	int fd;
 
 	for (unsigned i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
@@ -1273,13 +1277,15 @@ drop_stale_var(void)
 			printf("  %s: not removed: %s\n", stale[i], strerror(errno));
 		}
 	}
-	if ((fd = open(in_image(DRIVER), O_RDONLY, 0)) < 0) {
-		return;
+	for (unsigned i = 0; i < sizeof(drivers) / sizeof(drivers[0]) && n == 0; i++) {
+		if ((fd = open(in_image(drivers[i]), O_RDONLY, 0)) < 0) {
+			continue;       /* (an image without this one) */
+		}
+		while ((n = read(fd, buf, sizeof(buf))) > 0) {
+			h = fnv64(buf, (size_t)n, h);
+		}
+		close(fd);
 	}
-	while ((n = read(fd, buf, sizeof(buf))) > 0) {
-		h = fnv64(buf, (size_t)n, h);
-	}
-	close(fd);
 	if ((fd = open(DRIVER_KEPT, O_RDONLY, 0)) >= 0) {
 		if (read(fd, &kept, sizeof(kept)) != (ssize_t)sizeof(kept)) {
 			kept = 0;
@@ -1291,8 +1297,8 @@ drop_stale_var(void)
 		return;
 	}
 	/* (the driver's identity is written once the old shaders are gone: cut short in between, it is done again) */
-	if (!remove_tree(SHADER_CACHE, 0) || !remove_tree(DRIVER_REFUSED, 0)) {
-		printf("  %s, %s: not removed: %s\n", SHADER_CACHE, DRIVER_REFUSED, strerror(errno));
+	if (!remove_tree(SHADER_CACHE, 0)) {
+		printf("  %s: not removed: %s\n", SHADER_CACHE, strerror(errno));
 		return;
 	}
 	printf("  the shader cache begun anew: %s\n", kept == 0 ? "no driver's yet" : "another driver made it");

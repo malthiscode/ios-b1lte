@@ -77,6 +77,7 @@ static void noteFormat(uint32_t format,bool made) {
  if(gFormatCount<8)gFormats[gFormatCount++]=format;
 }
 #include "YCbCrTrace.h"
+#include "SurfaceNote.h"
 #include "YCbCrProbe.h"
 #include "DrawNote.h"
 static NSError *nbError(NSString *why) {
@@ -1495,6 +1496,8 @@ static void scheduled(void *context);
 // After completion (or a refusal): invalidate the CPU's view of GPU-written imported surfaces, then completed handlers, once.
 - (void)finish {
  if(!self.failedLocally)flushSurfaces(_writtenSurfaces);
+ if(sweetSurfNoteOn() && !self.failedLocally)for(id t in _surfaces)
+  if([t isKindOfClass:[NBTexture class]])sweetSurfNote([(NBTexture *)t surface],[(NBTexture *)t pixelFormat],[_writtenSurfaces containsObject:t]);
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  if(_lazyTextures.count){NSArray *lazy=[_lazyTextures allObjects];[_lazyTextures removeAllObjects];[NBTexture lazySurfacesDone:lazy];}[_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_resourceOwners removeAllObjects];

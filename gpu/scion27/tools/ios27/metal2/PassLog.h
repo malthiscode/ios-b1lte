@@ -3,7 +3,7 @@
 // one console line per encoder, for a few command buffers at a time while the process is animating.
 //
 // A window opens at a command buffer's creation when S seconds have passed since the last one and the process committed at least
-// SWEET_MTL2_PASSLOG_RATE command buffers (default 6) in the last 250 ms, i.e. while something moves; it covers the next
+// SWEET_MTL2_PASSLOG_RATE command buffers (default 6; 0: none needed) in the last 250 ms, i.e. while something moves; it covers the next
 // SWEET_MTL2_PASSLOG_CBS command buffers (default 4). At most SWEET_MTL2_PASSLOG_LINES lines a process (default 3000).
 // Lines (MTL2[pid name]: PL ...), numbers as Metal gives them (pixel formats are MTLPixelFormat values):
 //   PL w<window> c<cb> e<n> R <rt w>x<h> s<samples> | c<i> <w>x<h> f<fmt> <flags> L<load>S<store> ... | dr<draws> vx<vertices> sc<kpx> |
@@ -52,7 +52,7 @@ static uint64_t passLogNowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1
 static bool passLogOn() {
  if(gPassLogEvery<0) {
   const char *e=getenv("SWEET_MTL2_PASSLOG");int v=e?atoi(e):0;gPassLogEvery=v>0?(v>600?600:v):0;
-  if((e=getenv("SWEET_MTL2_PASSLOG_RATE")) && atoi(e)>0)gPassLogRate=(unsigned)atoi(e);
+  if((e=getenv("SWEET_MTL2_PASSLOG_RATE")) && *e>='0' && *e<='9')gPassLogRate=(unsigned)atoi(e);
   if((e=getenv("SWEET_MTL2_PASSLOG_CBS")) && atoi(e)>0)gPassLogCbs=(unsigned)atoi(e)>32?32:(unsigned)atoi(e);
   if((e=getenv("SWEET_MTL2_PASSLOG_LINES")) && atoi(e)>0)gPassLogLines=(unsigned)atoi(e);
   if(gPassLogEvery){char t[160];snprintf(t,sizeof t,"PL on: a window every %d s at %u commits in 250 ms, %u command buffers each, %u lines at most",

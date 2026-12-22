@@ -1372,6 +1372,8 @@ static const struct {
  * jobs. One address space (0) for everyone, and one job at a time -- simple, and enough to see Mesa draw; overlapping
  * jobs and per-client address spaces come after.
  */
+#define MMU_INT_RAWSTAT     0x2000
+#define MMU_INT_CLEAR       0x2004
 static LCK_GRP_DECLARE(mali_lock_group, "hakios-mali");
 static LCK_MTX_DECLARE(mali_lock, &mali_lock_group);
 /*
@@ -1394,6 +1396,13 @@ extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
 static uint32_t mali_nap_us = 50;       /* boot-arg mali_nap_us (10 to 1000) */
 static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
 
+/* A job stands still at an address the tables do not have until the GPU is reset: seen here, it is over at once. */
+static bool
+mmu_faulted(void)
+{
+	return rd(mali, MMU_INT_RAWSTAT) != 0;
+}
+
 static bool
 wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 {
@@ -1412,6 +1421,9 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 		if ((rd(mali, at) & mask) == want) {
 			ends_slept++;
 			return true;
+		}
+		if (mmu_faulted()) {
+			return false;
 		}
 		uint64_t nap;
 
@@ -1502,8 +1514,6 @@ sysctl_mali_irq SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios, OID_AUTO, mali_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     sysctl_mali_irq, "I", "B1L-0385: a job's end: 0 polled, 1 polled then interrupt, 2 interrupt");
 
-#define MMU_INT_RAWSTAT     0x2000
-#define MMU_INT_CLEAR       0x2004
 #define AS_LOCKADDR_LO      0x10
 #define AS_LOCKADDR_HI      0x14
 #define AS_COMMAND_LOCK     2
@@ -1863,6 +1873,7 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 	lck_mtx_lock(&mali_job_lock);
 	lck_mtx_lock(&mali_lock);
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
+	wr(mali, MMU_INT_CLEAR, 0xffffffffu);   /* what wait_job sees is this job's */
 	if (mali_irq != 0) {
 		wr(mali, JOB_INT_MASK, (1u << slot) | (1u << (slot + 16)));   /* B1L-0385: its end raises INTID 320 */
 	}
@@ -1874,7 +1885,7 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 	wr(mali, js + JS_COMMAND_NEXT, 1);
 	lck_mtx_unlock(&mali_lock);
 	finished = wait_job(JOB_INT_RAWSTAT, (1u << slot) | (1u << (slot + 16)), 1u << slot, 1000);
-	if (!finished && (rd(mali, JOB_INT_RAWSTAT) & (1u << (slot + 16))) == 0) {
+	if (!finished && (rd(mali, JOB_INT_RAWSTAT) & (1u << (slot + 16))) == 0 && !mmu_faulted()) {
 		printf("mali: job %#llx on slot %u still runs after 1 s: status %#x, head %#x tail %#x, GPU status %#x, L2 %#x "
 		    "shaders %#x tiler %#x ready; G3D %u kHz when it began, %u now, %u changes since\n", chain, slot,
 		    rd(mali, js + JS_STATUS), rd(mali, js + JS_HEAD_LO), rd(mali, js + JS_TAIL_LO), rd(mali, GPU_STATUS),

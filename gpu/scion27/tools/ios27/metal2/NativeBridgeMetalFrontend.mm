@@ -65,6 +65,8 @@ static void noteProblem(NSString *what) {
 }
 extern "C" void sm2_logs(const char *);
 static std::atomic<uint64_t> gLoggedCount;
+// What the bridge drops without a refusal: said once a process, so a wrong picture can be traced to it.
+#define NBLOG_IGNORED(...) do{static std::atomic<bool> nbSaid{false};if(!nbSaid.exchange(true))NBLOG(@"native-metal: ignored: " __VA_ARGS__);}while(0)
 #define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];if(gLoggedCount.fetch_add(1,std::memory_order_relaxed)<64)sm2_logs(nbText.UTF8String);noteProblem(nbText);}while(0)
 // The pixel formats textures were asked for (first eight distinct), with how many were refused: native_bridge_metal_formats.
 static uint32_t gFormats[8];static unsigned gFormatCount;static std::atomic<uint64_t> gTextureRefusals;
@@ -240,8 +242,13 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  }
  return buffer;
 }
+static void noteSwizzle(MTLTextureSwizzleChannels s,MTLPixelFormat format) {
+ if(s.red!=MTLTextureSwizzleRed || s.green!=MTLTextureSwizzleGreen || s.blue!=MTLTextureSwizzleBlue || s.alpha!=MTLTextureSwizzleAlpha)
+  NBLOG_IGNORED(@"texture swizzle %u %u %u %u, format %lu",s.red,s.green,s.blue,s.alpha,(unsigned long)format);
+}
 static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
  if(!d)return false;
+ noteSwizzle(d.swizzle,d.pixelFormat);
  *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions};
  return true;
 }
@@ -257,6 +264,7 @@ static MTLResourceID sweetResourceID(const void *p) {
 - (MTLTextureType)textureType;
 - (NSRange)levelRange;
 - (NSRange)sliceRange;
+- (MTLTextureSwizzleChannels)swizzle;
 @end
 struct PooledTexture {
  NmbTexture *handle;
@@ -412,7 +420,7 @@ NB_RESOURCE_SPI
  return v;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
- (void)swizzle;
+ noteSwizzle(swizzle,format);
  return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices];
 }
 - (id<MTLTexture>)newTextureViewWithDescriptor:(id)d {
@@ -421,6 +429,7 @@ NB_RESOURCE_SPI
  const MTLPixelFormat df=[desc pixelFormat];
  const MTLPixelFormat format=(df!=MTLPixelFormatInvalid)?df:self.pixelFormat;
  const MTLTextureType type=[desc textureType];
+ if([d respondsToSelector:@selector(swizzle)])noteSwizzle([desc swizzle],format);
  NSRange levels=[desc levelRange],slices=[desc sliceRange];
  if(!levels.length)levels=NSMakeRange(0,MAX((NSUInteger)1,self.mipmapLevelCount));
  if(!slices.length) {
@@ -1104,10 +1113,10 @@ static void waitForResource(id resource) {
  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)c {if(r && c)[self setScissorRect:r[0]];}
-- (void)setDepthClipMode:(MTLDepthClipMode)mode {(void)mode;}
-- (void)setColorStoreAction:(MTLStoreAction)sa atIndex:(NSUInteger)i {(void)sa;(void)i;}
-- (void)setDepthStoreAction:(MTLStoreAction)sa {(void)sa;}
-- (void)setStencilStoreAction:(MTLStoreAction)sa {(void)sa;}
+- (void)setDepthClipMode:(MTLDepthClipMode)mode {if(mode!=MTLDepthClipModeClip)NBLOG_IGNORED(@"depth clip mode %lu",(unsigned long)mode);}
+- (void)setColorStoreAction:(MTLStoreAction)sa atIndex:(NSUInteger)i {NBLOG_IGNORED(@"store action %lu set late on colour %lu",(unsigned long)sa,(unsigned long)i);}
+- (void)setDepthStoreAction:(MTLStoreAction)sa {NBLOG_IGNORED(@"store action %lu set late on depth",(unsigned long)sa);}
+- (void)setStencilStoreAction:(MTLStoreAction)sa {NBLOG_IGNORED(@"store action %lu set late on stencil",(unsigned long)sa);}
 // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
 - (void)raster {
  if(self.refused)return;
@@ -1751,6 +1760,7 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,BuiltRenderDescripto
       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
  }
  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=d.rasterSampleCount;
+ if(d.alphaToCoverageEnabled || d.alphaToOneEnabled)NBLOG_IGNORED(@"alpha to coverage %d, alpha to one %d (%@)",d.alphaToCoverageEnabled,d.alphaToOneEnabled,d.label);
  p->topology=d.inputPrimitiveTopology;p->rasterization=d.rasterizationEnabled;
  p->max_vertex_call_stack_depth=d.maxVertexCallStackDepth;p->max_fragment_call_stack_depth=d.maxFragmentCallStackDepth;
  p->adding_vertex_binary_functions=d.supportAddingVertexBinaryFunctions;p->adding_fragment_binary_functions=d.supportAddingFragmentBinaryFunctions;

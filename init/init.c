@@ -1077,11 +1077,18 @@ fnv64(const unsigned char *p, size_t n, uint64_t h)
 /*
  * The template's runs into the device, once: 1 when a container is there (now or already), 0 when none could be.
  * FORCE (var_apfs=format): written over whatever container is there -- a new, empty data volume.
+ *
+ * Block 0 is written last, and while the others are it says so (VAR_APFS_UNFINISHED), so that a formatting the power
+ * cut short is begun again and never taken for a volume. A block 0 that is neither, with a container's superblock still
+ * among the blocks after it, is a volume that was damaged: it is left as it is.
  */
+#define VAR_APFS_UNFINISHED "HAKIOS: the data volume is being made"
+#define VAR_APFS_RING   1024            /* the first blocks, where a container keeps its checkpoints' superblocks */
+
 static int
 var_apfs_format(int force)
 {
-	static unsigned char buf[65536];
+	static unsigned char buf[65536], first[4096];
 	struct {
 		char     magic[8];
 		uint32_t version, bs;
@@ -1105,6 +1112,21 @@ var_apfs_format(int force)
 		ok = 1;                 /* (made before) */
 		goto out;
 	}
+	if (!force && memcmp(buf, VAR_APFS_UNFINISHED, sizeof(VAR_APFS_UNFINISHED)) != 0) {
+		for (uint32_t b = 1; b < VAR_APFS_RING; b++) {
+			if (b % 16 == 0 || b == 1) {
+				if (pread(fd, buf, sizeof(buf), (off_t)(b / 16 * sizeof(buf))) != (ssize_t)sizeof(buf)) {
+					printf("  %s: block %u does not read: %s\n", VAR_APFS_RAW, b, strerror(errno));
+					goto out;
+				}
+			}
+			if (memcmp(buf + b % 16 * 4096 + 32, "NXSB", 4) == 0) {
+				printf("  THE DATA VOLUME IS DAMAGED: its block 0 is gone, block %u is still its own: left as it is, and "
+				    "/private/var in memory (var_apfs=format makes a new, empty one)\n", b);
+				goto out;
+			}
+		}
+	}
 	tfd = open(in_image("/etc/var-apfs.tmpl"), O_RDONLY, 0);
 	if (tfd < 0 || read(tfd, &head, sizeof(head)) != (ssize_t)sizeof(head) || memcmp(head.magic, "HKVAPFS1", 8) != 0 ||
 	    head.version != 1 || head.bs != 4096 || head.runs == 0 || head.runs > 4096) {
@@ -1126,7 +1148,18 @@ var_apfs_format(int force)
 		printf("  the empty data volume (/etc/var-apfs.tmpl) does not check out: not made\n");
 		goto out;
 	}
+	/* (block 0 is the first run's first block: in FIRST until the rest is written) */
 	data_at = sizeof(head) + (uint64_t)head.runs * 16;
+	if (pread(tfd, first, sizeof(first), (off_t)data_at) != (ssize_t)sizeof(first) || memcmp(first + 32, "NXSB", 4) != 0) {
+		printf("  the empty data volume: its first block is no container's\n");
+		goto out;
+	}
+	bzero(buf, 4096);
+	memcpy(buf, VAR_APFS_UNFINISHED, sizeof(VAR_APFS_UNFINISHED));
+	if (pwrite(fd, buf, 4096, 0) != 4096) {
+		printf("  the empty data volume: writing it: %s\n", strerror(errno));
+		goto out;
+	}
 	for (uint32_t r = 0; r < head.runs; r++) {
 		uint64_t run[2], left;
 
@@ -1138,7 +1171,15 @@ var_apfs_format(int force)
 			size_t n = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
 			off_t to = (off_t)(run[0] * 4096 + (run[1] * 4096 - left));
 
-			if (pread(tfd, buf, n, (off_t)data_at) != (ssize_t)n || pwrite(fd, buf, n, to) != (ssize_t)n) {
+			if (pread(tfd, buf, n, (off_t)data_at) != (ssize_t)n) {
+				printf("  the empty data volume: reading it: %s\n", strerror(errno));
+				goto out;
+			}
+			if (to == 0) {
+				bzero(buf, 4096);
+				memcpy(buf, VAR_APFS_UNFINISHED, sizeof(VAR_APFS_UNFINISHED));
+			}
+			if (pwrite(fd, buf, n, to) != (ssize_t)n) {
 				printf("  the empty data volume: writing it: %s\n", strerror(errno));
 				goto out;
 			}
@@ -1146,7 +1187,8 @@ var_apfs_format(int force)
 			left -= n;
 		}
 	}
-	ok = pread(fd, buf, 4096, 0) == 4096 && memcmp(buf + 32, "NXSB", 4) == 0;
+	ok = pwrite(fd, first, sizeof(first), 0) == (ssize_t)sizeof(first) && pread(fd, buf, 4096, 0) == 4096 &&
+	    memcmp(buf, first, sizeof(first)) == 0;
 	printf("  the data volume made on the flash: %llu blocks (%llu MB), %u runs of the empty one written%s\n",
 	    (unsigned long long)head.blocks, (unsigned long long)(head.blocks * 4096 >> 20), head.runs,
 	    ok ? "" : " -- but its block 0 does not read back as a container");
@@ -1170,7 +1212,7 @@ mount_var_apfs(void)
 		return 0;
 	}
 	if (mount("apfs", "/private/var", 0, (void *)(VAR_APFS_DEV ",rw")) != 0) {
-		printf("  mount %s on /private/var read-write: %s -- a memory filesystem instead\n", VAR_APFS_DEV, strerror(errno));
+		printf("  THE DATA VOLUME DOES NOT MOUNT: %s on /private/var read-write: %s: left as it is, and /private/var in memory\n", VAR_APFS_DEV, strerror(errno));
 		return 0;
 	}
 	var_is_apfs = 1;

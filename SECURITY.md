@@ -13,6 +13,10 @@ runs: the keychain lives in `/private/var`, in memory. The data volume kept in t
 is in the flash as good as in plaintext: whoever reads the flash reads every item. `var_store erase` zeroes what
 the store held, not only its headers.
 
+The data volume in APFS (`var_apfs=1 ufs_write=1`, `init/init.c`) leaves nothing out: the keychain with the Wi-Fi
+passwords, the photos, the messages, the Bluetooth keys are all in the flash as good as in plaintext, whatever the
+passcode. Whoever holds the phone and starts a recovery on it reads them.
+
 ## Reporting
 
 A way to run code in the kernel from an application, to read another process's memory, to reach the phone's storage

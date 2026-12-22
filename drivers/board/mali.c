@@ -1432,12 +1432,14 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 	}
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	while (mach_absolute_time() < deadline) {
-		if ((rd(mali, at) & mask) == want) {
+		uint32_t ends = rd(mali, at) & mask;
+
+		if (ends == want) {
 			ends_slept++;
 			return true;
 		}
-		if (mmu_faulted()) {
-			return false;
+		if (ends != 0 || mmu_faulted()) {
+			return false;           /* the slot's failure bit: over at once, no end will come */
 		}
 		uint64_t nap;
 

@@ -1,0 +1,11 @@
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1285,6 +1285,8 @@
+    NIR_PASS(_, nir, nir_lower_phis_to_scalar, bi_vectorize_filter, &gpu_id);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_dce);
++   /* Copy propagation can give a 16-bit vec2 a source swizzled across two registers (.yz of a vec4). */
++   NIR_PASS(_, nir, nir_lower_alu_width, bi_vectorize_filter, &gpu_id);
+ 
+    info->tls_size = nir->scratch_size;
+    info->stage = nir->info.stage;

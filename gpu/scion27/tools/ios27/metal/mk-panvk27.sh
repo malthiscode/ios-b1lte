@@ -14,7 +14,10 @@ SB=${SB:-$(cd "$(dirname "$0")/../../.." && pwd)}
 PATCHES="mesa26-panvk-ios mesa26-panvk-null-vs mesa26-panvk-shader-size-cap mesa26-bifrost-ra-multispill mesa26-bifrost-v6-clper-read-invocation mesa26-panvk-host-images mesa26-panvk-spare-slabs
 	mesa26-panvk-tiler-heap-halves mesa26-panvk-batch-stats mesa26-panvk-cpu-desc-copy mesa26-panvk-cpu-minmax mesa26-panvk-cpu-direct
 	mesa26-panvk-compile-budget mesa26-panvk-fp16-knob mesa26-panvk-cache-id mesa26-panvk-alloc-fail mesa26-bifrost-loop-blocks
-	mesa26-b2l-say-lost"
+	mesa26-b2l-say-lost mesa26-bifrost-late-width"
+# mesa26-bifrost-late-width (22 December): the last copy propagation before the backend could give a 16-bit vec2 a source
+# swizzled across two registers (.yz of a vec4), which the backend cannot encode: an assertion, or without assertions a read of
+# the wrong half (RenderBox's filter_color and primitive_image). A width lowering after it; code that had none is unchanged.
 # mesa26-bifrost-loop-blocks (21 December): bi_find_loop_blocks finds a loop's blocks by a walk back through the predecessors
 # instead of Mesa's fixpoint (num_blocks - 1 sweeps of every block per loop header). The same blocks, so the same code, byte for
 # byte (mali-metal's cache files do not move); CoreAnimation's generic fragment shader (fixed_frag_lph_cpf, 263 KB of code) went

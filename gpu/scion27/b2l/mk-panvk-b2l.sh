@@ -9,7 +9,8 @@
 #   mali    libmali_metal.dylib and mmtest (tools/ios27/metal2/mk-mmtest.sh, MMARCH=7) from our mali-metal tree, over the same shim.
 #   bundle  StarbiteMetal.bundle (frontend + bridge + PanVK + libmali_metal; tools/ios27/metal/mk-bundle27.sh) and m2vtest,
 #           staged as on the phone under out/panvk/stage (needs Xcode's Metal Toolchain for the frontend's .metal files).
-#   gpu/scion27/b2l/mk-panvk-b2l.sh [panvk|bridge|mali|bundle]...       (default: all four, in that order)
+#   relink  PanVK linked again (the end of panvk, alone)
+#   gpu/scion27/b2l/mk-panvk-b2l.sh [panvk|relink|bridge|mali|bundle]...       (default: panvk bridge mali bundle)
 # Needs (out/panvk, made once, see the hand-over note): hostenv (conda: LLVM 23, clang, SPIRV-LLVM-Translator, SPIRV-Tools,
 # pkg-config, bison, flex), libclc-env (conda: libclc), rust (rustup 1.98.0 + aarch64-apple-ios, under out/rust), and
 # out/venv312 (python with mako, pyyaml, packaging); meson and ninja from TOOLS.
@@ -47,7 +48,25 @@ panvk() {
 	EOF
 	export B2L_HOST_ENV=$O/host-env.sh
 	bash "$SC/tools/ios27/metal/mk-panvk27.sh"
-	cp "$W/build/mesa/build-vk26/src/panfrost/vulkan/libvulkan_panfrost.dylib" "$O/ios/"
+	relink
+}
+
+# Mesa links with -undefined dynamic_lookup: about 7400 weak entry points no one defines are left to dyld, which looks each
+# up in every image of the process, and ld then writes the old dyld opcodes. Linked again with those names defined as 0
+# (what dyld would have found) and with chained fixups, as libmali_metal.dylib has.
+relink() {
+	b=$W/build/mesa/build-vk26 l=src/panfrost/vulkan/libvulkan_panfrost.dylib t=$O/relink
+	mkdir -p "$t"
+	(cd "$b" && ninja -t commands -s $l) > "$t/link"
+	grep -q -- '-Wl,-undefined,dynamic_lookup' "$t/link" || { echo "relink: another link command than expected"; exit 1; }
+	(cd "$b" && sh "$t/link" 2> /dev/null)
+	nm -mu "$b/$l" | sed -n 's/.*weak external \([^ ]*\) (dynamically looked up)/\1/p' | sort -u |
+		awk '{ print ".private_extern " $1 "\n" $1 " = 0" }' > "$t/absent.s"
+	xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -c "$t/absent.s" -o "$t/absent.o"
+	sed "s|-Wl,-undefined,dynamic_lookup|$t/absent.o -Wl,-fixup_chains -Wl,-dead_strip|" "$t/link" > "$t/link2"
+	(cd "$b" && sh "$t/link2" 2> "$t/log") || { cat "$t/log"; exit 1; }
+	otool -l "$b/$l" | grep -q LC_DYLD_CHAINED_FIXUPS || { echo "relink: no chained fixups"; exit 1; }
+	cp "$b/$l" "$O/ios/"
 }
 
 bridge() {
@@ -84,6 +103,6 @@ bundle() {
 
 [ $# -gt 0 ] || set -- panvk bridge mali bundle
 for step; do
-	case $step in panvk|bridge|mali|bundle) "$step";; *) echo "usage: $0 [panvk|bridge|mali|bundle]..."; exit 2;; esac
+	case $step in panvk|relink|bridge|mali|bundle) "$step";; *) echo "usage: $0 [panvk|relink|bridge|mali|bundle]..."; exit 2;; esac
 done
 ls -la "$O/ios"

@@ -63,6 +63,8 @@ cp tools/ios27/metal2/Info.plist "$B/Info.plist"
 cp "$PANVK" "$B/libvulkan_panfrost.dylib"
 install_name_tool -id @loader_path/libvulkan_panfrost.dylib "$B/libvulkan_panfrost.dylib" 2>/dev/null
 xcrun strip -x "$B/libvulkan_panfrost.dylib"
+# arm64e, as mk-mmtest.sh marks libmali_metal.dylib: iOS's dyld refuses plain arm64 in its arm64e processes
+for f in StarbiteMetal libvulkan_panfrost.dylib; do printf '\002\000\000\200' | dd of="$B/$f" bs=1 seek=8 conv=notrunc 2> /dev/null; done
 codesign -f -s - "$B/libvulkan_panfrost.dylib" 2>/dev/null
 if [ "${NATIVE_METAL:-1}" != 0 ]; then
 	TARGETS=dylib W=$W tools/ios27/metal2/mk-mmtest.sh || exit 1

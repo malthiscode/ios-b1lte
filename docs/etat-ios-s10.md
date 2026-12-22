@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 19 h 55. Image sur le téléphone : `boot-hw14`.
+Mis à jour le 22 décembre 2026, 20 h 10. Image sur le téléphone : `boot-hw15`.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -18,13 +18,13 @@ Tout le travail porte sur **PanVK et les shaders refusés par le pilote natif**.
 
 | Chantier | État | Ce qu'on a découvert | Ce qui reste |
 |---|---|---|---|
-| PanVK et choix au démarrage | 🔄 | PanVK démarre et la touche Volume bas marche ; le fond d'écran et l'horloge s'affichent. Il perd ensuite le contact avec le GPU : roue qui tourne, écran figé | trouver pourquoi il perd le GPU |
+| PanVK et choix au démarrage | 🔄 | Volume bas au démarrage choisit PanVK. La perte du GPU est corrigée dans `boot-hw15` : aucune pendant les premières minutes ; fond d'écran et icônes affichés | les widgets, la vitesse (4 à 38 images par seconde), tenir sur la durée |
 | Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
-| Fond d'écran, widgets | 🔄 | le fond d'écran s'affiche avec PanVK : c'est donc le pilote natif qui le bloque. Il refuse des shaders des widgets | ne plus refuser de shader dans le pilote natif |
+| Fond d'écran, widgets | 🔄 | fond d'écran : affiché avec PanVK, noir avec le pilote natif sans aucune erreur. Widgets : vides avec les deux pilotes, pour des raisons différentes | corriger le dessin du pilote natif ; ajouter le format d'image des widgets à PanVK |
 | Horloge de l'écran de verrouillage | 🔄 | elle s'affiche avec PanVK | la même chose avec le pilote natif |
 | Stockage permanent | ⏸️ | accord donné ; fichiers prêts, essayés seulement sur le Mac | installer, puis vérifier sur deux démarrages |
 | Photos | ⏸️ | notre pilote annonçait une taille d'image maximale de zéro ; corrigé, pas encore dans une image | essayer |
-| Icônes | 🔄 | donner le GPU au programme des icônes les a toutes vidées dans `boot-hw14`, avec les deux pilotes | l'ancien réglage revient dans la prochaine image |
+| Icônes | ✅ | normales dans `boot-hw15` avec PanVK, avec l'ancien réglage | les faire dessiner par le GPU |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
 | Shaders | 🔄 | un seul fichier regroupé prend plus de place que les fichiers séparés | un agent supprime les refus et prépare un maximum de shaders sur le Mac |

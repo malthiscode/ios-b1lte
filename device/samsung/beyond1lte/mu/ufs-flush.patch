@@ -1,0 +1,53 @@
+Mu-Silicium's Exynos UFS driver (Silicon/Samsung/SamsungPkg/Drivers/UfsDxe, itself from the LK of halal-beef/lk_linaro,
+dev/scsi/ufs.c) flushes: FlushBlocks answered success and asked the flash nothing. Without this the loader serves no write
+on the S10 (arch/arm64/boot/src/own_partition.c). Applied for the build only: patch -p1 -d .../SamsungPkg/Drivers
+
+--- a/UfsDxe/UfsDxe.h	2026-12-22 14:00:10
++++ b/UfsDxe/UfsDxe.h	2026-12-22 14:00:10
+@@ -29,6 +29,7 @@
+ #define SCSI_OP_READ_10        0x28
+ #define SCSI_OP_WRITE_10       0x2A
+ #define SCSI_OP_READ_CAPACITY  0x25
++#define SCSI_OP_SYNCHRONIZE_CACHE_10 0x35
+ #define SCSI_OP_WRITE_BUFFER   0x3B
+ #define SCSI_OP_UNMAP          0x42
+ #define SCSI_OP_SECU_PROT_OUT  0xB5
+--- a/UfsDxe/UfsDxe.c	2026-12-22 14:00:10
++++ b/UfsDxe/UfsDxe.c	2026-12-22 14:00:10
+@@ -401,6 +401,10 @@
+     // Only warn even if it's technically not SUCCESS, NOP throws OCS 01 but UFS works as normal.
+     DEBUG ((EFI_D_WARN, "UFS OCS=0x%02x response=0x%02x type=0x%02x\n", utrd->dw[2], hdr->Response, hdr->Type));
+   
++    // A write or a flush the controller did not finish is an error whatever the response says.
++    if (Ufs->ScsiCmd && (Ufs->ScsiCmd->Cdb[0] == SCSI_OP_WRITE_10 || Ufs->ScsiCmd->Cdb[0] == SCSI_OP_SYNCHRONIZE_CACHE_10))
++      return EFI_DEVICE_ERROR;
++
+     return (hdr->Response != 0) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+   }
+ 
+@@ -1375,7 +1379,15 @@
+ STATIC EFI_STATUS EFIAPI
+ UfsFlushBlocks (IN EFI_BLOCK_IO_PROTOCOL *This)
+ {
+-  return EFI_SUCCESS;
++  UFS_LUN_DEV *Dev = UFS_LUN_FROM_BLOCKIO(This);
++  ScsiCommandMeta Cmd;
++
++  // SYNCHRONIZE CACHE(10), LBA 0 and no count: everything the unit has in its write cache
++  ZeroMem (&Cmd, sizeof (Cmd));
++  Cmd.Cdb[0] = SCSI_OP_SYNCHRONIZE_CACHE_10;
++  Cmd.Lun = Dev->Lun;
++
++  return UfsUtpCmdProcess (Dev->Ufs, &Cmd);
+ }
+ 
+ STATIC EFI_STATUS EFIAPI
+@@ -1483,7 +1495,7 @@
+     Dev->Media.MediaPresent = TRUE;
+     Dev->Media.LogicalPartition = FALSE;
+     Dev->Media.ReadOnly = FALSE;
+-    Dev->Media.WriteCaching = FALSE;
++    Dev->Media.WriteCaching = TRUE;   // it has a cache, and FlushBlocks empties it (HakiOS's loader asks for both)
+     Dev->Media.BlockSize = BlkSize;
+     Dev->Media.IoAlign = 0;
+     Dev->Media.LastBlock = (BlkCnt > 0) ? (BlkCnt - 1) : 0;

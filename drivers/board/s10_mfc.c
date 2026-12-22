@@ -1,0 +1,1157 @@
+/*
+ * The Galaxy S10's (beyond1lte) hardware video decoder, the Exynos 9820's MFC v13: H.264 and HEVC, 8 bits, for
+ * /dev/hakios-mfc (include/board/mfc.h), which a VideoToolbox decoder in videocodecd is to use.
+ *
+ * Ported from Scion-Project/hackios-xnu-kernel, drivers/gpu/hakios.exynos_mfc.c (the Galaxy S9's, MFC v10, APSL-2.0,
+ * Copyright (c) 2026 the HakiOS contributors), where the protocol with the firmware is explained at length and was seen to
+ * work: the commands, the instance and the slots are that file's. Every register it uses is in the 9820's mfc_regs.h with
+ * the same meaning. What is the S10's here is from LineageOS android_kernel_samsung_exynos9820 @ a412cfa (GPL-2.0, read as
+ * data, nothing copied): exynos9820-mfc.dtsi, exynos9820-sysmmu.dtsi, cal-if/exynos9820 (flexpmu_cal_local, cmucal-sfr),
+ * exynos-iommu.h and -reg.h. Documentation/s10-video-decoder.md has the plan and what is proven.
+ *
+ * Nothing is read or written at boot. The block is first touched when a program opens the device or the sysctl is set:
+ *
+ *   kern.hakios.mfc=1    a look: the domain, the clocks, the version register, the SysMMUs. Said before each read that
+ *                        could hang the bus, so that the loader's log tells where it stopped.
+ *   kern.hakios.mfc=2    ... and the firmware started
+ *   kern.hakios.mfc=3    ... and /private/var/mfc/test.264 decoded, each picture's CRC-32 (NV12, the shown part) compared
+ *                        with /private/var/mfc/test.264.crc (eight hex digits a line, in the order shown)
+ *   kern.hakios.mfc=4    the same of test.265
+ *   +10 (13, 14)         into scattered memory through the SysMMU, instead of one piece below 4 GB
+ *   read                 0 nothing asked yet, 1 the last one went well, 2 it runs, -1 it failed: the log says why
+ *
+ * The firmware, mfc_fw.bin, is Samsung's, from the phone's own VENDOR partition; never in the repository. It is read from
+ * the first of firmware_at[] that is there, when it is first wanted.
+ *
+ * Memory: +98 to +128 MB of the loader's window below 4 GB (lowdma=; Wi-Fi ends before +98 MB), mapped cached: the
+ * firmware, its contexts, the stream, what it keeps of each picture. The pictures are IOSurfaces of any memory, seen by the
+ * block through its two SysMMUs: 16 MB of addresses a slot from 0x10000000 on, the window at its own address.
+ *
+ * Anything unexpected leaves the block alone until the next boot (`dead`): the device then says EIO, and VideoToolbox has
+ * its software decoder. The power domain is used as the bootloader leaves it, on; it is not switched.
+ *
+ * Boot-arg:
+ *   s10_mfc=N    0 (default) none of this; 1 only kern.hakios.mfc=1; 2 all, and /dev/hakios-mfc
+ */
+#include <kern/clock.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
+#include <kern/thread.h>
+#include <libkern/crc.h>
+#include <libkern/libkern.h>
+#include <machine/machine_routines.h>
+#include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
+#include <sys/board/mfc.h>
+#include <sys/conf.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#include <sys/vnode.h>
+#include <sys/vnode_internal.h>
+#include <vm/memory_types.h>
+#include "kernel.h"
+#include "board.h"
+#include "cache.h"
+#include "log.h"
+#include "s10_i2c.h"
+#include "s10_mfc_calc.h"
+#include "time.h"
+
+#define MFC_PA                  0x188D0000ull
+#define PMU_PA                  0x15860000ull
+#define PMU_MFC_CONFIG          0x2600          /* bit 0: on */
+#define PMU_MFC_STATUS          0x2604
+#define CMU_TOP_PA              0x1A240000ull
+#define TOP_MUX                 0x109C          /* CLKCMU_MFC_MFC */
+#define TOP_DIV                 0x188C
+#define TOP_GATE                0x20A8
+#define GATE_MANUAL             (1u << 20)
+#define GATE_ON                 (1u << 21)
+#define CMU_MFC_PA              0x18800000ull
+#define MFC_USER                0x0100          /* bit 4: CMU_TOP's clock, not the oscillator's; bit 7: busy */
+#define MFC_QCH_FIRST           0x300C
+#define MFC_QCH_LAST            0x305C          /* (the next, the Wi-Fi display's, has a clock of its own) */
+#define MFC_QCH                 0x3030
+#define QCH_STATE               0x4000          /* a Q-channel's state, from its control */
+#define QCH_REQUEST             (1u << 1)
+#define MFC_VERSION_S10         0x1300
+
+static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
+#define MMU_CTRL                0x000           /* 0: addresses pass; 5: translated */
+#define MMU_CFG                 0x004
+#define MMU_CFG_CLEAR           0x301F1F8Cu
+#define MMU_CFG_QOS15           (1u << 11 | 15u << 7)
+#define MMU_TABLE               0x00C
+#define MMU_FLUSH               0x010
+#define MMU_FLUSH_RANGE         0x018
+#define MMU_FLUSH_START         0x020
+#define MMU_FLUSH_END           0x024
+#define MMU_VERSION             0x034
+#define MMU_FAULT               0x060
+#define MMU_FAULT_ADDRESS       0x070
+#define MMU_FAULT_INFO          0x078
+#define MMU_TLB0_CFG            0x2004
+#define MMU_TLB_BL8             (3u << 5)
+
+/* the block's registers and the firmware's commands: as Scion's driver has them */
+#define RISC_ON                 0x0000
+#define RISC2HOST_INT           0x003C
+#define HOST2RISC_INT           0x0044
+#define RISC_BASE_ADDRESS       0x0054
+#define MFC_RESET               0x1070
+#define HOST2RISC_CMD           0x1100
+#define RISC2HOST_CMD           0x1104
+#define MFC_OFF                 0x7120
+#define SHARED_FIRST            0xF000          /* 1024 words, cleared before a start */
+#define FW_VERSION              0xF000
+#define INSTANCE_ID             0xF008
+#define CODEC_TYPE              0xF00C
+#define CONTEXT_MEM_ADDR        0xF014
+#define CONTEXT_MEM_SIZE        0xF018
+#define PIXEL_FORMAT            0xF020
+#define MFC_VERSION             0xF028
+#define DEC_TIMEOUT_VALUE       0xF03C
+#define RET_INSTANCE_ID         0xF070
+#define ERROR_CODE              0xF074
+#define D_CRC_CTRL              0xF0B0
+#define D_DEC_OPTIONS           0xF0B4
+#define D_SEI_ENABLE            0xF0C4
+#define D_MIN_NUM_DPB           0xF0F0
+#define D_MIN_FIRST_PLANE       0xF0F4
+#define D_MIN_SECOND_PLANE      0xF0F8
+#define D_MIN_NUM_MV            0xF100
+#define D_MIN_SCRATCH           0xF108
+#define D_NUM_DPB               0xF130
+#define D_NUM_MV                0xF134
+#define D_FIRST_STRIDE          0xF138
+#define D_SECOND_STRIDE         0xF13C
+#define D_FIRST_SIZE            0xF144
+#define D_SECOND_SIZE           0xF148
+#define D_MV_SIZE               0xF150
+#define D_INIT_OPTIONS          0xF154
+#define D_FIRST_DPB0            0xF160
+#define D_SECOND_DPB0           0xF260
+#define D_MV0                   0xF460
+#define D_SCRATCH_ADDR          0xF560
+#define D_SCRATCH_SIZE          0xF564
+#define D_NAL_OPTIONS           0xF5AC
+#define D_CPB_ADDR              0xF5B0
+#define D_CPB_SIZE              0xF5B4
+#define D_AVAILABLE_UPPER       0xF5B8
+#define D_AVAILABLE_LOWER       0xF5BC
+#define D_CPB_OFFSET            0xF5C0
+#define D_SLICE_IF              0xF5C4
+#define D_PICTURE_TAG           0xF5C8
+#define D_STREAM_SIZE           0xF5D0
+#define D_DYNAMIC_UPPER         0xF5D4
+#define D_DYNAMIC_LOWER         0xF5D8
+#define D_DISPLAY_WIDTH         0xF600
+#define D_DISPLAY_HEIGHT        0xF604
+#define D_DISPLAY_STATUS        0xF608
+#define D_DISPLAY_FIRST         0xF60C
+#define D_DISPLAY_CROP1         0xF61C
+#define D_DISPLAY_CROP2         0xF620
+#define D_DECODED_STATUS        0xF644
+#define D_DECODED_FIRST         0xF648
+#define D_DECODED_NAL_SIZE      0xF664
+#define D_RET_TAG_TOP           0xF674
+#define D_USED_LOWER            0xF724
+
+#define H2R_SYS_INIT            1
+#define H2R_OPEN_INSTANCE       2
+#define H2R_SEQ_HEADER          3
+#define H2R_INIT_BUFFERS        4
+#define H2R_NAL_START           5
+#define H2R_CLOSE_INSTANCE      6
+#define H2R_LAST_FRAME          9
+#define R2H_MASK                0x1FFFFu
+#define R2H_SYS_INIT            1
+#define R2H_OPEN_INSTANCE       2
+#define R2H_SEQ_DONE            3
+#define R2H_INIT_BUFFERS        4
+#define R2H_CLOSE_INSTANCE      6
+#define R2H_COMPLETE_SEQ        9
+#define R2H_FW_STATUS           12
+#define R2H_FRAME_DONE          13
+#define R2H_FIELD_DONE          14
+#define R2H_ERR                 32
+#define CODEC_H264              0
+#define CODEC_HEVC              17
+
+#define WINDOW_OFFSET           (98ull << 20)
+#define WINDOW_BYTES            (30u << 20)
+#define FW_CODE                 (1u << 20)
+#define DEV_CTX                 0x8000u
+#define INST_CTX                (2u << 20)
+#define CPB_SIZE                (6u << 20)
+#define MAX_SLOTS               32u
+#define SLOT_IOVA               0x10000000u
+#define SLOT_BYTES              (16u << 20)     /* (4096 x 2304 fits) */
+#define PAGE_4K                 4096u
+#define TEST_FILE_MAX           (64ull << 20)
+
+static const char *const firmware_at[] = {
+	"/private/var/mfc/mfc_fw.bin",          /* put there over USB, for a try */
+	"/usr/share/firmware/mfc_fw.bin",       /* in the system image */
+};
+
+/* drivers/iokit/S10MfcSurface.cpp: an NV12 surface held, its planes in the kernel; and let go, its pixels new or not */
+struct mfc_planes {
+	uint8_t *y, *uv;
+	uint32_t y_stride, uv_stride, y_bytes, uv_bytes;
+};
+extern void *hakios_mfc_surface_hold(uint32_t sid, struct mfc_planes *planes);
+extern void hakios_mfc_surface_written(void *surface);
+extern void hakios_mfc_surface_drop(void *surface);
+
+static LCK_GRP_DECLARE(mfc_group, "s10-mfc");
+static LCK_MTX_DECLARE(mfc_lock, &mfc_group);           /* the block, the instance, everything below */
+
+static volatile uint8_t *regs, *pmu, *cmu_top, *cmu_mfc, *mmu[2];
+static uint8_t *window;
+static uint32_t window_pa, window_used, level;
+static uint32_t *section_table, *page_table;            /* the SysMMU's; page_table: the slots', 512 tables of 256 entries */
+static bool looked, running, translating, dead, in_use;
+static uint32_t last_error;
+
+#define R(offset)               s10_rd(regs, (offset))
+#define W(offset, value)        s10_wr(regs, (offset), (value))
+#define PA(p)                   (window_pa + (uint32_t)((const uint8_t *)(p) - window))
+#define CLEAN(p, bytes)         hakios_cache_clean((uintptr_t)(p), (uintptr_t)(p) + (bytes))
+#define FLUSH(p, bytes)         hakios_cache_flush((uintptr_t)(p), (uintptr_t)(p) + (bytes))
+
+/* ---- the block: a look, and its clocks held on ------------------------------------------------------------------ */
+
+static bool
+look(void)
+{
+	uint32_t gate, version;
+
+	if (looked) {
+		return true;
+	}
+	pmu = (volatile uint8_t *)ml_io_map(PMU_PA, 0x3000);
+	cmu_top = (volatile uint8_t *)ml_io_map(CMU_TOP_PA, 0x4000);
+	cmu_mfc = (volatile uint8_t *)ml_io_map(CMU_MFC_PA, 0x8000);
+	regs = (volatile uint8_t *)ml_io_map(MFC_PA, 0x10000);
+	mmu[0] = (volatile uint8_t *)ml_io_map(mmu_pa[0], 0x9000);
+	mmu[1] = (volatile uint8_t *)ml_io_map(mmu_pa[1], 0x9000);
+	if (pmu == NULL || cmu_top == NULL || cmu_mfc == NULL || regs == NULL || mmu[0] == NULL || mmu[1] == NULL) {
+		hakios_say("s10_mfc: the registers cannot be mapped\n");
+		return false;
+	}
+	/* the PMU and CMU_TOP always answer; the rest only with the domain on and its clock running */
+	hakios_say("s10_mfc: domain: config %#x status %#x (bit 0: on)\n", s10_rd(pmu, PMU_MFC_CONFIG), s10_rd(pmu, PMU_MFC_STATUS));
+	if ((s10_rd(pmu, PMU_MFC_STATUS) & 1) == 0) {
+		hakios_say("s10_mfc: the domain is off: nothing more is read\n");
+		return false;
+	}
+	gate = s10_rd(cmu_top, TOP_GATE);
+	hakios_say("s10_mfc: CMU_TOP: mux %#x divider %#x gate %#x; now CMU_MFC\n", s10_rd(cmu_top, TOP_MUX), s10_rd(cmu_top, TOP_DIV), gate);
+	s10_wr(cmu_top, TOP_GATE, gate | GATE_MANUAL | GATE_ON);
+	hakios_say("s10_mfc: CMU_MFC: user mux %#x, the MFC's Q-channel %#x state %#x\n", s10_rd(cmu_mfc, MFC_USER),
+	    s10_rd(cmu_mfc, MFC_QCH), s10_rd(cmu_mfc, MFC_QCH + QCH_STATE));
+	s10_wr(cmu_mfc, MFC_USER, s10_rd(cmu_mfc, MFC_USER) | 1u << 4);
+	for (uint64_t until = now_us() + 1000; s10_rd(cmu_mfc, MFC_USER) & 1u << 7; spin_us(10)) {
+		if (now_us() > until) {
+			hakios_say("s10_mfc: the user mux stays busy (%#x): nothing more is read\n", s10_rd(cmu_mfc, MFC_USER));
+			return false;
+		}
+	}
+	for (uint32_t q = MFC_QCH_FIRST; q <= MFC_QCH_LAST; q += 4) {
+		s10_wr(cmu_mfc, q, s10_rd(cmu_mfc, q) | QCH_REQUEST);
+	}
+	spin_us(100);
+	hakios_say("s10_mfc: clocks asked for: user mux %#x, Q-channel %#x state %#x; now the version register\n", s10_rd(cmu_mfc, MFC_USER),
+	    s10_rd(cmu_mfc, MFC_QCH), s10_rd(cmu_mfc, MFC_QCH + QCH_STATE));
+	version = R(MFC_VERSION);
+	hakios_say("s10_mfc: version %#x (%#x expected), RISC %s; now the SysMMUs\n", version, MFC_VERSION_S10, R(RISC_ON) & 1 ? "on" : "off");
+	for (unsigned i = 0; i < 2; i++) {
+		hakios_say("s10_mfc: SysMMU %u: ctrl %#x cfg %#x version %#x fault %#x\n", i, s10_rd(mmu[i], MMU_CTRL), s10_rd(mmu[i], MMU_CFG),
+		    s10_rd(mmu[i], MMU_VERSION), s10_rd(mmu[i], MMU_FAULT));
+	}
+	looked = true;
+	return true;
+}
+
+/* ---- the SysMMUs ------------------------------------------------------------------------------------------------- */
+
+static void
+mmu_start(void)
+{
+	uint32_t first = window_pa >> 20, last = (window_pa + WINDOW_BYTES - 1) >> 20;
+
+	if (translating) {
+		return;
+	}
+	/* the window at its own address: the firmware runs on as this is switched */
+	for (uint32_t i = first; i <= last; i++) {
+		section_table[i] = mfc_pte_section((uint64_t)i << 20);
+	}
+	for (uint32_t i = 0; i < MAX_SLOTS * (SLOT_BYTES >> 20); i++) {
+		section_table[(SLOT_IOVA >> 20) + i] = mfc_pte_table(PA(page_table) + 1024 * i);
+	}
+	CLEAN(section_table, 4096 * 4);
+	for (unsigned i = 0; i < 2; i++) {
+		s10_wr(mmu[i], MMU_TLB0_CFG, MMU_TLB_BL8);
+		s10_wr(mmu[i], MMU_CFG, (s10_rd(mmu[i], MMU_CFG) & ~MMU_CFG_CLEAR) | MMU_CFG_QOS15);
+		s10_wr(mmu[i], MMU_TABLE, PA(section_table) >> 12);
+		s10_wr(mmu[i], MMU_FLUSH, 1);
+		s10_wr(mmu[i], MMU_CTRL, 5);
+	}
+	translating = true;
+	hakios_say("s10_mfc: the SysMMUs translate: ctrl %#x %#x, tables at %#x\n", s10_rd(mmu[0], MMU_CTRL), s10_rd(mmu[1], MMU_CTRL),
+	    PA(section_table));
+}
+
+/* `bytes` of the kernel's memory at `from` as slot `slot` (NULL: nothing there) */
+static bool
+slot_map(uint32_t slot, const uint8_t *from, uint32_t bytes)
+{
+	uint32_t *entry = page_table + slot * (SLOT_BYTES / PAGE_4K), iova = SLOT_IOVA + slot * SLOT_BYTES;
+	bool whole = true;
+
+	bytes = MIN(bytes, SLOT_BYTES);
+	for (uint32_t at = 0; at < bytes; at += PAGE_4K) {
+		uint64_t pa = from != NULL ? kvtophys((vm_offset_t)(from + at)) : 0;
+
+		entry[at / PAGE_4K] = pa != 0 ? mfc_pte_page(pa & ~(uint64_t)(PAGE_4K - 1)) : 0;
+		whole = whole && (pa != 0 || from == NULL);
+	}
+	CLEAN(entry, bytes / PAGE_4K * 4 + 4);
+	for (unsigned i = 0; i < 2; i++) {
+		s10_wr(mmu[i], MMU_FLUSH_START, iova);
+		s10_wr(mmu[i], MMU_FLUSH_END, iova + bytes - 1);
+		s10_wr(mmu[i], MMU_FLUSH_RANGE, 1);
+		(void)s10_rd(mmu[i], MMU_CTRL);
+	}
+	return whole;
+}
+
+/* ---- the firmware's commands -------------------------------------------------------------------------------------- */
+
+/* shortcut: polled each quarter of a millisecond, with the processor let go; the interrupt (SPI 338) when that shows in a measure */
+static uint32_t
+wait_answer(void)
+{
+	for (uint64_t until = now_us() + 2000000; now_us() < until; sleep_us(250)) {
+		if (R(RISC2HOST_INT) != 0) {
+			uint32_t answer = R(RISC2HOST_CMD) & R2H_MASK;
+
+			last_error = R(ERROR_CODE);
+			W(RISC2HOST_CMD, 0);
+			W(RISC2HOST_INT, 0);
+			return answer;
+		}
+	}
+	dead = true;
+	hakios_say("s10_mfc: no answer in 2 s: the block is left alone from now on. SysMMU faults %#x at %#x (%#x), %#x at %#x (%#x)\n",
+	    s10_rd(mmu[0], MMU_FAULT), s10_rd(mmu[0], MMU_FAULT_ADDRESS), s10_rd(mmu[0], MMU_FAULT_INFO), s10_rd(mmu[1], MMU_FAULT),
+	    s10_rd(mmu[1], MMU_FAULT_ADDRESS), s10_rd(mmu[1], MMU_FAULT_INFO));
+	return 0;
+}
+
+static uint32_t
+command(uint32_t number)
+{
+	W(RISC2HOST_CMD, 0);
+	W(HOST2RISC_CMD, number);
+	W(HOST2RISC_INT, 1);
+	return wait_answer();
+}
+
+static int
+expect(uint32_t number, uint32_t want, const char *what)
+{
+	uint32_t answer = command(number);
+
+	if (answer != want) {
+		hakios_say("s10_mfc: %s: answer %u, %u expected, error %#x\n", what, answer, want, last_error);
+		return EIO;
+	}
+	return 0;
+}
+
+/* a whole file, of kalloc_data; NULL when it is not there, empty or larger than `most` */
+static uint8_t *
+file_read(const char *path, uint64_t most, uint32_t *bytes)
+{
+	vfs_context_t context = vfs_context_kernel();
+	struct vnode_attr attributes;
+	vnode_t vnode = NULLVP;
+	uint8_t *data = NULL;
+	int left = 0;
+
+	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+		return NULL;
+	}
+	VATTR_INIT(&attributes);
+	VATTR_WANTED(&attributes, va_data_size);
+	if (vnode_getattr(vnode, &attributes, context) == 0 && attributes.va_data_size != 0 && attributes.va_data_size <= most) {
+		*bytes = (uint32_t)attributes.va_data_size;
+		data = kalloc_data(*bytes, Z_WAITOK);
+	}
+	if (data != NULL && (vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)*bytes, 0, UIO_SYSSPACE, 0, vfs_context_ucred(context), &left,
+	    vfs_context_proc(context)) != 0 || left != 0)) {
+		kfree_data(data, *bytes);
+		data = NULL;
+	}
+	vnode_put(vnode);
+	return data;
+}
+
+/* memory of the window, a stack: an instance's is given back whole when it closes; NULL when there is no more */
+static uint8_t *
+window_take(uint32_t bytes)
+{
+	uint32_t at = MFC_ROUND(window_used, 16384);
+
+	if (bytes > WINDOW_BYTES || at > WINDOW_BYTES - bytes) {
+		return NULL;
+	}
+	window_used = at + bytes;
+	return window + at;
+}
+
+static bool
+firmware_start(void)
+{
+	uint64_t base = 0, megabytes = 0;
+	uint8_t *data = NULL, *code;
+	uint32_t bytes = 0, tables = MAX_SLOTS * (SLOT_BYTES / PAGE_4K) * 4, date;
+
+	if (running) {
+		return true;
+	}
+	(void)PE_parse_boot_argn("lowdma", &base, sizeof(base));
+	(void)PE_parse_boot_argn("lowdma_mb", &megabytes, sizeof(megabytes));
+	if (base == 0 || WINDOW_OFFSET + WINDOW_BYTES > megabytes << 20 || base + WINDOW_OFFSET + WINDOW_BYTES > 0x100000000ull) {
+		hakios_say("s10_mfc: no room in the loader's window (lowdma=%#llx lowdma_mb=%llu)\n", base, megabytes);
+		return false;
+	}
+	for (unsigned i = 0; data == NULL && i < sizeof(firmware_at) / sizeof(firmware_at[0]); i++) {
+		data = file_read(firmware_at[i], FW_CODE, &bytes);
+	}
+	if (data == NULL) {
+		hakios_say("s10_mfc: no mfc_fw.bin of 1 MB at most at %s or %s\n", firmware_at[0], firmware_at[1]);
+		return false;
+	}
+	if (window == NULL) {
+		window_pa = (uint32_t)(base + WINDOW_OFFSET);
+		window = (uint8_t *)ml_io_map_unmappable(window_pa, WINDOW_BYTES, VM_WIMG_COPYBACK);
+	}
+	if (window == NULL) {
+		hakios_say("s10_mfc: the window cannot be mapped\n");
+		kfree_data(data, bytes);
+		return false;
+	}
+	window_used = 0;
+	code = window_take(FW_CODE + DEV_CTX);          /* the device's context right after the image, as Samsung's driver has it */
+	section_table = (uint32_t *)(void *)window_take(4096 * 4);
+	page_table = (uint32_t *)(void *)window_take(tables);
+	bzero(window, window_used);
+	memcpy(code, data, bytes);
+	kfree_data(data, bytes);
+	FLUSH(window, window_used);
+	for (unsigned i = 0; i < 2; i++) {
+		s10_wr(mmu[i], MMU_CTRL, 0);            /* (as a bootloader may have left it: addresses pass) */
+	}
+
+	W(RISC2HOST_CMD, 0);
+	W(HOST2RISC_CMD, 0);
+	for (uint32_t i = 0; i < 1024; i++) {
+		W(SHARED_FIRST + 4 * i, 0);
+	}
+	W(MFC_RESET, 0x1FFF);
+	W(MFC_RESET, 0);
+	W(RISC_BASE_ADDRESS, PA(code));
+	W(RISC2HOST_CMD, 0);
+	W(RISC2HOST_INT, 0);
+	W(RISC_ON, 1);
+	W(MFC_OFF, 0);
+	if (wait_answer() != R2H_FW_STATUS) {
+		hakios_say("s10_mfc: the firmware (%u bytes at %#x) does not start: error %#x\n", bytes, PA(code), last_error);
+		dead = true;
+		return false;
+	}
+	W(CONTEXT_MEM_ADDR, PA(code) + FW_CODE);
+	W(CONTEXT_MEM_SIZE, DEV_CTX);
+	if (expect(H2R_SYS_INIT, R2H_SYS_INIT, "SYS_INIT") != 0) {
+		dead = true;
+		return false;
+	}
+	date = R(FW_VERSION);
+	hakios_say("s10_mfc: the firmware runs: %u bytes, dated %02x-%02x-%02x, version %#x\n", bytes, (date >> 16) & 0xFF, (date >> 8) & 0xFF,
+	    date & 0xFF, R(MFC_VERSION));
+	running = true;
+	return true;
+}
+
+/* ---- an instance --------------------------------------------------------------------------------------------------- */
+
+enum { IN_WINDOW, SCATTERED, SURFACES };                /* where the pictures are: the window, kalloc's memory, a client's surfaces */
+
+struct slot {
+	uint8_t *y, *uv;
+	uint32_t y_dma;
+	uint32_t mapped;                                /* bytes, through the SysMMU */
+	void *surface;                                  /* held (SURFACES) */
+};
+
+static struct {
+	bool open, buffers;
+	unsigned where;
+	uint32_t codec, number, width, height, crop_x, crop_y, crop_w, crop_h, stride, rows;
+	uint32_t plane0, plane1, slots, mv_count, mv_bytes, scratch, mark;
+	uint32_t used, pending;                         /* slots still referenced; decoded and not yet shown (D_USED says nothing of those) */
+	uint8_t *cpb;
+	struct slot slot[MAX_SLOTS];
+} I;
+
+static void
+slot_empty(uint32_t i)
+{
+	struct slot *s = &I.slot[i];
+
+	if (s->mapped != 0) {
+		(void)slot_map(i, NULL, s->mapped);
+	}
+	if (s->surface != NULL) {
+		hakios_mfc_surface_drop(s->surface);
+	} else if (s->mapped != 0) {
+		kfree_data(s->y, s->mapped);
+	}
+	bzero(s, sizeof(*s));
+}
+
+static void
+instance_close(void)
+{
+	if (!I.open) {
+		return;
+	}
+	if (!dead) {
+		W(INSTANCE_ID, I.number);
+		(void)expect(H2R_CLOSE_INSTANCE, R2H_CLOSE_INSTANCE, "CLOSE_INSTANCE");
+	}
+	for (uint32_t i = 0; i < MAX_SLOTS; i++) {
+		slot_empty(i);
+	}
+	window_used = I.mark;
+	I.open = I.buffers = false;
+}
+
+static int
+instance_open(uint32_t codec, unsigned where)
+{
+	uint32_t mark = window_used;
+	uint8_t *context = window_take(INST_CTX);
+	int error;
+
+	bzero(&I, sizeof(I));
+	I.mark = mark;
+	I.cpb = window_take(CPB_SIZE);
+	if (context == NULL || I.cpb == NULL) {
+		window_used = mark;
+		return ENOMEM;
+	}
+	if (where != IN_WINDOW) {
+		mmu_start();
+	}
+	bzero(context, INST_CTX);
+	FLUSH(context, INST_CTX);
+	W(CODEC_TYPE, codec);
+	W(CONTEXT_MEM_ADDR, PA(context));
+	W(CONTEXT_MEM_SIZE, INST_CTX);
+	W(D_CRC_CTRL, 0);
+	if ((error = expect(H2R_OPEN_INSTANCE, R2H_OPEN_INSTANCE, "OPEN_INSTANCE")) != 0) {
+		window_used = mark;
+		return error;
+	}
+	I.number = R(RET_INSTANCE_ID);
+	I.codec = codec;
+	I.where = where;
+	I.open = true;
+	return 0;
+}
+
+static void
+give_stream(uint32_t offset, uint32_t bytes)
+{
+	CLEAN(I.cpb + offset, bytes);
+	W(D_STREAM_SIZE, bytes);
+	W(D_CPB_ADDR, PA(I.cpb));
+	W(D_CPB_SIZE, CPB_SIZE);
+	W(D_CPB_OFFSET, offset);
+	W(INSTANCE_ID, I.number);
+}
+
+/* the parameter sets, at I.cpb: the picture's size and the memory wanted. *consumed: how much of them it took */
+static int
+instance_header(uint32_t bytes, uint32_t *consumed)
+{
+	uint32_t c1, c2, rows, wanted;
+	int error;
+
+	W(D_DEC_OPTIONS, 4u << 8 | 1u << 13 | 1u << 15);        /* concealment, reallocation, parse the PPS too */
+	W(PIXEL_FORMAT, 0);                                     /* NV12 */
+	W(D_SEI_ENABLE, 1u << 2);
+	give_stream(0, bytes);
+	if ((error = expect(H2R_SEQ_HEADER, R2H_SEQ_DONE, "SEQ_HEADER")) != 0) {
+		return error;
+	}
+	I.width = R(D_DISPLAY_WIDTH);
+	I.height = R(D_DISPLAY_HEIGHT);
+	*consumed = R(D_DECODED_NAL_SIZE);
+	c1 = R(D_DISPLAY_CROP1);                                /* right << 16 | left */
+	c2 = R(D_DISPLAY_CROP2);                                /* bottom << 16 | top */
+	if (I.width == 0 || I.height == 0 || I.width > 4096 || I.height > 4096 || (c1 & 0xFFFF) + (c1 >> 16) >= I.width ||
+	    (c2 & 0xFFFF) + (c2 >> 16) >= I.height || *consumed > bytes) {
+		hakios_say("s10_mfc: a header of %ux%u, crop %#x %#x, %u of %u bytes, error %#x: not taken\n", I.width, I.height, c1, c2, *consumed,
+		    bytes, last_error);
+		return EINVAL;
+	}
+	I.crop_x = c1 & 0xFFFF;
+	I.crop_y = c2 & 0xFFFF;
+	I.crop_w = I.width - I.crop_x - (c1 >> 16);
+	I.crop_h = I.height - I.crop_y - (c2 >> 16);
+	I.stride = MFC_ROUND(I.width, 16);
+	rows = MFC_ROUND(I.height, 16);
+	I.plane0 = MFC_ROUND(MAX(I.stride * (I.codec == CODEC_H264 ? MFC_ROUND(rows, 32) : rows), R(D_MIN_FIRST_PLANE)), 256);
+	I.plane1 = MFC_ROUND(MAX(I.stride * (rows / 2 + 16), R(D_MIN_SECOND_PLANE)), 256);
+	I.rows = MAX((I.plane0 + I.stride - 1) / I.stride, 2 * ((I.plane1 + I.stride - 1) / I.stride));
+	I.mv_count = MIN(R(D_MIN_NUM_MV), MAX_SLOTS);
+	I.mv_bytes = mfc_mv_bytes(I.codec == CODEC_HEVC, I.width, I.height);
+	I.scratch = MFC_ROUND(R(D_MIN_SCRATCH), 256);
+	wanted = R(D_MIN_NUM_DPB);
+	I.slots = MIN(wanted + 3, MAX_SLOTS);
+	hakios_say("s10_mfc: %s %ux%u, shown %ux%u at %u,%u: %u pictures of %u + %u (it wants %u), %u x %u of vectors, scratch %u\n",
+	    I.codec == CODEC_H264 ? "H.264" : "HEVC", I.width, I.height, I.crop_w, I.crop_h, I.crop_x, I.crop_y, I.slots, I.plane0, I.plane1,
+	    wanted, I.mv_count, I.mv_bytes, I.scratch);
+	return wanted > MAX_SLOTS || I.scratch > WINDOW_BYTES || I.plane0 > SLOT_BYTES || I.plane0 + I.plane1 > SLOT_BYTES ? ENOTSUP : 0;
+}
+
+static int
+instance_buffers(void)
+{
+	uint32_t bytes = I.plane0 + I.plane1;
+	uint8_t *own = window_take(I.scratch + I.mv_count * I.mv_bytes);
+	int error;
+
+	if (own == NULL) {
+		hakios_say("s10_mfc: no room for the scratch and the vectors: %u of %u bytes used\n", window_used, WINDOW_BYTES);
+		return ENOMEM;
+	}
+	/* (the block alone uses it from here: no line of the processor's may be written over it later) */
+	FLUSH(own, I.scratch + I.mv_count * I.mv_bytes);
+	for (uint32_t i = 0; I.where != SURFACES && i < I.slots; i++) {
+		struct slot *s = &I.slot[i];
+
+		s->y = I.where == IN_WINDOW ? window_take(bytes) : kalloc_data(round_page(bytes), Z_WAITOK);
+		if (s->y == NULL) {
+			hakios_say("s10_mfc: no memory for picture %u of %u, %u bytes\n", i, I.slots, bytes);
+			return ENOMEM;
+		}
+		if (I.where == SCATTERED) {
+			s->mapped = (uint32_t)round_page(bytes);
+			if (!slot_map(i, s->y, s->mapped)) {
+				return EFAULT;
+			}
+		}
+		s->uv = s->y + I.plane0;
+		s->y_dma = I.where == IN_WINDOW ? PA(s->y) : SLOT_IOVA + i * SLOT_BYTES;
+		FLUSH(s->y, bytes);
+	}
+	W(D_NUM_DPB, I.slots);
+	W(D_FIRST_SIZE, I.plane0);
+	W(D_SECOND_SIZE, I.plane1);
+	W(D_SCRATCH_ADDR, PA(own));
+	W(D_SCRATCH_SIZE, I.scratch);
+	W(D_MV_SIZE, I.mv_bytes);
+	W(D_INIT_OPTIONS, 1u << 3);                             /* each picture's memory given with its unit */
+	W(D_FIRST_STRIDE, I.stride);
+	W(D_SECOND_STRIDE, I.stride);
+	W(D_NUM_MV, I.mv_count);
+	for (uint32_t i = 0; i < I.mv_count; i++) {
+		W(D_MV0 + 4 * i, PA(own) + I.scratch + i * I.mv_bytes);
+	}
+	W(PIXEL_FORMAT, 0);
+	W(INSTANCE_ID, I.number);
+	if ((error = expect(H2R_INIT_BUFFERS, R2H_INIT_BUFFERS, "INIT_BUFFERS")) != 0) {
+		return error;
+	}
+	I.buffers = true;
+	return 0;
+}
+
+struct result {
+	bool finished;
+	int slot, shown;                                        /* -1: none */
+	uint32_t tag;
+};
+
+/* the slot whose picture starts at `at`, or -1 */
+static int
+slot_at(uint32_t at)
+{
+	for (uint32_t i = 0; i < I.slots; i++) {
+		if (I.slot[i].y != NULL && I.slot[i].y_dma == at) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+/* the client's surface as slot `i`. ENXIO: not one the block can write into; the client opens again, for copies */
+static int
+slot_surface(uint32_t i, uint32_t sid)
+{
+	struct slot *s = &I.slot[i];
+	struct mfc_planes p;
+	void *surface = hakios_mfc_surface_hold(sid, &p);
+	uint32_t gap, bytes;
+	static unsigned told;
+
+	if (surface == NULL) {
+		return ENXIO;
+	}
+	gap = p.uv > p.y && p.uv - p.y < SLOT_BYTES ? (uint32_t)(p.uv - p.y) : 0;
+	bytes = gap + I.plane1;
+	if (p.y_stride != I.stride || p.uv_stride != I.stride || p.y_bytes < I.plane0 || p.uv_bytes < I.plane1 || gap < I.plane0 ||
+	    (gap & 0xFF) != 0 || bytes > SLOT_BYTES || ((uintptr_t)p.y & (PAGE_4K - 1)) != 0) {
+		if (told++ < 4) {
+			hakios_say("s10_mfc: surface %u is not of the shape wanted: %u and %u a row (%u), %u + %u bytes (%u + %u), %u apart\n", sid,
+			    p.y_stride, p.uv_stride, I.stride, p.y_bytes, p.uv_bytes, I.plane0, I.plane1, gap);
+		}
+		hakios_mfc_surface_drop(surface);
+		return ENXIO;
+	}
+	s->surface = surface;
+	s->y = p.y;
+	s->uv = p.uv;
+	s->y_dma = SLOT_IOVA + i * SLOT_BYTES;
+	s->mapped = MFC_ROUND(bytes, PAGE_4K);
+	FLUSH(s->y, bytes);                                     /* (nothing of the processor's may land on the picture) */
+	if (!slot_map(i, s->y, s->mapped)) {
+		slot_empty(i);
+		return ENXIO;
+	}
+	return 0;
+}
+
+/* one access unit at I.cpb + offset, or none and `last`: the drain */
+static int
+instance_decode(uint32_t offset, uint32_t bytes, uint32_t tag, bool last, uint32_t sid, struct result *r)
+{
+	uint32_t i, answer, status, decoded;
+	int error, at;
+
+	*r = (struct result){ .slot = -1, .shown = -1 };
+	for (i = 0; i < I.slots && ((I.used | I.pending) & 1u << i); i++) {
+	}
+	if (i == I.slots) {
+		/* (pictures the firmware will never show, after a broken unit: given up, or the stream stops here) */
+		hakios_say("s10_mfc: every slot is taken (referenced %#x, to be shown %#x): those to be shown are given up\n", I.used, I.pending);
+		I.pending = 0;
+		for (i = 0; i < I.slots && (I.used & 1u << i); i++) {
+		}
+		if (i == I.slots) {
+			return ENOSPC;
+		}
+	}
+	if (I.where == SURFACES) {
+		slot_empty(i);
+		if ((error = slot_surface(i, sid)) != 0) {
+			return error;
+		}
+	}
+	W(D_FIRST_SIZE, I.plane0);
+	W(D_SECOND_SIZE, I.plane1);
+	W(D_FIRST_DPB0 + 4 * i, I.slot[i].y_dma);
+	W(D_SECOND_DPB0 + 4 * i, I.slot[i].y_dma + (uint32_t)(I.slot[i].uv - I.slot[i].y));
+	W(D_DYNAMIC_LOWER, 1u << i);
+	W(D_DYNAMIC_UPPER, 0);
+	W(D_AVAILABLE_LOWER, I.used | 1u << i);
+	W(D_AVAILABLE_UPPER, 0);
+	W(D_SLICE_IF, 0);
+	W(D_NAL_OPTIONS, 0);
+	W(DEC_TIMEOUT_VALUE, 200000000);
+	W(D_PICTURE_TAG, tag);
+	give_stream(offset, bytes);
+	answer = command(last ? H2R_LAST_FRAME : H2R_NAL_START);
+	if (answer == R2H_COMPLETE_SEQ) {
+		r->finished = true;
+		return 0;
+	}
+	if (answer != R2H_FRAME_DONE && answer != R2H_FIELD_DONE) {
+		hakios_say("s10_mfc: a unit of %u bytes: answer %u, error %#x\n", bytes, answer, last_error);
+		return answer == R2H_ERR ? EBADMSG : EIO;
+	}
+	I.used = R(D_USED_LOWER);
+	r->slot = (int)i;
+	decoded = R(D_DECODED_STATUS) & 7;
+	if (decoded <= 1 && (at = slot_at(R(D_DECODED_FIRST))) >= 0) {
+		I.pending |= 1u << at;
+	}
+	status = R(D_DISPLAY_STATUS);
+	if ((status >> 4) & 3) {
+		hakios_say("s10_mfc: the stream changes size (status %#x): to be opened again\n", status);
+		return ESTALE;
+	}
+	r->tag = R(D_RET_TAG_TOP);
+	if ((status & 7) == 1 || (status & 7) == 2) {
+		if ((at = slot_at(R(D_DISPLAY_FIRST))) < 0) {
+			hakios_say("s10_mfc: a picture shown at %#x: not ours\n", R(D_DISPLAY_FIRST));
+			return EIO;
+		}
+		I.pending &= ~(1u << at);
+		r->shown = at;
+		/* (what the processor guessed ahead while the block wrote) */
+		FLUSH(I.slot[at].y, (uint32_t)(I.slot[at].uv - I.slot[at].y) + I.plane1);
+		if (I.slot[at].surface != NULL) {
+			hakios_mfc_surface_written(I.slot[at].surface);
+		}
+	}
+	return 0;
+}
+
+/* surfaces the block has let go: unmapped and dropped. (Called once the shown one is the client's: its slot may go too) */
+static void
+slots_let_go(void)
+{
+	for (uint32_t i = 0; I.where == SURFACES && i < I.slots; i++) {
+		if (I.slot[i].surface != NULL && !((I.used | I.pending) & 1u << i)) {
+			slot_empty(i);
+		}
+	}
+}
+
+/* ---- the test: a stream and its pictures' CRCs, from files ------------------------------------------------------------ */
+
+static uint32_t
+picture_crc(const struct slot *s)
+{
+	uint32_t crc = 0;
+
+	for (uint32_t i = 0; i < I.crop_h; i++) {
+		crc = crc32(crc, s->y + (i + I.crop_y) * I.stride + I.crop_x, I.crop_w);
+	}
+	for (uint32_t i = 0; i < I.crop_h / 2; i++) {
+		crc = crc32(crc, s->uv + (i + I.crop_y / 2) * I.stride + (I.crop_x & ~1u), I.crop_w);
+	}
+	return crc;
+}
+
+static bool
+crc_line(const uint8_t *text, uint32_t bytes, uint32_t line, uint32_t *crc)
+{
+	uint32_t at = line * 9;
+
+	if (text == NULL || bytes < 8 || at > bytes - 8) {
+		return false;
+	}
+	*crc = 0;
+	for (unsigned i = 0; i < 8; i++) {
+		uint8_t c = text[at + i];
+
+		*crc = *crc << 4 | (c >= '0' && c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10u) % 16;
+	}
+	return true;
+}
+
+static bool
+test_decode(bool hevc, unsigned where)
+{
+	const char *path = hevc ? "/private/var/mfc/test.265" : "/private/var/mfc/test.264";
+	const char *sums = hevc ? "/private/var/mfc/test.265.crc" : "/private/var/mfc/test.264.crc";
+	uint32_t bytes = 0, crc_bytes = 0, consumed = 0, units = 0, shown = 0, right = 0, wrong = 0, crc = 0, want = 0;
+	uint8_t *stream = file_read(path, TEST_FILE_MAX, &bytes), *text = file_read(sums, 1u << 20, &crc_bytes);
+	uint64_t spent = 0, longest = 0;
+	struct result r = { .shown = -1 };
+	size_t at = 0, end;
+	int error = ENOENT;
+
+	if (stream == NULL || text == NULL) {
+		hakios_say("s10_mfc: %s or its .crc is not there\n", path);
+		goto out;
+	}
+	end = mfc_unit_end(hevc, stream, bytes, 0);
+	if (end > CPB_SIZE - 1024) {
+		error = EFBIG;
+		goto out;
+	}
+	if ((error = instance_open(hevc ? CODEC_HEVC : CODEC_H264, where)) != 0) {
+		goto out;
+	}
+	memcpy(I.cpb, stream, end);
+	if ((error = instance_header((uint32_t)end, &consumed)) != 0 || (error = instance_buffers()) != 0) {
+		goto out;
+	}
+	at = consumed;                                          /* (the rest of the first unit is its picture) */
+	while (error == 0 && !r.finished && units < 100000) {
+		uint32_t unit = (uint32_t)(end - at);
+		uint64_t began;
+
+		if (unit > CPB_SIZE - 1024) {
+			error = EFBIG;
+			break;
+		}
+		memcpy(I.cpb, stream + at, unit);
+		began = now_us();
+		error = instance_decode(0, unit, units, unit == 0, 0, &r);
+		began = now_us() - began;
+		spent += began;
+		longest = MAX(longest, began);
+		units++;
+		at = end;
+		end = mfc_unit_end(hevc, stream, bytes, at);
+		if (error == 0 && r.shown >= 0) {
+			crc = picture_crc(&I.slot[r.shown]);
+			if (crc_line(text, crc_bytes, shown, &want) && crc == want) {
+				right++;
+			} else if (wrong++ < 4) {
+				hakios_say("s10_mfc: picture %u: CRC %08x, %08x expected\n", shown, crc, want);
+			}
+			shown++;
+		}
+	}
+	hakios_say("s10_mfc: %s, %s: %u units, %u pictures shown, %u RIGHT, %u wrong, of %u in the list; %llu us in the block, the longest %llu "
+	    "(error %d)\n", path, where == IN_WINDOW ? "one piece" : "through the SysMMU", units, shown, right, wrong, (crc_bytes + 1) / 9, spent,
+	    longest, error);
+out:
+	if (error != 0) {
+		hakios_say("s10_mfc: the test of %s stops: error %d\n", path, error);
+	}
+	instance_close();
+	if (stream != NULL) {
+		kfree_data(stream, bytes);
+	}
+	if (text != NULL) {
+		kfree_data(text, crc_bytes);
+	}
+	return error == 0 && shown != 0 && right == shown && shown == (crc_bytes + 1) / 9;
+}
+
+static int asked, outcome;
+
+static void
+ask_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	bool good = false;
+
+	lck_mtx_lock(&mfc_lock);
+	if (dead || in_use) {
+		hakios_say("s10_mfc: %s\n", dead ? "the block is left alone until the next boot" : "a program has it");
+	} else {
+		good = look() && (asked == 1 || firmware_start()) && (asked < 3 || test_decode(asked % 10 == 4, asked > 10 ? SCATTERED : IN_WINDOW));
+	}
+	outcome = good ? 1 : -1;
+	lck_mtx_unlock(&mfc_lock);
+	thread_terminate(current_thread());
+}
+
+/* (in a thread of its own: the USB console waits for a sysctl, and the link with it) */
+static int
+sysctl_mfc SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	thread_t thread;
+	int value = outcome, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (level == 0) {
+		return ENXIO;
+	}
+	if (value != 1 && (level < 2 || (value != 2 && value != 3 && value != 4 && value != 13 && value != 14))) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&mfc_lock);
+	if (outcome == 2) {
+		error = EBUSY;
+	} else {
+		asked = value;
+		outcome = 2;
+		if (kernel_thread_start(ask_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		} else {
+			outcome = -1;
+			error = ENOMEM;
+		}
+	}
+	lck_mtx_unlock(&mfc_lock);
+	return error;
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mfc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, sysctl_mfc, "I",
+    "the video decoder: 1 a look, 2 its firmware, 3 and 4 a test (board/s10_mfc.c)");
+
+/* ---- /dev/hakios-mfc ----------------------------------------------------------------------------------------------------- */
+
+static int
+mfc_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	int error = 0;
+
+	lck_mtx_lock(&mfc_lock);
+	if (dead) {
+		error = EIO;
+	} else if (in_use) {
+		error = EBUSY;                                  /* one client: VideoToolbox's next session stays in software */
+	} else if (!look() || !firmware_start()) {
+		error = EIO;
+	} else {
+		in_use = true;
+	}
+	lck_mtx_unlock(&mfc_lock);
+	return error;
+}
+
+static int
+mfc_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	lck_mtx_lock(&mfc_lock);
+	instance_close();
+	in_use = false;
+	lck_mtx_unlock(&mfc_lock);
+	return 0;
+}
+
+static int
+copy_picture(const struct slot *s, const struct hakios_mfc_decode *d)
+{
+	int error = 0;
+
+	if (d->y == 0 || d->uv == 0 || d->y_stride < I.crop_w || d->uv_stride < I.crop_w) {
+		return EINVAL;
+	}
+	if (I.crop_w > d->room_width || I.crop_h > d->room_height) {
+		return ERANGE;
+	}
+	for (uint32_t i = 0; i < I.crop_h && error == 0; i++) {
+		error = copyout(s->y + (i + I.crop_y) * I.stride + I.crop_x, (user_addr_t)(d->y + (uint64_t)i * d->y_stride), I.crop_w);
+	}
+	for (uint32_t i = 0; i < I.crop_h / 2 && error == 0; i++) {
+		error = copyout(s->uv + (i + I.crop_y / 2) * I.stride + (I.crop_x & ~1u), (user_addr_t)(d->uv + (uint64_t)i * d->uv_stride), I.crop_w);
+	}
+	return error;
+}
+
+static int
+request_open(struct hakios_mfc_open *o)
+{
+	bool surfaces = (o->flags & HAKIOS_MFC_ZERO_COPY) != 0;
+	uint32_t consumed = 0;
+	int error;
+
+	instance_close();
+	if (o->codec > HAKIOS_MFC_HEVC) {
+		return ENOTSUP;
+	}
+	if (o->header_bytes == 0 || o->header_bytes > CPB_SIZE - 1024) {
+		return EINVAL;
+	}
+	if ((error = instance_open(o->codec == HAKIOS_MFC_H264 ? CODEC_H264 : CODEC_HEVC, surfaces ? SURFACES : SCATTERED)) == 0 &&
+	    (error = copyin((user_addr_t)o->header, I.cpb, o->header_bytes)) == 0 && (error = instance_header(o->header_bytes, &consumed)) == 0) {
+		if (surfaces && (I.crop_x != 0 || I.crop_y != 0)) {
+			I.where = SCATTERED;                    /* (a surface's picture starts at its first byte) */
+		}
+		error = instance_buffers();
+	}
+	if (error != 0) {
+		instance_close();
+		return error;
+	}
+	o->width = I.crop_w;
+	o->height = I.crop_h;
+	o->flags = I.where == SURFACES ? HAKIOS_MFC_ZERO_COPY : 0;
+	o->stride = I.stride;
+	o->rows = I.rows;
+	return 0;
+}
+
+static int
+request_decode(struct hakios_mfc_decode *d)
+{
+	struct result r;
+	int error;
+
+	d->shown = d->finished = 0;
+	d->slot = d->shown_slot = -1;
+	if (!I.open || !I.buffers) {
+		return ENXIO;
+	}
+	if (d->bytes > CPB_SIZE - 1024) {
+		return EFBIG;
+	}
+	if (d->bytes != 0 && (error = copyin((user_addr_t)d->stream, I.cpb, d->bytes)) != 0) {
+		return error;
+	}
+	if ((error = instance_decode(0, d->bytes, d->tag, d->bytes == 0, d->surface, &r)) != 0) {
+		return error;
+	}
+	d->finished = r.finished;
+	d->slot = r.slot;
+	d->shown_slot = r.shown;
+	d->used = I.used | I.pending;
+	if (r.shown >= 0) {
+		d->shown = 1;
+		d->shown_tag = r.tag;
+		d->width = I.crop_w;
+		d->height = I.crop_h;
+		if (I.where != SURFACES) {
+			error = copy_picture(&I.slot[r.shown], d);
+		}
+	}
+	slots_let_go();
+	return error;
+}
+
+static int
+mfc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+{
+	int error;
+
+	lck_mtx_lock(&mfc_lock);
+	if (dead) {
+		error = EIO;
+	} else if (cmd == HAKIOS_MFC_OPEN) {
+		error = request_open((struct hakios_mfc_open *)(void *)data);
+	} else if (cmd == HAKIOS_MFC_DECODE) {
+		error = request_decode((struct hakios_mfc_decode *)(void *)data);
+	} else {
+		error = ENOTTY;
+	}
+	lck_mtx_unlock(&mfc_lock);
+	return error;
+}
+
+static const struct cdevsw mfc_cdevsw = {
+	.d_open = mfc_open, .d_close = mfc_close, .d_read = eno_rdwrt, .d_write = eno_rdwrt, .d_ioctl = mfc_ioctl, .d_stop = eno_stop,
+	.d_reset = eno_reset, .d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+void hakios_s10_mfc_init(void);
+void
+hakios_s10_mfc_init(void)
+{
+	const struct hakios_board *b = hakios_board();
+	uint32_t on = 0;
+	int major;
+
+	if (!PE_parse_boot_argn("s10_mfc", &on, sizeof(on)) || on == 0 || b == NULL || b->name == NULL || strcmp(b->name, "beyond1lte") != 0) {
+		return;
+	}
+	level = on;
+	if (level >= 2) {
+		major = cdevsw_add(-1, &mfc_cdevsw);
+		if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mfc") == NULL) {
+			hakios_say("s10_mfc: /dev/hakios-mfc cannot be made\n");
+		}
+	}
+	hakios_say("s10_mfc: s10_mfc=%u: nothing is touched before kern.hakios.mfc is set%s\n", level, level >= 2 ? " or /dev/hakios-mfc opened" : "");
+}

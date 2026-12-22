@@ -1,0 +1,68 @@
+/*
+ * The Galaxy S10 video decoder's sums (s10_mfc.c), apart from the kernel so that they are tested on a host
+ * (workbench/s10_mfc_calc_test.c). Sizes as Samsung's mfc_macros.h has them, page table entries as its exynos-iommu.h
+ * (LineageOS android_kernel_samsung_exynos9820, GPL-2.0: read as data, nothing copied).
+ */
+#ifndef HAKIOS_S10_MFC_CALC_H
+#define HAKIOS_S10_MFC_CALC_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define MFC_ROUND(x, a)         (((x) + (uint32_t)(a) - 1) & ~((uint32_t)(a) - 1))
+
+/* the motion vectors kept of a picture */
+static inline uint32_t
+mfc_mv_bytes(bool hevc, uint32_t width, uint32_t height)
+{
+	uint32_t bytes = hevc ? ((width + 63) / 64) * ((height + 63) / 64) * 256 + 512 :
+	    ((width + 15) / 16) * MFC_ROUND((height + 15) / 16, 2) * 64 + 1024;
+
+	return MFC_ROUND(bytes, 16);
+}
+
+/* SysMMU v7: 36-bit addresses, 4 bits to the right; the low bits say what the entry is */
+static inline uint32_t mfc_pte_section(uint64_t pa) { return (uint32_t)(pa >> 4) | 2; }        /* 1 MB, first level */
+static inline uint32_t mfc_pte_table(uint64_t pa) { return (uint32_t)(pa >> 4) | 1; }          /* a second-level table */
+static inline uint32_t mfc_pte_page(uint64_t pa) { return (uint32_t)(pa >> 4) | 2; }           /* 4 KB, second level */
+
+/* the next start code (00 00 01) at or after `at`, or `bytes` */
+static inline size_t
+mfc_start_code(const uint8_t *s, size_t bytes, size_t at)
+{
+	for (; at + 3 <= bytes; at++) {
+		if (s[at] == 0 && s[at + 1] == 0 && s[at + 2] == 1) {
+			return at;
+		}
+	}
+	return bytes;
+}
+
+/*
+ * Where the access unit that starts at `at` ends (Annex B). After a unit's first slice, what starts the next: a first
+ * slice (its first header bit is set: first_mb_in_slice 0, first_slice_segment_in_pic_flag 1), or parameter sets, SEI or
+ * a delimiter. A zero byte before the start code goes with the next unit.
+ */
+static inline size_t
+mfc_unit_end(bool hevc, const uint8_t *s, size_t bytes, size_t at)
+{
+	bool slice = false;
+	size_t nal;
+
+	for (nal = mfc_start_code(s, bytes, at); nal + 3 < bytes; nal = mfc_start_code(s, bytes, nal + 3)) {
+		uint8_t type = hevc ? (s[nal + 3] >> 1) & 0x3F : s[nal + 3] & 0x1F;
+		bool vcl = hevc ? type < 32 : type >= 1 && type <= 5;
+		size_t header = nal + (hevc ? 5 : 4);
+		bool first = vcl && header < bytes && (s[header] & 0x80) != 0;
+		bool before = hevc ? (type >= 32 && type <= 35) || type == 39 : type >= 6 && type <= 9;
+
+		if (slice && (first || before)) {
+			return nal > at && s[nal - 1] == 0 ? nal - 1 : nal;
+		}
+		slice |= vcl;
+	}
+	return bytes;
+}
+
+#endif /* HAKIOS_S10_MFC_CALC_H */

@@ -73,3 +73,22 @@ HakiOS, or what nobody checked.
   ("writeFromBuffer failed", "Failed to convert") go to iOS's own log, which the console does not show. Not known: which
   of them happens. The size of the .m4a or .qta file left on the phone separates an empty file from one written and
   then badly registered. The system image leaves out no audio converter and nothing of Voice Memos.
+
+## boot-hw6 and hw7: Safari, Settings' freeze, the clock
+
+- **Headphones.** Confirmed by the owner: sound in Bluetooth headphones once the system image has BTAudioHALPlugin.driver.
+- **Safari.** Seen on hw6: every WebContent process ended by SIGILL, 0.4 to 3.4 s after its start. Likely cause: user space's
+  IC IVAU with no clean of the D-cache (00c46d4a). On hw7 the clean is done (the log's "first cache operation of user space");
+  no page load was in the logs read, so the repair is not confirmed.
+- **Clock.** Proven by disassembly: libdispatch's dispatch_time_from_nsec() holds 24 MHz ("* 3 / 125"), the S10 counts 26
+  MHz (hw.tbfrequency read: 26000000). Seen: Settings asks SpotlightKnowledge for its status some 70 times a second from
+  its main thread, though every branch of that loop ends in Clock.sleep(); BackgroundShortcuts' heartbeat has no pause.
+  8c7ebd94 gives iOS 24 MHz. Not run yet: hw.tbfrequency must read 24000000, and `top` show the two idle. Whether axassetsd
+  (118 % of a core on hw7) and the 0:00 recordings come from the same is not known.
+- **Joining.** The iOS log of hw6: "No configured known networks": /var is in RAM, so each boot starts with no network known
+  and nothing rejoins by itself. One join timed (hw5): 2.75 s to associate, about 2 s more to the DHCP answer. No failed join
+  is in any log read. 89e7e3a5 asks for the known channel first; not run yet.
+- **Lost frames.** 1559 out during a 24 MB download with 32 transmit buffers; 255 now (89e7e3a5), not measured yet:
+  `tools/wifi-test.sh` does it, once the small image has net_test's `serve` job.
+- **Reading iOS's log.** /private/var/db/diagnostics (Persist, timesync, version.plist) pulled into a .logarchive opens in the
+  Mac's `log show` with an Info.plist of OSArchiveVersion 5; the phone's shared cache is ios27/dyld-strip, not dsc-24B119.

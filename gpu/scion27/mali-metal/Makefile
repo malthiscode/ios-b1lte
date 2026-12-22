@@ -39,6 +39,7 @@ DRM_FLAGS = -I$(DRM) -DMM_DRM_MMAP_IS_ADDRESS=1
 
 MMTEST_OBJS = $(patsubst %.c,$(OUT)/%.o,$(SRC) mmtest/mmtest.c mmtest/no_drm.c) $(OUT)/gen/stubs.o
 PIPELINES_OBJS = $(patsubst %.c,$(OUT)/%.o,$(SRC) mmtest/pipelines.c mmtest/no_drm.c tests/decode.c) $(OUT)/gen/stubs.o
+SCALEJOB_OBJS = $(patsubst %.c,$(OUT)/%.o,$(SRC) mmtest/scalejob.c mmtest/no_drm.c tests/decode.c) $(OUT)/gen/stubs.o
 CACHEKEYS_OBJS = $(patsubst %.c,$(OUT)/%.o,$(SRC) mmtest/cachekeys.c mmtest/no_drm.c) $(OUT)/gen/stubs.o
 
 .PHONY: tsan test abi mmtest pipelines clean
@@ -129,6 +130,11 @@ mmtest: $(OUT)/bin/mmtest
 $(OUT)/bin/mm-pipelines: $(PIPELINES_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) $(PIPELINES_OBJS) $(MESA_LIBS) -lstdc++ -o $@
+
+# mm-scalejob (mmtest/scalejob.c): the kernel's job that stretches a frame over the panel, as a C header.
+$(OUT)/bin/mm-scalejob: $(SCALEJOB_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(LDFLAGS) $(SCALEJOB_OBJS) $(MESA_LIBS) -lstdc++ -o $@
 
 # mm-cachekeys (mmtest/cachekeys.c): the shader cache's keys from the driver's own mm_air_cache_key, to tie a phone's
 # cache entries to the functions and constant values that made them.

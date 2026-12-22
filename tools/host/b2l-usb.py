@@ -16,7 +16,7 @@ been plugged in again. Everything below is a console line to the kernel; the ans
     tap X Y                       a tap at X,Y pixels of the full screen (1440x3040)
     swipe X1 Y1 X2 Y2 [MS]        a finger drawn from X1,Y1 to X2,Y2 (pixels) in MS ms (default 300)
     hold X Y [MS]                 a long press (default 800 ms)
-    press home|lock|up|down [MS]  a hardware button (100 ms by default)
+    press home|lock|up|down|shot [MS] a hardware button (100 ms by default)
   files (as root, anywhere; absolute paths)
     ls PATH | stat PATH | mkdir PATH | rm PATH | rmdir PATH | mv FROM TO
     pull REMOTE [LOCAL]           a file from the phone (CRC checked)

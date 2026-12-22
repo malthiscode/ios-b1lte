@@ -3860,7 +3860,8 @@ mm_pass_rt_report(const struct mm_pass *pass, unsigned rt, struct mm_rt_report *
 {
    if (!pass->fbd.cpu || rt >= pass->layout.rt_count)
       return false;
-   const char *rts = (const char *)pass->fbd.cpu + ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET));
+   const char *rts = (const char *)pass->fbd.cpu + ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET)) +
+                     (pan_fb_has_zs(&pass->layout) ? pan_size(ZS_CRC_EXTENSION) : 0);
    pan_unpack((const struct mali_rgb_render_target_packed *)(rts + rt * pan_size(RENDER_TARGET)), RGB_RENDER_TARGET,
               r);
    *out = (struct mm_rt_report){

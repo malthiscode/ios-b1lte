@@ -669,6 +669,9 @@ cmd_lsreset(bool springboard)
 #define RESET_RECOVERY          0x12345674u
 #define REBOOT_RECOVERY         0xFFu
 
+extern void hakios_ufs_close(void);     /* ufs.c: no request of the storage left half way */
+extern void hakios_var_orderly_end(void);       /* ufs.c: the data volume's last changes on the flash */
+
 static volatile uint8_t *pmu;   /* mapped once at boot: the restart path must not allocate */
 static bool to_recovery;
 
@@ -691,6 +694,7 @@ b2l_halt_restart(unsigned int type)
 			return -1;
 		}
 	}
+	hakios_ufs_close();
 	*(volatile uint32_t *)(pmu + PMU_RST_STAT) = 0;
 	*(volatile uint32_t *)(pmu + PMU_SWRESET) = SWRESET_TRIGGER;
 	delay(500 * 1000);
@@ -715,16 +719,35 @@ b2l_reset_install(void)
 	printf("B2L RESET: installed (PMU %s)\n", pmu ? "mapped" : "NOT mapped");
 }
 
+static volatile bool var_ended;
+
+static void
+var_end_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	hakios_var_orderly_end();
+	var_ended = true;
+}
+
 static void
 reboot_thread(void *arg, __unused wait_result_t wr)
 {
+	thread_t t;
+
 	IOSleep(500);           /* the answer goes out first */
 	to_recovery = arg != NULL;
 	/*
 	 * HakiOS port: the PMU reset at once. reboot_kernel()'s way (every process stopped, the disks synced, then
-	 * PE_halt_restart) never got there on this port: the phone stayed on iOS. Nothing here is written to flash but
-	 * through the root's own mount (/var is in memory).
+	 * PE_halt_restart) never got there on this port: the phone stayed on iOS. The data volume on the flash (var_apfs=1)
+	 * is committed first, in a thread of its own: 10 s at most, so that one that hangs does not keep the phone from TWRP
+	 * (what it had not committed is lost, the volume is whole).
 	 */
+	if (kernel_thread_start(var_end_thread, NULL, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
+		for (int i = 0; i < 1000 && !var_ended; i++) {
+			IOSleep(10);
+		}
+		printf("B2L RESET: the data volume %s\n", var_ended ? "is committed" : "DID NOT COMMIT in 10 s");
+	}
 	(void)b2l_halt_restart(kPERestartCPU);
 	reboot_kernel(RB_AUTOBOOT, NULL);
 }

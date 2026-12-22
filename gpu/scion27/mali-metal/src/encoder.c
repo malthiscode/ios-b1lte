@@ -4198,6 +4198,23 @@ mm_hang_draw(const struct mm_pass *pass, const char *what, const struct mm_draw_
              p->fs.info.texture_count, p->fs.info.writes_global);
 }
 
+/* A fragment job is the whole pass's: no draw to blame, so each pipeline of the pass with its number of draws. */
+static void
+mm_hang_pipelines(const struct mm_pass *pass)
+{
+   for (unsigned i = 0; i < pass->nr_notes; i++) {
+      const struct mm_pipeline *p = pass->notes[i].pipeline;
+      unsigned n = 0, seen = 0;
+      for (unsigned j = 0; j < pass->nr_notes; j++) {
+         n += pass->notes[j].pipeline == p;
+         seen += j < i && pass->notes[j].pipeline == p;
+      }
+      if (p && !seen)
+         mm_log("mali-metal: hang:   %u draws from draw %u: %s; fragment shader %u bytes, %u textures, writes memory %d",
+                n, i, p->label, p->fs.code_size, p->fs.info.texture_count, p->fs.info.writes_global);
+   }
+}
+
 void
 mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_jc, uint64_t frag_jc)
 {
@@ -4248,6 +4265,8 @@ mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_j
                 mm_exception_name(jobs[j].exception), jobs[j].first_incomplete, (unsigned long long)jobs[j].fault,
                 j == first_bad ? "  <- the first not done" : "");
       }
+      if (jobs[first_bad].type == MALI_JOB_TYPE_FRAGMENT)
+         mm_hang_pipelines(pass);
       bool tiler = false;
       const struct mm_draw_note *note = mm_note_of_job(pass, jobs[first_bad].gpu, &tiler);
       if (note) {

@@ -1,5 +1,7 @@
 # Feuille de route iOS 27 sur le Galaxy S10 (à partir du 11 décembre 2026)
 
+État de chaque fonction du téléphone, tenu à jour : [etat-ios-s10.md](etat-ios-s10.md).
+
 Le fil directeur : un chantier à la fois, dans cet ordre. Les tâches d'un même chantier vont ensemble parce qu'elles
 touchent le même matériel ou le même code, et se testent dans le même essai. Chaque étape est un build, flashé
 avec l'accord du propriétaire ; un chantier est fini quand le propriétaire l'a vu marcher sur le téléphone.

@@ -1,0 +1,125 @@
+# iOS 27.2 sur le Galaxy S10 : où on en est
+
+Mis à jour le 22 décembre 2026, 13 h 30. Image sur le téléphone : `boot-hw6`.
+Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
+
+| Signe | Sens |
+|---|---|
+| ✅ | marche, vu ou mesuré sur le téléphone |
+| 🟡 | marche en partie |
+| 🔄 | quelqu'un travaille dessus maintenant |
+| ⬜ | pas commencé sur ce port |
+
+## En ce moment
+
+| Chantier | But | État |
+|---|---|---|
+| Safari et Wi-Fi | ouvrir des pages, tester vraiment le Wi-Fi | 🔄 Safari plante à chaque page, piste trouvée |
+| Écran de verrouillage | horloge visible, fond d'écran dès le démarrage | 🔄 cause inconnue |
+| Shaders | ne plus rien compiler pendant l'usage | 🔄 |
+| Dictaphone | des enregistrements qui se relisent | 🔄 le son arrive à iOS, le fichier est vide |
+| Appareil photo | reprendre celui de l'ancien noyau | 🔄 |
+| Vidéo matérielle et modem | savoir ce qui est faisable, et comment | 🔄 recherche seulement |
+
+**Attend ta décision :** l'image système pour le son des écouteurs Bluetooth est prête. La flasher efface `userdata`.
+
+## La fiche du téléphone
+
+### Démarrage et système
+
+| Fonction | État | Détail |
+|---|---|---|
+| Démarrer iOS jusqu'à l'écran d'accueil | ✅ | |
+| Processeur | 🟡 | 6 cœurs sur 8 à la dernière mesure, les 2 plus rapides ne démarrent pas |
+| Fréquences et limite de chaleur | ✅ | le processeur ralentit à partir de 83 °C |
+| Garder ses données après un redémarrage | ⬜ | réglages, photos et cache de shaders sont en mémoire vive, donc perdus |
+| Vraie veille écran éteint | ⬜ | |
+| Batterie : niveau et charge affichés | ⬜ | |
+| Code de verrouillage | ⬜ | |
+
+### Écran et graphismes
+
+| Fonction | État | Détail |
+|---|---|---|
+| Affichage | 🟡 | dessiné en 828 x 1792, puis agrandi par le processeur, ce qui coûte environ 20 ms par image |
+| Tactile multipoint | ✅ | |
+| Luminosité | ✅ | le curseur marche |
+| Luminosité automatique | ⬜ | demande le capteur de lumière |
+| Interface dessinée par le GPU | 🟡 | marche, encore des lenteurs |
+| Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
+| Fond d'écran | 🟡 | apparaît plusieurs minutes après le démarrage |
+| Horloge de l'écran de verrouillage | 🟡 | une version simple s'affiche au démarrage, puis disparaît |
+| Icônes du centre de contrôle | 🟡 | certaines manquent |
+| Shaders prêts d'avance | 🟡 | 401 dans l'image, les autres se compilent à la première utilisation |
+
+### Réseau
+
+| Fonction | État | Détail |
+|---|---|---|
+| Wi-Fi : trouver et rejoindre un réseau | ✅ | réseaux ouverts et WPA2 |
+| Wi-Fi : internet | ✅ | 24 Mo reçus et l'heure réglée par le réseau, d'après le journal |
+| Wi-Fi : tenue et débit | 🟡 | des paquets perdus à l'envoi pendant un gros téléchargement |
+| Wi-Fi : réseaux WPA3 seulement | ⬜ | refusés |
+| Bluetooth : trouver et connecter un appareil | ✅ | |
+| Bluetooth : son dans les écouteurs | 🟡 | il manquait un composant, l'image corrigée n'est pas flashée |
+| Données mobiles, appels, SMS | ⬜ | recherche en cours |
+| GPS | ⬜ | |
+| NFC | ⬜ | |
+
+### Son et vibrations
+
+| Fonction | État | Détail |
+|---|---|---|
+| Haut-parleur | ✅ | sons du système |
+| Clic du clavier | ⬜ | muet, cause inconnue |
+| Micro | ✅ | la courbe suit la voix |
+| Enregistrer dans Dictaphone | 🟡 | le fichier est vide à la relecture |
+| Vibrations | ✅ | |
+
+### Photo et vidéo
+
+| Fonction | État | Détail |
+|---|---|---|
+| Caméra arrière | ⬜ | marchait en aperçu sur l'ancien noyau, à reprendre |
+| Autres caméras | ⬜ | téléobjectif et grand-angle répondaient sur l'ancien noyau |
+| Lampe torche | ⬜ | marchait sur l'ancien noyau |
+| Décodage vidéo matériel | ⬜ | recherche en cours |
+
+### Boutons, capteurs et prises
+
+| Fonction | État | Détail |
+|---|---|---|
+| Volume haut et bas | ✅ | |
+| Bouton marche | ✅ | éteint et rallume l'écran, réveil lent |
+| Bouton Bixby en bouton d'accueil | 🟡 | ajouté, pas confirmé |
+| Rotation de l'écran | ⬜ | demande l'accéléromètre |
+| Capteur de proximité | ⬜ | |
+| Empreinte digitale | ⬜ | |
+| USB : console de diagnostic | 🟡 | se bloquait, correction dans `boot-hw6`, à vérifier |
+| USB : fichiers depuis un ordinateur | ⬜ | |
+| Carte SD | ⬜ | |
+
+### Applications
+
+| Fonction | État | Détail |
+|---|---|---|
+| Réglages | 🟡 | s'ouvre, lent |
+| Safari | 🔄 | les pages plantent |
+| Safari dessiné par le GPU | ⬜ | après la correction du plantage |
+| Météo, Bourse | 🟡 | s'ouvrent, contenu pas vérifié |
+| App Store et compte Apple | ⬜ | pas essayés sur ce port |
+
+## La suite, dans l'ordre
+
+1. **Internet utilisable :** Safari ouvre des pages, le Wi-Fi tient plusieurs minutes sans coupure.
+2. **Écran fiable :** horloge, fond d'écran au démarrage, agrandissement fait par le matériel.
+3. **Shaders :** remplir le cache de l'image, puis le garder d'un démarrage à l'autre.
+4. **Son complet :** Dictaphone, écouteurs Bluetooth, clavier.
+5. **Appareil photo et lampe torche.**
+6. **Données gardées sur le téléphone.** Beaucoup d'autres points en dépendent.
+7. **Batterie, rotation, veille.**
+8. **Décodage vidéo matériel.**
+9. **Modem.** Le plus gros et le moins documenté.
+
+Une ligne passe à ✅ seulement quand c'est vu ou mesuré sur le téléphone. Les notes techniques sont dans
+`feuille-de-route.md` et dans `Documentation/` du dépôt HakiOS.

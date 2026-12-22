@@ -944,7 +944,7 @@ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -980,6 +980,133 @@ el1_sp1_serror_vector_long:
+@@ -980,6 +980,139 @@ el1_sp1_serror_vector_long:
  .endmacro
  
  el0_synchronous_vector_64_long:
@@ -956,7 +956,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 +	 * is taken away in CNTKCTL_EL1 then, and every mrs of CNTVCT_EL0, CNTPCT_EL0 or CNTFRQ_EL0 in
 +	 * userspace -- mach_absolute_time() in libsyscall and the ~130 copies of it inlined across the
 +	 * shared cache -- traps here.  The answer is the same one instruction the kernel's own reads use
-+	 * (hw + hw / 4), so it agrees with the commpage's timebase offset and with the kernel to the tick;
++	 * (hw + hw / 4; 12/13 for a 26 MHz counter), so it agrees with the commpage's timebase offset and with the kernel to the tick;
 +	 * CNTFRQ_EL0 says 24000000.  It is done before anything of the thread is saved: four registers on
 +	 * the exception stack, the result into Rt (those four through their slots, the rest through a table
 +	 * of moves), ELR past the instruction, eret.  Nothing else is touched: the process's PAC keys are
@@ -983,6 +983,12 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 +	movk	x2, #0x16e, lsl #16
 +	cbz		x1, Lhakios_tb_have
 +	mrs		x2, CNTVCT_EL0						// the counter (CNTPCT too: the kernel's time is the virtual one)
++	adrp	x3, EXT(hakios_timebase_mul)@page
++	ldr		x3, [x3, EXT(hakios_timebase_mul)@pageoff]
++	cbz		x3, Lhakios_tb_5_4
++	umulh	x2, x2, x3							// a 26 MHz one at 24 MHz: 12/13 of it
++	b		Lhakios_tb_have
++Lhakios_tb_5_4:
 +	add		x2, x2, x2, lsr #2					// at 24 MHz
 +Lhakios_tb_have:
 +	ubfx	x1, x0, #5, #5						// Rt
@@ -1078,7 +1084,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
  	EL0_64_VECTOR	sync
  	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
  	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
-@@ -1061,15 +1188,48 @@ check_ktrr_sctlr_trap:
+@@ -1061,15 +1194,48 @@ check_ktrr_sctlr_trap:
  	.text
  	.align 2
  fleh_dispatch64:
@@ -1128,7 +1134,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
  	cmp		x23, #(PSR64_MODE_EL0)
  	bne		1f
  
-@@ -1949,6 +2109,21 @@ Lskip_el0_eret_mapping:
+@@ -1949,6 +2115,21 @@ Lskip_el0_eret_mapping:
  #endif /* !__ARM_KERNEL_PROTECT__ */
  
  Lexception_return_restore_registers:
@@ -1285,7 +1291,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2465,6 +2539,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2465,6 +2539,26 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -1297,30 +1303,38 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 + * to the tick.  hakios_tb_emulated counts those answers (approximately: no atomics in the vector).
 + */
 +extern bool hakios_timebase_24;
++extern uint64_t hakios_timebase_mul;    /* a 26 MHz counter: 12/13 of it, the vector's umulh; 0: 5/4 */
 +uint64_t hakios_tb_emulated;
 +
 +static inline uint64_t
 +hakios_timebase(uint64_t hw)
 +{
-+	return __probable(hakios_timebase_24) ? hw + (hw >> 2) : hw;
++	if (__improbable(!hakios_timebase_24)) {
++		return hw;
++	}
++	return hakios_timebase_mul != 0 ? (uint64_t)(((unsigned __int128)hw * hakios_timebase_mul) >> 64) : hw + (hw >> 2);
 +}
 +
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2476,6 +2566,11 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2476,6 +2570,15 @@ ml_set_decrementer(uint32_t dec_value)
  	assert(ml_get_interrupts_enabled() == FALSE);
  	cdp->cpu_decrementer = dec_value;
  
-+	/* hakios: the kernel's ticks are 24 MHz ones, the decrementer counts the 19.2 MHz crystal (rounded up: never early) */
-+	if (hakios_timebase_24) {
++	/* hakios: the kernel's ticks are 24 MHz ones, the decrementer counts the crystal's (rounded up: never early) */
++	if (hakios_timebase_24 && hakios_timebase_mul != 0) {
++		uint64_t ticks = ((uint64_t)dec_value * 13 + 11) / 12;
++
++		dec_value = ticks > INT32_MAX ? INT32_MAX : (uint32_t)ticks;    /* (signed: a larger one has expired already) */
++	} else if (hakios_timebase_24) {
 +		dec_value = (uint32_t)(((uint64_t)dec_value * 4 + 4) / 5);
 +	}
 +
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
-@@ -2490,7 +2585,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2490,7 +2593,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -1329,7 +1343,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +2597,7 @@ static inline uint64_t
+@@ -2502,7 +2605,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -1338,19 +1352,19 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2714,11 @@ ml_get_decrementer(void)
+@@ -2619,6 +2722,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
 +	/* hakios: back to the kernel's 24 MHz ticks (what is left; an expired, negative one as it is) */
 +	if (hakios_timebase_24 && (int32_t)dec > 0) {
-+		dec += dec / 4;
++		dec = hakios_timebase_mul != 0 ? (uint32_t)((uint64_t)dec * 12 / 13) : dec + dec / 4;
 +	}
 +
  	return dec;
  }
  
-@@ -2677,6 +2777,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2677,6 +2785,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
  
  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
  
@@ -1363,7 +1377,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
  	cntkctl |= CNTKCTL_EL1_EVNTEN;
  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
-@@ -2685,7 +2791,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,7 +2799,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -1372,7 +1386,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2708,11 +2814,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2822,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1392,7 +1406,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -2762,6 +2876,9 @@ wfe_timeout_configure(void)
+@@ -2762,6 +2884,9 @@ wfe_timeout_configure(void)
  		events_per_sec = USEC_PER_SEC;
  	}
  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
@@ -1402,7 +1416,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3394,6 +3511,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3519,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -2357,17 +2371,18 @@ diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
 diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
 --- a/pexpert/arm/pe_identify_machine.c
 +++ b/pexpert/arm/pe_identify_machine.c
-@@ -26,6 +26,9 @@ static vm_offset_t gPESoCBasePhys;
+@@ -26,6 +26,10 @@ static vm_offset_t gPESoCBasePhys;
  static uint32_t pe_arm_init_timer(void *args);
  
  
 +/* hakios: the kernel's absolute time is 5/4 of the 19.2 MHz counter (see pe_identify_machine) */
 +bool hakios_timebase_24 = false;
++uint64_t hakios_timebase_mul = 0;      /* 24 MHz over the counter's rate, in 1/2^64; 0: 5/4 */
 +
  /*
   * pe_identify_machine:
   *
-@@ -146,6 +149,33 @@ pe_identify_machine(boot_args * bootArgs)
+@@ -146,6 +150,43 @@ pe_identify_machine(boot_args * bootArgs)
  		}
  	}
  
@@ -2385,15 +2400,25 @@ diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine
 +	 * boot.  gPEClockFrequencyInfo then says 24 MHz to the whole kernel; dec_clock_rate_hz keeps the
 +	 * counter's own rate.
 +	 *
-+	 * tb24=0: the timebase stays the counter's own 19.2 MHz (mach_timebase_info 625/12) and EL0 reads
-+	 * the counter itself, as before; the default on a 19.2 MHz board, 1, gives iOS an iPhone's 24 MHz.
++	 * A 26 MHz counter (Exynos) is worse off than a slow one: libdispatch's dispatch_time_from_nsec()
++	 * makes ticks of nanoseconds with "* 3 / 125", so a deadline is behind the clock as soon as the
++	 * machine has been up twelve times the wait, and Swift's Clock.sleep() returns at once: loops that
++	 * sleep between two looks (Settings' indexing progress, Shortcuts' heartbeat) ran without a pause.
++	 * There the time is 12/13 of the counter, floor(12 * hw / 13) exactly (for a counter under 2^62).
++	 *
++	 * tb24=0: the timebase stays the counter's own rate (19.2 MHz: mach_timebase_info 625/12) and EL0 reads
++	 * the counter itself, as before; the default on a 19.2 or 26 MHz board, 1, gives iOS an iPhone's 24 MHz.
 +	 */
-+	if (gPEClockFrequencyInfo.timebase_frequency_hz == 19200000) {
++	if (gPEClockFrequencyInfo.timebase_frequency_hz == 19200000 ||
++	    gPEClockFrequencyInfo.timebase_frequency_hz == 26000000) {
 +		uint32_t tb24 = 1;
 +
 +		(void)PE_parse_boot_argn("tb24", &tb24, sizeof(tb24));
 +		if (tb24 != 0) {
 +			hakios_timebase_24 = true;
++			if (gPEClockFrequencyInfo.timebase_frequency_hz == 26000000) {
++				hakios_timebase_mul = 0xec4ec4ec4ec4ec4fULL;    /* 2^64 * 12 / 13, rounded up */
++			}
 +			gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;
 +		}
 +	}

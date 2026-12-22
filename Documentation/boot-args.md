@@ -756,4 +756,4 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `tb24` | tb24=0: the timebase stays the counter's own 19.2 MHz (mach_timebase_info 625/12) and EL0 reads the counter itself, as before; the default on a 19.2 MHz board, 1, gives iOS an iPhone's 24 MHz. |
+| `tb24` | tb24=0: the timebase stays the counter's own rate (19.2 MHz: mach_timebase_info 625/12; 26 MHz: 500/13) and EL0 reads the counter itself, as before; the default on a 19.2 or 26 MHz board, 1, gives iOS an iPhone's 24 MHz. Without it on 26 MHz, Swift's `Clock.sleep()` returns at once: libdispatch counts deadlines at 24 MHz. |

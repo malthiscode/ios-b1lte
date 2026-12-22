@@ -118,6 +118,9 @@ new_should_hactivate(id self, SEL _cmd)
  * ... and the state the daemon actually hands back to clients: wrap
  * -[MobileActivationDaemon getActivationStateWithCompletionBlock:] to say the string it reports (and, if
  * it is not already "Activated", force it), so there is no doubt what the App Store receives.
+ * iOS 27 answers a dictionary, { ActivationState: STATE }, where 16.5 answered the string: the answer keeps the
+ * type it had. Read as a string it ended the daemon at every question, and identityservicesd, which asks from its
+ * main thread and waits 10 s and more for an answer, held every client of its own (sharingd, so Settings).
  *
  * On 27.2 the state is a dictionary and the string read of it ends the daemon at every ask. Left so on
  * purpose for now: with the daemon answering a proper "Activated" dictionary (3f9df847), SpringBoard showed no
@@ -130,12 +133,23 @@ new_get_state(id self, SEL _cmd, void (^block)(id, id))
 {
 	void (^wrapped)(id, id) = ^(id state, id err) {
 		char s[128] = "(nil)";
+		CFTypeRef said = (CFTypeRef)state, answer = CFSTR("Activated"), made = NULL;
 
-		if (state != NULL) {
-			CFStringGetCString((CFStringRef)state, s, sizeof(s), kCFStringEncodingUTF8);
+		if (said != NULL && CFGetTypeID(said) == CFDictionaryGetTypeID()) {
+			CFTypeRef key = CFSTR("ActivationState");
+
+			said = CFDictionaryGetValue((CFDictionaryRef)said, key);
+			answer = made = CFDictionaryCreate(NULL, &key, &answer, 1, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+		}
+		if (said != NULL && CFGetTypeID(said) == CFStringGetTypeID()) {
+			CFStringGetCString((CFStringRef)said, s, sizeof(s), kCFStringEncodingUTF8);
 		}
 		say("hakios: mad: getActivationState -> \"%s\" (err %p); forcing \"Activated\"\n", s, (void *)err);
-		block((id)CFSTR("Activated"), NULL);
+		block((id)answer, NULL);
+		if (made != NULL) {
+			CFRelease(made);
+		}
 	};
 	old_get_state(self, _cmd, wrapped);
 }

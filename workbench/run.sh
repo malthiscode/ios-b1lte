@@ -120,6 +120,8 @@ run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
 
 # the Galaxy S10 microphone's sums (drivers/board/s10_mic_calc.h)
 run s10_mic_calc_test "$HERE/s10_mic_calc_test.c"
+# ... and its rear camera's (drivers/board/s10_camera_calc.h)
+run s10_camera_calc_test "$HERE/s10_camera_calc_test.c"
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
 # aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)

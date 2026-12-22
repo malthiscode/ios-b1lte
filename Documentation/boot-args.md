@@ -385,6 +385,13 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `s10_torch` | s10_torch=1 on (default off: nothing read or written): the flashlight, /dev/hakios-torch. The loader's torch=3 goes with it: without it Control Center has no flashlight |
 
+### `bsd/dev/board/s10_camera.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_cam` | s10_cam=N 0 (default) nothing read or written; 1 at the start, the rear wide sensor powered, its ID read, powered down; 2 /dev/hakios-camera, which needs fw/camera-s5k2l4.s10 (components/camera/tools/s10_camtables.py). The loader's cam=5 goes with it: the loader then says that there is a camera |
+| `s10_cam_focus` | s10_cam_focus=1 the lens (AK7374) too (default 0: never addressed); never tried on a phone |
+
 ### `bsd/dev/board/s10_bt.c`
 
 | Argument | What the source says |

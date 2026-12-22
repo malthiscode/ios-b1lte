@@ -139,7 +139,9 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	setVoltage((unsigned) (b->voltage_uv > 0 ? b->voltage_uv / 1000 : 0));
 	setAmperage(b->current_ua / 1000);
 	number("InstantAmperage", b->current_ua / 1000);
-	number("Temperature", b->temperature_hundredths);
+	if (b->temperature_hundredths > -27300) {       /* (not known: not said, rather than a battery at absolute zero) */
+		number("Temperature", b->temperature_hundredths);
+	}
 	if (b->charge_uah > 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}

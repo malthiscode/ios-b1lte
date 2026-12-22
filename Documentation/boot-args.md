@@ -379,6 +379,18 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_haptic` | s10_haptic=1 on (default off: nothing read or written) |
 | `s10_haptic_test` | s10_haptic_test=1 a 300 ms pulse once the motor is ready (default 0) |
 
+### `bsd/dev/board/s10_battery.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_battery` | s10_battery=1 on (default off: nothing read): the MAX77705's fuel gauge and charger state, read only, every 15 seconds, as Darwin's power source |
+
+### `bsd/dev/board/s10_rtc.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_rtc` | s10_rtc=1 the time of day at boot from the PMIC's clock (UTC), when neither epoch= nor the loader gave it (default off: nothing asked): the time as last copied into the registers, none of which is written; the clock is never set |
+
 ### `bsd/dev/board/s10_torch.c`
 
 | Argument | What the source says |

@@ -424,6 +424,7 @@ GenericARMPE::start(IOService * provider)
  * counter, not mach_absolute_time(): that stops while the system sleeps, and on waking the kernel
  * learns how long it slept from this clock (clock_wakeup_calendar()).
  */
+extern "C" int64_t hakios_s10_rtc_seconds(int64_t earliest);    /* bsd/dev/board/s10_rtc.c: 0 for none */
 static long gBootEpoch;         /* the calendar time at which the counter read zero */
 static bool gBootEpochKnown;
 
@@ -458,6 +459,13 @@ findBootEpoch(void)
 			memcpy(&epoch, data->getBytesNoCopy(), sizeof(epoch));
 		}
 		OSSafeReleaseNULL(chosen);
+	}
+	if (epoch < (uint64_t) earliest) {
+		int64_t clock = hakios_s10_rtc_seconds(earliest);      /* boot-arg s10_rtc=N: the Galaxy S10's PMIC */
+
+		if (clock != 0) {
+			epoch = (uint64_t) clock;
+		}
 	}
 	if (epoch < (uint64_t) earliest) {
 		if (epoch == 0) {

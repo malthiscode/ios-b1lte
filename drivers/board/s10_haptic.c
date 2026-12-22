@@ -32,6 +32,10 @@
 #include "board.h"
 #include "log.h"
 #include "time.h"
+#include "s10_i2c.h"            /* hakios_s10_max_lock */
+
+static LCK_GRP_DECLARE(s10_haptic_group, "s10-haptic");
+LCK_MTX_DECLARE(hakios_s10_max_lock, &s10_haptic_group);      /* the MAX77705's bus: one message at a time (s10_battery.c) */
 
 extern void HakiosHapticsReady(void);             /* iokit/Kernel/BoardHaptics.cpp */
 extern void HakiosHapticsGone(void);
@@ -147,7 +151,7 @@ static bool bus_end(bool ok)
 	}
 	return ok;
 }
-static bool max_read(uint8_t reg, uint8_t *out)
+static bool max_read_locked(uint8_t reg, uint8_t *out)
 {
 	if (!bus_begin()) return false;
 	bool ok = bus_start() && bus_put(HAP_MAX << 1) && bus_put(reg) && bus_start() && bus_put((HAP_MAX << 1) | 1);
@@ -156,11 +160,26 @@ static bool max_read(uint8_t reg, uint8_t *out)
 	*out = v;
 	return true;
 }
-static bool max_write(uint8_t reg, uint8_t v)
+static bool max_write_locked(uint8_t reg, uint8_t v)
 {
 	if (!bus_begin()) return false;
 	bool ok = bus_start() && bus_put(HAP_MAX << 1) && bus_put(reg) && bus_put(v);
 	return bus_end(ok);
+}
+
+static bool max_read(uint8_t reg, uint8_t *out)
+{
+	lck_mtx_lock(&hakios_s10_max_lock);
+	bool ok = max_read_locked(reg, out);
+	lck_mtx_unlock(&hakios_s10_max_lock);
+	return ok;
+}
+static bool max_write(uint8_t reg, uint8_t v)
+{
+	lck_mtx_lock(&hakios_s10_max_lock);
+	bool ok = max_write_locked(reg, v);
+	lck_mtx_unlock(&hakios_s10_max_lock);
+	return ok;
 }
 
 /* ---- the motor ---- */

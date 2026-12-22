@@ -19,6 +19,8 @@
 
 /* s10_torch.c: the S2MPB02 (0x59 on gpp6-0/1) is the flashlight's and has two of the cameras' supplies */
 extern lck_mtx_t hakios_s10_pb02_lock;
+/* s10_haptic.c: the MAX77705 (gpm12-0/gpm13-0) has the vibration motor, and the battery's gauge (s10_battery.c) */
+extern lck_mtx_t hakios_s10_max_lock;
 
 #define S10_PERIC0_PINS         0x10430000ULL
 #define S10_PERIC1_PINS         0x10830000ULL

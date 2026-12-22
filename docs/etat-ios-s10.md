@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 15 h 30. Image sur le téléphone : `boot-hw13`.
+Mis à jour le 22 décembre 2026, 19 h 55. Image sur le téléphone : `boot-hw14`.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -14,20 +14,20 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 ## En ce moment
 
-Tout le travail porte sur **PanVK et le choix du pilote GPU au démarrage**. Le reste est en pause depuis le 22 décembre, 15 h 25.
+Tout le travail porte sur **PanVK et les shaders refusés par le pilote natif**. Le reste est en pause depuis le 22 décembre, 15 h 25.
 
 | Chantier | État | Ce qu'on a découvert | Ce qui reste |
 |---|---|---|---|
-| PanVK et choix au démarrage | 🔄 | déjà dans l'image, mais ne se charge pas | le réparer, ajouter la touche de choix, comparer |
+| PanVK et choix au démarrage | 🔄 | PanVK démarre et la touche Volume bas marche ; le fond d'écran et l'horloge s'affichent. Il perd ensuite le contact avec le GPU : roue qui tourne, écran figé | trouver pourquoi il perd le GPU |
 | Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
-| Fond d'écran, widgets | ⏸️ | ils marchent sans le GPU ; un shader des widgets était refusé, corrigé dans `boot-hw13` | essayer de donner le GPU au programme du fond d'écran |
-| Horloge de l'écran de verrouillage | ⏸️ | elle dépend peut-être du fond d'écran | à étudier après PanVK |
+| Fond d'écran, widgets | 🔄 | le fond d'écran s'affiche avec PanVK : c'est donc le pilote natif qui le bloque. Il refuse des shaders des widgets | ne plus refuser de shader dans le pilote natif |
+| Horloge de l'écran de verrouillage | 🔄 | elle s'affiche avec PanVK | la même chose avec le pilote natif |
 | Stockage permanent | ⏸️ | accord donné ; fichiers prêts, essayés seulement sur le Mac | installer, puis vérifier sur deux démarrages |
 | Photos | ⏸️ | notre pilote annonçait une taille d'image maximale de zéro ; corrigé, pas encore dans une image | essayer |
-| Icônes blanches de Réglages | ⏸️ | le programme des icônes n'avait pas le GPU ; corrigé, pas encore dans une image | essayer |
+| Icônes | 🔄 | donner le GPU au programme des icônes les a toutes vidées dans `boot-hw14`, avec les deux pilotes | l'ancien réglage revient dans la prochaine image |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
-| Shaders | ⏸️ | un seul fichier regroupé prend plus de place dans l'image que les fichiers séparés | rendre la compilation moins lente |
+| Shaders | 🔄 | un seul fichier regroupé prend plus de place que les fichiers séparés | un agent supprime les refus et prépare un maximum de shaders sur le Mac |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.

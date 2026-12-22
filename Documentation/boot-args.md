@@ -379,6 +379,12 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_haptic` | s10_haptic=1 on (default off: nothing read or written) |
 | `s10_haptic_test` | s10_haptic_test=1 a 300 ms pulse once the motor is ready (default 0) |
 
+### `bsd/dev/board/s10_torch.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_torch` | s10_torch=1 on (default off: nothing read or written): the flashlight, /dev/hakios-torch. The loader's torch=3 goes with it: without it Control Center has no flashlight |
+
 ### `bsd/dev/board/s10_bt.c`
 
 | Argument | What the source says |

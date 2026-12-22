@@ -40,6 +40,7 @@ extern void hakios_s10_audio_init(void);        /* bsd/dev/board/s10_audio.c */
 extern void hakios_s10_mic_init(void);          /* bsd/dev/board/s10_mic.c */
 extern void hakios_s10_backlight_init(void);    /* bsd/dev/board/s10_backlight.c */
 extern void hakios_s10_haptic_init(void);       /* bsd/dev/board/s10_haptic.c */
+extern void hakios_s10_torch_init(void);        /* bsd/dev/board/s10_torch.c */
 extern void hakios_s10_bt_init(void);           /* bsd/dev/board/s10_bt.c */
 extern void hakios_s10_wifi_init(void);         /* iokit/Kernel/S10Wifi.cpp */
 
@@ -160,6 +161,7 @@ hakios_drivers_init(void)
 	hakios_s10_audio_init();       /* boot-arg s10_audio=1: the Galaxy S10's loudspeaker, a sink of /dev/hakios-audio */
 	hakios_s10_mic_init();         /* boot-arg s10_mic=1: the Galaxy S10's microphone, /dev/hakios-mic */
 	hakios_s10_haptic_init();      /* boot-arg s10_haptic=1: the Galaxy S10's motor, for /dev/hakios-haptic */
+	hakios_s10_torch_init();       /* boot-arg s10_torch=1: the Galaxy S10's flashlight, /dev/hakios-torch */
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
 	}

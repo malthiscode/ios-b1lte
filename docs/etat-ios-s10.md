@@ -22,7 +22,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | Appareil photo | reprendre celui de l'ancien noyau | 🔄 |
 | Vidéo matérielle, modem, capteurs, batterie | savoir ce qui est faisable, et comment | recherche finie, rien d'écrit encore |
 
-**À tester par toi :** le son des écouteurs Bluetooth, le composant manquant est installé.
+**Dernière réussite :** le son passe dans les écouteurs Bluetooth.
 
 ## La fiche du téléphone
 
@@ -61,8 +61,8 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | Wi-Fi : internet | ✅ | 24 Mo reçus et l'heure réglée par le réseau, d'après le journal |
 | Wi-Fi : tenue et débit | 🟡 | des paquets perdus à l'envoi pendant un gros téléchargement |
 | Wi-Fi : réseaux WPA3 seulement | ⬜ | refusés |
-| Bluetooth : trouver et connecter un appareil | ✅ | |
-| Bluetooth : son dans les écouteurs | 🟡 | le composant manquant est installé, à tester |
+| Bluetooth : trouver et connecter un appareil | ✅ | l'appairage est oublié à chaque redémarrage |
+| Bluetooth : son dans les écouteurs | ✅ | entendu dans les écouteurs le 22 décembre |
 | Données mobiles | ⬜ | réaliste, compter plusieurs semaines |
 | SMS | ⬜ | probable après les données |
 | Appels | ⬜ | incertain |
@@ -106,7 +106,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Réglages | 🟡 | s'ouvre, lent |
+| Réglages | 🔄 | se fige après un moment, revient parfois |
 | Safari | 🔄 | les pages plantent |
 | Safari dessiné par le GPU | ⬜ | après la correction du plantage |
 | Météo, Bourse | 🟡 | s'ouvrent, contenu pas vérifié |

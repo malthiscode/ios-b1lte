@@ -178,12 +178,21 @@ cp "$IOS/var.skel" "$T/etc/var.skel"
 # (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes; MKAPFS=, or the one on the PATH). Its size is
 # darwin's from block 3145728 (board/ufs.c, UFS_VAR_FIRST) to its end, as the board's storage { } has it; VAR_BLOCKS=
 # another. A volume smaller than the stretch works, and Settings shows it as the phone's free space.
-MKAPFS=${MKAPFS:-$(command -v mkapfs || echo mkapfs)}
+# On a board that names a window of a partition it has (storage { partition }) it is the window less the 2048 blocks the
+# kernel keeps at its end (UFS_KEPT). Without a mkapfs, the repository's own mkapfs.py makes the empty volume.
+MKAPFS=${MKAPFS:-$(command -v mkapfs || echo "$IOS_REPO/tools/apfs/mkapfs.py")}
 board_dts="$IOS_REPO/arch/arm64/boot/dts/${BOARD:-none}/board.dts"
 if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
 	first=$(sed -n 's/.*first-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
 	last=$(sed -n 's/.*last-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
-	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - 3145728))
+	if [ -n "$first" ] && [ -n "$last" ]; then
+		VAR_BLOCKS=$((last - first + 1 - 3145728))
+	fi
+	first=$(sed -n 's/^[[:space:]]*write-first = <\([0-9]*\)>.*/\1/p' "$board_dts")
+	last=$(sed -n 's/^[[:space:]]*write-end = <\([0-9]*\)>.*/\1/p' "$board_dts")
+	if [ -n "$first" ] && [ -n "$last" ]; then
+		VAR_BLOCKS=$((last - first - 2048))
+	fi
 fi
 VAR_BLOCKS=${VAR_BLOCKS:-2097147}
 if [ -x "$MKAPFS" ]; then
@@ -642,8 +651,9 @@ fi
 #  the one redirect; no "[ -x ]", no env prefix. sapd is a plain program whose output is appended to /var; it
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
-#  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+#  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.
+#  net_test serve carries out the network test pushed to root's folder over USB: tools/wifi-test.sh.)
+{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; echo "/hakios/bin/net_test serve /private/var/root/net_test.cmd &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

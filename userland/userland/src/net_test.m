@@ -15,6 +15,11 @@
  *                         system's trust store and trustd as well. The status, the length, an HTML
  *                         title if there is one, and the answer's own "x-" headers -- where Apple's
  *                         services say what they decided (X-Set-Apple-Store-Front; rc.jobs.store)
+ *   put URL BYTES         so many bytes of zeros sent to URL (HTTP POST), and how fast
+ *   soak SECONDS URL      for so long, URL fetched every 2 s, each on a connection of its own: how many answers, how many
+ *                         failures, the slowest answer and the longest time without one
+ *   serve FILE            for ever: when FILE appears, its words are taken for STEPs and carried out, and FILE removed: a
+ *                         test started from the USB console (b2l-usb.py push)
  *   reach NAME            what SCNetworkReachability says: the question applications ask first
  *   nwpath SECONDS        what Network.framework says about the path, and again on every change
  *   wait SECONDS
@@ -75,6 +80,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* not in the Darwin SDK's headers (net/bpf.h): two requests of the packet filter's */
@@ -377,6 +383,118 @@ fetch(const char *address)
 	}] resume];
 	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC)) != 0) {
 		printf("net_test: fetch %s: no answer and no error in 90 s\n", address);
+	}
+}
+
+/* One request on a session of its own (no connection kept): the bytes of its answer, or -1. */
+static long
+request(const char *address, NSData *body, double timeout, NSError **failed)
+{
+	NSMutableURLRequest *what = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@(address)]];
+	NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	__block long bytes = -1;
+	__block NSError *why = nil;
+
+	what.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+	configuration.timeoutIntervalForResource = timeout;
+	if (body != nil) {
+		what.HTTPMethod = @"POST";
+	}
+	NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
+	void (^answered)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+		long status = [response isKindOfClass:NSHTTPURLResponse.class] ? (long)((NSHTTPURLResponse *)response).statusCode : 0;
+
+		why = error;
+		bytes = error == nil && status >= 200 && status < 400 ? (long)data.length : -1;
+		dispatch_semaphore_signal(done);
+	};
+	[(body != nil ? [session uploadTaskWithRequest:what fromData:body completionHandler:answered] :
+	    [session dataTaskWithRequest:what completionHandler:answered]) resume];
+	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	[session finishTasksAndInvalidate];
+	*failed = why;
+	return bytes;
+}
+
+static void
+put(const char *address, long length)
+{
+	NSError *error;
+	double start = seconds(), took;
+
+	if (length <= 0 || length > 100000000) {
+		printf("net_test: put: 1 to 100000000 bytes\n");
+		return;
+	}
+	long answer = request(address, [NSMutableData dataWithLength:(NSUInteger)length], 120, &error);
+	took = seconds() - start;
+	if (answer < 0) {
+		printf("net_test: put: FAILED after %.2f s (%s %ld)\n", took, error.domain.UTF8String ?: "refused", (long)error.code);
+	} else {
+		printf("net_test: put: %ld bytes in %.2f s, %.2f MB/s\n", length, took, length / took / 1e6);
+	}
+}
+
+static void
+soak(double length, const char *address)
+{
+	double start = seconds(), last = start, slowest = 0, gap = 0;
+	unsigned answers = 0, failures = 0;
+
+	while (seconds() - start < length) {
+		@autoreleasepool {
+			NSError *error;
+			double began = seconds();
+			long bytes = request(address, nil, 20, &error);
+			double now = seconds();
+
+			if (bytes >= 0) {
+				answers++;
+				slowest = now - began > slowest ? now - began : slowest;
+				last = now;
+			} else {
+				failures++;
+				printf("net_test: soak: at %.0f s: FAILED after %.2f s (%s %ld)\n", began - start, now - began,
+				    error.domain.UTF8String ?: "refused", (long)error.code);
+			}
+			gap = seconds() - last > gap ? seconds() - last : gap;
+		}
+		usleep(2000000);
+	}
+	printf("net_test: soak: %.0f s: %u answers, %u failures, the slowest %.2f s, the longest without one %.1f s\n",
+	    seconds() - start, answers, failures, slowest, gap);
+}
+
+static void
+serve(const char *path)
+{
+	for (;; usleep(1000000)) {
+		char line[1024], *words[65] = { "net_test" }, *rest = line, *word;
+		FILE *file = fopen(path, "r");
+		int count = 1;
+
+		if (file == NULL) {
+			continue;
+		}
+		line[fread(line, 1, sizeof(line) - 1, file)] = 0;
+		fclose(file);
+		unlink(path);
+		while (count < 64 && (word = strsep(&rest, " \t\n")) != NULL) {
+			if (*word != 0) {
+				words[count++] = word;
+			}
+		}
+		fflush(stdout);
+		pid_t child = fork();
+		if (child == 0) {
+			execv("/hakios/bin/net_test", words);
+			_exit(127);
+		}
+		if (child > 0) {
+			waitpid(child, NULL, 0);
+			printf("net_test: serve: done\n");
+		}
 	}
 }
 
@@ -797,6 +915,14 @@ main(int argc, char **argv)
 				i += 2;
 			} else if (strcmp(step, "fetch") == 0 && i + 1 < argc) {
 				fetch(argv[++i]);
+			} else if (strcmp(step, "put") == 0 && i + 2 < argc) {
+				put(argv[i + 1], atol(argv[i + 2]));
+				i += 2;
+			} else if (strcmp(step, "soak") == 0 && i + 2 < argc) {
+				soak(atof(argv[i + 1]), argv[i + 2]);
+				i += 2;
+			} else if (strcmp(step, "serve") == 0 && i + 1 < argc) {
+				serve(argv[++i]);
 			} else if (strcmp(step, "reach") == 0 && i + 1 < argc) {
 				reach(argv[++i]);
 			} else if (strcmp(step, "nwpath") == 0 && i + 1 < argc) {

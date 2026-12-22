@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 20 h 10. Image sur le téléphone : `boot-hw15`.
+Mis à jour le 22 décembre 2026, 21 h 10. Image sur le téléphone : `boot-hw16`.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -20,14 +20,14 @@ Tout le travail porte sur **le pilote GPU natif** : le fond d'écran, l'horloge,
 |---|---|---|---|
 | PanVK et choix au démarrage | ⏸️ | Volume bas au démarrage choisit PanVK. Il garde le GPU depuis `boot-hw15`, affiche fond d'écran et icônes, mais il est lent, l'horloge est brouillée et les widgets sont vides | plus de corrections : il sert de modèle pour le pilote natif |
 | Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
-| Fond d'écran, widgets | 🔄 | fond d'écran : affiché avec PanVK, noir avec le pilote natif sans aucune erreur. Widgets : vides avec les deux pilotes, pour des raisons différentes | un agent compare les deux pilotes et corrige le natif |
-| Horloge de l'écran de verrouillage | 🔄 | affichée mais brouillée avec PanVK, absente avec le pilote natif | la corriger dans le pilote natif |
-| Stockage permanent | ⏸️ | accord donné ; fichiers prêts, essayés seulement sur le Mac | installer, puis vérifier sur deux démarrages |
-| Photos | ⏸️ | notre pilote annonçait une taille d'image maximale de zéro ; corrigé, pas encore dans une image | essayer |
-| Icônes | ✅ | normales dans `boot-hw15` avec PanVK, avec l'ancien réglage | les faire dessiner par le GPU |
+| Fond d'écran, widgets | 🔄 | affichés par le pilote natif depuis `boot-hw16`. Le fond d'écran arrive environ 4 minutes après le démarrage ; des petits traits apparaissent parfois dans les images | supprimer le retard et les traits ; aperçus de Maps |
+| Horloge de l'écran de verrouillage | 🔄 | affichée par le pilote natif depuis `boot-hw16`, mais avec des bords abîmés, comme avec PanVK | retrouver le rendu net de l'ancien noyau |
+| Fluidité et stockage permanent | 🔄 | défilement bien plus fluide (avis du propriétaire) ; restent des à-coups à l'ouverture des apps et un blocage au verrouillage | mesurer, corriger ; installer le stockage, puis le vérifier sur deux démarrages |
+| Photos | 🔄 | se ferme toujours avec `boot-hw16` : la taille d'image maximale n'était pas la seule cause | capturer la fermeture |
+| Icônes | 🔄 | dessinées sans GPU : c'est ce qui occupe le plus les processeurs depuis le démarrage. Un shader est encore refusé ; il en manque dans Réglages | réparer ce shader, puis les confier au GPU |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
-| Shaders | 🔄 | un seul fichier regroupé prend plus de place que les fichiers séparés | un agent supprime les refus et prépare un maximum de shaders sur le Mac |
+| Shaders | 🔄 | six gros shaders mettaient 24 à 50 secondes chacun à se préparer sur le téléphone ; récupérés | les mettre dans l'image ou le stockage permanent ; finir les refus |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.

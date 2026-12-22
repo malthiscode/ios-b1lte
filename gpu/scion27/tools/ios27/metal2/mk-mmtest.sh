@@ -127,7 +127,11 @@ case " $TARGETS " in *" dylib "*)
 	$CC -dynamiclib -install_name @loader_path/libmali_metal.dylib -o $W/sym/libmali_metal.dylib $drv_objs $libs \
 		-exported_symbols_list "$O/exports" -framework IOKit -framework CoreFoundation -lc++ -lz -Wl,-dead_strip
 	cp $W/sym/libmali_metal.dylib $W/stage/libmali_metal.dylib
-	xcrun strip -x $W/stage/libmali_metal.dylib && codesign -f -s - $W/stage/libmali_metal.dylib
+	xcrun strip -x $W/stage/libmali_metal.dylib
+	# arm64e (CPU_SUBTYPE_ARM64E | the ABI version bit): iOS's dyld refuses plain arm64 in its arm64e processes.
+	printf '\002\000\000\200' | dd of=$W/stage/libmali_metal.dylib bs=1 seek=8 conv=notrunc 2> /dev/null
+	[ "$(xxd -s 8 -l 4 -p $W/stage/libmali_metal.dylib)" = 02000080 ] || { echo "mk-mmtest: not arm64e"; exit 1; }
+	codesign -f -s - $W/stage/libmali_metal.dylib
 	ls -la $W/stage/libmali_metal.dylib ;;
 esac
 rm -rf "$O"

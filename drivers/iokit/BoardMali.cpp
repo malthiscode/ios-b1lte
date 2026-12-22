@@ -111,6 +111,7 @@ uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;
 /* B1L-0119: what memory looks like when a buffer is refused */
 static uint64_t gMaliLiveBytes;
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
+extern "C" void hakios_mali_kernel_room(uint64_t size);          /* mali.c */
 extern "C" uint32_t memorystatus_get_available_page_count(void);   /* B1L-0302: bsd/sys/kern_memorystatus_xnu.h */
 extern "C" uint64_t get_task_phys_footprint(task_t);   /* B1L-0478: osfmk/kern/bsd_kern.c */
 extern "C" uint64_t get_task_iokit_mapped(task_t);
@@ -1006,6 +1007,39 @@ b2l_create_note(uint64_t size, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t
 	}
 }
 
+/*
+ * A buffer's memory without a kernel address: every other one of IOKit's comes out of one range of kernel addresses
+ * (KMEM_RANGE_ID_DATA_SHARED), and once that is full or in pieces a buffer is refused with memory free. The kernel does
+ * not read these. Its pages are wired, and cleaned: the GPU reads memory, not the cache they were zeroed through.
+ */
+static IOBufferMemoryDescriptor *
+unmappedMemory(uint64_t size)
+{
+	static uint32_t made;
+	IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut |
+	    kIOMemoryPageable | kIOMemoryKernelUserShared | kIOMapWriteCombineCache, (vm_size_t) size, PAGE_SIZE);
+
+	if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
+		OSSafeReleaseNULL(memory);
+	}
+	for (uint64_t at = 0; memory != NULL && at < size; at += PAGE_SIZE) {
+		addr64_t phys = memory->getPhysicalSegment(at, NULL, kIOMemoryMapperNone);
+
+		if (phys == 0) {
+			OSSafeReleaseNULL(memory);      /* (free() completes what was prepared) */
+			break;
+		}
+		FlushPoC_DcacheRegion(phystokv(phys), PAGE_SIZE);
+	}
+	if (made++ < 8 || made % 100 == 0) {
+		printf("HakiosMali: a buffer of %llu bytes without a kernel address: %s (%u asked so far; free %llu MB, GPU buffers "
+		    "alive %llu MB)\n", size, memory != NULL ? "made" : "refused", made,
+		    (uint64_t)vm_page_free_count * PAGE_SIZE >> 20, gMaliLiveBytes >> 20);
+		hakios_mali_kernel_room(size);
+	}
+	return memory;
+}
+
 /* With the lock held. */
 IOReturn
 HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
@@ -1101,6 +1135,9 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 		if (memory != NULL) {
 			IOLog("B2L MALI: buffer of %llu MB made after %d waits of 5 ms\n", backed >> 20, wait + 1);
 		}
+	}
+	if (memory == NULL && (uint64_t)memorystatus_get_available_page_count() * PAGE_SIZE > backed + (64ull << 20)) {
+		memory = unmappedMemory(backed);
 	}
 	if (memory == NULL) {
 		IOLog("HakiosMali: no memory for a buffer of %llu bytes (B1L-0119: free %llu MB, wired %llu MB, GPU buffers "

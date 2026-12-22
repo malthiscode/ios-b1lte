@@ -612,6 +612,8 @@ ret_member_is_number(const struct air_type *m)
 }
 
 static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
+static bool call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f, const char *name,
+                          const struct air_linked *linked);
 
 struct air_val *
 air_get(struct air_ctx *c, const struct air_value *v)
@@ -650,6 +652,21 @@ air_get(struct air_ctx *c, const struct air_value *v)
       if (val)
          air_set(c, v, val);
       return val;
+   }
+   if (v->kind == AIR_VALUE_FUNCTION && v->name) {
+      /* the address of a visible function, by the name its reference gives */
+      const char *ref = strstr(v->name, ".MTL_VISIBLE_FN_REF");
+      if (ref && !ref[19]) {
+         struct air_ptr p = { .class = AIR_PTR_NONE };
+         for (unsigned i = 0; i < (c->linked ? c->options->num_linked : 0); i++) {
+            const char *n = c->options->linked[i].name;
+            if (n && strlen(n) == (size_t)(ref - v->name) && !strncmp(n, v->name, ref - v->name)) {
+               p = (struct air_ptr){ .class = AIR_PTR_FUNCTION, .binding = i };
+               break;
+            }
+         }
+         return air_val_ptr(c, p);
+      }
    }
    air_error(c, "instruction: a %s value used before it is defined%s%s",
              v->kind == AIR_VALUE_GLOBAL ? "global" :
@@ -1076,6 +1093,22 @@ md_int(const struct air_md *node, unsigned i, uint64_t *out)
    return air_const_uint(node->ops[i]->value, out);
 }
 
+/* md_int, or a program-scope variable the static initializers fill from the function constants: a `[[color(n)]]` with
+ * an expression for n (RenderBox's accumulator_* and primitive_*, `!{!"air.render_target", ptr @..attr_int_expr_0, ..}`).
+ * An interface read without the constants' values keeps 0. */
+static bool
+md_int_expr(const struct air_ctx *c, const struct air_md *node, unsigned i, uint64_t *out)
+{
+   if (md_int(node, i, out))
+      return true;
+   if (!node || i >= node->num_ops || !node->ops[i] || node->ops[i]->kind != AIR_MD_VALUE)
+      return false;
+   c->info->computed_indices = true;
+   if (air_fc_eval(c, node->ops[i]->value, 0, 0, out))
+      return true;
+   return c->options && c->options->interface_only ? (*out = 0, true) : false;
+}
+
 /* the index of the operand after the key, or -1 */
 static int
 md_key(const struct air_md *node, const char *key)
@@ -1107,6 +1140,16 @@ md_key_node(const struct air_md *node, const char *key)
        node->ops[i + 1]->kind != AIR_MD_NODE)
       return NULL;
    return node->ops[i + 1];
+}
+
+/* An argument or a result behind `[[function_constant(p)]]` with p false in this pipeline: it does not exist. */
+static bool
+md_absent(const struct air_ctx *c, const struct air_md *node)
+{
+   const struct air_md *fc = md_key_node(node, "air.function_constant");
+   uint64_t p;
+   return fc && !(c->options && c->options->interface_only && !c->options->num_fc_values) && fc->num_ops && fc->ops[0] &&
+          fc->ops[0]->kind == AIR_MD_VALUE && air_fc_eval(c, fc->ops[0]->value, 0, 0, &p) && !p;
 }
 
 static const char *
@@ -1335,6 +1378,7 @@ add_resource(struct air_ctx *c, enum air_resource_kind kind, unsigned index, uns
    info->resources[info->num_resources] = (struct air_resource) {
       .kind = kind, .index = index, .size = size, .read = read, .write = write,
       .param = param,
+      .absent = md_absent(c, node),
       .name = name,
       .type_name = md_key_str(node, "air.arg_type_name"),
       .raster_order_group = has_group ? (int)group : -1,
@@ -1505,7 +1549,7 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
 
    int li = md_key(node, "air.location_index");
    uint64_t index = 0, span = 1;
-   if (li < 0 || !md_int(node, li + 1, &index))
+   if (li < 0 || !md_int_expr(c, node, li + 1, &index))
       return air_error(c, "interface: a vertex input (%s) with no air.location_index",
                        name ? name : "unnamed");
 
@@ -1858,7 +1902,7 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
 
    int li = md_key(node, "air.location_index");
    uint64_t set_index = 0, span = 1, size = 0;
-   if (li < 0 || !md_int(node, li + 1, &set_index))
+   if (li < 0 || !md_int_expr(c, node, li + 1, &set_index))
       return air_error(c, "interface: an argument buffer (%s) with no air.location_index",
                        name ? name : "unnamed");
    if (md_int(node, li + 2, &span) && span != 1)
@@ -2077,9 +2121,21 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
                        c->fn->num_args);
    const struct air_type *t = c->fn->args[param].type;
 
+   /* A resource's `[[buffer(n)]]`, `[[texture(n)]]` or `[[sampler(n)]]`, which can be an expression of the function
+    * constants (VideoToolbox's VTMTSComputeFunction: 45 textures, each at such an index or absent). One that is absent
+    * is only read by code the constants remove. */
+   const bool absent = md_absent(c, node);
+   uint64_t location = 0;
+   const int li = md_key(node, "air.location_index");
+   if (li >= 0 && !absent && md_key(node, "air.indirect_buffer") < 0 && !md_int_expr(c, node, li + 1, &location))
+      return air_error(c, "interface: the index of parameter %u (%s) is not a number the function constants give",
+                       (unsigned)param, md_key_str(node, "air.arg_name") ? md_key_str(node, "air.arg_name") : "unnamed");
+   if (li >= 0 && absent)
+      md_int(node, li + 1, &location);
+
    /* resources */
    if (md_key(node, "air.buffer") >= 0) {
-      uint64_t as = 0, index = 0, size = 0;
+      uint64_t as = 0, index = location, size = 0;
       /* AIR before 2.4 (MapKit's Clear::clear_vertex, Metal 2.3 for iOS 14)
        * writes no air.address_space on a buffer: the parameter's own pointer
        * type is then the only statement of it, and it is the same fact -- the
@@ -2087,7 +2143,6 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (!md_key_int(node, "air.address_space", &as) && t->kind == AIR_TYPE_POINTER)
          as = t->addrspace;
-      md_key_int(node, "air.location_index", &index);
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -2125,8 +2180,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return translate_argument_buffer(c, node, param);
 
    if (md_key(node, "air.texture") >= 0) {
-      uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      uint64_t index = location;
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -2145,8 +2199,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    }
 
    if (md_key(node, "air.sampler") >= 0) {
-      uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      uint64_t index = location;
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
       add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
@@ -2335,8 +2388,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
                                                      air_nir_bit_size(c, t)));
          return true;
       }
+      /* behind a false function constant: the pipeline has no such target to fetch */
+      if (md_absent(c, node)) {
+         c->params[param] = air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
+         return true;
+      }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
+      if (!md_int_expr(c, node, rt_in + 1, &n))
          return air_error(c, "interface: an air.render_target input without a target");
       if (n >= MAX_DRAW_BUFFERS)
          return air_error(c, "interface: air.render_target input %u", (unsigned)n);
@@ -2451,6 +2509,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
     * refuses a pipeline with linked functions before it is translated, so there is nothing to put in the table, and
     * the calls through it stand behind a constant of the pipeline that says so (has_function_table). */
    if (md_key(node, "air.visible_function_table") >= 0) {
+      if (c->options && c->options->num_linked && !c->options->interface_only && !md_absent(c, node))
+         return air_error(c, "interface: a table of visible functions with functions linked");
       c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
       return true;
    }
@@ -2481,7 +2541,12 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
       uint64_t n = 0, dual = 0;
-      md_int(node, rt + 1, &n);
+      if (md_absent(c, node)) {
+         c->outputs[field].absent = true;
+         return true;
+      }
+      if (!md_int_expr(c, node, rt + 1, &n) || n >= MAX_DRAW_BUFFERS)
+         return air_error(c, "interface: an air.render_target output without a target");
       md_int(node, rt + 2, &dual);
       location = FRAG_RESULT_DATA0 + n;
       index = dual;
@@ -3564,13 +3629,16 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
-      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name) {
+      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name || strstr(callee->name, ".MTL_VISIBLE_FN_REF")) {
          const struct air_val *to = air_get(c, callee);
+         if (to && to->kind == AIR_VAL_PTR && to->ptr.class == AIR_PTR_FUNCTION)
+            return call_function(c, in, c->linked[to->ptr.binding].f, c->options->linked[to->ptr.binding].name,
+                                 &c->linked[to->ptr.binding]);
          const struct air_type *t = in->base.type;
          if (!to || to->kind != AIR_VAL_PTR || to->ptr.class != AIR_PTR_NONE || !t ||
              t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_POINTER)
             return air_error(c, "instruction: a call through a pointer");
-         air_note(c, "a call out of an empty table of visible functions is undef");
+         air_note(c, "a call of a visible function that nobody linked is undef");
          if (t->kind != AIR_TYPE_VOID)
             air_set(c, &in->base, air_val_ssa(c, nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t))));
          return true;
@@ -3654,6 +3722,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (v->kind != AIR_VAL_AGG || v->num_elems != rt->num_members)
          return air_error(c, "instruction: a returned struct that was never built");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (c->outputs[i].absent)
+            continue;
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
@@ -3668,6 +3738,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
    }
    if (v->kind != AIR_VAL_SSA)
       return air_error(c, "instruction: a returned value that is not a number");
+   if (c->num_outputs && c->outputs[0].absent)
+      return true;
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
    nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
@@ -3727,6 +3799,7 @@ static void materialise_globals(struct air_ctx *c);
  * once for the shader (stitch_graph below).
  */
 static void plan_globals(struct air_ctx *c);
+static void plan_inline_samplers(struct air_ctx *c);
 static void run_static_initializers(struct air_ctx *c);
 
 /* Does this value hold a pointer anywhere inside it? */
@@ -4455,7 +4528,14 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!f)
       return air_error(c, "intrinsic: a call of %s, which is not a function of this "
                           "module", name);
+   return call_function(c, in, f, name, NULL);
+}
 
+/* LINKED: F is another module's, whose globals and function constants are current while its body is translated. */
+static bool
+call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f, const char *name,
+              const struct air_linked *linked)
+{
    if (in->num_operands - 1 != f->num_args)
       return air_error(c, "intrinsic: a call of %s with %u arguments, wanting %u", name,
                        in->num_operands - 1, f->num_args);
@@ -4470,7 +4550,21 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
          return false;
    }
 
+   const struct air_module *m = c->m;
+   struct air_global_plan *plan = c->global_plan;
+   struct air_fc_resolved *fc = c->fc_resolved;
+   const unsigned num_fc = c->num_fc_resolved;
+   if (linked) {
+      c->m = linked->m;
+      c->global_plan = linked->plan;
+      c->fc_resolved = linked->fc;
+      c->num_fc_resolved = linked->num_fc;
+   }
    nir_function *fn = translate_callee(c, f, argv, is_param);
+   c->m = m;
+   c->global_plan = plan;
+   c->fc_resolved = fc;
+   c->num_fc_resolved = num_fc;
    if (!fn)
       return false;   /* translate_callee has said why */
 
@@ -4823,6 +4917,63 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
     * unstructured until nir_lower_goto_ifs runs over it
     */
    nir_goto(&c->b, c->b.impl->end_block);
+   return true;
+}
+
+static const struct air_function *visible_function_of(const struct air_module *m, const struct air_md **entry);
+
+/* The visible functions linked into the pipeline, read, and their globals planned and initialized in the entry point.
+ * Always after the entry point's own module and in the order given, so their inline samplers get the same numbers in
+ * an interface read. */
+static bool
+link_functions(struct air_ctx *c, bool interface_only)
+{
+   const unsigned n = c->options ? c->options->num_linked : 0;
+   c->linked = rzalloc_array(c->mem_ctx, struct air_linked, MAX2(n, 1));
+   for (unsigned i = 0; i < n; i++) {
+      const struct air_linked_function *src = &c->options->linked[i];
+      struct air_linked *l = &c->linked[i];
+      const char *why = NULL;
+      const struct air_md *entry = NULL;
+      l->m = air_module_read(c->mem_ctx, src->bitcode, src->size, &why);
+      l->f = l->m ? visible_function_of(l->m, &entry) : NULL;
+      if (!l->f)
+         return air_error(c, "interface: the linked function %s: %s", src->name ? src->name : "(unnamed)",
+                          l->m ? "not an air.visible function" : why ? why : "unreadable");
+      const struct air_module *m = c->m;
+      struct air_global_plan *plan = c->global_plan;
+      const struct air_to_nir_options *options = c->options;
+      struct air_fc_resolved *fc = c->fc_resolved;
+      const unsigned num_fc = c->num_fc_resolved;
+      struct air_to_nir_options own = *options;
+      own.constants = NULL;
+      own.num_constants = 0;
+      own.fc_values = src->fc_values;
+      own.num_fc_values = src->num_fc_values;
+      own.require_function_constants = true;
+      c->m = l->m;
+      c->global_plan = NULL;
+      if (interface_only) {
+         plan_inline_samplers(c);
+      } else {
+         c->options = &own;
+         air_fc_resolve(c);
+         c->options = options;
+         if (!c->error[0])
+            plan_globals(c);
+         l->plan = c->global_plan;
+         l->fc = c->fc_resolved;
+         l->num_fc = c->num_fc_resolved;
+         if (!c->error[0])
+            run_static_initializers(c);
+      }
+      c->m = m;
+      c->global_plan = plan;
+      c->fc_resolved = fc;
+      c->num_fc_resolved = num_fc;
+      if (c->error[0])
+         return false;
+   }
    return true;
 }
 
@@ -6053,6 +6204,8 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
    }
 }
 
+#define AIR_MAX_SAMPLERS 16
+
 /* A sampler the shader declares itself (a `__air_sampler_state` global): a resource past the API's samplers, and,
  * with PL, the global's plan. */
 static bool
@@ -6064,14 +6217,20 @@ plan_inline_sampler(struct air_ctx *c, const struct air_global *g, const char *n
     * goes after the API's samplers, and the runtime creates the sampler
     * from the state word (docs/air.md section 7.7).
     */
-   unsigned next = 0;
-   for (unsigned k = 0; k < c->info->num_resources; k++)
-      if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
-         next = MAX2(next, c->info->resources[k].index + 1);
-   if (pl) {
-      pl->class = AIR_PTR_SAMPLER;
-      pl->binding = next;
+   unsigned next = 0, api = 0, own = 0;
+   for (unsigned k = 0; k < c->info->num_resources; k++) {
+      const struct air_resource *r = &c->info->resources[k];
+      if (r->kind != AIR_RESOURCE_SAMPLER)
+         continue;
+      next = MAX2(next, r->index + 1);
+      if (!r->inline_sampler)
+         api = MAX2(api, r->index + 1);
    }
+   for (unsigned k = 0; k < c->m->num_globals; k++) {
+      const char *n = c->m->globals[k]->base.name;
+      own += n && !strncmp(n, "__air_sampler_state", 19);
+   }
+   const bool share = api + own > AIR_MAX_SAMPLERS || (c->options && c->options->num_linked);
 
    uint64_t word = 0;
    if (g->init && !air_const_uint(g->init, &word)) {
@@ -6091,6 +6250,23 @@ plan_inline_sampler(struct air_ctx *c, const struct air_global *g, const char *n
       }
    }
    struct air_shader_info *info = c->info;
+   /* A module with more samplers than Metal's 16 (or with others linked to it) shares one between those of the same state: RenderBox's
+    * uber_fragment declares 15 after its two arguments, of 6 different states. Only such a module, so the others keep
+    * the numbers their cached binaries were compiled with. */
+   for (unsigned k = 0; share && k < info->num_resources; k++) {
+      const struct air_resource *r = &info->resources[k];
+      if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && r->sampler_state == word) {
+         if (pl) {
+            pl->class = AIR_PTR_SAMPLER;
+            pl->binding = r->index;
+         }
+         return true;
+      }
+   }
+   if (pl) {
+      pl->class = AIR_PTR_SAMPLER;
+      pl->binding = next;
+   }
    info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
                               info->num_resources + 1);
    info->resources[info->num_resources++] = (struct air_resource) {
@@ -6105,6 +6281,17 @@ plan_inline_sampler(struct air_ctx *c, const struct air_global *g, const char *n
       .argbuf_set = ~0u, .argbuf_id = ~0u,
    };
    return true;
+}
+
+/* An interface read's part of plan_globals: the module's own samplers. */
+static void
+plan_inline_samplers(struct air_ctx *c)
+{
+   for (unsigned i = 0; i < c->m->num_globals && !c->error[0]; i++) {
+      const char *name = c->m->globals[i]->base.name ? c->m->globals[i]->base.name : "";
+      if (!strncmp(name, "__air_sampler_state", 19))
+         plan_inline_sampler(c, c->m->globals[i], name, NULL);
+   }
 }
 
 static void
@@ -6577,8 +6764,14 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    c.num_outputs = num_fields;
    c.outputs = rzalloc_array(ctx, __typeof__(*c.outputs), MAX2(num_fields, 1));
 
+   /* first: a target's number and an argument's presence can be the constants' */
+   if (!(options && options->interface_only && !options->num_fc_values))
+      air_fc_resolve(&c);
+
    unsigned next_out_varying = 0, next_in_varying = 0;
-   if (out_node && out_node->num_ops != num_fields && num_fields) {
+   if (c.error[0]) {
+      /* (air_fc_resolve has said why) */
+   } else if (out_node && out_node->num_ops != num_fields && num_fields) {
       air_error(&c, "interface: %u outputs for %u result fields", out_node->num_ops,
                 num_fields);
    } else {
@@ -6607,10 +6800,9 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    if (!c.error[0] && options && options->interface_only) {
       /* a shader's own samplers are module globals, which only the body's plan reads: asked for, they are added
        * here too, as plan_globals adds them (same order, same indices) */
-      for (unsigned i = 0; options->interface_inline_samplers && i < c.m->num_globals && !c.error[0]; i++) {
-         const char *name = c.m->globals[i]->base.name ? c.m->globals[i]->base.name : "";
-         if (!strncmp(name, "__air_sampler_state", 19))
-            plan_inline_sampler(&c, c.m->globals[i], name, NULL);
+      if (options->interface_inline_samplers) {
+         plan_inline_samplers(&c);
+         link_functions(&c, true);
       }
       goto interface_read;
    }
@@ -6623,8 +6815,6 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
          air_error(&c, "interface: parameter %u has no metadata", i);
    }
 
-   if (!c.error[0])
-      air_fc_resolve(&c);
    if (!c.error[0])
       plan_globals(&c);
    if (!c.error[0] && c.tg_param_plus1) {
@@ -6642,6 +6832,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       materialise_globals(&c);
    if (!c.error[0])
       run_static_initializers(&c);
+   if (!c.error[0])
+      link_functions(&c, false);
 
    if (!c.error[0]) {
       if (stitch) {
@@ -6673,6 +6865,9 @@ interface_read:
     */
    for (unsigned i = 0; i < c.info->num_resources; i++) {
       const struct air_resource *r = &c.info->resources[i];
+      /* not a binding; the others of a module with only fixed indices stay counted, as its cached binaries have them */
+      if (r->absent && (r->kind == AIR_RESOURCE_IMAGE || c.info->computed_indices))
+         continue;
       switch (r->kind) {
       case AIR_RESOURCE_CONSTANT_BUFFER:
          c.nir->info.num_ubos = MAX2(c.nir->info.num_ubos, r->index + 1);

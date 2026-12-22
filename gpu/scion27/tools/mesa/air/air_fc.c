@@ -244,6 +244,185 @@ air_fc_resolve(struct air_ctx *c)
    return true;
 }
 
+/* The one store into a program-scope variable, in the module's air.static_init; NULL when there is none, or more
+ * than one, or one from the body. */
+static const struct air_inst *
+fc_static_store(const struct air_module *m, const struct air_value *global)
+{
+   const struct air_inst *store = NULL;
+   for (unsigned f = 0; f < m->num_functions; f++) {
+      const struct air_function *fn = m->functions[f];
+      for (unsigned b = 0; b < fn->num_blocks; b++) {
+         for (unsigned i = 0; i < fn->blocks[b].num_insts; i++) {
+            const struct air_inst *in = fn->blocks[b].insts[i];
+            if (in->op != AIR_OP_STORE || in->operands[1] != global)
+               continue;
+            if (store || !fn->section || strcmp(fn->section, "air.static_init"))
+               return NULL;
+            store = in;
+         }
+      }
+   }
+   return store;
+}
+
+/* The variable behind a cast of its address (`i8*` for air.is_function_constant_defined, in typed-pointer AIR). */
+static const struct air_value *
+fc_strip_cast(const struct air_value *v)
+{
+   const struct air_constant *k = air_value_as_constant(v);
+   return k && k->ckind == AIR_CONST_EXPR && k->expr_op == AIR_OP_CAST && k->num_operands ? k->operands[0] : v;
+}
+
+/* The value of the function constant held in this global, or NULL. */
+static const struct air_fc_resolved *
+fc_of_global(const struct air_ctx *c, const struct air_value *global)
+{
+   const struct air_named_md *n = fc_named_md(c->m, "air.function_constants");
+   global = fc_strip_cast(global);
+   for (unsigned i = 0; n && i < n->num_ops; i++) {
+      const struct air_md *node = n->ops[i];
+      struct air_fc_resolved decl;
+      if (!node || node->kind != AIR_MD_NODE || !node->num_ops || !node->ops[0] ||
+          node->ops[0]->kind != AIR_MD_VALUE || node->ops[0]->value != global || !parse_fc_node(node, &decl))
+         continue;
+      for (unsigned j = 0; j < c->num_fc_resolved; j++)
+         if (c->fc_resolved[j].index == decl.index)
+            return &c->fc_resolved[j];
+   }
+   return NULL;
+}
+
+/* Component LANE of an integer V as the static initializers compute it from the function constants, with no NIR made:
+ * the interface asks before there is a body to fold (a `[[color(n)]]` whose n is an expression, an argument behind
+ * `[[function_constant(p)]]`). A pointer to a program-scope variable stands for the variable's value. False for what
+ * is not a constant of the pipeline, and for an operation not in here. */
+bool
+air_fc_eval(const struct air_ctx *c, const struct air_value *v, unsigned lane, unsigned depth, uint64_t *out)
+{
+   uint64_t a, b, k;
+   if (!v || depth > 64)
+      return false;
+   if (air_const_uint(v, out))
+      return true;
+   const struct air_constant *cst = air_value_as_constant(v);
+   if (cst) {
+      if (cst->ckind == AIR_CONST_NULL && v->type->kind == AIR_TYPE_VECTOR)
+         return *out = 0, true;
+      if (cst->ckind == AIR_CONST_DATA && lane < cst->num_elems)
+         return *out = cst->data[lane], true;
+      return cst->ckind == AIR_CONST_AGGREGATE && lane < cst->num_elems &&
+             air_fc_eval(c, cst->elems[lane], 0, depth + 1, out);
+   }
+   if (v->kind == AIR_VALUE_GLOBAL) {
+      const struct air_global *g = (const struct air_global *)v;
+      if (!g->externally_initialized) {
+         const struct air_inst *store = fc_static_store(c->m, v);
+         return store && store->operands[0]->type == g->value_type &&
+                air_fc_eval(c, store->operands[0], lane, depth + 1, out);
+      }
+      const struct air_fc_resolved *r = fc_of_global(c, v);
+      const struct air_type *t = air_type_scalar(g->value_type);
+      const unsigned bytes = t->kind == AIR_TYPE_INT ? DIV_ROUND_UP(t->bits, 8) : 0;
+      if (!r || !bytes || bytes > 8 || (lane + 1) * bytes > sizeof(r->bytes))
+         return false;
+      *out = 0;
+      memcpy(out, r->bytes + lane * bytes, bytes);
+      return true;
+   }
+   const struct air_inst *in = air_value_as_inst(v);
+   if (!in)
+      return false;
+   const struct air_type *t = air_type_scalar(in->base.type);
+   if (t->kind != AIR_TYPE_INT || t->bits > 64)
+      return false;
+   const uint64_t mask = t->bits == 64 ? ~0ull : (1ull << t->bits) - 1;
+   switch (in->op) {
+   case AIR_OP_LOAD: {
+      const struct air_value *p = in->operands[0];
+      return p->kind == AIR_VALUE_GLOBAL && ((const struct air_global *)p)->value_type == in->base.type &&
+             air_fc_eval(c, p, lane, depth + 1, out);
+   }
+   case AIR_OP_EXTRACTELT:
+      return air_const_uint(in->operands[1], &k) && k < 16 && air_fc_eval(c, in->operands[0], (unsigned)k, depth + 1, out);
+   case AIR_OP_FREEZE:
+      return air_fc_eval(c, in->operands[0], lane, depth + 1, out);
+   case AIR_OP_SELECT:
+      return in->operands[0]->type->kind == AIR_TYPE_INT && air_fc_eval(c, in->operands[0], 0, depth + 1, &k) &&
+             air_fc_eval(c, in->operands[k ? 1 : 2], lane, depth + 1, out);
+   case AIR_OP_CAST: {
+      const struct air_type *from = air_type_scalar(in->operands[0]->type);
+      if (from->kind != AIR_TYPE_INT || from->bits > 64 || !air_fc_eval(c, in->operands[0], lane, depth + 1, &a))
+         return false;
+      if (in->sub == AIR_CAST_SEXT)
+         a = (uint64_t)util_sign_extend(a, from->bits);
+      else if (in->sub != AIR_CAST_TRUNC && in->sub != AIR_CAST_ZEXT)
+         return false;
+      return *out = a & mask, true;
+   }
+   case AIR_OP_CALL: {
+      const char *name = in->operands[0]->kind == AIR_VALUE_FUNCTION ? in->operands[0]->name : NULL;
+      if (!name || in->num_operands != 2)
+         return false;
+      if (!strncmp(name, "air.is_function_constant_defined", 32)) {
+         const struct air_fc_resolved *r = fc_of_global(c, in->operands[1]);
+         return r ? (*out = r->supplied, true) : false;
+      }
+      if (strncmp(name, "air.normalize_function_constant_predicate", 41) ||
+          !air_fc_eval(c, in->operands[1], lane, depth + 1, &a))
+         return false;
+      return *out = a != 0, true;
+   }
+   case AIR_OP_BINOP:
+   case AIR_OP_CMP:
+      break;
+   default:
+      return false;
+   }
+   const struct air_type *ot = air_type_scalar(in->operands[0]->type);
+   if (ot->kind != AIR_TYPE_INT || ot->bits > 64 || !air_fc_eval(c, in->operands[0], lane, depth + 1, &a) ||
+       !air_fc_eval(c, in->operands[1], lane, depth + 1, &b))
+      return false;
+   if (ot->bits < 64) { /* a negative literal comes sign-extended */
+      a &= (1ull << ot->bits) - 1;
+      b &= (1ull << ot->bits) - 1;
+   }
+   const int64_t sa = util_sign_extend(a, ot->bits), sb = util_sign_extend(b, ot->bits);
+   if (in->op == AIR_OP_CMP) {
+      switch (in->sub) {
+      case AIR_ICMP_EQ:  *out = a == b; return true;
+      case AIR_ICMP_NE:  *out = a != b; return true;
+      case AIR_ICMP_UGT: *out = a > b; return true;
+      case AIR_ICMP_UGE: *out = a >= b; return true;
+      case AIR_ICMP_ULT: *out = a < b; return true;
+      case AIR_ICMP_ULE: *out = a <= b; return true;
+      case AIR_ICMP_SGT: *out = sa > sb; return true;
+      case AIR_ICMP_SGE: *out = sa >= sb; return true;
+      case AIR_ICMP_SLT: *out = sa < sb; return true;
+      case AIR_ICMP_SLE: *out = sa <= sb; return true;
+      default: return false;
+      }
+   }
+   switch (in->sub) {
+   case AIR_BINOP_ADD: a += b; break;
+   case AIR_BINOP_SUB: a -= b; break;
+   case AIR_BINOP_MUL: a *= b; break;
+   case AIR_BINOP_AND: a &= b; break;
+   case AIR_BINOP_OR:  a |= b; break;
+   case AIR_BINOP_XOR: a ^= b; break;
+   case AIR_BINOP_SHL:
+   case AIR_BINOP_LSHR:
+   case AIR_BINOP_ASHR:
+      if (b >= ot->bits)
+         return false; /* poison */
+      a = in->sub == AIR_BINOP_SHL ? a << b : in->sub == AIR_BINOP_LSHR ? a >> b : (uint64_t)(sa >> b);
+      break;
+   default:
+      return false;
+   }
+   return *out = a & mask, true;
+}
+
 bool
 air_fc_is_defined(const struct air_ctx *c, unsigned index)
 {

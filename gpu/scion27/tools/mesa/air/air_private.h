@@ -55,6 +55,8 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   AIR_PTR_FUNCTION,      /* a linked visible function: .binding is its number in air_ctx.linked */
 };
 
 struct air_ptr {
@@ -232,6 +234,16 @@ struct air_ctx {
       unsigned bit_size;
    } *global_plan;
 
+   /* The visible functions linked into the pipeline (options->linked), each with what is per module: its globals'
+    * plan and its own function constants. */
+   struct air_linked {
+      const struct air_function *f;
+      struct air_module *m;
+      struct air_global_plan *plan;
+      struct air_fc_resolved *fc;
+      unsigned num_fc;
+   } *linked;
+
    /* The translation-time slots: locals and read-only globals that hold a
     * POINTER. Grown as allocas are met; the read-only globals reserve theirs
     * in plan_globals, before any body is translated, and materialise_globals
@@ -267,6 +279,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool absent;            /* behind a false function constant: stored nowhere */
    } *outputs;
 
    unsigned scratch_size;
@@ -323,6 +336,7 @@ struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes
 
 /* air_fc.c: function constant resolution, lookup, and folding */
 bool air_fc_resolve(struct air_ctx *c);
+bool air_fc_eval(const struct air_ctx *c, const struct air_value *v, unsigned lane, unsigned depth, uint64_t *out);
 bool air_fc_is_defined(const struct air_ctx *c, unsigned index);
 nir_def *air_fc_load(struct air_ctx *c, struct air_ptr ptr, unsigned comps,
                      unsigned bits, bool as_bool);

@@ -133,6 +133,7 @@ struct air_resource {
                       * index this frontend allocated: see argbuf_set below */
    unsigned size;    /* air.buffer_size when given, else 0 */
    bool read, write;
+   bool absent;      /* behind a `[[function_constant(p)]]` that is false here: never bound nor read */
 
    /* Whether the TRANSLATED SHADER stores through this binding -- a different
     * fact from `write` above and read out of a different place, kept beside it
@@ -334,6 +335,8 @@ struct air_vertex_attribute {
 struct air_shader_info {
    mesa_shader_stage stage;   /* MESA_SHADER_NONE for an air.visible function */
    const char *entry_point;
+   bool computed_indices;     /* a `[[texture(n)]]` or `[[color(n)]]` is an expression of function constants: an
+                               * interface read without their values gives index 0 */
    unsigned num_resources;
    struct air_resource *resources;
    unsigned num_varyings;     /* vertex outputs or fragment inputs */
@@ -509,6 +512,17 @@ struct air_stitch_function {
    size_t size;
 };
 
+/* A visible function linked into a pipeline (MTLLinkedFunctions.functions, .privateFunctions): NAME is what the
+ * shader's air.visible_function_references name it by (MTLFunction.name: the specialized name, where it has one), and
+ * the values its own function constants were specialized with. */
+struct air_linked_function {
+   const char *name;
+   const void *bitcode;
+   size_t size;
+   const struct air_function_constant_value *fc_values;
+   unsigned num_fc_values;
+};
+
 /* A graph written as text, and the functions it names, for the tools that have
  * to type one: "f(in0); g(n0)" (air_stitch.c says the whole syntax). The error
  * buffer is the caller's, and gets one sentence with no prefix.
@@ -598,6 +612,12 @@ struct air_to_nir_options {
    const struct air_stitch_graph *stitch;
    const struct air_stitch_function *stitch_functions;
    unsigned num_stitch_functions;
+
+   /* The visible functions the pipeline links: a call of one by name is folded in. A name that is not among them is
+    * a function nobody linked, behind a function constant that says so (RenderBox's custom_blend): a call of it is
+    * undefined. */
+   const struct air_linked_function *linked;
+   unsigned num_linked;
 
    /* Read the entry point's interface -- its outputs, its inputs and every
     * member of its argument buffers, with the bindings allocated as a full

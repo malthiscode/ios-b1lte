@@ -1962,14 +1962,14 @@ mm_pack_fs_state(struct mm_pipeline *p)
 
    /* panfrost_prepare_fs_state() for: no depth/stencil, no MSAA, no alpha-to-coverage, colour targets blended by the
     * fixed-function unit (mali-metal/tables' equation) or written whole (OPAQUE). Forward pixel kill only when every
-    * target the function writes is written whole and nothing reads the destination (pan_allow_forward_pixel_to_kill). */
+    * target of the pass is written whole and nothing reads the destination (pan_allow_forward_pixel_to_kill). */
    bool fpk = fs->fs.can_fpk && !fs->fs.outputs_read;
    for (unsigned rt = 0; rt < p->rt_count; rt++) {
       const struct mm_blend_state *b = &p->blend[rt];
-      const bool writes = p->rt_formats[rt] != PIPE_FORMAT_NONE && ((fs->outputs_written >> (FRAG_RESULT_DATA0 + rt)) & 1);
-      if (!writes || b->color_mask == 0)
+      if (p->rt_formats[rt] == PIPE_FORMAT_NONE)
          continue;
-      fpk &= !b->load_destination && b->color_mask == 0xf;
+      /* a target the draw leaves alone keeps what the draw under it wrote: that one must still run */
+      fpk &= ((fs->outputs_written >> (FRAG_RESULT_DATA0 + rt)) & 1) && !b->load_destination && b->color_mask == 0xf;
    }
    fpk &= (fs->outputs_written >> FRAG_RESULT_DATA0) & 1;
    const struct pan_earlyzs_state earlyzs = pan_earlyzs_get(pan_earlyzs_analyze(fs, PAN_ARCH), false, false, true,
@@ -2041,6 +2041,13 @@ mm_pack_fs_state(struct mm_pipeline *p)
          cfg.internal.fixed_function.alpha_zero_nop = !b->opaque && b->alpha_zero_nop;
          cfg.internal.fixed_function.alpha_one_store = !b->opaque && b->alpha_one_store;
          cfg.internal.fixed_function.conversion.memory_format = GENX(pan_dithered_format_from_pipe_format)(format, false);
+#if PAN_ARCH >= 7
+         /* v7's unit does not blend with the component order RGB1 (B5G6R5): RGBA, as panvk's emit_blend_desc */
+         if (cfg.internal.mode == MALI_BLEND_MODE_FIXED_FUNCTION &&
+             (cfg.internal.fixed_function.conversion.memory_format & 0xff) == MALI_RGB_COMPONENT_ORDER_RGB1)
+            cfg.internal.fixed_function.conversion.memory_format ^=
+               MALI_RGB_COMPONENT_ORDER_RGB1 ^ MALI_RGB_COMPONENT_ORDER_RGBA;
+#endif
          cfg.internal.fixed_function.rt = rt;
          cfg.internal.fixed_function.conversion.register_format =
             writes ? pan_blend_type_from_nir(fs->bifrost.blend[rt].type) : MALI_REGISTER_FILE_FORMAT_F32;

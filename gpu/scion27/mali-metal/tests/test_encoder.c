@@ -1204,9 +1204,9 @@ check_mrt(struct checker *c, uint64_t vtc, const struct mm_pass_stats *st, const
                  (unsigned long long)r.shader.shader, (unsigned long long)e->fs_code[d]);
       /* Bifrost has no reads-the-tile-buffer bit (Midgard's): LD_TILE waits for the tile itself, and what the RSD
        * must say is that a pixel reading the one under it is not killed by the next one (no forward pixel kill). */
-      if (r.properties.allow_forward_pixel_to_kill != (d == 0))
-         PROBLEM(c, "draw %u: forward pixel kill %d (%s)", d, r.properties.allow_forward_pixel_to_kill,
-                 d ? "it reads the tile buffer" : "it writes every target it has whole");
+      if (r.properties.allow_forward_pixel_to_kill)
+         PROBLEM(c, "draw %u: forward pixel kill (%s)", d,
+                 d ? "it reads the tile buffer" : "it leaves colour 2 as the draw under it wrote it");
       for (unsigned rt = 0; rt < 3; rt++) {
          pan_cast_and_unpack(rsd + pan_size(RENDERER_STATE) + rt * pan_size(BLEND), BLEND, b);
          /* written: colour 0 by both, colour 1 by the MRT draw; colour 2 by neither */
@@ -1334,6 +1334,63 @@ test_renderbox_shapes(void)
    mm_air_library_destroy(vl);
    mm_air_library_destroy(rl);
    mm_air_library_destroy(sl);
+   fixture_finish(&x);
+}
+
+/* A draw may kill the pixels under it (forward pixel kill) only when it writes every target of the pass whole, as
+ * panvk's prepare_fs_rsd: CoreAnimation draws its clip mask into colour 1 alone, then its layers with colour 1 at mask 0. */
+static void
+test_kept_targets(void)
+{
+   struct fixture x;
+   if (!fixture_init(&x))
+      return;
+   const struct mm_blend_state whole = {0}, kept = {.set = true, .opaque = true, .color_mask = 0};
+   const struct {
+      const char *what;
+      uint64_t formats[2];
+      struct mm_blend_state blend[2];
+      bool kills;
+   } cases[] = {
+      {"one target written whole", {MM_FMT_BGRA8_UNORM}, {whole}, true},
+      {"colour 1 at mask 0", {MM_FMT_BGRA8_UNORM, 115}, {whole, kept}, false},
+      {"colour 1 the function does not write", {MM_FMT_BGRA8_UNORM, 115}, {whole, whole}, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const struct mm_pipeline_desc desc = {
+         .vs = MM_VS_POS_UV, .fs = MM_FS_TEXTURED, .color_formats = {cases[i].formats[0], cases[i].formats[1]},
+         .attribute_count = 2, .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16},
+         .blend = {cases[i].blend[0], cases[i].blend[1]},
+      };
+      struct mm_pipeline *p = mm_pipeline_new(x.dev, &desc);
+      CHECK(p, "%s: %s", cases[i].what, mm_last_error());
+      if (!p)
+         continue;
+      pan_cast_and_unpack((const uint8_t *)p->fs_state, RENDERER_STATE, r);
+      CHECK(r.properties.allow_forward_pixel_to_kill == cases[i].kills, "%s: may kill the draw under it: %d", cases[i].what,
+            r.properties.allow_forward_pixel_to_kill);
+      mm_pipeline_destroy(p);
+   }
+#if PAN_ARCH >= 7
+   /* and v7 blends B5G6R5 (component order RGB1) as RGBA, as panvk's emit_blend_desc */
+   struct mmt_blend_result over;
+   CHECK(mmt_blend_translate(true, 0, 1, 5, 0, 1, 5, 0xf, true, false, &over) && !over.needs_shader, "source over");
+   const struct mm_pipeline_desc desc = {
+      .vs = MM_VS_POS_UV, .fs = MM_FS_TEXTURED, .color_formats = {40 /* MTLPixelFormatB5G6R5Unorm */},
+      .attribute_count = 2, .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16},
+      .blend = {{.set = true, .equation = over.equation_word, .color_mask = over.mali_color_mask,
+                 .load_destination = over.load_destination}},
+   };
+   struct mm_pipeline *p = mm_pipeline_new(x.dev, &desc);
+   CHECK(p, "a blended B5G6R5 target: %s", mm_last_error());
+   if (p) {
+      pan_cast_and_unpack((const uint8_t *)p->fs_state + pan_size(RENDERER_STATE), BLEND, b);
+      CHECK(b.internal.mode == MALI_BLEND_MODE_FIXED_FUNCTION &&
+               (b.internal.fixed_function.conversion.memory_format & 0xff) == MALI_RGB_COMPONENT_ORDER_RGBA,
+            "B5G6R5 blended: mode %u, format 0x%x", b.internal.mode, b.internal.fixed_function.conversion.memory_format);
+      mm_pipeline_destroy(p);
+   }
+#endif
    fixture_finish(&x);
 }
 
@@ -1948,6 +2005,7 @@ mm_test_encoder(void)
    test_function_constants();
    test_load();
    test_mrt();
+   test_kept_targets();
    test_renderbox_shapes();
    test_levels();
    test_scratch();

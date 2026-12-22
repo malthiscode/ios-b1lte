@@ -51,7 +51,11 @@ static struct {
    unsigned stop_after; /* N10: the GPU finished this many jobs of each chain, then hung (0: no hang) */
    void (*on_close)(void *ctx);
    void *on_close_ctx;
+   void *surface; /* the pixels of the one IOSurface there is (K_SURFACE), and its buffer while there is one */
+   uint32_t surface_handle;
 } K;
+#define K_SURFACE 77
+#define K_SURFACE_SIZE 65536
 
 static unsigned
 k_live_bos(void)
@@ -1467,9 +1471,47 @@ test_bo_free_unlocked(void)
    K.mem = NULL;
 }
 
+int mm_b2l_import_surface(uint32_t id, const void *base); /* drm_gpu.c's, for the frontend */
+
+/* Two imports of one IOSurface (two texture views of other sizes) are one kernel buffer: it stays while either does. */
+static void
+test_surface_imported_twice(void)
+{
+   k_reset();
+   struct mm_gpu *gpu = mm_drm_gpu_open();
+   char *px = NULL;
+   CHECK(gpu && !posix_memalign((void **)&px, 16384, K_SURFACE_SIZE), "surface: set up");
+   if (!gpu || !px)
+      return;
+   K.surface = px;
+   struct mm_bo a = {0}, b = {0}, c = {0};
+   mm_b2l_import_surface(K_SURFACE, px);
+   CHECK(gpu->ops->bo_import(gpu->impl, px, 16384, "a", &a) && mm_b2l_import_surface(0, NULL) == 1, "the first import");
+   mm_b2l_import_surface(K_SURFACE, px);
+   CHECK(gpu->ops->bo_import(gpu->impl, px + 16384, 16384, "b", &b) && b.gpu == a.gpu + 16384 && k_live_bos() == 1,
+         "the second is the same buffer");
+   gpu->ops->bo_free(gpu->impl, &a);
+   CHECK(k_live_bos() == 1, "the first import gone, the GPU keeps the surface for the second");
+   mm_b2l_import_surface(K_SURFACE, px);
+   CHECK(gpu->ops->bo_import(gpu->impl, px, 16384, "c", &c), "a third");
+   gpu->ops->bo_free(gpu->impl, &b);
+   CHECK(k_live_bos() == 1, "still there for the third");
+   gpu->ops->bo_free(gpu->impl, &c);
+   CHECK(k_live_bos() == 0 && K.bad == 0, "closed once, with its last import (%u bad)", K.bad);
+   mm_b2l_import_surface(K_SURFACE, px);
+   CHECK(gpu->ops->bo_import(gpu->impl, px, 16384, "a", &a), "imported again");
+   mm_b2l_import_surface(K_SURFACE, px);
+   CHECK(gpu->ops->bo_import(gpu->impl, px, 16384, "b", &b), "and twice");
+   mm_drm_gpu_close(gpu);
+   CHECK(k_live_bos() == 0 && K.bad == 0, "the device's end closes it once (%u bad)", K.bad);
+   K.surface = NULL;
+   free(px);
+}
+
 void
 mm_test_drm(void)
 {
+   test_surface_imported_twice();
    test_mapping_tag_records();
    test_frame_on_drm();
    test_many_buffers();
@@ -1498,15 +1540,25 @@ hakios_drm_cache_clean(const void *address, uint64_t size)
 int
 starbite_drm_surface(int fd, struct starbite_drm_surface *surface)
 {
-   (void)fd, (void)surface;
-   errno = ENODEV;
-   return -1;
+   (void)fd;
+   if (!K.surface || surface->surface != K_SURFACE)
+      return errno = ENODEV, -1;
+   surface->size = K_SURFACE_SIZE;
+   return 0;
 }
 
 int
 drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
-   (void)fd, (void)prime_fd, (void)handle;
-   errno = ENODEV;
-   return -1;
+   struct mm_bo bo;
+   (void)fd;
+   if (!K.surface || prime_fd != K_SURFACE)
+      return errno = ENODEV, -1;
+   if (!k_bo(K.surface_handle)) { /* (one buffer a surface, as HakiosMali's surfaceBuffer and Linux's PRIME) */
+      if (!K.mem->gpu.ops->bo_import(K.mem->gpu.impl, K.surface, K_SURFACE_SIZE, "surface", &bo))
+         return errno = ENOMEM, -1;
+      K.surface_handle = k_new_handle(&bo, true, true);
+   }
+   *handle = K.surface_handle;
+   return *handle ? 0 : (errno = ENOMEM, -1);
 }

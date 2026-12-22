@@ -70,6 +70,9 @@ struct mm_drm_gpu {
    /* The buffer list and the sync objects: buffers come and go on the encoding threads while the completion
     * threads submit. */
    pthread_mutex_t lock;
+   /* A surface is one kernel buffer a process, whatever number of times it is imported, and one GEM_CLOSE ends it (as
+    * Linux's PRIME handles): its imports and the frees of imports, one at a time, taken before `lock`. */
+   pthread_mutex_t surface_lock;
    struct mm_drm_stats stats;
 };
 
@@ -200,6 +203,16 @@ drm_close(struct mm_drm_gpu *g, struct mm_drm_bo *bo)
    drm_close_unlocked(g, bo);
 }
 
+/* Whether another tracked import of the same surface needs the handle open. With surface_lock and lock held. */
+static bool
+drm_handle_used(const struct mm_drm_gpu *g, uint32_t handle)
+{
+   for (unsigned i = 0; i < g->nr_bos; i++)
+      if (g->bos[i].handle == handle)
+         return true;
+   return false;
+}
+
 static bool
 drm_bo_new(void *impl, uint64_t size, bool exec, const char *name, struct mm_bo *out)
 {
@@ -280,27 +293,29 @@ drm_bo_import_surface(struct mm_drm_gpu *g, void *cpu, uint64_t size, uint32_t i
 {
    struct starbite_drm_surface s = {.surface = id};
    /* the description (size, where the pixels start), then the buffer itself (the shim's drmPrimeFDToHandle: 0x7e) */
-   if (starbite_drm_surface(g->fd, &s) != 0 || drmPrimeFDToHandle(g->fd, (int)id, &s.handle) != 0)
+   if (starbite_drm_surface(g->fd, &s) != 0)
       return false;
    /* the frontend's start is the surface's base rounded down to a page: it may lie before the pixels */
    const int64_t at = (int64_t)s.offset + ((int64_t)(uintptr_t)cpu - (int64_t)base);
    if (at < 0 || (uint64_t)at + size > s.size)
       return false;
+   pthread_mutex_lock(&g->surface_lock);
+   if (drmPrimeFDToHandle(g->fd, (int)id, &s.handle) != 0) {
+      pthread_mutex_unlock(&g->surface_lock);
+      return false;
+   }
    struct mm_drm_bo bo = {.handle = s.handle, .cpu = cpu, .size = size, .refs = 1, .kind = MM_BO_KIND_IMPORT};
    struct drm_panfrost_get_bo_offset o = {.handle = bo.handle};
    pthread_mutex_lock(&g->lock);
    g->stats.imports++;
-   if (drmIoctl(g->fd, DRM_IOCTL_PANFROST_GET_BO_OFFSET, &o)) {
-      drm_close(g, &bo);
-      pthread_mutex_unlock(&g->lock);
-      return false;
-   }
+   const bool found = drmIoctl(g->fd, DRM_IOCTL_PANFROST_GET_BO_OFFSET, &o) == 0;
    bo.base_gpu = o.offset;
    bo.gpu = o.offset + at;
-   const bool tracked = drm_track(g, &bo);
-   if (!tracked)
+   const bool tracked = found && drm_track(g, &bo);
+   if (!tracked && !drm_handle_used(g, bo.handle))
       drm_close(g, &bo);
    pthread_mutex_unlock(&g->lock);
+   pthread_mutex_unlock(&g->surface_lock);
    if (tracked)
       *out = (struct mm_bo){.cpu = cpu, .gpu = bo.gpu, .size = size, .imported = true, .name = name};
    return tracked;
@@ -398,6 +413,9 @@ static void
 drm_bo_free(void *impl, struct mm_bo *bo)
 {
    struct mm_drm_gpu *g = impl;
+   const bool imported = bo->imported;
+   if (imported)
+      pthread_mutex_lock(&g->surface_lock);
    pthread_mutex_lock(&g->lock);
    for (unsigned i = 0; i < g->nr_bos; i++) {
       struct mm_drm_bo *b = &g->bos[i];
@@ -410,18 +428,23 @@ drm_bo_free(void *impl, struct mm_bo *bo)
          if (gone.host && g->nr_host_bos)
             g->nr_host_bos--;
          g->bos[i] = g->bos[--g->nr_bos];
+         if (imported && drm_handle_used(g, gone.handle))
+            gone.handle = 0;
          if (gone.handle)
             g->stats.closes++;
          pthread_mutex_unlock(&g->lock);
          drm_close_unlocked(g, &gone);
-         memset(bo, 0, sizeof(*bo));
-         return;
+      } else {
+         pthread_mutex_unlock(&g->lock);
       }
-      pthread_mutex_unlock(&g->lock);
+      if (imported)
+         pthread_mutex_unlock(&g->surface_lock);
       memset(bo, 0, sizeof(*bo));
       return;
    }
    pthread_mutex_unlock(&g->lock);
+   if (imported)
+      pthread_mutex_unlock(&g->surface_lock);
 }
 
 static bool
@@ -571,11 +594,13 @@ mm_drm_gpu_open(void)
       return NULL;
    }
    pthread_mutex_init(&g->lock, NULL);
+   pthread_mutex_init(&g->surface_lock, NULL);
    g->fd = drmOpenWithType("panfrost", NULL, DRM_NODE_RENDER);
    /* B2L: our kernel traps EL0 cache maintenance; one call a range instead of a trap a line */
    mm_cache_clean_hook = b2l_cache_clean;
    if (g->fd < 0) {
       mm_set_error("mali-metal: no Panfrost device (starbite-drm): %s", strerror(errno));
+      pthread_mutex_destroy(&g->surface_lock);
       pthread_mutex_destroy(&g->lock);
       free(g);
       return NULL;
@@ -584,6 +609,7 @@ mm_drm_gpu_open(void)
    if (!drm_param(g, DRM_PANFROST_PARAM_GPU_PROD_ID, &prod) || !drm_param(g, DRM_PANFROST_PARAM_GPU_REVISION, &rev) ||
        !drm_param(g, DRM_PANFROST_PARAM_TILER_FEATURES, &tiler)) {
       close(g->fd);
+      pthread_mutex_destroy(&g->surface_lock);
       pthread_mutex_destroy(&g->lock);
       free(g);
       return NULL;
@@ -662,11 +688,15 @@ mm_drm_gpu_close(struct mm_gpu *gpu)
       if (g->syncobj[i])
          drmSyncobjDestroy(g->fd, g->syncobj[i]);
    }
-   while (g->nr_bos)
-      drm_close(g, &g->bos[--g->nr_bos]);
+   while (g->nr_bos) {
+      struct mm_drm_bo gone = g->bos[--g->nr_bos];
+      if (!drm_handle_used(g, gone.handle))
+         drm_close(g, &gone);
+   }
    free(g->handles);
    free(g->bos);
    close(g->fd); /* starbite-drm's descriptor is /dev/null's; the connection stays the process's */
+   pthread_mutex_destroy(&g->surface_lock);
    pthread_mutex_destroy(&g->lock);
    free(g);
 }

@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 13 h 30. Image sur le téléphone : `boot-hw6`.
+Mis à jour le 22 décembre 2026, 13 h 20. Image sur le téléphone : `boot-hw6`.
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Signe | Sens |

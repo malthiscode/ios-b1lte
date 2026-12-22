@@ -1641,29 +1641,6 @@ hakios_mali_map(uint64_t gpu, uint64_t phys)
 	return done;
 }
 
-/* Why the kernel had no address for a buffer: the two ranges it could come from, and what each says to `size` bytes. */
-extern struct mach_vm_range *kmem_range(vm_map_range_id_t range_id);     /* osfmk/vm/vm_kern_internal.h, not seen from here */
-void hakios_mali_kernel_room(uint64_t size);
-void
-hakios_mali_kernel_room(uint64_t size)
-{
-	static const struct { const char *name; vm_map_range_id_t range; kma_flags_t flags; } of[2] = {
-		{ "shared", KMEM_RANGE_ID_DATA_SHARED, KMA_DATA_SHARED }, { "private", KMEM_RANGE_ID_DATA_PRIVATE, KMA_DATA },
-	};
-
-	for (unsigned i = 0; i < 2; i++) {
-		const struct mach_vm_range *range = kmem_range(of[i].range);
-		vm_offset_t at = 0;
-		kern_return_t kr = kmem_alloc(kernel_map, &at, (vm_size_t)size, of[i].flags | KMA_PAGEABLE, VM_KERN_MEMORY_DIAG);
-
-		if (kr == KERN_SUCCESS) {
-			kmem_free(kernel_map, at, (vm_size_t)size);
-		}
-		printf("mali: the kernel's %s data range is %llu MB; %llu bytes of addresses in it: %d\n", of[i].name,
-		    (range->max_address - range->min_address) >> 20, size, kr);
-	}
-}
-
 /* The display's own frame buffers (`size` bytes in one piece from `phys`, outside the kernel's memory), for the kernel's
  * own jobs alone (HakiosMaliScale, BoardMali.cpp): never for a program's buffer. */
 bool

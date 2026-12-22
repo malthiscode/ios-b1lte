@@ -111,7 +111,6 @@ uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;
 /* B1L-0119: what memory looks like when a buffer is refused */
 static uint64_t gMaliLiveBytes;
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
-extern "C" void hakios_mali_kernel_room(uint64_t size);          /* mali.c */
 extern "C" uint32_t memorystatus_get_available_page_count(void);   /* B1L-0302: bsd/sys/kern_memorystatus_xnu.h */
 extern "C" uint64_t get_task_phys_footprint(task_t);   /* B1L-0478: osfmk/kern/bsd_kern.c */
 extern "C" uint64_t get_task_iokit_mapped(task_t);
@@ -1035,7 +1034,6 @@ unmappedMemory(uint64_t size)
 		printf("HakiosMali: a buffer of %llu bytes without a kernel address: %s (%u asked so far; free %llu MB, GPU buffers "
 		    "alive %llu MB)\n", size, memory != NULL ? "made" : "refused", made,
 		    (uint64_t)vm_page_free_count * PAGE_SIZE >> 20, gMaliLiveBytes >> 20);
-		hakios_mali_kernel_room(size);
 	}
 	return memory;
 }

@@ -1380,11 +1380,13 @@ struct b2l_wifi_dongle {
 	volatile uint8_t *data;
 	uint64_t dataPa;
 	uint32_t h2dw, h2dr, rxOffset, rxLen, rxCount;
-	bool flowDone, flowReady, txBusy[32];
+	bool flowDone, flowReady, txBusy[255];
 	int16_t flowStatus;
 	unsigned txNext;
 	/* EAPOL frames for the handshake (one waiting at a time), and the network joined */
 	bool wantEapol, eapolHave, joining, joinedUp, lost;
+	int joinRefused;             /* the status of a WLC_E_SET_SSID that failed, 0 none */
+	uint64_t joinedAt;           /* now_us() when frames began to pass */
 	uint16_t eapolLen;
 	uint8_t eapol[640];          /* MESSAGE_MOST in b2l_wpa.c */
 	struct hakios_sta_bss joined;
@@ -1564,6 +1566,9 @@ b2l_wifi_event(b2l_wifi_dongle *d, volatile const uint8_t *e, uint32_t len)
 		if (!d->linkUp && d->joinedUp) {
 			d->lost = true;           /* build 163: told to Darwin by the poll thread, outside the lock */
 		}
+	}
+	if (et == 0 && st != 0) {         /* WLC_E_SET_SSID: the radio gave the join up */
+		d->joinRefused = (int)st;
 	}
 	b2l_diag_record("B2L WIFI EVENT: type=%u status=%u reason=%u flags=%#x len=%u\n", et, st, rs, fl, len);
 }
@@ -1822,14 +1827,17 @@ b2l_sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), voi
  * (b2l_wpa.c, from ios-pipa's s10_wpa.c, MIT). One TX flowring (tid 0) per
  * network joined; RX buffers on the common RX post ring. Frames are 802.3.
  * --------------------------------------------------------------------- */
-#define B2L_DATA_SIZE             0x91000u
-#define B2L_DATA_FLOW_OFF         0x0000u        /* 64 x 48-byte TX post items */
-#define B2L_DATA_RX_OFF           0x1000u        /* 256 x 2 KiB */
-#define B2L_DATA_TX_OFF           0x81000u       /* 32 x 2 KiB */
+#define B2L_DATA_SIZE             0x103000u
+#define B2L_DATA_FLOW_OFF         0x0000u        /* B2L_FLOW_ITEMS x 48-byte TX post items */
+#define B2L_DATA_RX_OFF           0x3000u        /* 256 x 2 KiB */
+#define B2L_DATA_TX_OFF           0x83000u       /* 255 x 2 KiB */
 #define B2L_DATA_BUF              2048u
 #define B2L_RX_BUF                2048u          /* the firmware's rxbufpost_sz (1670) fits */
 #define B2L_DATA_NRX              256u           /* build 172: dhd posts max_host_rxbufs (256 default) */
-#define B2L_DATA_NTX              32u
+#define B2L_FLOW_ITEMS            256u
+#define B2L_DATA_NTX              (B2L_FLOW_ITEMS - 1)   /* never more frames out than the ring holds (32 lost 1559 in one 24 MB download) */
+static_assert(sizeof(((b2l_wifi_dongle *)nullptr)->txBusy) == B2L_DATA_NTX && B2L_FLOW_ITEMS * 48 <= B2L_DATA_RX_OFF &&
+    B2L_DATA_TX_OFF + B2L_DATA_NTX * B2L_DATA_BUF <= B2L_DATA_SIZE, "the data block's parts");
 #define B2L_RX_ID0                0x3000u
 #define B2L_TX_ID0                0x4000u
 #define B2L_FLOW_ID               2u             /* BCMPCIE_H2D_COMMON_MSGRINGS: the first flowring */
@@ -2342,6 +2350,10 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	join.ssidLen = what->ssid_length;
 	memcpy(join.ssid, what->ssid, what->ssid_length);
 	memcpy(join.bssid, best.bssid, 6);
+	/* the channel it was heard on, 20 MHz wide: with none the radio goes over every channel again (2.7 s, boot-hw5) */
+	unsigned channel = best.frequency == 2484 ? 14 : best.frequency < 3000 ? (best.frequency - 2407u) / 5u : (best.frequency - 5000u) / 5u;
+	join.chanspecNum = 1;
+	join.chanspec[0] = (uint16_t)((best.frequency < 3000 ? 0x1000u : 0xd000u) | channel);
 	IOLockLock(g_wifi_lock);
 	int rInfra = b2l_wifi_set_int(d, 20, 1);                          /* WLC_SET_INFRA */
 	int rAuth = b2l_wifi_set_int(d, 22, 0);                           /* WLC_SET_AUTH: open system */
@@ -2350,6 +2362,7 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	int rIe = b2l_wifi_iovar(d, true, "wpaie", psk ? ie : nullptr, psk ? ieLen : 0, nullptr, 0);
 	int rRoam = b2l_wifi_iovar_int(d, "roam_off", 1);     /* wifid chooses the access point: the keys and the flowring are for one */
 	d->linkUp = 0;
+	d->joinRefused = 0;
 	int rSsid = b2l_wifi_ioctl(d, 26, &join, 52, nullptr, 0, nullptr);   /* WLC_SET_SSID with join params */
 	IOLockUnlock(g_wifi_lock);
 	b2l_diag_record("B2L WIFI JOIN: %s, %u MHz, rssi %d: infra=%d auth=%d wsec=%d wpa_auth=%d wpaie=%d roam_off=%d set_ssid=%d\n",
@@ -2359,9 +2372,21 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	if (!error) {
 		step = "association (see the EVENT lines for the radio's status and reason)";
 	}
-	for (unsigned ms = 0; !error && ms < 10000 && !d->linkUp; ms += 20) {
+	for (unsigned ms = 0, since = 0; !error && ms < 13000 && !d->linkUp; ms += 20, since += 20) {
 		IOLockLock(g_wifi_lock);
 		b2l_wifi_poll(d);
+		if (join.chanspecNum && !d->linkUp && (d->joinRefused || since >= 3000)) {
+			/* not there any more, or it did not answer: once more, on every channel */
+			b2l_diag_record("B2L WIFI JOIN: not on channel %u after %u ms (status %d): every channel now\n", channel, since,
+			    d->joinRefused);
+			join.chanspecNum = 0;
+			join.chanspec[0] = 0;
+			d->joinRefused = 0;
+			since = 0;
+			error = b2l_wifi_ioctl(d, 26, &join, 52, nullptr, 0, nullptr) ? EIO : 0;
+		} else if (d->joinRefused && !d->linkUp && since >= 500) {      /* (not the end of the first try, told late) */
+			error = ENXIO;
+		}
 		IOLockUnlock(g_wifi_lock);
 		IOSleep(20);
 	}
@@ -2456,7 +2481,9 @@ b2l_sta_join(const struct hakios_sta_join *what)
 	if (!d->linkUp) {
 		d->lost = true;           /* it went down before joinedUp said to watch for that */
 	}
-	b2l_diag_record("B2L WIFI JOIN: joined, frames pass\n");
+	d->joinedAt = now_us();
+	b2l_diag_record("B2L WIFI JOIN: joined at %llu ms, %llu ms after it was asked for, %u key messages: frames pass\n",
+	    d->joinedAt / 1000, (d->joinedAt - began) / 1000, messages);
 	return 0;
 }
 
@@ -2515,7 +2542,7 @@ b2l_link_transmit(mbuf_t packet, size_t length)
 	IOLockUnlock(g_data_lock);
 	b2l_step("sent", i, 0);
 	if (i < 0) {
-		b2l_data_poll(d, true);       /* all TX buffers out: take back what is done, the stack retries */
+		b2l_data_poll(d, true);       /* all TX buffers out: this frame is lost, take back what is done for the next */
 	}
 	return i >= 0;
 }
@@ -2742,7 +2769,7 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 			b2l_wifi_ring *f = &d->ring[BCMPCIE_RING_FLOW];
 			f->va = d->data + B2L_DATA_FLOW_OFF;
 			f->pa = d->dataPa + B2L_DATA_FLOW_OFF;
-			f->max = 64;
+			f->max = B2L_FLOW_ITEMS;
 			f->len = 48;                                  /* host_txbuf_post_v1 */
 			f->widx = h2dw + B2L_FLOW_ID * 4;
 			f->ridx = h2dr + B2L_FLOW_ID * 4;
@@ -2799,7 +2826,8 @@ B2LWifi::runDongle(volatile uint8_t *cfg, volatile uint8_t *bar0, volatile uint8
 		b2l_data_poll(d, true);
 		if (d->lost) {
 			d->lost = false;
-			b2l_diag_record("B2L WIFI JOIN: the link went down\n");
+			b2l_diag_record("B2L WIFI JOIN: the link went down at %llu ms, %llu ms after the join\n", now_us() / 1000,
+			    (now_us() - d->joinedAt) / 1000);
 			/* (told to stop: left alone the firmware joins again by itself, without keys, and refuses every scan) */
 			b2l_unjoin(d, true);
 			hakios_sta_lost(ECONNRESET);

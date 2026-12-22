@@ -140,6 +140,7 @@ count_frame(bool out, const uint8_t *own, const uint8_t *frame, size_t length)
 	static unsigned dhcp_said;
 	const uint8_t *end = frame + length, *ip = frame + ETHER_HDR_LEN, *l4, *option;
 	unsigned type, from, to;
+	uint64_t now;
 
 	if (length < ETHER_HDR_LEN) {
 		return;
@@ -174,7 +175,9 @@ count_frame(bool out, const uint8_t *own, const uint8_t *frame, size_t length)
 		    option += option[0] == 0 ? 1 : 2 + option[1]) {
 			if (option[0] == 53) {
 				dhcp_said++;
-				printf("net: DHCP %s: %s\n", out ? "asked" : "answered", dhcp_names[option[2] <= 8 ? option[2] : 0]);
+				absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+				printf("net: DHCP %s: %s at %llu ms\n", out ? "asked" : "answered",
+				    dhcp_names[option[2] <= 8 ? option[2] : 0], now / NSEC_PER_MSEC);
 				break;
 			}
 		}

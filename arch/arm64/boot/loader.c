@@ -48,6 +48,7 @@
 #include "src/watchdog.c"         /* the hypervisor's watchdog */
 #include "src/exception.c"        /* a fault of the loader into the log instead of onto the screen */
 #include "src/payload.c"          /* the payload: kernel, images and boot arguments, found and taken apart */
+#include "src/gpu_choice.c"       /* b2l_gpu=native: Volume Down takes the other GPU driver */
 #include "src/payload_partition.c" /* the payload read from the end of a partition, where the UEFI leaves it on disk */
 #include "src/nvram.c"            /* the NVRAM image the kernel is given */
 #include "src/unit.c"             /* this unit's identity: serial numbers, ECID, addresses, from one seed */
@@ -108,6 +109,9 @@ efi_main(efi_handle image, efi_system_table *st)
 	payload_from_partition();
 #endif
 	int have_payload = parse_payload(&pi, 0);
+	if (have_payload) {
+		gpu_choice((char *)(uintptr_t)pi.cmdline);
+	}
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the

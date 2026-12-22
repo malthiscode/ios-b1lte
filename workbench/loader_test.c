@@ -68,6 +68,12 @@ print(const char *format, ...)
 #include "src/identity_given.c"
 #include "src/nvram.c"
 #include "src/payload.c"
+#include "src/gpu_choice.c"
+static int
+starts_with(const char *s, const char *prefix)
+{
+	return strncmp(s, prefix, strlen(prefix)) == 0;
+}
 #include "src/unit.c"
 
 #undef memset
@@ -1041,6 +1047,64 @@ print_formats(void)
 	CHECK(strcmp(text, "1234567") == 0, "cut to its room: \"%s\"", text);
 }
 
+/* the keypad of the test: the keys it has, one at a call, then "not ready" */
+static const uint16_t *keys_given;
+static unsigned keys_left, stalls;
+
+static efi_status EFIAPI
+key_given(efi_text_input *self, efi_input_key *key)
+{
+	(void)self;
+	if (keys_left == 0) {
+		return (efi_status)1 << 63 | 6;
+	}
+	keys_left--;
+	key->scan_code = *keys_given++;
+	return 0;
+}
+
+static efi_status EFIAPI
+stall_counted(uint64_t us)
+{
+	(void)us;
+	stalls++;
+	return 0;
+}
+
+static const char *
+gpu_line_after(const char *line, const uint16_t *keys, unsigned n, int keypad)
+{
+	static char text[96];
+	static efi_text_input in = { .read_key_stroke = key_given };
+	static efi_system_table st;
+	static efi_boot_services bs;
+
+	st.con_in = keypad ? &in : NULL;
+	bs.stall = stall_counted;
+	ST = &st, BS = &bs;
+	keys_given = keys, keys_left = n, stalls = 0;
+	snprintf(text, sizeof(text), "%s", line);
+	gpu_choice(text);
+	return text;
+}
+
+/* Volume Down, and nothing else, takes PanVK; no key, no keypad or no b2l_gpu=native leaves the line as it is */
+static void
+gpu_chosen(void)
+{
+	static const uint16_t down[] = { 2 }, up[] = { 1, 0 }, late[] = { 1, 2 };
+	const char *line = "rd=md0 b2l_gpu=native mali=9";
+
+	CHECK(strcmp(gpu_line_after(line, down, 1, 1), "rd=md0 b2l_gpu=panvk  mali=9") == 0, "volume down");
+	CHECK(strcmp(gpu_line_after(line, late, 2, 1), "rd=md0 b2l_gpu=panvk  mali=9") == 0, "volume down after another key");
+	CHECK(strcmp(gpu_line_after("b2l_gpu=native", down, 1, 1), "b2l_gpu=panvk ") == 0, "alone on the line");
+	CHECK(strcmp(gpu_line_after(line, up, 2, 1), line) == 0, "another key");
+	CHECK(strcmp(gpu_line_after(line, NULL, 0, 1), line) == 0 && stalls == GPU_CHOICE_MS / GPU_CHOICE_STEP, "no key");
+	CHECK(strcmp(gpu_line_after(line, NULL, 0, 0), line) == 0 && stalls == 0, "no keypad: no wait");
+	CHECK(strcmp(gpu_line_after("xb2l_gpu=native b2l_gpu=native2", down, 1, 1), "xb2l_gpu=native b2l_gpu=native2") == 0 &&
+	    stalls == 0, "other arguments");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1049,7 +1113,7 @@ main(int argc, char **argv)
 		{ "identity_given", identity_given }, { "identity_from_mkidentity", identity_from_mkidentity },
 		{ "unit", unit }, { "clock_as_seconds", clock_as_seconds }, { "nvram", nvram }, { "payload", payload }, { "packed_payload", packed_payload },
 		{ "payload_damaged_ones", payload_damaged_ones }, { "kernel_checked", kernel_checked }, { "device_tree_full", device_tree_full },
-		{ "command_numbers", command_numbers }, { "print_formats", print_formats },
+		{ "command_numbers", command_numbers }, { "print_formats", print_formats }, { "gpu_chosen", gpu_chosen },
 	};
 
 	if (argc < 2) {

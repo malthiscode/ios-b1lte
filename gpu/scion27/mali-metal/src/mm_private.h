@@ -279,6 +279,7 @@ bool mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *
 bool mm_pass_frame_shaders(struct mm_pass *pass, struct pan_fb_frame_shaders *out);
 /* src/shaders.c */
 const char *mm_cache_ro_dir(void);
+void mm_pack_file_override(const char *path); /* tests */
 void mm_cache_ro_override(const char *dir); /* tests */ /* the image's read-only shader cache directory, or NULL (src/air.c) */
 bool mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const struct pan_varying_layout *vs_layout,
                         struct pan_varying_layout *vs_layout_out, const float solid[4], struct mm_shader *out);

@@ -352,7 +352,63 @@ test_device_buffers(void)
          CHECK(mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v3) && other->ro_hits == 2,
                "an entry read once is the process's own after that (no second read of the image)");
          mm_device_destroy(other);
-         char cmd[96];
+         /* the same two out of a pack (mm_pack_read), beside a directory that is not there */
+         char cmd[1400], none[64];
+         snprintf(none, sizeof(none), "%s/none", rw);
+         snprintf(cmd, sizeof(cmd), "python3 ../tools/ios27/metal2/pack-mali-metal-cache.py %s.pack %s >/dev/null", none, ro);
+         CHECK(system(cmd) == 0, "the read-only directory packed");
+         other = mm_device_new(&fg->gpu);
+         mm_cache_ro_override(none);
+         struct mm_shader v4, f4;
+         CHECK(mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v4) &&
+                  mm_compile_air(other, f0, v0, &layout2, NULL, rts, &f4) && other->ro_hits == 2 &&
+                  other->air_compiles == 0 && v4.table_ubo == vsh.table_ubo && f4.device_buffers == fsh.device_buffers &&
+                  f4.code_size == fsh.code_size,
+               "both shaders come out of the pack (%u found, %u compiled): %s", other->ro_hits, other->air_compiles,
+               mm_last_error());
+         mm_device_destroy(other);
+         /* the same pack as the file on the storage volume, the image having none */
+         other = mm_device_new(&fg->gpu);
+         mm_cache_ro_override(ro + strlen(ro)); /* no image directory */
+         mm_pack_file_override(strcat(strcpy(cmd, none), ".pack"));
+         CHECK(mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v4) && other->ro_hits == 1 && other->air_compiles == 0,
+               "a shader out of the volume's pack (%u found, %u compiled)", other->ro_hits, other->air_compiles);
+         mm_device_destroy(other);
+         other = mm_device_new(&fg->gpu);
+         mm_pack_file_override(NULL);
+         CHECK(mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v4) && !other->ro_hits && other->air_compiles == 1,
+               "without that file it is compiled");
+         mm_device_destroy(other);
+         /* a damaged pack (a byte wrong, or its end missing) costs a compile at most */
+         FILE *pf = fopen(strcat(strcpy(cmd, none), ".pack"), "rb");
+         static uint8_t pack[1 << 20];
+         const size_t len = pf ? fread(pack, 1, sizeof(pack), pf) : 0;
+         unsigned wrong = 0, compiled = 0;
+         if (pf)
+            fclose(pf);
+         CHECK(len > 120, "the pack read back (%zu bytes)", len);
+         for (unsigned i = 0; i < 160 && len > 120; i++) {
+            const size_t at = i < 120 ? i : 120 + (i - 120) * (len - 120) / 48;
+            char dir[80], file[96];
+            snprintf(dir, sizeof(dir), "%s/bad%u", rw, i);
+            snprintf(file, sizeof(file), "%s.pack", dir);
+            pack[at] ^= 0xff;
+            pf = fopen(file, "wb");
+            fwrite(pack, 1, i & 1 ? len : at, pf); /* (even: cut there; odd: the byte) */
+            fclose(pf);
+            pack[at] ^= 0xff;
+            other = mm_device_new(&fg->gpu);
+            mm_cache_ro_override(dir);
+            struct mm_shader v5, f5;
+            wrong += !mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v5) ||
+                     !mm_compile_air(other, f0, v0, &layout2, NULL, rts, &f5) || v5.code_size != vsh.code_size ||
+                     f5.code_size != fsh.code_size || memcmp(mm_fake_gpu_cpu(fg, v5.code, v5.code_size), mm_fake_gpu_cpu(fg, vsh.code, vsh.code_size), vsh.code_size) ||
+                     memcmp(mm_fake_gpu_cpu(fg, f5.code, f5.code_size), mm_fake_gpu_cpu(fg, fsh.code, fsh.code_size), fsh.code_size);
+            compiled += other->air_compiles;
+            mm_device_destroy(other);
+         }
+         CHECK(!wrong && compiled >= 160, "160 damaged packs: %u wrong shaders, %u compiled again", wrong, compiled);
+         mm_cache_ro_override(NULL);
          snprintf(cmd, sizeof(cmd), "rm -rf %s", rw);
          CHECK(system(cmd) == 0, "the second cache directory removed");
       }

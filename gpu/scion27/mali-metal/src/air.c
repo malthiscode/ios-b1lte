@@ -24,10 +24,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "mm_private.h"
+#include "mm_compiler_id.h" /* generated: tools/compiler-id.py */
 
 #include "compiler/nir/nir_builder.h"
 #include "lib/pan_blend.h"
@@ -863,6 +866,125 @@ mm_cache_read(const char *path, const blake3_hash key, struct pan_shader_info *i
    return true;
 }
 
+/*
+ * Entries in one file, made by tools/ios27/metal2/pack-mali-metal-cache.py: "mmpack3\0", u32 version, sizes of info and
+ * layout, count, u64 MM_COMPILER_ID, then count records sorted by key, then each distinct body once, raw deflate. A body
+ * is an entry file from its `sum` on. Many keys share one: constants that do not reach the code are in the key.
+ * Two are read: <the read-only directory>.pack, the image's, and MM_PACK_FILE, which the owner replaces over USB. A pack
+ * of another compiler is not read (a new library beside an old file); one cut off or damaged costs a compile.
+ */
+struct mm_pack_record {
+   blake3_hash key;
+   uint32_t offset, packed, size;
+};
+#define MM_PACK_HEAD 32
+#define MM_PACK_FILE "/private/var/local/shader-pack"
+static struct mm_pack {
+   char path[600]; /* what was looked for; a file that comes later is for the next process */
+   const uint8_t *map;
+   size_t size;
+} mm_packs[2];
+static const char *mm_pack_file = MM_PACK_FILE;
+static pthread_mutex_t mm_pack_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const uint8_t *
+mm_pack_open(struct mm_pack *p, const char *path, size_t *size)
+{
+   pthread_mutex_lock(&mm_pack_lock);
+   if (strcmp(p->path, path)) {
+      struct stat st;
+      snprintf(p->path, sizeof(p->path), "%s", path);
+      p->map = NULL; /* (one before, a test's, stays mapped: another thread may read it) */
+      const int fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= MM_PACK_HEAD) {
+         const uint8_t *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+         if (m != MAP_FAILED) {
+            uint32_t head[4];
+            uint64_t compiler;
+            memcpy(head, m + 8, sizeof(head));
+            memcpy(&compiler, m + 24, sizeof(compiler));
+            if (!memcmp(m, "mmpack3", 8) && head[0] == MM_CACHE_VERSION && head[1] == sizeof(struct pan_shader_info) &&
+                head[2] == sizeof(struct pan_varying_layout) && compiler == MM_COMPILER_ID &&
+                head[3] <= ((size_t)st.st_size - MM_PACK_HEAD) / sizeof(struct mm_pack_record)) {
+               p->map = m;
+               p->size = (size_t)st.st_size;
+            } else {
+               mm_log("mali-metal: the shader pack %s is not this driver's (compiler %016llx, this one %016llx): not read",
+                           path, (unsigned long long)compiler, (unsigned long long)MM_COMPILER_ID);
+               munmap((void *)m, (size_t)st.st_size);
+            }
+         }
+      }
+      if (fd >= 0)
+         close(fd);
+   }
+   const uint8_t *m = p->map;
+   *size = p->size;
+   pthread_mutex_unlock(&mm_pack_lock);
+   return m;
+}
+
+/* tests: another file than MM_PACK_FILE, or NULL: that one again */
+void
+mm_pack_file_override(const char *path)
+{
+   mm_pack_file = path ? path : MM_PACK_FILE;
+}
+
+static bool
+mm_pack_read(struct mm_pack *pack, const char *path, const blake3_hash key, struct pan_shader_info *info, struct pan_varying_layout *layout,
+             void **code_out, uint32_t *code_size)
+{
+   size_t total;
+   const uint8_t *m = mm_pack_open(pack, path, &total);
+   const size_t head = sizeof(blake3_hash) + sizeof(*info) + sizeof(*layout);
+   uint32_t lo = 0, hi = 0;
+   if (!m)
+      return false;
+   memcpy(&hi, m + 20, 4);
+   while (lo < hi) {
+      const uint32_t mid = lo + (hi - lo) / 2;
+      struct mm_pack_record rec;
+      memcpy(&rec, m + MM_PACK_HEAD + (size_t)mid * sizeof(rec), sizeof(rec));
+      const int c = memcmp(key, rec.key, sizeof(rec.key));
+      if (c < 0) {
+         hi = mid;
+      } else if (c > 0) {
+         lo = mid + 1;
+      } else {
+         if (rec.size <= head || rec.size > (64u << 20) || rec.offset > total || rec.packed > total - rec.offset)
+            return false;
+         uint8_t *body = malloc(rec.size);
+         z_stream z = {.next_in = (Bytef *)(m + rec.offset), .avail_in = rec.packed, .next_out = body,
+                       .avail_out = rec.size};
+         bool ok = body && inflateInit2(&z, -15) == Z_OK;
+         if (ok) {
+            ok = inflate(&z, Z_FINISH) == Z_STREAM_END && z.avail_out == 0;
+            inflateEnd(&z);
+         }
+         struct mesa_blake3 b;
+         blake3_hash sum;
+         void *code = NULL;
+         if (ok) {
+            _mesa_blake3_init(&b);
+            _mesa_blake3_update(&b, body + sizeof(sum), rec.size - sizeof(sum));
+            _mesa_blake3_final(&b, sum);
+            ok = !memcmp(sum, body, sizeof(sum)) && (code = malloc(rec.size - head));
+         }
+         if (ok) {
+            memcpy(info, body + sizeof(sum), sizeof(*info));
+            memcpy(layout, body + sizeof(sum) + sizeof(*info), sizeof(*layout));
+            memcpy(code, body + head, rec.size - head);
+            *code_out = code;
+            *code_size = (uint32_t)(rec.size - head);
+         }
+         free(body);
+         return ok;
+      }
+   }
+   return false;
+}
+
 static bool
 mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_info *info,
               struct pan_varying_layout *layout, struct util_dynarray *code)
@@ -878,11 +1000,16 @@ mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_in
    /* the image's entry before this device's own: one an older driver compiled wrong stays in its cache for ever */
    const char *ro = mm_cache_ro_dir();
    if (ro) {
-      _mesa_blake3_format(hex, key);
-      snprintf(path, sizeof(path), "%s/%s.bin", ro, hex);
-      ok = mm_cache_read(path, key, info, layout, &bytes, &size);
-      dev->ro_hits += ok;
+      snprintf(path, sizeof(path), "%s.pack", ro);
+      ok = mm_pack_read(&mm_packs[0], path, key, info, layout, &bytes, &size);
+      if (!ok) {
+         _mesa_blake3_format(hex, key);
+         snprintf(path, sizeof(path), "%s/%s.bin", ro, hex);
+         ok = mm_cache_read(path, key, info, layout, &bytes, &size);
+      }
    }
+   ok = ok || mm_pack_read(&mm_packs[1], mm_pack_file, key, info, layout, &bytes, &size);
+   dev->ro_hits += ok;
    if (!ok && dev->cache[0]) {
       mm_cache_path(dev, key, path, sizeof(path));
       ok = mm_cache_read(path, key, info, layout, &bytes, &size);

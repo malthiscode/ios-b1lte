@@ -42,7 +42,7 @@ PIPELINES_OBJS = $(patsubst %.c,$(OUT)/%.o,$(SRC) mmtest/pipelines.c mmtest/no_d
 SCALEJOB_OBJS = $(patsubst %.c,$(OUT)/%.o,$(SRC) mmtest/scalejob.c mmtest/no_drm.c tests/decode.c) $(OUT)/gen/stubs.o
 CACHEKEYS_OBJS = $(patsubst %.c,$(OUT)/%.o,$(SRC) mmtest/cachekeys.c mmtest/no_drm.c) $(OUT)/gen/stubs.o
 
-.PHONY: tsan test abi mmtest pipelines clean
+.PHONY: FORCE tsan test abi mmtest pipelines clean
 .DELETE_ON_ERROR:
 .DEFAULT_GOAL := test
 
@@ -56,6 +56,10 @@ $(GEN)/.stamp: $(BRIDGE)/NativeMetalObjects.h src/objects.c tools/gen-stubs.py
 	python3 tools/gen-stubs.py $(BRIDGE)/NativeMetalObjects.h src/objects.c $(GEN)
 	@touch $@
 $(GEN)/mmd_abi.h $(GEN)/stubs.c $(GEN)/abi_check.c: $(GEN)/.stamp
+$(OUT)/src/air.o: $(GEN)/mm_compiler_id.h
+$(GEN)/mm_compiler_id.h: FORCE
+	@mkdir -p $(GEN) && python3 tools/compiler-id.py $@
+FORCE:
 
 # The test frame's Metal shaders (shaders/*.ll, AIR written by hand) as bitcode arrays: llvm-as, any LLVM >= 15.
 # One name at a time: dash's `command -v a b ...` (make's /bin/sh on Debian) looks up only the first name.

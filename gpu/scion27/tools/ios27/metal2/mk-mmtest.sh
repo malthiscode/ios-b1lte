@@ -24,6 +24,7 @@ rm -rf "$O" && mkdir -p "$O/gen" $W/stage $W/sym
 
 # The generated ABI (every nmb_* of the bridge, a refusing stub for each one mali-metal does not implement).
 python3 "$MM/tools/gen-stubs.py" tools/ios27/metal2/bridge/NativeMetalObjects.h "$MM/src/objects.c" "$O/gen"
+python3 "$MM/tools/compiler-id.py" "$O/gen/mm_compiler_id.h"
 
 # Mesa's include paths and definitions for Panfrost v6, from the compile command of pan_desc.c in the v6 library (as
 # mali-metal/tools/mesa-host.sh takes them for the host).

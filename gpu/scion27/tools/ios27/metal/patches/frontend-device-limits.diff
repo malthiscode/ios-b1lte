@@ -1,0 +1,41 @@
+--- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
++++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
+@@ -3210,6 +3210,29 @@
+  }
+ }
+ 
++// Apple's clients also read _MTLDevice's _limits as a structure (-limits; Photos' Tungsten and IconRendering: maxTextureWidth2D), which initLimits
++// leaves at 0 here: every image was "too large" for a device of 0 x 0 and Photos aborted. Each count the runtime answers goes into the field of its
++// name, found through the names and types of the instance variable's own encoding; a field nothing answers stays 0.
++static void fillLimits(id device) {
++ Ivar ivar=class_getInstanceVariable(object_getClass(device),"_limits");
++ const char *at=ivar?strstr(ivar_getTypeEncoding(ivar)?:"","=\""):nullptr;
++ if(!at){NBLOG(@"native-metal: no _limits to fill");return;}
++ uint8_t *limits=(uint8_t *)(__bridge void *)device+ivar_getOffset(ivar);
++ const size_t room=class_getInstanceSize(object_getClass(device))-(size_t)ivar_getOffset(ivar);
++ size_t offset=0;unsigned filled=0;
++ for(at++;*at=='"';) {
++  const char *end=strchr(at+1,'"');if(!end)break;
++  const std::string name(at+1,(size_t)(end-at-1));const char type=end[1];at=end+2;
++  const size_t size=type=='Q'?8:4;if(!strchr("IifQ",type) || !type)break;   // (another kind of field: the offsets after it are not known)
++  offset=(offset+size-1)&~(size-1);if(offset+size>room)break;
++  auto answer=gAnswers.find(sel_registerName(name.c_str()));
++  if(type=='Q' && name=="maxBufferLength"){const uint64_t v=nmb_device_max_buffer_length(gDevice);memcpy(limits+offset,&v,8);filled++;}
++  else if(type=='I' && answer!=gAnswers.end()){const uint32_t v=(uint32_t)answer->second;memcpy(limits+offset,&v,4);filled++;}
++  offset+=size;
++ }
++ NBLOG(@"native-metal: %u of the device's limits filled",filled);
++}
++
+ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+@@ -3274,7 +3297,7 @@
+  {Protocol *tp=objc_getProtocol("MTLTextureImplementation");
+   NBLOG(@"native-metal: MTLTextureImplementation %s",tp?([NBTexture conformsToProtocol:tp]?"adopted":"not adopted"):"missing");}
+  objc_registerClassPair(cls);
+- gDeviceObject=[cls new];
++ gDeviceObject=[cls new];fillLimits(gDeviceObject);
+  return gDeviceObject;
+ }
+ 

@@ -240,6 +240,7 @@ enum {
    MM_QM_SIGNALS_SYNCED = 32,      /* a command buffer whose only steps are event signals runs synced (P7's) */
 };
 extern unsigned mm_queue_mutation;
+extern unsigned mm_lost_frames; /* frames the GPU may fail in ten seconds before a command buffer fails (src/objects.c) */
 
 /* Textures: a linear 2D image over a GPU buffer (the IOSurface path imports exactly this: base, row pitch). A gpu_base
  * of 0 is a memoryless target (MTLStorageModeMemoryless): it lives in the tile buffer only, never loaded or stored. */

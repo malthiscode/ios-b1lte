@@ -13,6 +13,7 @@ unsigned mm_test_failures, mm_test_checks;
 int
 main(int argc, char **argv)
 {
+   mm_lost_frames = 0; /* the tests of failures want the first one; test_drm.c counts them */
    if (argc > 1 && !strcmp(argv[1], "--queue-case"))
       return mm_test_queue_child(argc, argv);
    static char self[4096];

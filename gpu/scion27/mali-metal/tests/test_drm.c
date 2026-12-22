@@ -755,8 +755,9 @@ test_unfinished_jobs(void)
    struct NmbTextureDescriptor td = {.type = 2, .format = 80, .width = w, .height = h, .levels = 1, .samples = 1};
    NmbTexture *tex = buf ? mmd_texture_new_on_buffer(buf, &td, 0, pitch, true) : NULL;
    mm_set_log_hook(k_log);
-   for (unsigned leave = 0; leave < 2 && tex; leave++) {
+   for (unsigned leave = 0; leave < 3 && tex; leave++) {
       K.leave_jobs = leave;
+      mm_lost_frames = leave == 2 ? 1000 : 0; /* the third round: within what a process may lose */
       NmbCommandBuffer *cb = mmd_command_buffer_new(q);
       struct NmbRenderPassDescriptor pass = {.width = w, .height = h};
       pass.colors[0] = (struct NmbPassAttachment){.texture = tex, .load = 2, .store = 1, .clear = {0, 0, 0, 1}};
@@ -765,7 +766,9 @@ test_unfinished_jobs(void)
             "a clear committed");
       char err[160] = "";
       mmd_command_buffer_error(cb, err, sizeof(err));
-      if (leave)
+      if (leave == 2)
+         CHECK(mmd_command_buffer_status(cb) == 4 && !err[0], "one lost frame is not a failure (%s)", err);
+      else if (leave)
          CHECK(mmd_command_buffer_status(cb) == 5 && strstr(err, "did not complete"),
                "a job the GPU left unfinished fails the command buffer: %s", err);
       else
@@ -773,6 +776,7 @@ test_unfinished_jobs(void)
       mmd_command_buffer_release(cb);
    }
    K.leave_jobs = false;
+   mm_lost_frames = 0;
    mm_set_log_hook(NULL);
    mmd_texture_release(tex);
    mmd_buffer_release(buf);

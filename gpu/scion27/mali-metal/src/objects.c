@@ -4747,6 +4747,30 @@ mo_submit_pass(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned i, uint64_t *s
    return true;
 }
 
+/* A job the kernel took off the GPU (a fault, then a reset) costs its frame, not the process: the command buffer counts
+ * as completed. Not the mm_lost_frames + 1st within ten seconds: that one fails, and the frontend's switch starts the
+ * process again on the other driver, as a GPU that no longer finishes anything needs. */
+unsigned mm_lost_frames = 2;
+
+static bool
+mo_frame_lost(const NmbCommandBuffer *cb)
+{
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   static double since;
+   static unsigned n;
+   const double now = mo_now();
+   pthread_mutex_lock(&lock);
+   if (!n || now - since > 10.0) {
+      since = now;
+      n = 0;
+   }
+   const bool lost = ++n <= mm_lost_frames;
+   pthread_mutex_unlock(&lock);
+   if (lost)
+      mm_log("mali-metal: command buffer %llu is lost, the process goes on: %s", (unsigned long long)cb->ticket, cb->error);
+   return lost;
+}
+
 /* Waits once for a segment `[first, end)` whose passes chained in the kernel's queue, then syncs written ranges,
  * updates XR shadows, and checks every submitted pass's job headers for faults. */
 static uint64_t
@@ -4754,6 +4778,7 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
                  bool has_seqno, uint64_t status, bool *hang_logged)
 {
    int waited = 0;
+   bool faulted = false;
    if (has_seqno && !(mm_queue_mutation & MM_QM_SKIP_GPU_WAIT)) {
       waited = gpu->ops->wait(gpu->impl, last_seqno, UINT64_MAX);
       if (waited != 0 && status == 4) {
@@ -4773,6 +4798,7 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
          snprintf(cb->error, sizeof(cb->error), "mali-metal: a job of pass %u did not complete (the hang report says which)",
                   i);
          status = 5;
+         faulted = true;
       }
       if (status == 5 && has_seqno && !*hang_logged &&
           __atomic_fetch_add(&mo_hang_reported, 1, __ATOMIC_SEQ_CST) < mm_switch_hang_reports()) {
@@ -4783,6 +4809,10 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
          mm_log("mali-metal: hang: %s (wait -> %d): %s", what, waited, cb->error);
          mm_pass_hang_report(cb->passes[i].pass, what, cb->passes[i].vtc_jc, cb->passes[i].frag_jc);
       }
+   }
+   if (faulted && mo_frame_lost(cb)) {
+      cb->error[0] = 0;
+      status = 4;
    }
    return status;
 }

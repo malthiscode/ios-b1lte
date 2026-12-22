@@ -1067,6 +1067,7 @@ static int host_rtc_offset_known;
 #define DRIVER          "/lib/HakiosMetal.bundle/libmali_metal.dylib"
 #define DRIVER_KEPT     "/private/var/db/hakios-driver-id"
 #define SHADER_CACHE    "/private/var/local/m2v-cache"
+#define DRIVER_REFUSED  "/private/var/local/mtl2-native-refused"        /* the programs the driver refused */
 static int var_is_apfs;
 
 static uint64_t
@@ -1290,8 +1291,8 @@ drop_stale_var(void)
 		return;
 	}
 	/* (the driver's identity is written once the old shaders are gone: cut short in between, it is done again) */
-	if (!remove_tree(SHADER_CACHE, 0)) {
-		printf("  %s: not removed: %s\n", SHADER_CACHE, strerror(errno));
+	if (!remove_tree(SHADER_CACHE, 0) || !remove_tree(DRIVER_REFUSED, 0)) {
+		printf("  %s, %s: not removed: %s\n", SHADER_CACHE, DRIVER_REFUSED, strerror(errno));
 		return;
 	}
 	printf("  the shader cache begun anew: %s\n", kept == 0 ? "no driver's yet" : "another driver made it");

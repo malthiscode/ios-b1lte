@@ -813,23 +813,13 @@ pt_below(uint64_t *entry)
 	return table;
 }
 
-/* One 4 KB page of physical memory at GPU address `gpu` (with the lock held, or before anyone else runs). */
+/* One 4 KB page of physical memory, already checked, at GPU address `gpu` (with the lock held, or before anyone else runs). */
 static bool
-map_page(uint64_t gpu, uint64_t phys)
+enter_page(uint64_t gpu, uint64_t phys)
 {
 	uint64_t *middle, *bottom, *entry;
 
 	if (gpu >= (1ull << GPU_VA_BITS)) {
-		return false;
-	}
-	if (phys == 0 || (!pmap_valid_address(phys) && !hakios_scanout_carved(phys) && !hakios_mfc_carved(phys))) {
-		/*
-		 * the GPU is given memory the kernel manages, and nothing else (a register block, memory of the firmware's) --
-		 * but for the scan-out pool of the DPU driver (fb_zc: the display surfaces the window server draws into)
-		 */
-		if (pt_refused++ < 4) {
-			printf("mali: physical address %#llx is not memory the kernel manages: not entered at %#llx\n", phys, gpu);
-		}
 		return false;
 	}
 	if (pt_top == NULL && (pt_top = pt_page(&pt_top_phys)) == NULL) {
@@ -851,6 +841,23 @@ map_page(uint64_t gpu, uint64_t phys)
 	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
 	FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
 	return true;
+}
+
+/* The same for a program's memory: only what a program may be given. */
+static bool
+map_page(uint64_t gpu, uint64_t phys)
+{
+	if (phys == 0 || (!pmap_valid_address(phys) && !hakios_scanout_carved(phys) && !hakios_mfc_carved(phys))) {
+		/*
+		 * the GPU is given memory the kernel manages, and nothing else (a register block, memory of the firmware's) --
+		 * but for the scan-out pool of the DPU driver (fb_zc: the display surfaces the window server draws into)
+		 */
+		if (pt_refused++ < 4) {
+			printf("mali: physical address %#llx is not memory the kernel manages: not entered at %#llx\n", phys, gpu);
+		}
+		return false;
+	}
+	return enter_page(gpu, phys);
 }
 
 /* The entries of `size` bytes from GPU address `gpu` emptied, as far as there are tables (with the lock held). */
@@ -1631,6 +1638,33 @@ hakios_mali_map(uint64_t gpu, uint64_t phys)
 	return done;
 }
 
+/* The display's own frame buffers (`size` bytes in one piece from `phys`, outside the kernel's memory), for the kernel's
+ * own jobs alone (HakiosMaliScale, BoardMali.cpp): never for a program's buffer. */
+bool
+hakios_mali_map_display(uint64_t gpu, uint64_t phys, uint64_t size)
+{
+	bool done = phys != 0 && (phys & 4095) == 0;
+
+	lck_mtx_lock(&mali_lock);
+	for (uint64_t at = 0; at < size && done; at += 4096) {
+		done = enter_page(gpu + at, phys + at);
+	}
+	lck_mtx_unlock(&mali_lock);
+	return done;
+}
+
+/* Fixed addresses (under 32 MB or over 4 GB: not mali_va's) emptied, and forgotten by the GPU's MMU. */
+void
+hakios_mali_unmap_fixed(uint64_t gpu, uint64_t size)
+{
+	lck_mtx_lock(&mali_job_lock);
+	lck_mtx_lock(&mali_lock);
+	unmap_pages(gpu, size);
+	as0_update(pt_transtab, pt_transcfg());
+	lck_mtx_unlock(&mali_lock);
+	lck_mtx_unlock(&mali_job_lock);
+}
+
 bool
 hakios_mali_ready(void)
 {
@@ -2246,6 +2280,36 @@ mali_reap(void)
 	mali_late_batches++;
 }
 
+/*
+ * The kernel's own job, one at a time, ahead of the queue: the frame's stretch over the panel (HakiosMaliScale), whose
+ * picture is already drawn -- behind the queue it would wait for the next frames' passes. With mali_queue_lock held.
+ */
+static enum { URGENT_NONE, URGENT_QUEUED, URGENT_RUNNING, URGENT_DONE } urgent_state;
+static uint64_t urgent_chain, urgent_took;
+static uint32_t urgent_status;
+
+static void
+mali_urgent_run(void)
+{
+	uint64_t began = mach_absolute_time(), took;
+	uint32_t status;
+
+	mali_diag_fault_seq = 0;                /* (no program's job, if it faults) */
+	status = hakios_mali_submit(urgent_chain, true);
+	took = mach_absolute_time() - began;
+	lck_mtx_lock(&mali_queue_lock);
+	urgent_status = status;
+	urgent_took = took;
+	urgent_state = URGENT_DONE;
+	sec_jobs++;
+	sec_busy += took;
+	lck_mtx_unlock(&mali_queue_lock);
+	wakeup((caddr_t)&urgent_state);
+	prev_ended = began + took;
+	__atomic_add_fetch(&s10_gpu_busy, took, __ATOMIC_RELAXED);
+	gov_window(began + took, took);
+}
+
 static void
 mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
@@ -2255,7 +2319,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 
 		mali_reap();    /* B1L-0478 */
 		lck_mtx_lock(&mali_queue_lock);
-		while (mali_queue_count == 0) {
+		while (mali_queue_count == 0 && urgent_state != URGENT_QUEUED) {
 			uint64_t deadline;
 
 			if (__atomic_load_n(&mali_late_count, __ATOMIC_RELAXED) != 0) {
@@ -2280,6 +2344,12 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 				gov_window(mach_absolute_time(), 0);    /* (idle: the clock may come down) */
 				lck_mtx_lock(&mali_queue_lock);
 			}
+		}
+		if (urgent_state == URGENT_QUEUED) {
+			urgent_state = URGENT_RUNNING;
+			lck_mtx_unlock(&mali_queue_lock);
+			mali_urgent_run();
+			continue;
 		}
 		chain = mali_queue[mali_queue_head].chain;
 		seq = mali_queue[mali_queue_head].seq;
@@ -2366,6 +2436,66 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+/* with mali_queue_lock held */
+static void
+mali_worker_start(void)
+{
+	thread_t thread;
+
+	if (!mali_worker_started && kernel_thread_start(mali_worker, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "the Mali's jobs");
+		thread_deallocate(thread);
+		mali_worker_started = true;
+	}
+}
+
+/* Whether the kernel's own job is still in the GPU's hands (one given up on): what it uses must stay. */
+bool
+hakios_mali_urgent_busy(void)
+{
+	bool busy;
+
+	lck_mtx_lock(&mali_queue_lock);
+	busy = urgent_state == URGENT_QUEUED || urgent_state == URGENT_RUNNING;
+	lck_mtx_unlock(&mali_queue_lock);
+	return busy;
+}
+
+/*
+ * The kernel's own fragment job, before every queued one: 0 once it is done (*took_ns: the GPU's time), 1 when it has not
+ * ended in `timeout_ns` (withdrawn if it had not begun), 2 when it failed. One caller at a time, not while one is busy.
+ */
+int
+hakios_mali_urgent(uint64_t chain, uint64_t timeout_ns, uint64_t *took_ns)
+{
+	uint64_t deadline;
+	int result;
+
+	nanoseconds_to_absolutetime(timeout_ns, &deadline);
+	deadline += mach_absolute_time();
+	lck_mtx_lock(&mali_queue_lock);
+	mali_worker_start();
+	urgent_chain = chain;
+	urgent_state = URGENT_QUEUED;
+	lck_mtx_unlock(&mali_queue_lock);
+	wakeup((caddr_t)&mali_queue_count);
+	lck_mtx_lock(&mali_queue_lock);
+	while (urgent_state != URGENT_DONE && mach_absolute_time() < deadline) {
+		lck_mtx_sleep_deadline(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&urgent_state, THREAD_UNINT, deadline);
+	}
+	if (urgent_state == URGENT_DONE) {
+		result = urgent_status == 0 ? 0 : 2;
+		absolutetime_to_nanoseconds(urgent_took, took_ns);
+	} else {
+		result = 1;
+		if (urgent_state == URGENT_QUEUED) {
+			urgent_state = URGENT_NONE;
+		}
+	}
+	lck_mtx_unlock(&mali_queue_lock);
+	return result;
+}
+
 /* A job chain into the queue: its number. */
 uint64_t
 hakios_mali_enqueue(uint64_t chain, bool fragment)
@@ -2373,15 +2503,7 @@ hakios_mali_enqueue(uint64_t chain, bool fragment)
 	uint64_t seq;
 
 	lck_mtx_lock(&mali_queue_lock);
-	if (!mali_worker_started) {
-		thread_t thread;
-
-		if (kernel_thread_start(mali_worker, NULL, &thread) == KERN_SUCCESS) {
-			thread_set_thread_name(thread, "the Mali's jobs");
-			thread_deallocate(thread);
-			mali_worker_started = true;
-		}
-	}
+	mali_worker_start();
 	while (mali_queue_count == MALI_QUEUE) {
 		lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_head, THREAD_UNINT);
 	}

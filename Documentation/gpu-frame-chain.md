@@ -16,6 +16,21 @@ sources are in beyond2lte-ios-refactor (branch ios-27, `gpu/scion27`); kernel so
    window. Then `deconFlush` points DECON at it. DECON scans out only a panel-sized buffer; it has no scaler of its
    own here (the QSEED code is for the Qualcomm DPU).
 
+### The stretch by the GPU (boot-arg `fb_gpu=1`, off by default)
+
+`HakiosMaliScale` (`BoardMali.cpp`) has the Mali write the 1440x3040 buffer itself, with one fragment job: no vertices,
+no tiler, a pre-frame shader that samples the frame bilinearly at every pixel. The job is made on the Mac by
+`mm-scalejob` (beyond2lte-ios-refactor, `gpu/scion27/mali-metal/mmtest/scalejob.c`) and kept in
+`drivers/iokit/hakios.mali_scale_job.h`; the kernel fills in three addresses. To make it again:
+
+    make OUT=out/host-nosan SAN= out/host-nosan/bin/mm-scalejob     # in mali-metal
+    out/host-nosan/bin/mm-scalejob 828 1792 1440 3040 > <hakios-s10>/drivers/iokit/hakios.mali_scale_job.h
+
+It runs ahead of the queued jobs (`hakios_mali_urgent`), since its picture is already drawn. The panel's three buffers and
+the last four frame surfaces stay in the GPU's tables. Swaps of several layers, a recording and other sizes still go
+through the processors. Not done within 100 ms, or failed: the processors draw that frame. Both ways are reported by the
+same line, `stretched (fb_gpu=N): ...`, every five seconds.
+
 ## Clocks (boot-arg `s10_dvfs`, off by default)
 
 HakiOS sets no Exynos clock: `cpufreq.c` is for the Snapdragons' EPSS, and `mali.c` keeps the G3D at S-Boot's

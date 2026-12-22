@@ -248,6 +248,16 @@ static TUNABLE(uint32_t, gFps, "fb_fps", 1);
  * drawn into.
  */
 static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
+/*
+ * Boot-arg fb_gpu=1 (off by default), with DECON's flipping: the S10's Mali stretches the window server's 828x1792 frame
+ * into the panel's back buffer (HakiosMaliScale, BoardMali.cpp), where four processors took some 20 ms a frame. A frame
+ * the GPU cannot take, or has not done in SCALE_MS, is drawn by the processors as before; after one not done in time so
+ * are the next SCALE_REST frames, and after SCALE_FAULTS failed jobs every one.
+ */
+static TUNABLE(uint32_t, gScaleByGPU, "fb_gpu", 0);
+#define SCALE_MS        100
+#define SCALE_REST      60
+#define SCALE_FAULTS    3
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)
 #define SSPP_SRC0_ADDR          0x14
@@ -587,6 +597,10 @@ public:
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	uint32_t        fFlipBit;
+	/* fb_gpu: frames by the GPU and by the processors since the last report, and their times (absolute; fStatGPU in ns) */
+	uint32_t        fStatScaled, fStatDrawnHere, fStatScaleLate, fScaleRest, fScaleFaults;
+	uint64_t        fStatScaleOwn, fStatScaleWait, fStatScaleGPU, fStatDrawnTime;
+	bool            scaleByGPU(const uint8_t * swap, MiniIOSurface ** surfaces, unsigned buffer);
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
@@ -1291,6 +1305,9 @@ IOMobileFramebuffer::flipStartDecon(void)
 		return;
 	}
 	fDecon = true;
+	if (gScaleByGPU) {
+		HakiosMaliScaleOn();
+	}
 	fFlipBytes = frame;
 	fFlipCount = count;
 	fFront = 0;
@@ -1596,6 +1613,54 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	}
 	*address = MiniIOSurfaceScanoutAddress(s);
 	return *address != 0 && (*address & 63) == 0 ? s : NULL;
+}
+
+/* (fb_gpu) The swap's frame, the window server's one surface over the whole display, stretched into flip buffer BUFFER by
+ * the GPU; false: nothing drawn, the processors' turn. With the lock held. */
+bool
+IOMobileFramebuffer::scaleByGPU(const uint8_t * swap, MiniIOSurface ** surfaces, unsigned buffer)
+{
+	MiniIOSurface * s = surfaces[0];
+	int32_t src[4], dst[4];
+	uint64_t began = mach_absolute_time(), wait = 0, took = 0;
+	int how;
+
+	if (!gScaleByGPU || !fDecon || fScaleFaults >= SCALE_FAULTS || fRecBase != NULL || fDiff || fBackBuffer != NULL || s == NULL ||
+	    swapWord(swap, SWAP_SURFACE(0)) == 0) {
+		return false;
+	}
+	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
+		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+			return false;
+		}
+	}
+	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+	if (!((src[2] <= 0 || src[3] <= 0) || (src[0] == 0 && src[1] == 0 && src[2] == (int32_t) s->info.width && src[3] == (int32_t) s->info.height)) ||
+	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
+		return false;
+	}
+	if (fScaleRest != 0) {
+		fScaleRest--;
+		return false;
+	}
+	OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+	how = HakiosMaliScale(s, fFlipPhys[buffer], fPanelWidth, fPanelHeight, fRowBytes, SCALE_MS, &took, &wait);
+	OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+	if (how == kScaleDone) {
+		fStatScaled++;
+		fStatScaleWait += wait;
+		fStatScaleGPU += took;
+		fStatScaleOwn += mach_absolute_time() - began - wait;
+		return true;
+	}
+	if (how == kScaleLate) {
+		fStatScaleLate++;
+		fScaleRest = SCALE_REST;
+	} else if (how == kScaleFailed && ++fScaleFaults >= SCALE_FAULTS) {
+		printf("MiniIOMobileFramebuffer: fb_gpu: %u of the GPU's stretches failed: the processors draw from now on\n", fScaleFaults);
+	}
+	return false;
 }
 
 /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is
@@ -2676,6 +2741,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	unsigned flipTo = FLIP_NONE;
 	MiniIOSurface * scanned = NULL;
 	uint64_t scannedAt = 0;
+	bool stretched = false;
 	if (fFlipCount != 0 && fGraphics) {
 		flipSettle();
 		if (fFlipCount != 0) {
@@ -2683,14 +2749,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			if (scanned == NULL) {
 				flipTo = flipBack();
 				fBase = fFlipVirt[flipTo];
+				stretched = scaleByGPU(swap, surfaces, flipTo);
 			}
 		}
 	}
 	/* more than one layer of pixels: the frame is put together in RAM first (fComposeBuffer) */
 	fComposing = false;
-	if (scanned != NULL) {
+	const uint64_t drawing = mach_absolute_time();
+	if (scanned != NULL || stretched) {
 		layers = 1;
 	} else {
+	for (unsigned layer = 0; gScaleByGPU && layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL) {
+			HakiosMaliCpuReads(surfaces[layer]);    /* (left to do by MiniIOSurfaceDrawn) */
+		}
+	}
 	if (fBackBuffer == NULL) {
 		unsigned drawn = 0;
 		bool whole = false;
@@ -2839,10 +2912,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 		}
 	}
-	}       /* (scanned == NULL) */
+	}       /* (scanned == NULL && !stretched) */
 	composed = mach_absolute_time();
-	if (scanned == NULL) {
+	if (scanned == NULL && !stretched) {
 		copyBackBuffer();
+		fStatDrawnHere++;
+		fStatDrawnTime += mach_absolute_time() - drawing;
 	}
 	if (fComposing) {
 		fBackBuffer = NULL;
@@ -2919,6 +2994,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			IOLog("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
+		}
+		if (fDecon && fStatScaled + fStatDrawnHere != 0) {
+			uint64_t own, slept, here;
+
+			absolutetime_to_nanoseconds(fStatScaleOwn, &own);
+			absolutetime_to_nanoseconds(fStatScaleWait, &slept);
+			absolutetime_to_nanoseconds(fStatDrawnTime, &here);
+			/* (a frame drawn here keeps fb_threads processors for its time; the GPU's keeps one, for its own part) */
+			IOLog("MiniIOMobileFramebuffer: stretched (fb_gpu=%u): %u frames by the GPU, %llu us of it each, %llu us waited, %llu us of "
+			    "one processor; %u by the processors, %llu us each on %u of them; %u late, %u failed so far\n", gScaleByGPU,
+			    fStatScaled, fStatScaled ? fStatScaleGPU / fStatScaled / 1000 : 0, fStatScaled ? slept / fStatScaled / 1000 : 0,
+			    fStatScaled ? own / fStatScaled / 1000 : 0, fStatDrawnHere, fStatDrawnHere ? here / fStatDrawnHere / 1000 : 0,
+			    fThreads, fStatScaleLate, fScaleFaults);
+			fStatScaled = fStatDrawnHere = fStatScaleLate = 0;
+			fStatScaleOwn = fStatScaleWait = fStatScaleGPU = fStatDrawnTime = 0;
 		}
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",

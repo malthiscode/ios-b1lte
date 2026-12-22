@@ -57,6 +57,7 @@
 #include <sys/systm.h>
 
 #include "MiniIOSurface.h"
+#include "hakios.mali_scale_job.h"
 #define MALI_SEQ_PENDING (~0ull)
 /*
  * HakiOS port: the surfaces are HakiOS's MiniIOSurface. Its `memory` is a page of shared state, then the pixels (or the
@@ -90,6 +91,10 @@ void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t h
     uint32_t format, uint32_t offset);
 uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
 uint64_t hakios_mali_enqueue(uint64_t chain, bool fragment);
+bool hakios_mali_map_display(uint64_t gpu, uint64_t phys, uint64_t size);
+void hakios_mali_unmap_fixed(uint64_t gpu, uint64_t size);
+bool hakios_mali_urgent_busy(void);
+int hakios_mali_urgent(uint64_t chain, uint64_t timeout_ns, uint64_t * took_ns);
 bool hakios_mali_wait(uint64_t seq, uint64_t timeout_ns);
 bool hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void * cookie, void (*release)(void * cookie));
 
@@ -341,6 +346,13 @@ static uint32_t gMaliKeep = 1;
 static uint32_t gMaliSnapsMade, gMaliSnapsRefreshed, gMaliSnapsKept;
 
 static void flushSurface(MiniIOSurface * s);
+static bool gScaleOn;                   /* boot-arg fb_gpu=1: HakiosMaliScale() below stretches the frames */
+
+void
+HakiosMaliScaleOn(void)
+{
+	gScaleOn = true;
+}
 
 /*
  * B1L-0097: before a job, what the processors wrote, out to memory. backboardd's panel-sized render targets are drawn
@@ -482,8 +494,137 @@ HakiosMaliDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	if (!hakios_mali_wait(seq, left)) {
 		return false;
 	}
+	if (gScaleOn && surface->info.width == MALI_SCALE_SRC_W && surface->info.height == MALI_SCALE_SRC_H) {
+		/* (the GPU reads it next, HakiosMaliScale(): a processor that does calls HakiosMaliCpuReads() first) */
+		__atomic_store_n(&surface->cleanSkipped, true, __ATOMIC_RELEASE);
+		return true;
+	}
 	flushSurface(surface);                  /* what the GPU drew, not lines the processor read before it */
 	return true;
+}
+
+/*
+ * The frame S (828x1792 BGRA, pixels at `surfOffset`) stretched over the panel's buffer at DST by the GPU, with the one
+ * job mm-scalejob made on the Mac (hakios.mali_scale_job.h): no processor touches a pixel. The surfaces and buffers stay
+ * in the GPU's tables, at addresses programs are never given: a window server's few surfaces come in turn. A surface
+ * there is held, so its memory is nobody else's. Only the presenter calls this. Not possible, or not done in time:
+ * another answer than kScaleDone, and the processors draw the frame.
+ */
+#define SCALE_DST_GPU   0x100000000ull          /* above mali_va's 4 GB */
+#define SCALE_DST_STEP  0x2000000ull
+#define SCALE_SRC_GPU   0x110000000ull
+#define SCALE_SRC_STEP  0x1000000ull
+#define SCALE_SLOTS     4
+
+int
+HakiosMaliScale(MiniIOSurface * s, uint64_t dst, uint32_t width, uint32_t height, uint32_t rowBytes, uint64_t milliseconds,
+    uint64_t * gpuNs, uint64_t * waited)
+{
+	static struct { MiniIOSurface * surface; uint64_t used; } from[SCALE_SLOTS];
+	static uint64_t to[SCALE_SLOTS];
+	static IOBufferMemoryDescriptor * memory;
+	static uint64_t turn;
+	static uint32_t maps;
+	const uint64_t bytes = (surfOffset(s) + (uint64_t) s->info.height * s->info.bytesPerRow + 4095) & ~4095ull;
+	const uint64_t frame = ((uint64_t) height * rowBytes + 4095) & ~4095ull;
+	unsigned in = SCALE_SLOTS, out = 0;
+
+	if (!hakios_mali_ready() || surfMemory(s) == NULL || s->info.pixelFormat != 'BGRA' || s->info.planeCount != 0 ||
+	    s->info.width != MALI_SCALE_SRC_W || s->info.height != MALI_SCALE_SRC_H || width != MALI_SCALE_DST_W ||
+	    height != MALI_SCALE_DST_H || rowBytes != MALI_SCALE_DST_W * 4 || ((surfOffset(s) | s->info.bytesPerRow) & 63) != 0 ||
+	    bytes > SCALE_SRC_STEP || bytes > surfMemory(s)->getLength()) {
+		return kScaleCannot;
+	}
+	if (hakios_mali_urgent_busy()) {
+		return kScaleLate;              /* (one given up on is still running: its surface and job stay as they are) */
+	}
+	if (memory == NULL) {
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, PAGE_SIZE, PAGE_SIZE);
+		if (memory == NULL) {
+			return kScaleCannot;
+		}
+		for (uint64_t at = 0; at < PAGE_SIZE; at += 4096) {
+			if (!hakios_mali_map(MALI_SCALE_GPU + at, memory->getPhysicalSegment(at, NULL, kIOMemoryMapperNone))) {
+				OSSafeReleaseNULL(memory);
+				return kScaleCannot;
+			}
+		}
+	}
+	while (out < SCALE_SLOTS && to[out] != 0 && to[out] != dst) {
+		out++;
+	}
+	if (out == SCALE_SLOTS) {
+		return kScaleCannot;
+	}
+	if (to[out] == 0) {
+		if (!hakios_mali_map_display(SCALE_DST_GPU + out * SCALE_DST_STEP, dst, frame)) {
+			return kScaleCannot;
+		}
+		to[out] = dst;
+	}
+	for (unsigned i = 0, oldest = 0; i < SCALE_SLOTS && in == SCALE_SLOTS; i++) {
+		if (from[i].surface == s) {
+			in = i;
+		}
+		oldest = from[i].used < from[oldest].used ? i : oldest;
+		if (i == SCALE_SLOTS - 1 && in == SCALE_SLOTS) {
+			const uint64_t gpu = SCALE_SRC_GPU + oldest * SCALE_SRC_STEP;
+			MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
+			bool mapped = held == s;
+
+			if (from[oldest].surface != NULL) {
+				hakios_mali_unmap_fixed(gpu, SCALE_SRC_STEP);
+				MiniIOSurfaceDrop(from[oldest].surface);
+				from[oldest].surface = NULL;
+				from[oldest].used = 0;
+			}
+			for (uint64_t at = 0; at < bytes && mapped; at += 4096) {
+				addr64_t phys = surfMemory(s)->getPhysicalSegment(at, NULL, kIOMemoryMapperNone);
+
+				mapped = phys != 0 && hakios_mali_map(gpu + at, phys);
+			}
+			if (!mapped) {
+				hakios_mali_unmap_fixed(gpu, SCALE_SRC_STEP);
+				if (held != NULL) {
+					MiniIOSurfaceDrop(held);
+				}
+				return kScaleCannot;
+			}
+			hakios_mali_mapped();
+			from[oldest].surface = s;
+			in = oldest;
+			if (maps++ < 8 || maps % 100 == 0) {
+				IOLog("HakiosMali: the panel's stretch reads surface %u through slot %u (%u entered so far)\n", s->sid, in, maps);
+			}
+		}
+	}
+	from[in].used = ++turn;
+
+	flushBeforeJob(s);                      /* (what a processor drew of it) */
+	uint32_t * job = (uint32_t *) memory->getBytesNoCopy();
+	const uint64_t source = SCALE_SRC_GPU + in * SCALE_SRC_STEP + surfOffset(s), target = SCALE_DST_GPU + out * SCALE_DST_STEP;
+
+	static_assert(sizeof(mali_scale_job) <= 4096, "the job is one page");
+	memcpy(job, mali_scale_job, sizeof(mali_scale_job));    /* (whole: the GPU writes the last run's end into its header) */
+	job[MALI_SCALE_SRC_WORD] = (uint32_t) source;
+	job[MALI_SCALE_SRC_WORD + 1] = (uint32_t) (source >> 32);
+	job[MALI_SCALE_SRC_WORD + 2] = s->info.bytesPerRow;
+	job[MALI_SCALE_DST_WORD] = (uint32_t) target;
+	job[MALI_SCALE_DST_WORD + 1] = (uint32_t) (target >> 32);
+	FlushPoC_DcacheRegion((vm_offset_t) job, sizeof(mali_scale_job));
+
+	const uint64_t asked = mach_absolute_time();
+	const int how = hakios_mali_urgent(MALI_SCALE_GPU, milliseconds * NSEC_PER_MSEC, gpuNs);
+
+	*waited = mach_absolute_time() - asked;
+	switch (how) {
+	case 0:
+		return kScaleDone;
+	case 1:
+		return kScaleLate;
+	default:
+		return kScaleFailed;
+	}
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */

@@ -240,6 +240,12 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/* The panel's stretch by the GPU, and the caches of a surface the Mali drew (BoardMali.cpp) */
+enum { kScaleDone, kScaleCannot, kScaleLate, kScaleFailed };
+void            HakiosMaliScaleOn(void);
+int             HakiosMaliScale(MiniIOSurface * surface, uint64_t dst, uint32_t width, uint32_t height, uint32_t rowBytes,
+    uint64_t milliseconds, uint64_t * gpuNs, uint64_t * waited);
+void            HakiosMaliCpuReads(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*

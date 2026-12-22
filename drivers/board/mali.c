@@ -522,6 +522,7 @@ pause_us(uint32_t us)
 #define SHADER_PRESENT_HI   0x104
 #define TILER_PRESENT       0x110
 #define L2_PRESENT          0x120
+#define GPU_STATUS          0x034
 #define SHADER_READY        0x140
 #define TILER_READY         0x150
 #define L2_READY            0x160
@@ -550,6 +551,8 @@ pause_us(uint32_t us)
 #define JOB_INT_CLEAR       0x1004
 #define JOB_INT_MASK        0x1008
 #define JS1                 0x1880      /* job slot 1, where compute-like jobs go */
+#define JS_HEAD_LO          0x00
+#define JS_TAIL_LO          0x08
 #define JS_STATUS           0x24
 #define JS_HEAD_NEXT_LO     0x40
 #define JS_HEAD_NEXT_HI     0x44
@@ -1844,12 +1847,16 @@ walk_tables(uint64_t gpu, uint64_t walk[3])
 
 /*
  * One job chain, from GPU address `chain`, run to its end before this returns: fragment jobs (`fragment`) on slot 0,
- * the rest on slot 1. 0 when it finished; otherwise the slot's status, a fault or 0xff for no answer within a second --
- * and then the GPU is reset, so the next one finds it working.
+ * the rest on slot 1. 0 when it finished; otherwise the slot's status, a fault or 0xff for no answer within three seconds
+ * -- and then the GPU is reset, so the next one finds it working. One still running after the first second is described
+ * and given the other two: a slow job then says so by ending, a hung one by not.
  */
+static uint32_t s10_g3d_khz, s10_g3d_changes;   /* what s10_thermal last asked for the G3D, and how often it changed */
+
 uint32_t
 hakios_mali_submit(uint64_t chain, bool fragment)
 {
+	const uint32_t khz = s10_g3d_khz, changes = s10_g3d_changes;
 	uint32_t slot = fragment ? 0 : 1, js = fragment ? JS0 : JS1, raw, status = 0;
 	bool finished;
 
@@ -1867,6 +1874,14 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 	wr(mali, js + JS_COMMAND_NEXT, 1);
 	lck_mtx_unlock(&mali_lock);
 	finished = wait_job(JOB_INT_RAWSTAT, (1u << slot) | (1u << (slot + 16)), 1u << slot, 1000);
+	if (!finished && (rd(mali, JOB_INT_RAWSTAT) & (1u << (slot + 16))) == 0) {
+		printf("mali: job %#llx on slot %u still runs after 1 s: status %#x, head %#x tail %#x, GPU status %#x, L2 %#x "
+		    "shaders %#x tiler %#x ready; G3D %u kHz when it began, %u now, %u changes since\n", chain, slot,
+		    rd(mali, js + JS_STATUS), rd(mali, js + JS_HEAD_LO), rd(mali, js + JS_TAIL_LO), rd(mali, GPU_STATUS),
+		    rd(mali, L2_READY), rd(mali, SHADER_READY), rd(mali, TILER_READY), khz, s10_g3d_khz, s10_g3d_changes - changes);
+		finished = wait_job(JOB_INT_RAWSTAT, (1u << slot) | (1u << (slot + 16)), 1u << slot, 2000);
+		printf("mali: job %#llx %s\n", chain, finished ? "ended late: slow, not hung" : "did not end in 3 s");
+	}
 	lck_mtx_lock(&mali_lock);
 	if (!finished) {
 		raw = rd(mali, JOB_INT_RAWSTAT);
@@ -1986,6 +2001,7 @@ hakios_mali_frame(void)
 static bool gov_on;
 static unsigned gov_level, gov_cap = GOV_LEVELS - 1, gov_down, gov_failed;
 static uint64_t s10_gpu_busy;   /* the GPU's jobs, absolute time summed at their ends (s10_gov) */
+static uint64_t s10_gpu_began;  /* when the one running began, 0 for none: a long job is load before its end */
 static uint64_t gov_since, gov_busy;
 static uint32_t gov_switches, gov_ups, gov_downs, gov_capped;
 
@@ -2295,6 +2311,7 @@ mali_urgent_run(void)
 	uint32_t status;
 
 	mali_diag_fault_seq = 0;                /* (no program's job, if it faults) */
+	__atomic_store_n(&s10_gpu_began, began, __ATOMIC_RELAXED);
 	status = hakios_mali_submit(urgent_chain, true);
 	took = mach_absolute_time() - began;
 	lck_mtx_lock(&mali_queue_lock);
@@ -2307,6 +2324,7 @@ mali_urgent_run(void)
 	wakeup((caddr_t)&urgent_state);
 	prev_ended = began + took;
 	__atomic_add_fetch(&s10_gpu_busy, took, __ATOMIC_RELAXED);
+	__atomic_store_n(&s10_gpu_began, 0, __ATOMIC_RELAXED);
 	gov_window(began + took, took);
 }
 
@@ -2371,6 +2389,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 			uint64_t began = mach_absolute_time(), now, ns;
 
 			mali_diag_fault_seq = seq;   /* B1L-0126: the job running, named if it faults */
+			__atomic_store_n(&s10_gpu_began, began, __ATOMIC_RELAXED);
 			uint32_t b2l_status = hakios_mali_submit(chain, fragment);
 			if (b2l_status != 0) {
 				gMaliFailed++;
@@ -2432,6 +2451,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		wakeup((caddr_t)&mali_done_seq);
 		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
 		__atomic_add_fetch(&s10_gpu_busy, ended - job_began, __ATOMIC_RELAXED);   /* (s10_gov) */
+		__atomic_store_n(&s10_gpu_began, 0, __ATOMIC_RELAXED);
 		gov_window(ended, ended - job_began);
 	}
 }
@@ -2954,6 +2974,7 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 		delay(S10_GOV_MS * 1000);
 		/* the load of each group's busiest core, and of the GPU */
 		uint64_t now = mach_absolute_time(), span = now - then, gpu = __atomic_load_n(&s10_gpu_busy, __ATOMIC_RELAXED);
+		const uint64_t began = __atomic_load_n(&s10_gpu_began, __ATOMIC_RELAXED);
 		uint32_t busy[4] = { 0 };
 		bool seen[4] = { false, false, false, true };
 
@@ -2971,6 +2992,8 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 			uint32_t pc = used >= span ? 100 : (uint32_t)(100 * used / span);
 			busy[g] = pc > busy[g] ? pc : busy[g];
 		}
+		gpu += began != 0 && now > began ? now - began : 0;
+		gpu = gpu > gpu_before ? gpu : gpu_before;      /* (the two are not read as one) */
 		busy[3] = span == 0 ? 0 : (gpu - gpu_before >= span ? 100 : (uint32_t)(100 * (gpu - gpu_before) / span));
 		gpu_before = gpu;
 		then = now;
@@ -3025,6 +3048,10 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 			if (want != lv[c] && s10_acpm_send_rate(&s10_thr_acpm, idx[c], rate[c][want]) == 0) {
 				lv[c] = want;
 				changes[c]++;
+				if (c == 3) {
+					s10_g3d_khz = rate[c][want];
+					s10_g3d_changes++;
+				}
 			}
 		}
 		if (tick % (10 * per_second) == 0) {

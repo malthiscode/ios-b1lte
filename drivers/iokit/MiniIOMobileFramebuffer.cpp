@@ -2982,7 +2982,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+		printf("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
@@ -3002,7 +3002,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			absolutetime_to_nanoseconds(fStatScaleWait, &slept);
 			absolutetime_to_nanoseconds(fStatDrawnTime, &here);
 			/* (a frame drawn here keeps fb_threads processors for its time; the GPU's keeps one, for its own part) */
-			IOLog("MiniIOMobileFramebuffer: stretched (fb_gpu=%u): %u frames by the GPU, %llu us of it each, %llu us waited, %llu us of "
+			printf("MiniIOMobileFramebuffer: stretched (fb_gpu=%u): %u frames by the GPU, %llu us of it each, %llu us waited, %llu us of "
 			    "one processor; %u by the processors, %llu us each on %u of them; %u late, %u failed so far\n", gScaleByGPU,
 			    fStatScaled, fStatScaled ? fStatScaleGPU / fStatScaled / 1000 : 0, fStatScaled ? slept / fStatScaled / 1000 : 0,
 			    fStatScaled ? own / fStatScaled / 1000 : 0, fStatDrawnHere, fStatDrawnHere ? here / fStatDrawnHere / 1000 : 0,

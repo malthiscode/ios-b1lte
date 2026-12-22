@@ -1006,6 +1006,21 @@ b2l_create_note(uint64_t size, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t
 	}
 }
 
+/* Prepared memory's lines out of the processors' caches, by page. False if a page of it has no address. */
+static bool
+cleanPages(IOMemoryDescriptor * memory, uint64_t size)
+{
+	for (uint64_t at = 0; at < size; at += PAGE_SIZE) {
+		addr64_t phys = memory->getPhysicalSegment(at, NULL, kIOMemoryMapperNone);
+
+		if (phys == 0) {
+			return false;
+		}
+		FlushPoC_DcacheRegion(phystokv(phys), PAGE_SIZE);
+	}
+	return true;
+}
+
 /*
  * A buffer's memory without a kernel address: every other one of IOKit's comes out of one range of kernel addresses
  * (KMEM_RANGE_ID_DATA_SHARED), and once that is full or in pieces a buffer is refused with memory free. The kernel does
@@ -1021,14 +1036,8 @@ unmappedMemory(uint64_t size)
 	if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
 		OSSafeReleaseNULL(memory);
 	}
-	for (uint64_t at = 0; memory != NULL && at < size; at += PAGE_SIZE) {
-		addr64_t phys = memory->getPhysicalSegment(at, NULL, kIOMemoryMapperNone);
-
-		if (phys == 0) {
-			OSSafeReleaseNULL(memory);      /* (free() completes what was prepared) */
-			break;
-		}
-		FlushPoC_DcacheRegion(phystokv(phys), PAGE_SIZE);
+	if (memory != NULL && !cleanPages(memory, size)) {
+		OSSafeReleaseNULL(memory);              /* (free() completes what was prepared) */
 	}
 	if (made++ < 8 || made % 100 == 0) {
 		printf("HakiosMali: a buffer of %llu bytes without a kernel address: %s (%u asked so far; free %llu MB, GPU buffers "
@@ -1546,6 +1555,11 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				break;
 			}
 		}
+		/* Pages the client never touched were zeroed by prepare() just now, in the cache, and are not in the client's
+		 * page tables: its own cleaning (kHakiosMaliCacheClean) passes them over, and the zeroes could be written back over
+		 * what the GPU drew, 64 bytes here and there: 8 black pixels of an RGBA16Float shadow (mali-metal's
+		 * mo_shadow_new, the widgets' and Safari's YCbCr and XR surfaces). */
+		(void) cleanPages(memory, r.import.size);
 		b = newBuffer(memory, 0, r.import.size, &r.import.handle, PANFROST_BO_NOEXEC);
 		if (b == NULL) {
 			memory->release();

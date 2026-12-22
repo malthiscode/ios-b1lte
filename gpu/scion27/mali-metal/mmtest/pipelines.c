@@ -27,6 +27,8 @@
  * Animation's server commits a frame (commitAndWaitUntilSubmitted: scheduled once the last pass is in the kernel's
  * queue), waited for, and every chain goes through pandecode. Any refusal or unclean chain fails the run.
  *
+ * MM_PIPELINES_COMPILE=1, without a journal, compiles every function (compile_function below).
+ *
  * MM_PIPELINES_LIST=1 lists each function's type (1 vertex, 2 fragment, 3 kernel; 0 refused) and name.
  *
  * MM_PIPELINES_CACHE=DIR gives the device DIR as its shader cache, as the frontend gives a process its cache directory
@@ -45,6 +47,7 @@
 #include <time.h>
 
 #include "mali_metal.h"
+#include "mm_private.h"
 #include "mmd_abi.h"
 #include "../tests/mm_test.h"
 
@@ -927,7 +930,26 @@ static struct {
    char *seen[1024];
 } krn;
 
-/* "S ... name=BASE[->ALIAS] k=#N:type:hex ... | ...": made when BASE is one of the library's kernels */
+/* The S lines' visible functions, by BASE: RenderBox's custom effects link one as "custom_fn", which their R lines name
+ * in the label only ("custom_effect:clampToEdges_v1"). */
+static struct {
+   char base[96];
+   NmbFunction *fn;
+} visible[32];
+static unsigned nr_visible;
+
+static NmbFunction *const *
+linked_of(const char *label)
+{
+   const char *base = strchr(label, ':');
+   for (unsigned i = 0; base && i < nr_visible; i++)
+      if (!strcmp(visible[i].base, base + 1))
+         return &visible[i].fn;
+   return NULL;
+}
+
+/* "S ... name=BASE[->ALIAS] k=#N:type:hex ... | ...": made when BASE is one of the library's kernels, kept when it is a
+ * visible function */
 static void
 replay_kernel(NmbDevice *dev, NmbQueue *q, NmbLibrary *lib, char *line)
 {
@@ -955,7 +977,12 @@ replay_kernel(NmbDevice *dev, NmbQueue *q, NmbLibrary *lib, char *line)
    char *arrow = strstr(fs->name, "->");
    if (arrow)
       *arrow = 0;
-   NmbFunction *fn = mmd_function_new_specialized(lib, fs->name, fs->c, fs->count);
+   NmbFunction *fn = mmd_function_new_with_descriptor(lib, fs->name, arrow ? arrow + 2 : NULL, 0, fs->c, fs->count, true);
+   if (fn && mmd_function_type(fn) == 5 && nr_visible < sizeof(visible) / sizeof(visible[0])) {
+      snprintf(visible[nr_visible].base, sizeof(visible[0].base), "%.95s", fs->name);
+      visible[nr_visible++].fn = fn;
+      fn = NULL;
+   }
    if (fn && mmd_function_type(fn) == 3) {
       krn.lines++;
       NmbComputePipeline *cp = mmd_compute_pipeline_new(dev, fn);
@@ -1018,6 +1045,8 @@ replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
       NmbFunction *ff = vf || !strcmp(r->v.name, "-") ? make_function(lib, &r->f) : NULL;
       r->d.vertex = vf;
       r->d.fragment = ff;
+      if ((r->d.fragment_linked.functions = linked_of(r->label)))
+         r->d.fragment_linked.function_count = 1;
       NmbRenderPipeline *rp = vf ? mmd_render_pipeline_new(dev, &r->d) : NULL;
       const double ms = now_ms() - t0;
       total += ms;
@@ -1081,15 +1110,58 @@ replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
           : built == unique - bad && !bad && !krn.refused && !tex.failed && !tex.mip_refused && draws_ok && !frame_status ? 0 : 1;
 }
 
+/* MM_PIPELINES_COMPILE=1: every vertex and fragment function compiled too, a fragment function against the first vertex
+ * function of the library that has all its inputs, into RGBA16Float targets. Not the cache's entries (those depend on
+ * the real pipeline): this only says what the compiler takes. MM_PIPELINES_FROM=N starts at function N, and each
+ * function is named on stderr before it is compiled: a compiler assertion ends the process, the caller goes on. */
+static bool
+compile_function(struct mm_device *mdev, NmbLibrary *lib, const NmbFunction *fn)
+{
+   static NmbFunction *vertex[1024];
+   static unsigned nr_vertex;
+   static bool listed;
+   const enum pipe_format rts[MM_MAX_COLORS] = {PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+                                                PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT};
+   const struct mm_air_function *air = mm_function_air(fn);
+   struct pan_varying_layout layout;
+   struct mm_shader sh;
+   if (mmd_function_type(fn) == 1)
+      return mm_compile_air(mdev, air, NULL, NULL, &layout, NULL, &sh);
+   for (uint32_t i = 0; !listed && i < mmd_library_function_count(lib) && nr_vertex < 1024; i++) {
+      char name[256];
+      mmd_library_function_name(lib, i, name, sizeof(name));
+      NmbFunction *v = mmd_function_new(lib, name);
+      if (v && mmd_function_type(v) == 1)
+         vertex[nr_vertex++] = v;
+      else
+         mmd_function_release(v);
+   }
+   listed = true;
+   for (unsigned i = 0; i < nr_vertex; i++) {
+      const struct mm_air_function *vs = mm_function_air(vertex[i]);
+      if (mm_air_varyings_missing(vs, air) == 0)
+         return mm_compile_air(mdev, vs, air, NULL, &layout, NULL, &sh) &&
+                mm_compile_air(mdev, air, vs, &layout, NULL, rts, &sh);
+   }
+   mm_set_error("mm-pipelines: no vertex function of the library has this fragment function's inputs");
+   return false;
+}
+
 static int
 sweep_functions(NmbDevice *dev, NmbLibrary *lib)
 {
+   const char *from = getenv("MM_PIPELINES_FROM");
+   const bool compile = getenv("MM_PIPELINES_COMPILE") && *getenv("MM_PIPELINES_COMPILE") == '1';
+   struct mm_fake_gpu *gpu = compile ? mm_fake_gpu_new() : NULL;
+   struct mm_device *mdev = gpu ? mm_device_new(&gpu->gpu) : NULL;
    const uint32_t n = mmd_library_function_count(lib);
    unsigned made[4] = {0}, refused = 0, failed = 0;
    double total = 0;
-   for (uint32_t i = 0; i < n; i++) {
+   for (uint32_t i = from ? (uint32_t)strtoul(from, NULL, 10) : 0; i < n; i++) {
       char name[256];
       mmd_library_function_name(lib, i, name, sizeof(name));
+      if (compile)
+         fprintf(stderr, "mm-pipelines: function %u %s\n", i, name);
       const double t0 = now_ms();
       NmbFunction *fn = mmd_function_new(lib, name);
       if (fn && mmd_function_type(fn) == 3) { /* a kernel is its whole pipeline: compiled here */
@@ -1099,8 +1171,13 @@ sweep_functions(NmbDevice *dev, NmbLibrary *lib)
             fn = NULL;
          }
          mmd_compute_pipeline_release(cp);
+      } else if (fn && mdev && mmd_function_type(fn) < 5 && !compile_function(mdev, lib, fn)) {
+         mmd_function_release(fn);
+         fn = NULL;
       }
       total += now_ms() - t0;
+      if (compile && !fn)
+         fprintf(stderr, "mm-pipelines: not made: %s\n", mmd_last_error());
       if (getenv("MM_PIPELINES_LIST"))
          printf("%llu %s\n", fn ? (unsigned long long)mmd_function_type(fn) : 0ull, name);
       if (fn) {

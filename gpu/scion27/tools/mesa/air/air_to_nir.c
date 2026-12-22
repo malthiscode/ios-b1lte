@@ -3166,6 +3166,20 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return false;
          if (pc->num_components != 1)
             return air_error(c, "instruction: a vector select between pointers");
+         /* two places in one buffer are one pointer whose offset is chosen: a phi can carry that round a loop
+          * (RenderBox's path_distance_vertex walks its segments so) */
+         const enum air_ptr_class cl = pa->ptr.class;
+         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR && cl == pb->ptr.class &&
+             pa->ptr.binding == pb->ptr.binding && !pa->ptr.is_image && !pb->ptr.is_image &&
+             (cl == AIR_PTR_UBO || cl == AIR_PTR_SSBO || cl == AIR_PTR_SHARED || cl == AIR_PTR_SCRATCH ||
+              cl == AIR_PTR_CONSTANT_DATA)) {
+            struct air_ptr p = pa->ptr;
+            nir_def *zero = nir_imm_int(&c->b, 0);
+            p.offset = nir_bcsel(&c->b, pc, pa->ptr.offset ? nir_u2u32(&c->b, pa->ptr.offset) : zero,
+                                 pb->ptr.offset ? nir_u2u32(&c->b, pb->ptr.offset) : zero);
+            air_set(c, &in->base, air_val_ptr(c, p));
+            return true;
+         }
          air_set(c, &in->base, air_val_ptr_select(c, pc, pa, pb));
          return true;
       }
@@ -5259,6 +5273,54 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
    return true;
 }
 
+/* A phi of an aggregate: a tree the shape of its type whose leaves are registers, read where the phi is and written at
+ * the end of each predecessor, as a scalar phi's one register is. */
+static struct air_val *
+phi_tree_regs(struct air_ctx *c, nir_builder *entry, const struct air_type *t)
+{
+   if (t->kind == AIR_TYPE_POINTER) {
+      air_error(c, "instruction: a phi of a struct that holds a pointer, which has no register");
+      return NULL;
+   }
+   if (t->kind != AIR_TYPE_STRUCT && t->kind != AIR_TYPE_ARRAY)
+      return air_val_ssa(c, nir_decl_reg(entry, air_nir_components(t), air_narrow_bits(c, t), 0));
+   struct air_val *v = air_val_agg(c, t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count);
+   for (unsigned i = 0; i < v->num_elems; i++) {
+      if (!(v->elems[i] = phi_tree_regs(c, entry, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem)))
+         return NULL;
+   }
+   return v;
+}
+
+static struct air_val *
+phi_tree_load(struct air_ctx *c, const struct air_val *regs)
+{
+   if (regs->kind == AIR_VAL_SSA)
+      return air_val_ssa(c, nir_load_reg(&c->b, regs->def));
+   struct air_val *v = air_val_agg(c, regs->num_elems);
+   for (unsigned i = 0; i < v->num_elems; i++)
+      v->elems[i] = phi_tree_load(c, regs->elems[i]);
+   return v;
+}
+
+static bool
+phi_tree_store(struct air_ctx *c, const struct air_val *v, const struct air_val *regs)
+{
+   if (!v)
+      return !c->error[0]; /* a member never written: undefined */
+   if (v->kind != regs->kind || v->num_elems != regs->num_elems)
+      return air_error(c, "instruction: a phi of a struct whose operand has another shape");
+   if (v->kind == AIR_VAL_SSA) {
+      nir_store_reg(&c->b, v->def, regs->def);
+      return true;
+   }
+   for (unsigned i = 0; i < v->num_elems; i++) {
+      if (!phi_tree_store(c, v->elems[i], regs->elems[i]))
+         return false;
+   }
+   return true;
+}
+
 static bool
 translate_body(struct air_ctx *c)
 {
@@ -5278,20 +5340,14 @@ translate_body(struct air_ctx *c)
          const struct air_inst *in = blk->insts[i];
          if (in->op != AIR_OP_PHI || in->base.type->kind == AIR_TYPE_POINTER)
             continue;
-         /* A phi of an AGGREGATE, named here rather than by whatever notices
-          * the consequence further down. A struct is a tree of values in this
-          * translator and never a NIR value, so there is no register to carry
-          * one across an edge; the honest form would be one phi per member,
-          * which this does not build. Until it was named, a register of ZERO
-          * bits was declared for it and the module failed later with
-          * "a returned struct that was never built" -- true of the module, and
-          * not what is wrong with it.
-          */
-         if (in->base.type->kind == AIR_TYPE_STRUCT ||
-             in->base.type->kind == AIR_TYPE_ARRAY)
-            return air_error(c, "instruction: a phi of %s, which NIR has no register for",
-                             in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
-                                                                    : "an array");
+         /* a phi of an aggregate: a register for each value of the tree */
+         if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+            struct air_val *regs = phi_tree_regs(c, &entry, in->base.type);
+            if (!regs)
+               return false;
+            _mesa_hash_table_insert(c->phi_regs, in, regs);
+            continue;
+         }
          /* A phi of a width NIR has no register for is exact: the register
           * is the next width up and a phi only COPIES, so a canonical value
           * in is a canonical value out (narrow_int_bits). What may be done
@@ -5373,8 +5429,8 @@ translate_body(struct air_ctx *c)
             continue;
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
-         air_set(c, &in->base,
-                 air_val_ssa(c, nir_load_reg(&c->b, e->data)));
+         const bool tree = in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY;
+         air_set(c, &in->base, tree ? phi_tree_load(c, e->data) : air_val_ssa(c, nir_load_reg(&c->b, e->data)));
       }
 
       for (unsigned i = 0; i < blk->num_insts; i++) {
@@ -5576,6 +5632,12 @@ translate_body(struct air_ctx *c)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
             nir_def *val;
+            if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
+               if (!phi_tree_store(c, air_get(c, in->operands[k]), re->data))
+                  return false;
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
+            }
             if (in->base.type->kind == AIR_TYPE_POINTER && undef_operand(in->operands[k]))
                continue;   /* the register holds whatever it held: undef over this edge */
             if (in->base.type->kind == AIR_TYPE_POINTER) {

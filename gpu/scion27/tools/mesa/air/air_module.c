@@ -460,6 +460,15 @@ read_constants_block(struct reader *r)
          return fail(r, "constant before SETTYPE");
 
       struct air_constant *c;
+      /* a number of a vector type is that number in every element (LLVM 23's way of writing a splat) */
+      if (cur->kind == AIR_TYPE_VECTOR && e.num_ops && (e.id == CST_CODE_INTEGER || e.id == CST_CODE_FLOAT)) {
+         c = new_constant(r, cur, AIR_CONST_DATA);
+         c->num_elems = cur->count;
+         c->data = rzalloc_array(r->m, uint64_t, MAX2(cur->count, 1));
+         for (unsigned i = 0; i < cur->count; i++)
+            c->data[i] = e.id == CST_CODE_FLOAT ? e.ops[0] : truncate_to(cur->elem, (uint64_t)decode_signed(e.ops[0]));
+         continue;
+      }
       switch (e.id) {
       case CST_CODE_NULL:
          new_constant(r, cur, AIR_CONST_NULL);

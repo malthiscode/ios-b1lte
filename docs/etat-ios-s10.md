@@ -14,14 +14,14 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 ## En ce moment
 
-Tout le travail porte sur **PanVK et les shaders refusés par le pilote natif**. Le reste est en pause depuis le 22 décembre, 15 h 25.
+Tout le travail porte sur **le pilote GPU natif** : le fond d'écran, l'horloge, les widgets et les shaders refusés. Le reste est en pause depuis le 22 décembre, 15 h 25.
 
 | Chantier | État | Ce qu'on a découvert | Ce qui reste |
 |---|---|---|---|
-| PanVK et choix au démarrage | 🔄 | Volume bas au démarrage choisit PanVK. La perte du GPU est corrigée dans `boot-hw15` : aucune pendant les premières minutes ; fond d'écran et icônes affichés | les widgets, la vitesse (4 à 38 images par seconde), tenir sur la durée |
+| PanVK et choix au démarrage | ⏸️ | Volume bas au démarrage choisit PanVK. Il garde le GPU depuis `boot-hw15`, affiche fond d'écran et icônes, mais il est lent, l'horloge est brouillée et les widgets sont vides | plus de corrections : il sert de modèle pour le pilote natif |
 | Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
-| Fond d'écran, widgets | 🔄 | fond d'écran : affiché avec PanVK, noir avec le pilote natif sans aucune erreur. Widgets : vides avec les deux pilotes, pour des raisons différentes | corriger le dessin du pilote natif ; ajouter le format d'image des widgets à PanVK |
-| Horloge de l'écran de verrouillage | 🔄 | elle s'affiche avec PanVK | la même chose avec le pilote natif |
+| Fond d'écran, widgets | 🔄 | fond d'écran : affiché avec PanVK, noir avec le pilote natif sans aucune erreur. Widgets : vides avec les deux pilotes, pour des raisons différentes | un agent compare les deux pilotes et corrige le natif |
+| Horloge de l'écran de verrouillage | 🔄 | affichée mais brouillée avec PanVK, absente avec le pilote natif | la corriger dans le pilote natif |
 | Stockage permanent | ⏸️ | accord donné ; fichiers prêts, essayés seulement sur le Mac | installer, puis vérifier sur deux démarrages |
 | Photos | ⏸️ | notre pilote annonçait une taille d'image maximale de zéro ; corrigé, pas encore dans une image | essayer |
 | Icônes | ✅ | normales dans `boot-hw15` avec PanVK, avec l'ancien réglage | les faire dessiner par le GPU |

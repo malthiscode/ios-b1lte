@@ -17,6 +17,8 @@
  * MM_PIPELINES_DRAW=1 also draws with every pipeline it builds (draw_pipeline below): a pass, the functions' bindings,
  * one triangle, committed on the fake GPU and its job chains through pandecode -- the draw-time half of a frame.
  *
+ * A kernel an "S" line specializes (compute pipelines have no line of their own) is made, and drawn as one dispatch.
+ *
  * MM_PIPELINES_FRAME=1 also replays a first frame with them (frame_* below): every built pipeline in ONE command buffer
  * of the shape backboardd's frames have (docs/ios27/GPU-PASSES.md §1): offscreen passes into private targets of each
  * pipeline's colour formats, a 5-level target drawn level by level from views of the level before, and the drawable --
@@ -114,7 +116,7 @@ read_file(const char *path, size_t *size)
 
 /* ---- the journal's R line ------------------------------------------------------------------------------------- */
 
-#define MAX_CONSTANTS 64
+#define MAX_CONSTANTS 256 /* VideoToolbox specializes its scaler with 242 */
 
 struct fn_spec {
    char name[160];
@@ -489,6 +491,69 @@ draw_pipeline(NmbDevice *dev, NmbQueue *q, NmbRenderPipeline *rp, const struct N
       mmd_texture_release(targets[i]);
 }
 
+/* A kernel's pipeline dispatched once over 64x64: a buffer, a texture (one of 32-bit unsigned texels where it writes
+ * unsigned ones, as VideoToolbox's) and a sampler at every index it names, its chain through pandecode. */
+static void
+draw_kernel(NmbDevice *dev, NmbQueue *q, NmbComputePipeline *cp, const NmbFunction *fn, const char *example)
+{
+   struct mm_air_binding b[96];
+   const unsigned n = mm_air_function_bindings(mm_function_air(fn), b, 96);
+   NmbTexture *t[96] = {NULL};
+   const struct NmbSamplerDescriptor sd = {.min_filter = 1, .mag_filter = 1, .normalized = 1, .max_anisotropy = 1,
+                                           .lod_max = 1000.0f};
+   NmbBuffer *buffer = mmd_buffer_new(dev, DRAW_BUFFER, 0, NULL);
+   NmbSampler *sampler = mmd_sampler_new(dev, &sd);
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   const unsigned first = f ? f->nr_submits : 0;
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   NmbEncoder *e = cb ? mmd_compute_encoder_new(cb) : NULL;
+   drw.tried++;
+   bool ok = buffer && sampler && e && mmd_compute_set_pipeline(e, cp);
+   for (unsigned i = 0; i < n && ok; i++) {
+      const char *type = b[i].type_name ? b[i].type_name : "";
+      if (getenv("MM_PIPELINES_BINDINGS"))
+         fprintf(stderr, "mm-pipelines: kernel %s binding kind %u index %u size %u %s\n", example, b[i].kind, b[i].index,
+                 b[i].size, type);
+      if (b[i].kind == 1) {
+         const bool write = strstr(type, "write"), uints = strstr(type, "<uint");
+         const struct NmbTextureDescriptor d = {.type = b[i].one_d ? 0 : strstr(type, "3d") ? 7 : 2,
+                                                .format = uints ? 123 : write ? 115 : 70, .width = 64,
+                                                .height = b[i].one_d ? 1 : 64, .depth = strstr(type, "3d") ? 4 : 1,
+                                                .levels = 1, .samples = 1, .array_length = 1, .usage = 3};
+         ok = (t[i] = mmd_texture_new(dev, &d)) && mmd_encoder_set_texture(e, 0, t[i], b[i].index);
+      } else {
+         ok = b[i].kind == 0 ? mmd_encoder_set_buffer(e, 0, buffer, 0, b[i].index)
+                             : mmd_encoder_set_sampler(e, 0, sampler, b[i].index);
+      }
+   }
+   ok = ok && mmd_compute_dispatch(e, (uint64_t[3]){8, 8, 1}, (uint64_t[3]){8, 8, 1}, false);
+   ok = e && mmd_encoder_end(e) && ok;
+   ok = ok && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 5000) == 0;
+   if (!ok)
+      draw_count_error(example);
+   else
+      drw.drawn++;
+   for (unsigned s = first; ok && f && s < f->nr_submits; s++) {
+      const uint64_t jc = f->submits[s % MM_FAKE_MAX_SUBMITS].vtc_jc;
+      char *text = NULL;
+      if (!jc)
+         continue;
+      drw.chains++;
+      if (!mm_test_decode(f, jc, &text)) {
+         drw.undecodable++;
+         count_reason("pandecode: a compute chain it does not accept", example);
+      }
+      if (getenv("MM_PIPELINES_DUMP"))
+         fprintf(stderr, "==== %s ====\n%s\n", example, text ? text : "");
+      free(text);
+   }
+   mmd_command_buffer_release(cb);
+   for (unsigned i = 0; i < n; i++)
+      mmd_texture_release(t[i]);
+   mmd_buffer_release(buffer);
+   mmd_sampler_release(sampler);
+}
+
 static void
 draw_finish(void)
 {
@@ -857,6 +922,57 @@ frame_replay(NmbDevice *dev, NmbQueue *q)
 
 /* ---- the two modes -------------------------------------------------------------------------------------------- */
 
+static struct {
+   unsigned lines, unique, built, refused;
+   char *seen[1024];
+} krn;
+
+/* "S ... name=BASE[->ALIAS] k=#N:type:hex ... | ...": made when BASE is one of the library's kernels */
+static void
+replay_kernel(NmbDevice *dev, NmbQueue *q, NmbLibrary *lib, char *line)
+{
+   char *name = strstr(line, " name=");
+   char *k = name ? strstr(name, " k=") : NULL;
+   if (!k)
+      return;
+   char *end = strstr(k, " | ");
+   if (end)
+      *end = 0;
+   for (unsigned i = 0; i < krn.unique; i++)
+      if (!strcmp(krn.seen[i], name))
+         return;
+   if (krn.unique == sizeof(krn.seen) / sizeof(krn.seen[0]))
+      return;
+   krn.seen[krn.unique++] = strdup(name);
+   struct fn_spec *fs = calloc(1, sizeof(*fs));
+   *k = 0;
+   memmove(k + 1, k + 3, strlen(k + 3) + 1); /* "NAME k=..." to parse_function's "NAME ..." */
+   *k = ' ';
+   if (!fs || !parse_function(name + 6, fs)) {
+      free(fs);
+      return;
+   }
+   char *arrow = strstr(fs->name, "->");
+   if (arrow)
+      *arrow = 0;
+   NmbFunction *fn = mmd_function_new_specialized(lib, fs->name, fs->c, fs->count);
+   if (fn && mmd_function_type(fn) == 3) {
+      krn.lines++;
+      NmbComputePipeline *cp = mmd_compute_pipeline_new(dev, fn);
+      if (cp) {
+         krn.built++;
+         if (q)
+            draw_kernel(dev, q, cp, fn, fs->name);
+      } else {
+         krn.refused++;
+         count_reason(mmd_last_error(), fs->name);
+      }
+      mmd_compute_pipeline_release(cp);
+   }
+   mmd_function_release(fn);
+   free(fs);
+}
+
 static int
 replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
 {
@@ -870,6 +986,10 @@ replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
    for (char *save = NULL, *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
       if (strstr(line, "native-metal: texture ") && q)
          replay_texture(dev, q, line);
+      if (!strncmp(line, "S ", 2)) {
+         replay_kernel(dev, draws ? q : NULL, lib, line);
+         continue;
+      }
       if (strncmp(line, "R ", 2))
          continue;
       lines++;
@@ -953,8 +1073,12 @@ replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
    for (unsigned i = 0; i < nr_reasons; i++)
       printf("mm-pipelines:   %4u x %s  [e.g. %s]\n", reasons[i].count, reasons[i].text, reasons[i].example);
    const bool draws_ok = drw.drawn == drw.tried && !drw.undecodable;
-   return lines == 0 && !tex.lines ? 2
-          : built == unique - bad && !bad && !tex.failed && !tex.mip_refused && draws_ok && !frame_status ? 0 : 1;
+   if (krn.lines)
+      printf("mm-pipelines: %u distinct kernels from S lines: %u built, %u not\n", krn.lines, krn.built, krn.refused);
+   for (unsigned i = 0; i < krn.unique; i++)
+      free(krn.seen[i]);
+   return lines == 0 && !tex.lines && !krn.lines ? 2
+          : built == unique - bad && !bad && !krn.refused && !tex.failed && !tex.mip_refused && draws_ok && !frame_status ? 0 : 1;
 }
 
 static int

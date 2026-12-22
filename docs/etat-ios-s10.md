@@ -23,7 +23,7 @@ Tout le travail porte sur **le pilote GPU natif** : le fond d'écran, l'horloge,
 | Fond d'écran, widgets | 🔄 | affichés par le pilote natif depuis `boot-hw16`. Le fond d'écran arrive environ 4 minutes après le démarrage ; des petits traits apparaissent parfois dans les images | supprimer le retard et les traits ; aperçus de Maps |
 | Horloge de l'écran de verrouillage | 🔄 | affichée par le pilote natif depuis `boot-hw16`, mais avec des bords abîmés, comme avec PanVK | retrouver le rendu net de l'ancien noyau |
 | Fluidité et stockage permanent | 🔄 | défilement bien plus fluide (avis du propriétaire) ; restent des à-coups à l'ouverture des apps et un blocage au verrouillage | mesurer, corriger ; installer le stockage, puis le vérifier sur deux démarrages |
-| Photos | 🔄 | se ferme toujours avec `boot-hw16` : la taille d'image maximale n'était pas la seule cause | capturer la fermeture |
+| Photos | 🟡 | s'ouvre sur `boot-hw16` (vu par le propriétaire), après s'être fermée au premier essai du même démarrage | vérifier qu'elle s'ouvre dès le premier essai après un redémarrage |
 | Icônes | 🔄 | dessinées sans GPU : c'est ce qui occupe le plus les processeurs depuis le démarrage. Un shader est encore refusé ; il en manque dans Réglages | réparer ce shader, puis les confier au GPU |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |

@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 13 h 40. Image sur le téléphone : `boot-hw6`.
+Mis à jour le 22 décembre 2026, 14 h 20. Image en cours d'installation : `boot-hw8`.
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Signe | Sens |
@@ -14,15 +14,15 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Chantier | But | État |
 |---|---|---|
-| Agrandissement de l'image par le GPU | libérer environ 20 ms de processeur par image | 🔄 priorité GPU |
-| Safari et Wi-Fi | ouvrir des pages, tester vraiment le Wi-Fi | 🔄 Safari plante à chaque page, piste trouvée |
+| Agrandissement de l'image par le GPU | libérer environ 20 ms de processeur par image | 🔄 essayé dans `boot-hw7` : le GPU s'est bloqué une fois, cause à trouver ; coupé dans `boot-hw8` |
+| Safari et Wi-Fi | ouvrir des pages, tester vraiment le Wi-Fi | 🔄 correction de Safari installée, à tester |
 | Écran de verrouillage | horloge visible, fond d'écran dès le démarrage | 🔄 cause inconnue |
 | Shaders | ne plus rien compiler pendant l'usage | 🔄 |
 | Dictaphone | des enregistrements qui se relisent | 🔄 le son arrive à iOS, le fichier est vide |
 | Appareil photo | reprendre celui de l'ancien noyau | 🔄 |
 | Vidéo matérielle, modem, capteurs, batterie | savoir ce qui est faisable, et comment | recherche finie, rien d'écrit encore |
 
-**Dernière réussite :** le son passe dans les écouteurs Bluetooth.
+**Dernière réussite :** la lampe torche s'allume.
 
 ## La fiche du téléphone
 
@@ -51,7 +51,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | Fond d'écran | 🟡 | apparaît plusieurs minutes après le démarrage |
 | Horloge de l'écran de verrouillage | 🟡 | une version simple s'affiche au démarrage, puis disparaît |
 | Centre de contrôle | 🟡 | les petits boutons ronds sous luminosité et volume sont vides, sauf à certains démarrages |
-| Shaders prêts d'avance | 🟡 | 401 dans l'image, les autres se compilent à la première utilisation |
+| Shaders prêts d'avance | 🟡 | 566 dans `boot-hw8` (401 + 165 récupérés sur le téléphone), les autres se compilent à la première utilisation |
 
 ### Réseau
 
@@ -85,7 +85,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 |---|---|---|
 | Caméra arrière | ⬜ | marchait en aperçu sur l'ancien noyau, à reprendre |
 | Autres caméras | ⬜ | téléobjectif et grand-angle répondaient sur l'ancien noyau |
-| Lampe torche | ⬜ | marchait sur l'ancien noyau |
+| Lampe torche | 🟡 | s'allume ; l'écran de réglage de l'intensité a fait redémarrer l'interface |
 | Décodage vidéo matériel | ⬜ | faisable d'après un pilote qui marche sur le Galaxy S9 |
 
 ### Boutons, capteurs et prises
@@ -106,8 +106,8 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Réglages | 🔄 | se fige après un moment, revient parfois |
-| Safari | 🔄 | les pages plantent |
+| Réglages | 🔄 | se fige ; cause probable : l'horloge du S10 (26 MHz) lue comme celle d'un iPhone (24 MHz), correction écrite, pas essayée |
+| Safari | 🔄 | correction installée depuis `boot-hw7`, à tester |
 | Safari dessiné par le GPU | ⬜ | après la correction du plantage |
 | Météo, Bourse | 🟡 | s'ouvrent, contenu pas vérifié |
 | App Store et compte Apple | ⬜ | pas essayés sur ce port |

@@ -1063,6 +1063,10 @@ static int host_rtc_offset_known;
 #define IMAGE_ID        "/System/Library/CoreServices/HakiosImageID"
 #define IMAGE_ID_KEPT   "/private/var/db/hakios-image-id"
 #define LS_DAEMONS      "/private/var/mobile/Containers/Data/InternalDaemon"
+/* the Mali driver that made the shader cache kept on the volume, and that cache (one directory a user) */
+#define DRIVER          "/lib/HakiosMetal.bundle/libmali_metal.dylib"
+#define DRIVER_KEPT     "/private/var/db/hakios-driver-id"
+#define SHADER_CACHE    "/private/var/local/m2v-cache"
 static int var_is_apfs;
 
 static uint64_t
@@ -1200,6 +1204,104 @@ out:
 	return ok;
 }
 
+/* PATH and all that is in it, links not followed: 1 when it is gone. A directory is read again after what was in it went. */
+static int
+remove_tree(const char *path, int depth)
+{
+	char buf[4096], child[1024];
+	struct stat st;
+	int gone, fd;
+
+	if (lstat(path, &st) != 0) {
+		return errno == 2;      /* ENOENT */
+	}
+	if ((st.st_mode & S_IFMT) != S_IFDIR) {
+		return unlink(path) == 0;
+	}
+	if (depth >= 32) {
+		return 0;
+	}
+	do {
+		off_t position = 0;
+		ssize_t n;
+
+		gone = 0;
+		if ((fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+			return 0;
+		}
+		while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+			for (ssize_t at = 0; at < n;) {
+				const struct dirent *de = (const struct dirent *)(buf + at);
+				const size_t lp = strlen(path), ln = strlen(de->d_name);
+
+				if (de->d_reclen == 0) {
+					break;
+				}
+				at += de->d_reclen;
+				if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 || lp + 1 + ln + 1 > sizeof(child)) {
+					continue;
+				}
+				memcpy(child, path, lp);
+				child[lp] = '/';
+				memcpy(child + lp + 1, de->d_name, ln + 1);
+				gone += remove_tree(child, depth + 1);
+			}
+		}
+		close(fd);
+	} while (gone > 0);
+	return rmdir(path) == 0;
+}
+
+/*
+ * What the volume on the flash must not bring into this boot, as var_store leaves it out of the store (its SKIP, which
+ * says why): the widgets' state, with which SpringBoard stood at the boot logo, and the trash launchd's boot task fills
+ * at every boot. And the shaders another driver compiled: its cache's keys do not name the driver's build.
+ */
+static void
+drop_stale_var(void)
+{
+	static const char *const stale[] = { "/private/var/mobile/Library/chronod", "/private/var/dirs_cleaner",
+		                             "/private/var/mobile/dirs_cleaner" };
+	static unsigned char buf[65536];
+	uint64_t h = 0xcbf29ce484222325ULL, kept = 0;
+	ssize_t n;
+	int fd;
+
+	for (unsigned i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+		if (!remove_tree(stale[i], 0)) {
+			printf("  %s: not removed: %s\n", stale[i], strerror(errno));
+		}
+	}
+	if ((fd = open(in_image(DRIVER), O_RDONLY, 0)) < 0) {
+		return;
+	}
+	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+		h = fnv64(buf, (size_t)n, h);
+	}
+	close(fd);
+	if ((fd = open(DRIVER_KEPT, O_RDONLY, 0)) >= 0) {
+		if (read(fd, &kept, sizeof(kept)) != (ssize_t)sizeof(kept)) {
+			kept = 0;
+		}
+		close(fd);
+	}
+	if (n == 0 && kept == h) {
+		printf("  the shader cache kept: made by this driver\n");
+		return;
+	}
+	/* (the driver's identity is written once the old shaders are gone: cut short in between, it is done again) */
+	if (!remove_tree(SHADER_CACHE, 0)) {
+		printf("  %s: not removed: %s\n", SHADER_CACHE, strerror(errno));
+		return;
+	}
+	printf("  the shader cache begun anew: %s\n", kept == 0 ? "no driver's yet" : "another driver made it");
+	mkdir("/private/var/db", 0755);
+	if (n == 0 && (fd = open(DRIVER_KEPT, O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0) {
+		(void)write(fd, &h, sizeof(h));
+		close(fd);
+	}
+}
+
 static int
 mount_var_apfs(void)
 {
@@ -1233,6 +1335,7 @@ mount_writable(void)
 	if (mount_var_apfs()) {
 		ok = 1;
 		check(ok, "mount the data volume (APFS on the flash, read-write) on /private/var");
+		drop_stale_var();
 	} else {
 		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
 		if (!ok) {
@@ -1264,11 +1367,12 @@ mount_writable(void)
 			made++;
 		} else if (count == 3 && f[0][0] == 'l') {
 			symlink(f[1], f[2]);
-		} else if (count == 6 && f[0][0] == 'f') {
+		} else if (count == 6 && (f[0][0] == 'f' || f[0][0] == 'F')) {
 			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image
-			 * -- to start with: on the volume kept on the flash, one that is there is what iOS made of it since */
-			if (var_is_apfs && stat(f[4], &st) == 0) {
-				files++;
+			 * -- to start with: on the volume kept on the flash, one that is there is what iOS made of it since. An 'F'
+			 * is a setting of the port itself, this image's at every boot */
+			if (var_is_apfs && f[0][0] == 'f' && stat(f[4], &st) == 0) {
+				/* (left as it is) */
 			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 			    (int)parse_number(f[3], 10))) {
 				printf("  %s: %s\n", f[4], strerror(errno));

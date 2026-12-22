@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 14 h 20. Image en cours d'installation : `boot-hw8`.
+Mis à jour le 22 décembre 2026, 14 h 30. Image sur le téléphone : `boot-hw8`.
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Signe | Sens |
@@ -14,7 +14,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Chantier | But | État |
 |---|---|---|
-| Agrandissement de l'image par le GPU | libérer environ 20 ms de processeur par image | 🔄 essayé dans `boot-hw7` : le GPU s'est bloqué une fois, cause à trouver ; coupé dans `boot-hw8` |
+| Agrandissement de l'image par le GPU | libérer environ 20 ms de processeur par image | 🔄 il a tourné dans `boot-hw7`, durée pas encore mesurée ; coupé dans `boot-hw8`, remis dans `boot-hw9` |
 | Safari et Wi-Fi | ouvrir des pages, tester vraiment le Wi-Fi | 🔄 correction de Safari installée, à tester |
 | Écran de verrouillage | horloge visible, fond d'écran dès le démarrage | 🔄 cause inconnue |
 | Shaders | ne plus rien compiler pendant l'usage | 🔄 |
@@ -85,7 +85,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 |---|---|---|
 | Caméra arrière | ⬜ | marchait en aperçu sur l'ancien noyau, à reprendre |
 | Autres caméras | ⬜ | téléobjectif et grand-angle répondaient sur l'ancien noyau |
-| Lampe torche | 🟡 | s'allume ; l'écran de réglage de l'intensité a fait redémarrer l'interface |
+| Lampe torche | 🟡 | s'allume ; l'écran de réglage de l'intensité bloque le GPU et fait redémarrer l'interface (2 fois sur 2) |
 | Décodage vidéo matériel | ⬜ | faisable d'après un pilote qui marche sur le Galaxy S9 |
 
 ### Boutons, capteurs et prises

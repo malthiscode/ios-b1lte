@@ -104,11 +104,18 @@ static struct {
 	int button;                     /* REDWOOD_BUTTON_*, 0: a touch */
 } gesture;
 static volatile uint32_t gesture_busy;
+#define BUTTON_SHOT 100         /* power and volume up together: iOS's screenshot */
 
 static void
 gesture_thread(__unused void *arg, __unused wait_result_t wr)
 {
-	if (gesture.button != 0) {
+	if (gesture.button == BUTTON_SHOT) {
+		redwood_touch_post(REDWOOD_BUTTON_DOWN, REDWOOD_BUTTON_LOCK, 0, 0);
+		redwood_touch_post(REDWOOD_BUTTON_DOWN, REDWOOD_BUTTON_VOLUME_UP, 0, 0);
+		IOSleep(gesture.ms);
+		redwood_touch_post(REDWOOD_BUTTON_UP, REDWOOD_BUTTON_VOLUME_UP, 0, 0);
+		redwood_touch_post(REDWOOD_BUTTON_UP, REDWOOD_BUTTON_LOCK, 0, 0);
+	} else if (gesture.button != 0) {
 		redwood_touch_post(REDWOOD_BUTTON_DOWN, (uint32_t)gesture.button, 0, 0);
 		IOSleep(gesture.ms);
 		redwood_touch_post(REDWOOD_BUTTON_UP, (uint32_t)gesture.button, 0, 0);
@@ -203,6 +210,7 @@ redwood_input_console_button(const char *arg)
 	static const struct { const char *name; int button; } names[] = {
 		{ "lock", REDWOOD_BUTTON_LOCK }, { "power", REDWOOD_BUTTON_LOCK }, { "home", REDWOOD_BUTTON_HOME },
 		{ "up", REDWOOD_BUTTON_VOLUME_UP }, { "down", REDWOOD_BUTTON_VOLUME_DOWN },
+		{ "shot", BUTTON_SHOT },
 	};
 	char name[16];
 	size_t l = 0;
@@ -224,7 +232,7 @@ redwood_input_console_button(const char *arg)
 		}
 	}
 	if (button == 0 || ms == 0) {
-		SAY("button lock|home|up|down [MS]\n");
+		SAY("button lock|home|up|down|shot [MS]\n");
 		return;
 	}
 	if (!os_atomic_cmpxchg(&gesture_busy, 0, 1, acquire)) {

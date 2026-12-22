@@ -1,0 +1,65 @@
+--- a/src/panfrost/lib/pan_mod.c
++++ b/src/panfrost/lib/pan_mod.c
+@@ -746,7 +746,10 @@
+       slayout->tiled_or_linear.row_stride_B =
+          layout_constraints->wsi_row_pitch_B;
+       if (slayout->tiled_or_linear.row_stride_B & align_mask) {
+-         mesa_loge("WSI pitch not properly aligned");
++         mesa_loge("linear image refused: %ux%u %s, rows %u bytes apart, not on %u",
++                   mip_extent_el.width, mip_extent_el.height,
++                   util_format_short_name(props->format),
++                   layout_constraints->wsi_row_pitch_B, align_mask + 1); /* B2L */
+          return false;
+       }
+ 
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -23,6 +23,8 @@
+ 
+ #include "vk_device.h"
+ 
++#include "util/log.h"
++
+ #include "vk_alloc.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_fence.h"
+@@ -430,6 +432,8 @@
+    /* This flushes out any per-queue device lost messages */
+    if (vk_device_is_lost(device))
+       return VK_ERROR_DEVICE_LOST;
++
++   mesa_loge("device lost at %s:%d: %s", file, line, msg); /* B2L */
+ 
+    p_atomic_inc(&device->_lost.lost);
+    device->_lost.reported = true;
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -23,6 +23,9 @@
+ 
+ #include "vk_queue.h"
+ 
++#include <errno.h>
++#include "util/log.h"
++
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_debug.h"
+ #include <inttypes.h>
+@@ -116,6 +119,8 @@
+                    const char *file, int line,
+                    const char *msg, ...)
+ {
++   const int saved_errno = errno;
++
+    if (queue->_lost.lost)
+       return VK_ERROR_DEVICE_LOST;
+ 
+@@ -127,6 +132,9 @@
+    va_start(ap, msg);
+    vsnprintf(queue->_lost.error_msg, sizeof(queue->_lost.error_msg), msg, ap);
+    va_end(ap);
++
++   /* B2L: said at the first loss (once a queue), with the errno the failed call left */
++   mesa_loge("queue lost at %s:%d: %s (errno %d)", file, line, queue->_lost.error_msg, saved_errno);
+ 
+    p_atomic_inc(&queue->base.device->_lost.lost);
+ 

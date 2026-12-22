@@ -254,6 +254,8 @@ struct air_ctx {
       struct air_val *val;
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
+      bool in_scratch;                  /* a local with an array indexed at run time (local_is_indexed): its numbers */
+      uint32_t scratch;                 /* are in scratch, at this offset, and only its pointers are in val */
    } *slots;
    unsigned num_slots;
 
@@ -279,6 +281,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool is_signed;         /* an integer output declared signed: a narrow one is widened with its sign */
       bool absent;            /* behind a false function constant: stored nowhere */
    } *outputs;
 

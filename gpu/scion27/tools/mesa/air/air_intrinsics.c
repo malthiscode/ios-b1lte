@@ -612,26 +612,30 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "popcount")) {
-      r = nir_bit_count(&c->b, a[0]);
-   } else if (!strcmp(op, "clz")) {
-      r = nir_uclz(&c->b, a[0]);
+      r = nir_u2uN(&c->b, nir_bit_count(&c->b, a[0]), a[0]->bit_size);
+   } else if (!strcmp(op, "clz") && a[0]->bit_size <= 32) { /* NIR counts in 32 bits only, as the next ones do */
+      r = nir_u2uN(&c->b, nir_iadd_imm(&c->b, nir_uclz(&c->b, nir_u2u32(&c->b, a[0])), (int)a[0]->bit_size - 32),
+                   a[0]->bit_size);
    } else if (!strcmp(op, "ctz")) {
       /* Metal's ctz returns the type's width when the value is zero */
       nir_def *lsb = nir_find_lsb(&c->b, a[0]);
       r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
-                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
-   } else if (!strcmp(op, "reverse_bits")) {
-      r = nir_bitfield_reverse(&c->b, a[0]);
+                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size),
+                    nir_u2uN(&c->b, lsb, a[0]->bit_size));
+   } else if (!strcmp(op, "reverse_bits") && a[0]->bit_size <= 32) {
+      r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a[0])),
+                                       32 - a[0]->bit_size), a[0]->bit_size);
    } else if (!strcmp(op, "rotate")) {
       r = nir_urol(&c->b, a[0], nir_u2u32(&c->b, a[1]));
-   } else if (!strcmp(op, "extract_bits")) {
-      r = is_signed ? nir_ibitfield_extract(&c->b, a[0], nir_u2u32(&c->b, a[1]),
-                                            nir_u2u32(&c->b, a[2]))
-                    : nir_ubitfield_extract(&c->b, a[0], nir_u2u32(&c->b, a[1]),
-                                            nir_u2u32(&c->b, a[2]));
-   } else if (!strcmp(op, "insert_bits")) {
-      r = nir_bitfield_insert(&c->b, a[0], a[1], nir_u2u32(&c->b, a[2]),
-                              nir_u2u32(&c->b, a[3]));
+   } else if (!strcmp(op, "extract_bits") && a[0]->bit_size <= 32) {
+      nir_def *x = nir_u2u32(&c->b, a[0]);
+      r = is_signed ? nir_ibitfield_extract(&c->b, x, nir_u2u32(&c->b, a[1]), nir_u2u32(&c->b, a[2]))
+                    : nir_ubitfield_extract(&c->b, x, nir_u2u32(&c->b, a[1]), nir_u2u32(&c->b, a[2]));
+      r = nir_u2uN(&c->b, r, a[0]->bit_size);
+   } else if (!strcmp(op, "insert_bits") && a[0]->bit_size <= 32) {
+      r = nir_bitfield_insert(&c->b, nir_u2u32(&c->b, a[0]), nir_u2u32(&c->b, a[1]),
+                              nir_u2u32(&c->b, a[2]), nir_u2u32(&c->b, a[3]));
+      r = nir_u2uN(&c->b, r, a[0]->bit_size);
    } else if (!strcmp(op, "dfdx")) {
       r = nir_ddx(&c->b, a[0]);
    } else if (!strcmp(op, "dfdy")) {
@@ -2293,7 +2297,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * and every call in the corpus passes 1. What else it can be is not known
     * from the data, so anything else is refused rather than assumed.
     */
-   if (t.depth) {
+   if (t.depth && strcmp(t.op, "get")) { /* the queries take none */
       uint64_t plane;
       if (!tex_flag(c, in, arg, &plane))
          return false;

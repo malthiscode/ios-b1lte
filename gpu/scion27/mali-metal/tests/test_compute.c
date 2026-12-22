@@ -309,6 +309,54 @@ test_computed_textures(NmbDevice *dev, struct mm_fake_gpu *f, NmbQueue *q)
    mmd_library_release(l);
 }
 
+/* mm_wide_cs: a _got kernel must be its _want to the byte (the same thing said plainly), the rest has to compile: Mesa's
+ * assertions are the check, and the phone's build has none. mm_many: 40 varyings, more than a varying buffer's slots. */
+static void
+test_wide(void)
+{
+   struct mm_fake_gpu *f = mm_fake_gpu_new();
+   struct mm_device *dev = mm_device_new(&f->gpu);
+   static const char *const names[] = {"layer_got", "layer_want", "bits_got", "bits_want", "units"};
+   const void *const bc[] = {mm_wide2_bc, mm_wide3_bc, mm_wide4_bc, mm_wide5_bc, mm_wide6_bc};
+   const size_t size[] = {mm_wide2_bc_size, mm_wide3_bc_size, mm_wide4_bc_size, mm_wide5_bc_size, mm_wide6_bc_size};
+   struct mm_kernel *k[ARRAY_SIZE(names)];
+   for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+      struct mm_air_library *lib = mm_air_library_new(bc[i], size[i], true);
+      struct mm_air_function *fn = lib ? mm_air_function_new(lib, names[i]) : NULL;
+      k[i] = fn ? mm_kernel_new(dev, fn) : NULL;
+      CHECK(k[i], "mm_wide_cs %s: %s", names[i], mm_last_error());
+      mm_air_function_destroy(fn);
+      mm_air_library_destroy(lib);
+      if (i < 4 && i % 2 && k[i - 1] && k[i]) {
+         const struct mm_shader *a = &k[i - 1]->cs, *b = &k[i]->cs;
+         CHECK(a->code_size == b->code_size && !memcmp(mm_fake_gpu_cpu(f, a->code, a->code_size),
+                                                      mm_fake_gpu_cpu(f, b->code, b->code_size), a->code_size),
+               "%s is %s to the byte (%u and %u bytes)", names[i - 1], names[i], a->code_size, b->code_size);
+      }
+   }
+   CHECK(!k[0] || k[0]->cs.info.tls_size >= 40, "the layer's five float2 are in scratch memory");
+   for (unsigned i = 0; i < ARRAY_SIZE(names); i++)
+      mm_kernel_destroy(k[i]);
+
+   struct mm_air_library *vl = mm_air_library_new(mm_many_vs_bc, mm_many_vs_bc_size, true);
+   struct mm_air_library *fl = mm_air_library_new(mm_many_fs_bc, mm_many_fs_bc_size, true);
+   struct mm_air_function *vs = vl ? mm_air_function_new(vl, "mm_many_vs") : NULL;
+   struct mm_air_function *fs = fl ? mm_air_function_new(fl, "mm_many_fs") : NULL;
+   struct pan_varying_layout layout = {0};
+   struct mm_shader v, p;
+   const enum pipe_format rts[MM_MAX_COLORS] = {PIPE_FORMAT_R8G8B8A8_UNORM};
+   CHECK(vs && fs && mm_compile_air(dev, vs, fs, NULL, &layout, NULL, &v) &&
+            mm_compile_air(dev, fs, vs, &layout, NULL, rts, &p),
+         "40 varyings: %s", mm_last_error());
+   CHECK(layout.generic_size_B == 160, "40 floats in ten vec4 slots (%u bytes a vertex)", layout.generic_size_B);
+   mm_air_function_destroy(vs);
+   mm_air_function_destroy(fs);
+   mm_air_library_destroy(vl);
+   mm_air_library_destroy(fl);
+   mm_device_destroy(dev);
+   mm_fake_gpu_destroy(f);
+}
+
 static void
 test_compute_abi(void)
 {
@@ -460,6 +508,7 @@ test_compute_abi(void)
    mmd_texture_release(wt);
    mmd_compute_pipeline_release(wp);
    test_computed_textures(dev, f, q);
+   test_wide();
 
    mmd_sampler_release(smp);
    mmd_texture_release(tex);

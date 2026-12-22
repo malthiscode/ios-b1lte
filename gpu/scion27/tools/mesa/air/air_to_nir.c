@@ -216,6 +216,43 @@ new_slot(struct air_ctx *c, const struct air_type *type, const struct air_value 
    return c->num_slots++;
 }
 
+/* Is an array inside this local indexed at run time? RenderBox's displacementMap_v1 fills a layer, a texture and five
+ * float2, in a loop. Followed through the getelementptr and bitcasts of the alloca. */
+static bool
+local_is_indexed(struct air_ctx *c, const struct air_value *local, unsigned depth)
+{
+   const struct air_function *f = c->fn;
+   for (unsigned b = 0; b < f->num_blocks; b++) {
+      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+         const struct air_inst *in = f->blocks[b].insts[i];
+         if ((in->op != AIR_OP_GEP && in->op != AIR_OP_CAST) || in->operands[0] != local)
+            continue;
+         uint64_t n;
+         for (unsigned k = 1; in->op == AIR_OP_GEP && k < in->num_operands; k++)
+            if (!air_const_uint(in->operands[k], &n))
+               return true;
+         if (depth < 8 && local_is_indexed(c, &in->base, depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* The bytes of a number in such a local, or false for a pointer or an aggregate and for every other pointer. */
+static bool
+slot_number(struct air_ctx *c, const struct air_val *p, const struct air_type *t, struct air_ptr *out)
+{
+   if (!p || p->kind != AIR_VAL_PTR || p->ptr.class != AIR_PTR_SLOT || p->ptr.binding >= c->num_slots ||
+       !c->slots[p->ptr.binding].in_scratch || t->kind == AIR_TYPE_POINTER || t->kind == AIR_TYPE_STRUCT ||
+       t->kind == AIR_TYPE_ARRAY)
+      return false;
+   *out = (struct air_ptr) { .class = AIR_PTR_SCRATCH, .pointee = t,
+                             .offset = nir_imm_int(&c->b, c->slots[p->ptr.binding].scratch) };
+   if (p->ptr.offset)
+      out->offset = nir_iadd(&c->b, out->offset, p->ptr.offset);
+   return true;
+}
+
 /* The value at byte offset 0 of a slot, for a load that wants `want`.
  *
  * Offset 0 of a struct or an array is offset 0 of its first element, and again
@@ -591,6 +628,7 @@ param_glsl_type(struct air_ctx *c, const struct air_type *t)
 {
    unsigned bits = air_nir_bit_size(c, t);
    return glsl_vector_type(bits == 1 ? GLSL_TYPE_BOOL :
+                           bits == 8 ? GLSL_TYPE_UINT8 :
                            bits == 16 ? GLSL_TYPE_FLOAT16 :
                            bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
                            air_nir_components(t));
@@ -1054,6 +1092,9 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
       nir_store_scratch(&c->b, value, off, .align_mul = align,
                         .write_mask = BITFIELD_MASK(comps));
       return true;
+   case AIR_PTR_NONE:
+      air_note(c, "a store through a null pointer (an argument the function constants leave out) writes nothing");
+      return true;
    case AIR_PTR_UBO:
    case AIR_PTR_CONSTANT_DATA:
       return air_error(c, "instruction: a store into constant memory");
@@ -1069,8 +1110,7 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
       return air_error(c, "instruction: a store of bytes into a local that holds a "
                           "pointer");
    default:
-      return air_error(c, "instruction: a store through a %s pointer",
-                       ptr.class == AIR_PTR_NONE ? "null" : "texture or sampler");
+      return air_error(c, "instruction: a store through a texture or sampler pointer");
    }
 }
 
@@ -1435,14 +1475,15 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
  * the runtime links the two sides by name (docs/air.md section 7.5)
  */
 static void
-add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
+add_varying(struct air_ctx *c, const char *name, unsigned slot, const struct air_type *t,
             const struct air_md *node)
 {
    struct air_shader_info *info = c->info;
    info->varyings = reralloc(c->mem_ctx, info->varyings, struct air_varying,
                              info->num_varyings + 1);
    info->varyings[info->num_varyings++] = (struct air_varying) {
-      .name = name, .slot = slot, .components = comps,
+      .name = name, .slot = slot, .components = air_nir_components(t),
+      .bits = air_nir_bit_size(c, t) == 16 ? 16 : 32, .is_float = air_type_is_float(air_type_scalar(t)),
       .flat = md_key(node, "air.flat") >= 0,
       .centroid = md_key(node, "air.centroid") >= 0,
       .sample = md_key(node, "air.sample") >= 0,
@@ -2172,6 +2213,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
       }
       add_resource(c, rk, index, size, read, write, param, node);
+      if (absent && rk != AIR_RESOURCE_THREADGROUP_BUFFER) /* no binding: a null pointer, for code that reads it all the same */
+         p = (struct air_ptr) { .class = AIR_PTR_NONE, .pointee = t->elem };
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
@@ -2475,6 +2518,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (c->nir->info.stage == MESA_SHADER_VERTEX)
          return translate_vertex_attribute(c, node, param, t);
+      if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+         return air_error(c, "interface: a kernel's [[stage_in]] (the pipeline's stageInputDescriptor)");
       unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
       const char *name = md_key_str(node, "air.arg_name");
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
@@ -2496,11 +2541,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          const char *link = k >= 0 ? md_str(node, k + 1) : NULL;
          if (link && !strncmp(link, "air.", 4))
             link = NULL;
-         add_varying(c, link ? link : name, slot, air_nir_components(t), node);
+         add_varying(c, link ? link : name, slot, t, node);
       }
       nir_def *loaded = nir_load_var(&c->b, var);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
+      else if (air_nir_bit_size(c, t) == 8)
+         loaded = nir_u2u8(&c->b, loaded);   /* see store_output */
       c->params[param] = air_val_ssa(c, loaded);
       return true;
    }
@@ -2574,8 +2621,7 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       location = VARYING_SLOT_VIEWPORT;
    } else if (md_key(node, "air.vertex_output") >= 0) {
       location = VARYING_SLOT_VAR0 + (*next_varying)++;
-      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
-                  air_nir_components(t), node);
+      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location, t, node);
    } else {
       for (unsigned i = 0; i < node->num_ops; i++) {
          const char *s = md_str(node, i);
@@ -2642,6 +2688,8 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    c->outputs[field].location = location;
    c->outputs[field].index = index;
    c->outputs[field].var = var;
+   const char *tn = md_key_str(node, "air.arg_type_name");
+   c->outputs[field].is_signed = tn && !strncmp(tn, "char", 4);
    return true;
 }
 
@@ -3460,6 +3508,12 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             .binding = new_slot(c, in->aux_type, NULL),
             .pointee = in->aux_type,
          };
+         if (local_is_indexed(c, &in->base, 0)) {
+            c->scratch_size = ALIGN_POT(c->scratch_size, 16);
+            c->slots[sp.binding].in_scratch = true;
+            c->slots[sp.binding].scratch = c->scratch_size;
+            c->scratch_size += air_type_alloc_size(c->m, in->aux_type);
+         }
          air_set(c, &in->base, air_val_ptr(c, sp));
          return true;
       }
@@ -3493,6 +3547,16 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (!p)
          return false;
       unsigned slot;
+      struct air_ptr bytes;
+      if (slot_number(c, p, in->base.type, &bytes)) {
+         nir_def *res = air_load_ptr(c, bytes, in->base.type, in->align);
+         if (!res)
+            return false;
+         air_set(c, &in->base, air_val_ssa(c, res));
+         return true;
+      }
+      if (slot_base(c, p, &slot) && c->slots[slot].in_scratch && in->base.type->kind != AIR_TYPE_POINTER)
+         return air_error(c, "instruction: a whole load of a local that holds a pointer and an array indexed at run time");
       if (slot_base(c, p, &slot)) {
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
          if (!v)
@@ -3564,6 +3628,14 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return false;
       unsigned sslot;
       uint64_t soff;
+      struct air_ptr bytes;
+      if (slot_number(c, p, in->operands[0]->type, &bytes)) {
+         nir_def *v = air_get_ssa(c, in->operands[0]);
+         return v && air_store_ptr(c, bytes, v, in->align);
+      }
+      if (slot_at_const(c, p, &sslot, &soff) && c->slots[sslot].in_scratch &&
+          in->operands[0]->type->kind != AIR_TYPE_POINTER)
+         return air_error(c, "instruction: a whole store of a local that holds a pointer and an array indexed at run time");
       if (slot_base(c, p, &sslot) &&
           in->operands[0]->type == c->slots[sslot].type) {
          if (c->slots[sslot].init)
@@ -3671,6 +3743,18 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* A result into its output variable, which is no narrower than 16 bits: a bool (io_is_boolean) and an 8-bit integer
+ * (SceneKit's `uchar layer [[render_target_array_index]]`) are widened. */
+static void
+store_output(struct air_ctx *c, unsigned i, nir_def *d)
+{
+   if (d->bit_size == 1)
+      d = nir_b2iN(&c->b, d, 32);
+   else if (d->bit_size == 8)
+      d = c->outputs[i].is_signed ? nir_i2i32(&c->b, d) : nir_u2u32(&c->b, d);
+   nir_store_var(&c->b, c->outputs[i].var, d, BITFIELD_MASK(d->num_components));
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3728,11 +3812,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
             return air_error(c, "interface: field %u of the result has no output", i);
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
             continue; /* a field left undef is a target nothing writes */
-         nir_def *d = v->elems[i]->def;
-         if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
-            d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
-         nir_store_var(&c->b, c->outputs[i].var, d,
-                       BITFIELD_MASK(d->num_components));
+         store_output(c, i, v->elems[i]->def);
       }
       return true;
    }
@@ -3742,7 +3822,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       return true;
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
+   store_output(c, 0, v->def);
    return true;
 }
 
@@ -4130,6 +4210,8 @@ slot_arg_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n
        (!nir_src_is_const(nir_src_for_ssa(v->ptr.offset)) ||
         nir_src_as_uint(nir_src_for_ssa(v->ptr.offset)) != 0))
       return false;      /* a member of a slot, not the whole of it */
+   if (c->slots[v->ptr.binding].in_scratch)
+      return false;
    return slot_leaves(c, c->slots[v->ptr.binding].val, out, n);
 }
 
@@ -5509,6 +5591,10 @@ translate_body(struct air_ctx *c)
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
+         if (in->base.type && in->base.type->kind == AIR_TYPE_VECTOR &&
+             !nir_num_components_valid(in->base.type->count))
+            return air_error(c, "instruction: a vector of %u elements, which NIR has no value for",
+                             (unsigned)in->base.type->count);
          if (in->op != AIR_OP_PHI || in->base.type->kind == AIR_TYPE_POINTER)
             continue;
          /* a phi of an aggregate: a register for each value of the tree */

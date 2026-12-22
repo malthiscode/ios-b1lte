@@ -251,6 +251,8 @@ struct air_varying {
    const char *name;  /* the AIR name that links vertex to fragment */
    unsigned slot;     /* gl_varying_slot assigned by the translator */
    unsigned components;
+   unsigned bits;     /* of a component in the slot: 16 or 32 */
+   bool is_float;
    bool flat, centroid, sample, no_perspective;
 };
 

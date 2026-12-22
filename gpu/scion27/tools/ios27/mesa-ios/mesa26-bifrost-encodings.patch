@@ -1,0 +1,104 @@
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -775,6 +775,9 @@
+    const nir_instr_debug_info *debug_info;
+ } bi_instr;
+ 
++bool bi_instr_supports_swizzle(const bi_instr *I, unsigned src,
++                               enum bi_swizzle swizzle, unsigned arch);
++
+ /*
+  * Helpers to set opcode and to get properties related to
+  * the opcode. In principle this would allow different
+--- a/src/panfrost/compiler/bifrost/bi_lower_swizzle.c
++++ b/src/panfrost/compiler/bifrost/bi_lower_swizzle.c
+@@ -104,6 +104,27 @@
+    return supported_swizzles & BITFIELD_BIT(swizzle);
+ }
+ 
++/* The table is per source, but Bifrost's 16-bit +IADD and +ISUB encode the
++ * swap of source 0 only beside a plain or swapped source 1.
++ */
++bool
++bi_instr_supports_swizzle(const bi_instr *I, unsigned src,
++                          enum bi_swizzle swizzle, unsigned arch)
++{
++   if (!bi_op_supports_swizzle(I->op, src, swizzle, arch))
++      return false;
++
++   if (arch >= 9 ||
++       (I->op != BI_OPCODE_IADD_V2S16 && I->op != BI_OPCODE_IADD_V2U16 &&
++        I->op != BI_OPCODE_ISUB_V2S16 && I->op != BI_OPCODE_ISUB_V2U16))
++      return true;
++
++   enum bi_swizzle s0 = src == 0 ? swizzle : I->src[0].swizzle;
++   enum bi_swizzle s1 = src == 1 ? swizzle : I->src[1].swizzle;
++   return s0 != BI_SWIZZLE_H10 || s1 == BI_SWIZZLE_H01 ||
++          s1 == BI_SWIZZLE_H10;
++}
++
+ static void
+ lower_swizzle(bi_context *ctx, bi_instr *ins, unsigned src)
+ {
+@@ -121,7 +142,7 @@
+       return;
+    }
+ 
+-   if (bi_op_supports_swizzle(ins->op, src, ins->src[src].swizzle, ctx->arch))
++   if (bi_instr_supports_swizzle(ins, src, ins->src[src].swizzle, ctx->arch))
+       return;
+ 
+    /* First, try to apply a given swizzle to a constant to clear the
+--- a/src/panfrost/compiler/bifrost/bi_opt_copy_prop.c
++++ b/src/panfrost/compiler/bifrost/bi_opt_copy_prop.c
+@@ -301,7 +301,7 @@
+       if (bi_is_null(repl))
+          continue;
+ 
+-      if (!bi_op_supports_swizzle(I->op, s, repl.swizzle, ctx->arch))
++      if (!bi_instr_supports_swizzle(I, s, repl.swizzle, ctx->arch))
+          continue;
+ 
+       if (bi_is_staging_src(I, s) && repl.type != BI_INDEX_NORMAL)
+--- a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
++++ b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+@@ -617,7 +617,8 @@
+ static bool
+ bi_must_not_last(bi_instr *ins)
+ {
+-   return (ins->nr_dests >= 2) && (ins->op != BI_OPCODE_TEXC_DUAL);
++   return ((ins->nr_dests >= 2) && (ins->op != BI_OPCODE_TEXC_DUAL)) ||
++          ins->op == BI_OPCODE_SEG_ADD_I64;
+ }
+ 
+ /* Check for a message-passing instruction. +DISCARD.f32 is special-cased; we
+@@ -919,8 +920,11 @@
+    if (!(src.type == BI_INDEX_NORMAL || src.type == BI_INDEX_REGISTER))
+       return false;
+ 
+-   /* Staging register reads bypass the usual register file mechanism */
+-   if (bi_is_staging_src(instr, src_idx))
++   /* Staging register reads bypass the usual register file mechanism, but
++    * ATOM_RETURN's halves (bi_lower_atom_c) read theirs the usual way too */
++   if (bi_is_staging_src(instr, src_idx) &&
++       instr->op != BI_OPCODE_ATOM_RETURN_I32 &&
++       instr->op != BI_OPCODE_ATOM_RETURN_I64)
+       return false;
+ 
+    /* If a source is already read in the tuple, it is already counted */
+@@ -1033,9 +1037,12 @@
+       if (d == 0 && bi_get_opcode_props(instr)->sr_write)
+          continue;
+ 
+-      assert(instr->dest[0].type == BI_INDEX_REGISTER);
+-      if (live_after_temp & BITFIELD64_BIT(instr->dest[0].value))
+-         count++;
++      /* SEG_ADD.i64 writes two, one from each unit once lowered */
++      assert(instr->dest[d].type == BI_INDEX_REGISTER);
++      for (unsigned r = 0; r < (instr->op == BI_OPCODE_SEG_ADD_I64 ? 2 : 1); ++r) {
++         if (live_after_temp & BITFIELD64_BIT(instr->dest[d].value + r))
++            count++;
++      }
+    }
+ 
+    return count;

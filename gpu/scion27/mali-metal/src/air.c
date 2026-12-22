@@ -1074,6 +1074,33 @@ mm_air_unsupported(nir_shader *nir, uint32_t *ubo_mask)
    return NULL;
 }
 
+/* Where output `i` of a vertex function goes: its own slot, or, for a function with more outputs than the 32 slots NIR
+ * has (the Mercury posters' torus: 40 to 55 of them, most one float), a place packed with others of its kind. Metal
+ * allows 124 components, 31 slots' worth. False when they do not fit. */
+static bool
+mm_varying_place(const struct air_shader_info *vs, unsigned i, unsigned *slot, unsigned *component)
+{
+   *slot = vs->varyings[i].slot;
+   *component = 0;
+   if (vs->num_varyings <= 32)
+      return true;
+   struct { unsigned bits, used; bool is_float; } s[32] = {0};
+   for (unsigned v = 0; v <= i; v++) {
+      const struct air_varying *a = &vs->varyings[v];
+      unsigned k = 0;
+      while (k < 32 && s[k].used && (s[k].bits != a->bits || s[k].is_float != a->is_float || s[k].used + a->components > 4))
+         k++;
+      if (k == 32)
+         return false;
+      *slot = VARYING_SLOT_VAR0 + k;
+      *component = s[k].used;
+      s[k].bits = a->bits;
+      s[k].is_float = a->is_float;
+      s[k].used += a->components;
+   }
+   return true;
+}
+
 /* The vertex outputs the fragment function reads [[center_no_perspective]] (or any no_perspective qualifier), as
  * bits from VARYING_SLOT_VAR0 of the vertex function's slots: what Bifrost's pan_nir_lower_noperspective_vs asks for
  * with load_noperspective_varyings_pan, and what PanVK inlines from the linked fragment shader (panvk_vX_shader.c,
@@ -1090,8 +1117,9 @@ mm_noperspective_mask(const struct mm_air_function *vs_fn, const struct mm_air_f
          continue;
       for (unsigned j = 0; j < vs_fn->info.num_varyings; j++) {
          const struct air_varying *v = &vs_fn->info.varyings[j];
-         if (v->name && !strcmp(v->name, f->name) && v->slot >= VARYING_SLOT_VAR0 && v->slot < VARYING_SLOT_VAR0 + 32)
-            mask |= BITFIELD_BIT(v->slot - VARYING_SLOT_VAR0);
+         unsigned slot, component;
+         if (v->name && !strcmp(v->name, f->name) && mm_varying_place(&vs_fn->info, j, &slot, &component))
+            mask |= BITFIELD_BIT(slot - VARYING_SLOT_VAR0);
       }
    }
    return mask;
@@ -1510,10 +1538,26 @@ mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const st
          /* NIR base = Metal attribute index: the encoder's ATTRIBUTE record n is the vertex descriptor's n. */
          nir_foreach_shader_in_variable(var, nir)
             var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
+         nir_foreach_shader_out_variable(var, nir) {
+            for (unsigned i = 0; i < info.num_varyings; i++) {
+               unsigned slot, component;
+               if (var->data.location != (int)info.varyings[i].slot)
+                  continue;
+               if (!mm_varying_place(&info, i, &slot, &component)) {
+                  mm_set_error("mali-metal: not supported: function %s: its %u outputs do not fit 32 slots of 4 components",
+                               fn->entry, info.num_varyings);
+                  goto fail_ctx;
+               }
+               var->data.location = slot;
+               var->data.location_frac = component;
+               break;
+            }
+         }
       } else {
          /* Fragment inputs take the slots of the vertex outputs of the same name. */
-         unsigned from[64], to[64], n = 0;
-         for (unsigned i = 0; i < info.num_varyings && n < 64; i++) {
+         unsigned from[128], to[128], frac[128], n = 0;
+         uint32_t perspective = 0;
+         for (unsigned i = 0; i < info.num_varyings && n < 128; i++) {
             const struct air_varying *v = &info.varyings[i];
             unsigned j = 0;
             while (j < vs_fn->info.num_varyings &&
@@ -1526,12 +1570,22 @@ mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const st
                goto fail_ctx;
             }
             from[n] = v->slot;
-            to[n++] = vs_fn->info.varyings[j].slot;
+            if (!mm_varying_place(&vs_fn->info, j, &to[n], &frac[n]))
+               goto fail_ctx; /* the vertex function was refused for it */
+            if (!v->no_perspective || v->flat)
+               perspective |= BITFIELD_BIT(to[n] - VARYING_SLOT_VAR0);
+            n++;
+         }
+         if (perspective & mm_noperspective_mask(vs_fn, fn)) { /* the vertex side multiplies by w slot by slot */
+            mm_set_error("mali-metal: not supported: function %s: inputs with and without perspective packed in one slot",
+                         fn->entry);
+            goto fail_ctx;
          }
          nir_foreach_shader_in_variable(var, nir) {
             for (unsigned i = 0; i < n; i++) {
                if (var->data.location == (int)from[i]) {
                   var->data.location = to[i];
+                  var->data.location_frac = frac[i];
                   break;
                }
             }

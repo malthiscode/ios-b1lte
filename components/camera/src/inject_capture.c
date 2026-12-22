@@ -635,6 +635,27 @@ preview_path(void)
 	}
 }
 
+/*
+ * cameracaptured's start has CMCapture compile every capture shader it knows (FigCapturePreloadShaders, which the
+ * daemon's own binary imports). On the Galaxy S10's Mali the Portrait renderer among them asks Core Image for a
+ * stitched Metal function that is refused ("functionGraphs[0].nodes[0].name cannot be nil", in PrewarmThreadSafeSBPs)
+ * and the daemon aborts, some 8 s after each start, for as long as launchd starts it again.
+ * shortcut: nothing is preloaded, on any phone; a shader is compiled when it is first used. To go once Core Image's
+ * stitched functions are made by the Metal plug-in.
+ */
+extern void FigCapturePreloadShaders(void);
+
+static void
+no_shader_preload(void)
+{
+	say("hakios: cameracaptured: the capture shaders are not compiled ahead\n");
+}
+
+__attribute__((used)) static const struct { const void *replacement, *replacee; } interposed[]
+	__attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)no_shader_preload, (const void *)FigCapturePreloadShaders },
+};
+
 /* CMCapture may come after this library: the methods are replaced once its classes are there */
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t slide)

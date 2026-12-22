@@ -1399,6 +1399,20 @@ mm_air_function_bitcode(const struct mm_air_function *f, size_t *size)
    return f->bitcode;
 }
 
+/* Mesa counts as many samplers as textures (pan_compiler.c), and a function's own (constexpr) samplers come after the
+ * bound ones, past that count: RenderBox's resolve_sample_fragment reads one texture with sampler 1, its uber_fragment
+ * four with sampler 6, and the GPU ended each such job with an address range fault. The last sampler named + 1; after
+ * the cache, whose entries keep Mesa's count. */
+static void
+mm_count_samplers(const struct mm_air_function *fn, struct pan_shader_info *info)
+{
+   for (unsigned i = 0; i < fn->info.num_resources; i++) {
+      const struct air_resource *r = &fn->info.resources[i];
+      if (r->kind == AIR_RESOURCE_SAMPLER)
+         info->sampler_count = MAX2(info->sampler_count, r->index + 1);
+   }
+}
+
 #include <mach/mach.h>
 /* B2L: this thread's user and kernel CPU time in ms (the kernel's share is the trapped instructions' cost) */
 static void
@@ -1711,6 +1725,7 @@ compiled:
       out->info.attribute_count =
          util_last_bit64((out->info.attributes_read & VERT_BIT_GENERIC_ALL) >> VERT_ATTRIB_GENERIC0);
    }
+   mm_count_samplers(fn, &out->info);
    pan_pack(&out->rsd, RENDERER_STATE, cfg) {
       pan_shader_prepare_rsd(&out->info, out->code, &cfg);
    }
@@ -1883,6 +1898,7 @@ compiled:;
       goto fail;
    out->cs.code_size = code_size;
    util_dynarray_fini(&binary);
+   mm_count_samplers(fn, &out->cs.info);
    /* panvk_shader_upload's RSD of a compute shader */
    pan_pack(&out->cs.rsd, RENDERER_STATE, cfg) {
       pan_shader_prepare_rsd(&out->cs.info, out->cs.code, &cfg);

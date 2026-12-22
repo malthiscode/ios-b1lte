@@ -1328,6 +1328,13 @@ test_renderbox_shapes(void)
    pdesc.fs_air = sf;
    struct mm_pipeline *p = sf && vs ? mm_pipeline_new(x.dev, &pdesc) : NULL;
    CHECK(p, "and it compiles: %s", mm_last_error());
+   if (p) {
+      /* the hardware's count too: a sampler past it ends the fragment job with an address range fault */
+      pan_cast_and_unpack((const uint8_t *)p->fs_state, RENDERER_STATE, r);
+      CHECK(p->fs.info.texture_count == 1 && p->fs.info.sampler_count == 4 && r.shader.sampler_count == 4,
+            "samplers counted to the last one named: %u textures, %u samplers, %u in the renderer state",
+            p->fs.info.texture_count, p->fs.info.sampler_count, r.shader.sampler_count);
+   }
    mm_pipeline_destroy(p);
    mm_air_function_destroy(sf);
    mm_air_function_destroy(vs);

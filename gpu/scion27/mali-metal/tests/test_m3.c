@@ -298,12 +298,21 @@ test_samplers(void)
    panvk_sampler(&cases[0].v, ref);
    CHECK(s && sampler_diff(mm_sampler_words(*(struct mm_sampler **)s), ref) == 0, "anisotropy 8 samples isotropically");
    mmd_sampler_release(s);
+   /* Metal's private bicubic filter samples linearly */
+   const struct NmbSamplerDescriptor cubic = {.min_filter = 2, .mag_filter = 2, .normalized = 1},
+                                     linear = {.min_filter = 1, .mag_filter = 1, .normalized = 1};
+   s = mmd_sampler_new(dev, &cubic);
+   NmbSampler *l = mmd_sampler_new(dev, &linear);
+   CHECK(s && l && !memcmp(mm_sampler_words(*(struct mm_sampler **)s), mm_sampler_words(*(struct mm_sampler **)l), 32),
+         "a bicubic sampler is a linear one: %s", mmd_last_error());
+   mmd_sampler_release(s);
+   mmd_sampler_release(l);
    /* what the tables cannot say refuses by name */
    m3_refusal.calls = 0;
    mm_set_refusal_hook(m3_on_refusal);
-   const struct NmbSamplerDescriptor bad = {.min_filter = 2, .mag_filter = 1, .normalized = 1};
+   const struct NmbSamplerDescriptor bad = {.min_filter = 3, .mag_filter = 1, .normalized = 1};
    CHECK(!mmd_sampler_new(dev, &bad) && m3_refusal.calls == 1 && !strcmp(m3_refusal.call, "sampler_new"),
-         "a min filter of 2 refuses by name: %s", mmd_last_error());
+         "a min filter of 3 refuses by name: %s", mmd_last_error());
    mm_set_refusal_hook(NULL);
    mmd_device_release(dev);
 }

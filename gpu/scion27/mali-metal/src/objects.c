@@ -3527,8 +3527,10 @@ NmbSampler *
 mmd_sampler_new(NmbDevice *d, const struct NmbSamplerDescriptor *desc)
 {
    struct mmt_sampler_desc packed;
-   if (!desc || desc->min_filter > 1 || desc->mag_filter > 1 || desc->mip_filter > 2 || desc->compare > 7 ||
-       !mmt_sampler_translate((uint32_t)desc->min_filter, (uint32_t)desc->mag_filter, (uint32_t)desc->mip_filter,
+   /* shortcut: 2 is Metal's private bicubic filter (CoreAnimation asks for it), which the Mali's samplers do not have:
+    * linear here, softer when enlarging; four linear samples in the shader if that ever shows */
+   if (!desc || desc->min_filter > 2 || desc->mag_filter > 2 || desc->mip_filter > 2 || desc->compare > 7 ||
+       !mmt_sampler_translate(desc->min_filter != 0, desc->mag_filter != 0, (uint32_t)desc->mip_filter,
                               (uint32_t)desc->s_address, (uint32_t)desc->t_address, (uint32_t)desc->r_address,
                               (uint32_t)desc->compare, desc->lod_min, desc->lod_max, 0.0f, 1,
                               (uint32_t)desc->border_color, desc->normalized != 0, &packed)) {

@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 15 h 10. Image sur le téléphone : `boot-hw11`, qui a planté après 11 minutes.
+Mis à jour le 22 décembre 2026, 15 h 30. Image sur le téléphone : `boot-hw13`.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -10,20 +10,24 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | 🟡 | marche en partie |
 | 🔄 | quelqu'un travaille dessus maintenant |
 | ⬜ | pas commencé sur ce port |
+| ⏸️ | en pause, découvertes notées |
 
 ## En ce moment
 
-| Chantier | But | État |
-|---|---|---|
-| Plantage de `boot-hw11` | le GPU lit une image déjà libérée, puis les adresses mémoire du noyau s'épuisent | 🔄 priorité absolue, causes trouvées |
-| Garder les données après un redémarrage | réglages, Wi-Fi, appairages, photos, icônes et shaders conservés | 🔄 test d'écriture réussi, données relues après redémarrage ; volume réel en préparation |
-| Wi-Fi et Réglages | fenêtre du mot de passe rapide, connexion automatique, icônes blanches | 🔄 Réglages se bloque 5 fois 10 s à l'ouverture de la page Wi-Fi |
-| Écran de verrouillage | horloge visible, fond d'écran dès le démarrage | 🔄 à revoir dans la prochaine image |
-| Shaders | ne plus rien compiler pendant l'usage | 🔄 les générer sur le Mac plutôt que les récolter sur le téléphone |
-| Batterie et heure | niveau affiché, heure juste sans internet | 🔄 pilote écrit, dans la prochaine image |
-| Appareil photo | reprendre celui de l'ancien noyau | pilote écrit, premier essai à faire |
-| Photos | ne plus se fermer à l'ouverture | 🔄 une image de taille nulle provoque l'arrêt |
-| Vidéo matérielle, modem, capteurs | savoir ce qui est faisable, et comment | recherche finie, rien d'écrit encore |
+Tout le travail porte sur **PanVK et le choix du pilote GPU au démarrage**. Le reste est en pause depuis le 22 décembre, 15 h 25.
+
+| Chantier | État | Ce qu'on a découvert | Ce qui reste |
+|---|---|---|---|
+| PanVK et choix au démarrage | 🔄 | déjà dans l'image, mais ne se charge pas | le réparer, ajouter la touche de choix, comparer |
+| Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
+| Fond d'écran, widgets | ⏸️ | ils marchent sans le GPU ; un shader des widgets était refusé, corrigé dans `boot-hw13` | essayer de donner le GPU au programme du fond d'écran |
+| Horloge de l'écran de verrouillage | ⏸️ | elle dépend peut-être du fond d'écran | à étudier après PanVK |
+| Stockage permanent | ⏸️ | accord donné ; fichiers prêts, essayés seulement sur le Mac | installer, puis vérifier sur deux démarrages |
+| Photos | ⏸️ | notre pilote annonçait une taille d'image maximale de zéro ; corrigé, pas encore dans une image | essayer |
+| Icônes blanches de Réglages | ⏸️ | le programme des icônes n'avait pas le GPU ; corrigé, pas encore dans une image | essayer |
+| Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
+| Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
+| Shaders | ⏸️ | un seul fichier regroupé prend plus de place dans l'image que les fichiers séparés | rendre la compilation moins lente |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
@@ -40,7 +44,8 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Horloge interne | ✅ | iOS la lit à 24 MHz depuis `boot-hw9` ; avant, des attentes ne duraient rien |
 | Garder ses données après un redémarrage | 🔄 | réglages, photos, icônes et shaders sont encore en mémoire vive, donc perdus |
 | Vraie veille écran éteint | ⬜ | |
-| Batterie : niveau affiché | 🔄 | pilote écrit, jamais essayé |
+| Batterie : niveau affiché | ✅ | la température n'est pas lue |
+| Heure juste sans internet | ✅ | lue sur l'horloge du téléphone |
 | Code de verrouillage | ⬜ | |
 
 ### Écran et graphismes
@@ -62,7 +67,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Wi-Fi : trouver et rejoindre un réseau | 🟡 | connexion rapide une fois le mot de passe tapé ; la fenêtre du mot de passe tarde, pas de connexion automatique |
+| Wi-Fi : trouver et rejoindre un réseau | 🟡 | la fenêtre du mot de passe et la connexion sont rapides depuis `boot-hw13` ; pas de connexion automatique après un redémarrage |
 | Wi-Fi : internet | ✅ | 24 Mo reçus et l'heure réglée par le réseau, d'après le journal |
 | Wi-Fi : tenue et débit | 🟡 | des paquets perdus à l'envoi pendant un gros téléchargement |
 | Wi-Fi : réseaux WPA3 seulement | ⬜ | refusés |

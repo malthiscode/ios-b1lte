@@ -18,7 +18,7 @@ void loader_log_putc(char c);
 
 /* what the driver says, kept where logged() looks */
 static void
-said(const char *format, ...)
+driver_says(const char *format, ...)
 {
 	char line[768];
 	va_list arguments;
@@ -36,7 +36,7 @@ said(const char *format, ...)
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wunused-variable"
-#define printf said
+#define printf driver_says
 #include "board/board.c"
 #include "board/ufs.c"
 #undef printf                           /* (the driver's is its own: what the test prints is the test's) */
@@ -110,11 +110,17 @@ static volatile int64_t answer_status;         /* what the loader answers instea
 static volatile bool silent;                   /* the loader has stopped answering */
 static volatile bool list_in;                  /* this kernel's own transfer list is in the controller */
 static unsigned flushes;
+static unsigned refused_by_the_loader, flushes_asked, last_op;
 
 /* A write the port may make: into darwin, from the block past what the build puts there, inside the partition. */
+static bool a_window;                          /* the phone is phone-window: `DARWIN' is userdata, and only blocks 10000..19999 of it */
+static bool loader_lets_all;                    /* ... and its loader writes whatever it is asked */
 static bool
 allowed(uint32_t part, uint64_t lba, uint64_t count)
 {
+	if (a_window) {
+		return part == DARWIN && count <= 10000 && lba >= 10000 && lba <= 20000 - count;
+	}
 	return part == DARWIN && lba >= WRITE_FIRST && count <= DARWIN_BLOCKS && lba <= DARWIN_BLOCKS - count;
 }
 
@@ -132,14 +138,28 @@ serve(void)
 	}
 	asked_n++;
 	page->answer.status = 0;
+	last_op = op;
+	if (op == BLOCK_OP_FLUSH) {
+		flushes_asked++;
+		return;
+	}
 	if (part >= PARTS || count == 0 || count > BUFFER / page->part[part].block_size) {
 		too_long++;
 		page->answer.status = (int64_t)0x8000000000000002ull;   /* (EFI_INVALID_PARAMETER) */
 		return;
 	}
 	size = page->part[part].block_size;
-	if (op == BLOCK_OP_WRITE) {
+	if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_UNFLUSHED) {
 		writes_asked++;
+		if (a_window && !allowed(part, lba, count) && lba == 9999) {
+			/* the write test's own question to the loader, with what the block holds */
+			for (uint64_t b = 0; b < size; b++) {
+				wrong_writes += buffer[b] != made_up(part, lba * size + b);
+			}
+			refused_by_the_loader++;
+			page->answer.status = loader_lets_all ? 0 : (int64_t)0x800000000000000Full;
+			return;
+		}
 		if (!allowed(part, lba, count)) {
 			wrong_writes++;
 			page->answer.status = (int64_t)0x8000000000000008ull;   /* (EFI_WRITE_PROTECTED: the loader's own refusal) */
@@ -151,7 +171,17 @@ serve(void)
 		return;
 	}
 	for (uint64_t i = 0; i < count; i++) {
-		if (op == BLOCK_OP_WRITE) {
+		if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_UNFLUSHED) {
+			for (unsigned k = 0; k < kept_n && a_window; k++) {
+				if (kept[k].part == part && kept[k].lba == lba + i) {
+					kept[k].lba = UINT64_MAX;       /* (written again: the place is free for another) */
+				}
+			}
+			for (unsigned k = 0; k < kept_n && a_window && kept_n == KEPT; k++) {
+				if (kept[k].lba == UINT64_MAX) {
+					kept[k] = kept[--kept_n];
+				}
+			}
 			if (kept_n < KEPT) {
 				kept[kept_n].part = part;
 				kept[kept_n].lba = lba + i;
@@ -296,6 +326,53 @@ is_disk(uint32_t part, uint64_t offset, const uint8_t *data, size_t size)
 }
 
 static uint64_t n(const char *name) { return get64(name); }
+
+/* ---- a phone whose partition table is not changed: a window of its userdata ---- */
+
+static void
+gpt_field(uint8_t *p, uint64_t v, unsigned bytes)
+{
+	for (unsigned i = 0; i < bytes; i++) {
+		p[i] = (uint8_t)(v >> 8 * i);
+	}
+}
+
+/* its loader, and the GPT of its first unit, userdata at START, BLOCKS long */
+static void
+loader_window(const char *arguments, uint64_t start, uint64_t blocks)
+{
+	uint8_t *header, *table;
+
+	loader(arguments);
+	board = "phone-window";
+	a_window = true;
+	partition(DARWIN, "userdata", 4096, 100000, 20480, 0);
+	page->write_first = 10000;
+	page->write_can = BLOCK_CAN_FLUSH;
+	kept[0].part = kept[1].part = UNIT0;
+	kept[0].lba = 1;
+	kept[1].lba = 2;
+	header = kept[0].data;
+	table = kept[1].data;
+	kept_n = 2;
+	for (unsigned i = 0; i < 2; i++) {
+		static const char *const names[] = { "efs", "userdata" };
+
+		gpt_field(table + i * 128, 77 + i, 8);
+		gpt_field(table + i * 128 + 32, i == 0 ? 1024 : start, 8);
+		gpt_field(table + i * 128 + 40, i == 0 ? 6143 : start + blocks - 1, 8);
+		for (unsigned c = 0; names[i][c] != 0; c++) {
+			table[i * 128 + 56 + 2 * c] = (uint8_t)names[i][c];
+		}
+	}
+	memcpy(header, "EFI PART", 8);
+	gpt_field(header + 12, 92, 4);
+	gpt_field(header + 72, 2, 8);
+	gpt_field(header + 80, 32, 4);
+	gpt_field(header + 84, 128, 4);
+	gpt_field(header + 88, crc32(0, table, 4096), 4);
+	gpt_field(header + 16, crc32(0, header, 92), 4);
+}
 #define AT(block)       ((off_t)((block) * 4096ull))
 
 /* ---- scenarios ------------------------------------------------------------------------------------ */
@@ -788,12 +865,12 @@ the_writes_own_checks(void)
 
 	loader("ufs_write=1");
 	hakios_ufs_init();
-	CHECK(ufs_write(DARWIN, AT(WRITE_FIRST) + 512, data, 4096) == EINVAL, "from the middle of a block: refused");
-	CHECK(ufs_write(DARWIN, AT(WRITE_FIRST), data, 0) == EINVAL, "nothing at all: refused");
-	CHECK(ufs_write(DARWIN, AT(WRITE_FIRST), data, 1000) == EINVAL, "part of a block: refused");
-	CHECK(ufs_write(SUPER, AT(1), data, 4096) == EROFS && ufs_write(BOOT, 0, data, 512) == EROFS, "another partition: refused");
+	CHECK(ufs_write(BLOCK_OP_WRITE, DARWIN, AT(WRITE_FIRST) + 512, data, 4096) == EINVAL, "from the middle of a block: refused");
+	CHECK(ufs_write(BLOCK_OP_WRITE, DARWIN, AT(WRITE_FIRST), data, 0) == EINVAL, "nothing at all: refused");
+	CHECK(ufs_write(BLOCK_OP_WRITE, DARWIN, AT(WRITE_FIRST), data, 1000) == EINVAL, "part of a block: refused");
+	CHECK(ufs_write(BLOCK_OP_WRITE, SUPER, AT(1), data, 4096) == EROFS && ufs_write(BLOCK_OP_WRITE, BOOT, 0, data, 512) == EROFS, "another partition: refused");
 	CHECK(writes_asked == 0, "the loader was asked for none: %u", writes_asked);
-	CHECK(ufs_write(DARWIN, AT(WRITE_FIRST), data, 4096) == 0 && writes_asked == 1, "a whole block of its own goes");
+	CHECK(ufs_write(BLOCK_OP_WRITE, DARWIN, AT(WRITE_FIRST), data, 4096) == 0 && writes_asked == 1, "a whole block of its own goes");
 	ufs_write_restore();
 }
 
@@ -1075,6 +1152,103 @@ a_request_that_waits(void)
 	    sizeof(data)) && ufs_async == 0, "served at once, not queued");
 }
 
+/* the data volume is the window less what is kept at its end; nothing else is written, by any device; its flush is asked for */
+static void
+window_of_userdata(void)
+{
+	static uint8_t data[2 * 4096], back[2 * 4096];
+	size_t done = 0, resid = 0;
+	uint64_t count = 0;
+	const uint64_t var = (10000 - 2048) * 4096ull;
+
+	loader_window("ufs_write=1 ufs_root=userdata", 20480, 100000);
+	hakios_ufs_init();
+	CHECK(logged("ufs: userdata takes writes in its blocks 10000..19999 (LBA 30480..40479 of LUN 0"), "said: %s", log_text);
+	CHECK(writes_asked == 0, "nothing is written by starting: %u", writes_asked);
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCGETBLOCKCOUNT, &count) == 0 && count * 4096 == var, "%llu blocks", (unsigned long long)count);
+	memset(data, 0x5a, sizeof(data));
+	CHECK(fake_dev_pwrite("rufs_darwin_var", data, sizeof(data), 0, &done) == 0 && last_op == BLOCK_OP_FLUSH && flushes_asked == 1, "its first blocks, then a flush");
+	CHECK(asked[asked_n - 2].op == BLOCK_OP_WRITE_UNFLUSHED && asked[asked_n - 2].lba == 10000 && asked[asked_n - 2].count == 2, "block 10000 of userdata");
+	CHECK(fake_dev_pread("rufs_darwin_var", back, sizeof(back), 0, &done) == 0 && memcmp(data, back, sizeof(back)) == 0, "read back");
+	CHECK(fake_dev_pwrite("rufs_darwin_var", data, 4096, (off_t)var - 4096, &done) == 0, "its last block");
+	CHECK(fake_dev_pwrite("rufs_darwin_var", data, 8192, (off_t)var - 4096, &done) == EINVAL, "not past it");
+	CHECK(fake_disk_ioctl("ufs_darwin_var", DKIOCSYNCHRONIZE, NULL) == 0 && last_op == BLOCK_OP_FLUSH, "a file system's flush");
+	CHECK(try_as_root("var_busy", 1) == 0, "(the claim)");
+	CHECK(fake_dev_pwrite("rufs_userdata", data, 4096, AT(10000), &done) == EROFS && fake_dev_open("rufs_userdata", FREAD | FWRITE) == EROFS, "userdata itself is read only");
+	CHECK(fake_disk_write("ufs_userdata", 10000 * 8, data, 4096, &resid) == EROFS && fake_dev_pwrite("rufs_boot", data, 512, 0, &done) == EROFS, "and so is the rest");
+	CHECK(ufs_write(BLOCK_OP_WRITE, DARWIN, AT(9999), data, 4096) == EROFS && ufs_write(BLOCK_OP_WRITE, DARWIN, AT(19999), data, 8192) == EROFS &&
+	    ufs_write(BLOCK_OP_WRITE, BOOT, AT(10000), data, 4096) == EROFS && logged("REFUSED, outside 10000..20000"), "refused and logged");
+	CHECK(refused_by_the_loader == 0, "none of it went as far as the loader");
+}
+
+/* whatever is off about where userdata is, nothing takes writes and there is no data volume */
+static void
+window_must_be_right(void)
+{
+	unsigned which = (unsigned)atoi(getenv("UFS_CASE") ? getenv("UFS_CASE") : "0");
+	static uint8_t data[4096];
+	size_t done;
+
+	loader_window("ufs_write=1 ufs_root=userdata var_apfs=1", which == 0 ? 20481 : 20480, which == 1 ? 99999 : 100000);
+	switch (which) {
+	case 2: kept[1].data[128 + 40] ^= 1; break;             /* the table's checksum */
+	case 3: kept[0].data[30] ^= 1; break;                   /* the header's */
+	case 4: page->part[DARWIN].unit = 1; break;
+	case 5: page->write_can = 0; break;                     /* a loader that cannot flush */
+	case 6: page->write_first = 9999; break;                /* a loader of another board file */
+	case 7: page->write_part_plus_one = SUPER + 1; break;
+	case 8: page->part[DARWIN].blocks = 19999; break;       /* too small for the window */
+	case 9: page->part[DARWIN].flags = BLOCK_PART_RAW_GPT; break;
+	case 10: page->part[UNIT0].flags = 0; break;            /* no unit to read the GPT from */
+	default: break;
+	}
+	hakios_ufs_init();
+	CHECK(logged("ufs: nothing takes writes"), "said: %s", log_text);
+	CHECK(fake_dev_open("rufs_darwin_var", FREAD) == -1, "no data volume");
+	CHECK(fake_dev_pwrite("rufs_userdata", data, 4096, AT(10000), &done) == EROFS && writes_asked == 0, "nothing was asked to be written");
+}
+
+/* ufs_write_test=1: written, read back, refused where it must be, and found again at the next boot */
+static void
+window_write_test(void)
+{
+	loader_window("ufs_write=1 ufs_write_test=1 ufs_root=userdata", 20480, 100000);
+	hakios_ufs_init();
+	CHECK(logged("no record of an earlier boot") && logged("ufs: write test: PASSED (test 1)"), "said: %s", log_text);
+	CHECK(refused_by_the_loader == 1 && logged("the loader asked for block 9999: refused, as it must"), "the loader was asked once");
+	for (unsigned i = 0; i < asked_n && i < ASKED; i++) {
+		CHECK(asked[i].op == BLOCK_OP_READ || asked[i].op == BLOCK_OP_FLUSH || asked[i].lba == 9999 || asked[i].lba >= 20000 - 2048,
+		    "only past the data volume: block %llu", (unsigned long long)asked[i].lba);
+	}
+	ufs_var_end = ufs_window.end - UFS_KEPT;
+	CHECK(ufs_write_test() && logged("the record of test 1, of an earlier boot, is there") && logged("PASSED (test 2)"), "again: %s", log_text);
+}
+
+static void
+window_write_test_fails(void)
+{
+	loader_lets_all = true;
+	loader_window("ufs_write=1 ufs_write_test=1 ufs_root=userdata var_apfs=1", 20480, 100000);
+	hakios_ufs_init();
+	CHECK(logged("FAILED: THE LOADER DID NOT REFUSE") && logged("ufs: nothing takes writes"), "said: %s", log_text);
+	CHECK(fake_dev_open("rufs_darwin_var", FREAD) == -1, "no data volume");
+}
+
+/* three starts that did not end well, and the volume is left out of the next; an orderly end sets the count back */
+static void
+window_starts(void)
+{
+	loader_window("ufs_write=1 ufs_root=userdata var_apfs=1", 20480, 100000);
+	fake_delay_divisor = 1;                 /* (the two minutes of a good start do not pass here) */
+	hakios_ufs_init();
+	CHECK(fake_dev_open("rufs_darwin_var", FREAD) == 0 && ufs_starts_counted, "the first start has it: %s", log_text);
+	CHECK(ufs_starts_allow() && ufs_starts_allow() && !ufs_starts_allow() && logged("THE DATA VOLUME IS LEFT OUT"), "the fourth does not: %s", log_text);
+	CHECK(ufs_starts_allow() && !ufs_starts_allow(), "tried again after, once");
+	ufs_starts_counted = true;
+	hakios_var_orderly_end();
+	CHECK(ufs_starts_allow() && ufs_starts_allow() && ufs_starts_allow() && !ufs_starts_allow(), "counted anew after an orderly end");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1093,6 +1267,8 @@ main(int argc, char **argv)
 		{ "read_ahead_by_its_threads", read_ahead_by_its_threads, 1 }, { "no_threads", no_threads, 1 },
 		{ "a_request_that_waits", a_request_that_waits, 1 }, { "reference_names", reference_names, 1 }, { "the_writes_own_checks", the_writes_own_checks, 1 },
 		{ "reads_short_of_a_block", reads_short_of_a_block, 1 }, { "reads_that_follow", reads_that_follow, 1 }, { "its_devices", its_devices, 1 },
+		{ "window_of_userdata", window_of_userdata, 1 }, { "window_must_be_right", window_must_be_right, 11 },
+		{ "window_write_test", window_write_test, 1 }, { "window_write_test_fails", window_write_test_fails, 1 }, { "window_starts", window_starts, 1 },
 		{ "the_report", the_report, 1 }, { "the_report_read_only", the_report_read_only, 1 }, { "one_past_the_last", one_past_the_last, 1 },
 	};
 

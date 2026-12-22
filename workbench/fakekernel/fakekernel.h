@@ -101,6 +101,7 @@ bool thread_call_cancel(thread_call_t call);
 #define __DECONST(type, var)            ((type)(uintptr_t)(const void *)(var))
 #define os_atomic_add(pointer, value, order)    __sync_add_and_fetch((pointer), (value))
 #define os_atomic_inc(pointer, order)           __sync_add_and_fetch((pointer), 1)
+#define os_atomic_xchg(pointer, value, order)   __atomic_exchange_n((pointer), (value), __ATOMIC_SEQ_CST)
 #define os_atomic_cmpxchg(pointer, old, new, order)     __sync_bool_compare_and_swap((pointer), (old), (new))
 #define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_SEQ_CST)
 #define os_atomic_store(pointer, value, order)  __atomic_store_n((pointer), (value), __ATOMIC_SEQ_CST)
@@ -288,6 +289,9 @@ int proc_pid(proc_t p);                 /* (fake_pid, whichever process it is) *
 /* (a request's pages, given a kernel address: here they have one already) */
 static inline int buf_map(buf_t bp, caddr_t *io_addr) { *io_addr = (caddr_t)bp->data; return 0; }
 static inline int buf_unmap(buf_t bp) { (void)bp; return 0; }
+/* (this request's range of its pages alone) */
+#define buf_map_range   buf_map
+#define buf_unmap_range buf_unmap
 struct bdevsw {
 	int (*d_open)(dev_t dev, int flags, int type, proc_t p);
 	int (*d_close)(dev_t dev, int flags, int type, proc_t p);

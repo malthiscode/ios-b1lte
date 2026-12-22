@@ -1,0 +1,17 @@
+/dts-v1/;
+
+// A made-up chip with nothing but what the loader needs of one (the board beside this file).
+/ {
+	name = "soc-window";
+	description = "Test chip";
+
+	platform {
+		io-base = <0x10000000>;
+		io-size = <0x10000000>;
+		psci = "smc";
+		gic-dist = <0x10101000>;
+		gic-cpu = <0x10102000>;
+		cores = <1>;
+		core-shift = <8>;
+	};
+};

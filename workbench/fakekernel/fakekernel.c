@@ -866,8 +866,8 @@ SecureDTGetProperty(const DTEntry entry, const char *name, void const **value, u
 }
 
 /* "name=value" among the boot-args: a number (decimal or 0x hex) or a string */
-bool
-PE_parse_boot_argn(const char *name, void *value, int size)
+static bool
+boot_arg(const char *name, void *value, int size, bool string)
 {
 	size_t n = strlen(name);
 
@@ -881,7 +881,7 @@ PE_parse_boot_argn(const char *name, void *value, int size)
 
 			memcpy(text, a + n + 1, vlen < sizeof(text) - 1 ? vlen : sizeof(text) - 1);
 			text[vlen < sizeof(text) - 1 ? vlen : sizeof(text) - 1] = 0;
-			if ((text[0] >= '0' && text[0] <= '9') || (text[0] == '-' && text[1] >= '0' && text[1] <= '9')) {
+			if (!string && ((text[0] >= '0' && text[0] <= '9') || (text[0] == '-' && text[1] >= '0' && text[1] <= '9'))) {
 				uint64_t number = strtoull(text, NULL, 0);
 
 				memcpy(value, &number, (size_t)size < sizeof(number) ? (size_t)size : sizeof(number));
@@ -899,11 +899,17 @@ PE_parse_boot_argn(const char *name, void *value, int size)
 	return false;
 }
 
-/* (the kernel's own: a string argument, as PE_parse_boot_argn() takes one) */
+bool
+PE_parse_boot_argn(const char *name, void *value, int size)
+{
+	return boot_arg(name, value, size, false);
+}
+
+/* (the kernel's own: the argument as it is written, digits too) */
 bool
 PE_parse_boot_arg_str(const char *name, char *value, int size)
 {
-	return PE_parse_boot_argn(name, value, size);
+	return boot_arg(name, value, size, true);
 }
 
 /* sysctl: a table by name ("_hw_backlight.level") */

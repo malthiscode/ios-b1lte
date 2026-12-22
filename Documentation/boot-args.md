@@ -577,6 +577,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `ufs_var_native` | Its writes through this kernel's own driver into that window alone (ufs_var_native=0: through the loader), when the driver is in and knows darwin's unit. |
 | `ufs_workers` | ufs_workers=N: the requests that do not wait (read-ahead) served by N threads of this driver's own, up to 16 (default 4); 0: each in the thread that asks, as before. |
 | `ufs_write` | With ufs_write=1 one character device alone takes writes -- /dev/rufs_darwin, the port's own partition -- and in it only whole blocks from UFS_WRITE_FIRST on, past the Darwin volume and both cryptexes that the build writes from the computer (tools/darwin-write.py); that is where the data volume of D… |
+| `ufs_write_test` | ufs_write_test=1 with ufs_write=1, on a board that names a window (the S10: userdata's blocks 8388608 to 25165823): before anything mounts it, 1, 16 and 1024 blocks written, flushed and read back in the 2048 blocks past the data volume alone, the writes that must be refused tried, and "ufs: write test: PASSED" or "FAILED"; after FAILED nothing takes writes. Off by default |
 | `var_save_ms` | at most this long on the way out (var_save_ms=N) |
 
 ### `bsd/dev/board/ufshc.c`
@@ -611,7 +612,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `var_apfs` | var_apfs=0: /private/var is "ramfs" to fileproviderd as well, and Files has no "On My iPhone". |
+| `var_apfs` | var_apfs=0: /private/var is "ramfs" to fileproviderd as well, and Files has no "On My iPhone". var_apfs=1 with ufs_write=1 (init/init.c): /private/var is the APFS data volume on the flash, made if its place holds none; one that is damaged or does not mount is left as it is and /private/var is in memory; var_apfs=format makes a new, empty one, at every boot it is given. On a board that names a window, three starts in a row that neither ran 120 s nor ended in order leave the volume out of the next one. Off by default. |
 
 ### `bsd/vfs/vfs_attrlist.c`
 

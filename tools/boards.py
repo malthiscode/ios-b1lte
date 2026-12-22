@@ -175,8 +175,8 @@ BOARD_SCHEMA = {
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
-    'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
-                'write_first': (U64, True)},
+    'storage': {'type_guid': (str, False), 'unique_guid': (str, False), 'first_lba': (U64, False), 'last_lba': (U64, False),
+                'partition': (str, False), 'write_first': (U64, True), 'write_end': (U64, False)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
                'no_hyp_watchdog': (bool, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
@@ -719,7 +719,20 @@ def load(problems=None):
                 problems.add(f'{rel} [imu]', 'mount is Darwin\'s x, y and z as the chip\'s axes, each "x", "y" or "z" with "-" '
                              'where it points the other way, each of the chip\'s axes once: "x", "y", "z" when it is not turned')
         written = data.get('storage')
-        if written is not None:
+        entry = ('type_guid', 'unique_guid', 'first_lba', 'last_lba')
+        if written is not None and 'partition' in written:
+            # a window of a partition the phone already has: where it begins and ends is read from the GPT at each boot
+            if any(key in written for key in entry):
+                problems.add(f'{rel} [storage]', f'partition names one of the phone\'s own: {", ".join(entry)} are for "darwin"')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,35}', written['partition']) or written['partition'] == 'darwin':
+                problems.add(f'{rel} [storage]', 'partition is a GPT name of 1 to 35 letters, digits, "_" and "-", and not "darwin"')
+            if not 0 < written['write_first'] < written.get('write_end', 0) - 2048:
+                problems.add(f'{rel} [storage]', 'write_first and write_end are the window of the partition that may be written: '
+                             'the first is not 0, and they are more than 2048 blocks (the write test\'s) apart')
+        elif written is not None and ('write_end' in written or any(key not in written for key in entry)):
+            problems.add(f'{rel} [storage]', f'"darwin" needs {", ".join(entry)} and write_first; a window of another partition, '
+                         'partition, write_first and write_end')
+        elif written is not None:
             for key in ('type_guid', 'unique_guid'):
                 if not GUID.fullmatch(written[key]):
                     problems.add(f'{rel} [storage]', f'{key} is a GUID as a partition table prints it: 8-4-4-4-12 hexadecimal digits')
@@ -728,8 +741,8 @@ def load(problems=None):
                 problems.add(f'{rel} [storage]', 'first_lba and last_lba are where the partition begins and ends: the first is not 0 and before the last')
             elif not 0 < written['write_first'] <= written['last_lba'] - written['first_lba']:
                 problems.add(f'{rel} [storage]', 'write_first is a block of the partition, past what the build puts at its start: not 0, and inside it')
-            if 'loader' not in data:
-                problems.add(f'{rel} [storage]', 'the loader serves the writes: the board needs [loader] as well')
+        if written is not None and 'loader' not in data:
+            problems.add(f'{rel} [storage]', 'the loader serves the writes: the board needs [loader] as well')
         cameras = data.get('camera')
         if cameras is not None:
             camera_problems(f'{rel} [camera]', cameras, problems)
@@ -1122,7 +1135,10 @@ def table_text(socs, boards):
         if board.get('mic'):
             out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {board["mic"]["codec_reset"]} }},')
         own = board.get('storage')
-        if own:
+        if own and 'partition' in own:
+            out.append(f'\t\t.storage = {{ .partition = {c_string(own["partition"])}, .write_first = {own["write_first"]}ULL, '
+                       f'.write_end = {own["write_end"]}ULL }},')
+        elif own:
             out.append(f'\t\t.storage = {{ .first_lba = {own["first_lba"]}ULL, .blocks = {own["last_lba"] - own["first_lba"] + 1}ULL, '
                        f'.write_first = {own["write_first"]}ULL }},')
         bt = board.get('bluetooth')
@@ -1297,7 +1313,10 @@ def platforms_text(socs, boards):
                    '.core_psci = { ' + ', '.join(f'{v:#x}' for v in platform.get('core_psci', [0])) + ' }',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
         own = board.get('storage')
-        if own:
+        if own and 'partition' in own:
+            fields.append(f'.own = {{ .partition = {c_string(own["partition"])}, .write_first = {own["write_first"]}ULL, '
+                          f'.write_end = {own["write_end"]}ULL }}')
+        elif own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'
                           f'\t\t.first_lba = {own["first_lba"]}ULL, .last_lba = {own["last_lba"]}ULL, '
                           f'.write_first = {own["write_first"]}ULL }}')

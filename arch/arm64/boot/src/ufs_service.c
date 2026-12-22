@@ -88,6 +88,18 @@ block_gpt_fallback(efi_block_io *bio, uint64_t unit, uint8_t lun)
 	return parts;
 }
 
+/* what a write and what is read back of it are compared by, 8 bytes at a time: any one word that differs changes it */
+static uint64_t
+block_sum(const uint8_t *p, uint64_t n)
+{
+	uint64_t h = 0xcbf29ce484222325ULL;
+
+	for (uint64_t i = 0; i + 8 <= n; i += 8) {
+		h = (h ^ *(const uint64_t *)(const void *)(p + i)) * 0x100000001b3ULL;
+	}
+	return h;
+}
+
 static void
 block_start(void)
 {
@@ -104,6 +116,7 @@ block_start(void)
 		uint8_t lun;
 	} units[BLOCK_MAX_UNITS];
 	uint64_t nunits = 0;
+	int own = 0;                            /* how many partitions are the one a write may reach: one, or none is written */
 
 	memset(&block_shared, 0, sizeof(block_shared));
 	block_parts_kept = 0;
@@ -173,7 +186,7 @@ block_start(void)
 			}
 		}
 		if (block_write_requested && block_is_darwin(info, bio, bp)) {
-			block_write_part = (int)block_shared.parts;
+			block_write_part = own++ == 0 ? (int)block_shared.parts : -1;
 		}
 		block_bios[block_shared.parts++] = bio;
 		block_keep_last();
@@ -253,6 +266,7 @@ block_start(void)
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
 		block_shared.write_first = BLOCK_WRITE_FIRST;
+		block_shared.write_can = block_bios[block_write_part]->media->write_caching ? BLOCK_CAN_FLUSH : 0;
 	}
 	block_shared.magic = BLOCK_MAGIC;
 	block_shared.version = BLOCK_VERSION;
@@ -390,10 +404,14 @@ block_poll(void)
 				s = dsu_read(bio, lba * 4096, bytes, block_buffer);
 				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 			}
-		} else if (op == BLOCK_OP_WRITE) {
+		} else if (op == BLOCK_OP_FLUSH) {
+			bytes = 0;
+			s = block_write_part >= 0 && part == (uint32_t)block_write_part ? bio->flush_blocks(bio) :
+			    0x800000000000000FULL;
+		} else if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_UNFLUSHED) {
 			if ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) || block_write_part < 0 ||
-			    part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
-				/* not darwin, or not past what the build writes from the computer: never */
+			    part != (uint32_t)block_write_part || !ufs_window_holds(&block_window, lba, count)) {
+				/* another partition, or not wholly inside the window of it that is written: never */
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of partition %d: REFUSED\n", count, lba, part);
 				}
@@ -406,13 +424,13 @@ block_poll(void)
 				 * kernel gave, or the write is no good. The read back overwrites the buffer,
 				 * which the kernel does not need: it has the data.
 				 */
-				uint32_t want;
+				uint64_t want;
 
 				flush_dcache((uint64_t)(uintptr_t)block_buffer,
 				    (uint64_t)(uintptr_t)block_buffer + bytes);
-				want = ufs_crc32(block_buffer, bytes);
+				want = block_sum(block_buffer, bytes);
 				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
-				if (!EFI_ERROR(s)) {
+				if (!EFI_ERROR(s) && op == BLOCK_OP_WRITE) {
 					/*
 					 * (out of the device's own cache first, and its answer taken: a flush that failed and a read
 					 * back from that cache would have said "written" of blocks that are not on the flash)
@@ -420,11 +438,16 @@ block_poll(void)
 					s = bio->flush_blocks(bio);
 				}
 				if (!EFI_ERROR(s)) {
+					/* (no longer what was written: a read that says it went well and moved nothing is found out) */
+					for (uint64_t i = 0; i < bytes; i += 512) {
+						*(uint64_t *)(void *)(block_buffer + i) ^= ~0ULL;
+					}
+					flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 					s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
 					flush_dcache((uint64_t)(uintptr_t)block_buffer,
 					    (uint64_t)(uintptr_t)block_buffer + bytes);
-					if (!EFI_ERROR(s) && ufs_crc32(block_buffer, bytes) != want) {
-						print("ufs: %d blocks from %d of darwin read back DIFFERENT\n",
+					if (!EFI_ERROR(s) && block_sum(block_buffer, bytes) != want) {
+						print("ufs: %d blocks from %d of the data volume's partition read back DIFFERENT\n",
 						    count, lba);
 						s = 0x800000000000000AULL;      /* EFI_VOLUME_CORRUPTED */
 					}

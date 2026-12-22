@@ -33,7 +33,10 @@
 #define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on a raw UEFI Block I/O handle */
 #define BLOCK_OP_READ      0u
-#define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_WRITE     1u                          /* written, flushed and read back before it is answered */
+#define BLOCK_OP_WRITE_UNFLUSHED 2u                    /* written and read back: on the flash for good only after a flush */
+#define BLOCK_OP_FLUSH     3u                          /* the flash's write cache emptied (asked of the partition that takes writes) */
+#define BLOCK_CAN_FLUSH    1u                          /* write_can: this loader knows the last two */
 
 /*
  * The one partition a write may reach, and from which of its blocks. darwin is the port's own
@@ -80,14 +83,14 @@ struct loader_block {
 	 * which is a read, and a loader that does not know them leaves these zero, which is no write.
 	 */
 	uint32_t write_part_plus_one;
-	uint32_t write_reserved;
+	uint32_t write_can;            /* BLOCK_CAN_*; 0 from a loader before them */
 	uint64_t write_first;
 	/* written by the kernel: what it wants, then request is advanced */
 	struct {
 		volatile uint32_t request;
 		uint32_t part;
 		uint64_t lba, count;           /* in the partition's own blocks */
-		uint32_t op;                   /* BLOCK_OP_READ, BLOCK_OP_WRITE */
+		uint32_t op;                   /* BLOCK_OP_* */
 		uint32_t reserved;
 	} ask __attribute__((aligned(128)));
 	/* written by the loader: answered becomes request when the data is in the buffer */

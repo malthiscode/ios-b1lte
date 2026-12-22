@@ -25,13 +25,15 @@ struct platform {
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
 	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its
-	 * GPT entry as it was when the port was set up (the board file's storage { }); last_lba 0: the
-	 * board names none, and nothing is ever written.
+	 * GPT entry as it was when the port was set up (the board file's storage { }); last_lba 0 and no
+	 * `partition': the board names none, and nothing is ever written.
 	 */
 	struct {
 		efi_guid type, unique;          /* the entry's two GUIDs */
 		uint64_t first_lba, last_lba;   /* where it begins and ends on the first logical unit */
 		uint64_t write_first;           /* the first of its blocks (of 4096) a write may reach: past what the build put there */
+		uint64_t write_end;             /* the first past them; 0: the partition's end */
+		const char *partition;          /* not NULL: a partition the phone has, of this name; its place is the GPT's, not the above */
 	} own;
 };
 

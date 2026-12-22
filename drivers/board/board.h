@@ -326,10 +326,12 @@ struct hakios_board {
 	 * The one partition of the phone's storage a write may reach, the port's own (board: storage { }):
 	 * where it begins on the first logical unit, how many blocks of 4096 it has, and the first of them
 	 * a write may reach. blocks 0: the board names none, and nothing is ever written. (The loader has
-	 * the same from the same file, and the partition's GUIDs besides.)
+	 * the same from the same file, and the partition's GUIDs besides.) Or, with a name in `partition', the
+	 * window [write_first, write_end) of a partition the phone has: where it begins is what the GPT says.
 	 */
 	struct {
-		uint64_t first_lba, blocks, write_first;
+		const char *partition;
+		uint64_t first_lba, blocks, write_first, write_end;
 	} storage;
 
 	/* the flashlight's part on the PMIC (board: torch { }); a peripheral as in buttons { } */

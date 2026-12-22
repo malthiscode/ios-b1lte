@@ -1,0 +1,31 @@
+/dts-v1/;
+
+// A test phone whose partition table is not changed, as the Galaxy S10's is not: the kernel may write a window of a
+// partition it has (storage { partition }), and where that partition is, is what its GPT says.
+/ {
+	name = "phone-window";
+	description = "Test phone, a window of its userdata";
+	soc = "soc-window";
+
+	features = <>;
+
+	backlight {
+		type = "soft";
+	};
+
+	loader {
+		fb-base = <0xCB000000>;
+	};
+
+	storage {
+		partition = "userdata";
+		write-first = <10000>;
+		write-end = <20000>;
+	};
+
+	boot {
+		fastboot-product = "phone-window";
+		cpus = <1>;
+		bootargs = "console_screen=1";
+	};
+};

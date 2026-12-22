@@ -182,12 +182,44 @@ another_board(void)
 	CHECK(asked() == 0, "the first phone's partition is not this board's");
 }
 
+/*
+ * A board that names a partition the phone has: that one is it wherever the GPT has it, with the board's window inside
+ * it -- and none of another name, not "darwin" either; and nothing without a firmware that flushes.
+ */
+static void
+a_window(void)
+{
+	PLAT = &platform_phone_window;
+	the_boards_own();
+	strcpy(part.name, "userdata");
+	info.start_lba = part.start_lba = 20480;
+	info.end_lba = 20480 + 100000 - 1;
+	part.blocks = 100000;
+	media.write_caching = 1;
+	CHECK(asked() == 1 && block_window.first == 10000 && block_window.end == 20000, "%s", said);
+	OFF(part.unit = 1, part.unit = 0, "another logical unit");
+	OFF(part.unit = 0xffff, part.unit = 0, "its logical unit is not known");
+	OFF(part.block_size = 512, part.block_size = 4096, "blocks of another size");
+	OFF(part.blocks++, part.blocks--, "a block more than the GPT says");
+	OFF(info.start_lba++, info.start_lba--, "it begins elsewhere than was listed");
+	OFF(info.end_lba = 5, info.end_lba = 120479, "it ends before it begins");
+	OFF(media.read_only = 1, media.read_only = 0, "read only");
+	OFF(media.write_caching = 0, media.write_caching = 1, "a driver that does not flush");
+	OFF((info.end_lba = 20480 + 19998, part.blocks = 19999), (info.end_lba = 120479, part.blocks = 100000), "a block too small for the window");
+	strcpy(part.name, "darwin");
+	CHECK(asked() == 0, "not darwin");
+	strcpy(part.name, "userdata2");
+	CHECK(asked() == 0, "not userdata2");
+	strcpy(part.name, "efs");
+	CHECK(asked() == 0, "not efs");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "the_partition", the_partition }, { "one_thing_off", one_thing_off }, { "another_name", another_name },
-		{ "board_names_none", board_names_none }, { "another_board", another_board },
+		{ "board_names_none", board_names_none }, { "another_board", another_board }, { "a_window", a_window },
 	};
 
 	if (argc < 2) {

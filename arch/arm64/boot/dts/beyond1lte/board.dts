@@ -20,6 +20,15 @@
 		no-hyp-watchdog;                // Samsung's EL2 (UH) has none of Qualcomm's watchdog calls
 	};
 
+	// The one place of the storage the kernel may write (ufs_write=1): 64 GiB of userdata from 32 GiB on, for
+	// /private/var (var_apfs=1). The system image is at its blocks 0 to 1694480 and the update script builds the next
+	// one at 4194304. Blocks of 4096, counted from the partition's start, which the GPT says at each boot.
+	storage {
+		partition = "userdata";
+		write-first = <8388608>;
+		write-end = <25165824>;         // (the first block past the window)
+	};
+
 	// One core first: CPU0, a Cortex-A55. The others need PSCI ids that are not their MPIDRs.
 	boot {
 		fastboot-product = "beyond1lte"; // (S-Boot has no fastboot: Odin or TWRP flash BOOT)

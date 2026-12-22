@@ -84,6 +84,13 @@
 		// write-first = <2042368>;     // the partition's first block that is not the build's: past the Darwin volume and
 		//                              // what follows it (tools/darwin-write.py prints where they end)
 	// };
+	// Or, on a phone whose partition table is not changed, a window of a partition it has: its GPT name and the
+	// blocks of 4096 (from the partition's start) that may be written. Where it begins is read from the GPT.
+	// storage {
+		// partition = "userdata";
+		// write-first = <8388608>;
+		// write-end = <25165824>;      // the first block past the window
+	// };
 
 	// The touch controller's wiring, for a feature "touch-...": the SPI serial engine it is on, that engine's
 	// clocks in the clock controller, its pins and its supplies. The controller's node in the device tree is

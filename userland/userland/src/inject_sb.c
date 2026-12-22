@@ -483,7 +483,7 @@ battery_post_notifications(void)
 
 #define HAKIOS_GL "/hakios/lib/libhakios-gl.dylib"
 
-/* Does the window server draw with OpenGL ES? The same question, asked the same way, as opengl_es() in inject.c. */
+/* Does the window server draw with the GPU: Metal (metal=1), or OpenGL ES as opengl_es() in inject.c asks? */
 static bool
 gpu_draws(void)
 {
@@ -491,11 +491,15 @@ gpu_draws(void)
 	size_t size = sizeof(arguments) - 1;
 	const char *argument;
 	io_service_t gpu;
+	bool known = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0;
 
+	if (known && strstr(arguments, " metal=1") != NULL) {
+		return true;            /* CoreAnimation has the Metal device: it draws the vibrant filters itself */
+	}
 	if (access(HAKIOS_GL, R_OK) != 0) {
 		return false;
 	}
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+	if (known) {
 		for (argument = arguments; (argument = strstr(argument, "gl=")) != NULL; argument += 3) {
 			if (argument == arguments || argument[-1] == ' ') {
 				return argument[3] != '0';

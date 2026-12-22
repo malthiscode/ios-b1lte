@@ -40,7 +40,8 @@ The governor looks every 30 ms. A group whose busiest core is 70 % busy or more 
 goes one level slower. The GPU follows its share of time in jobs. Log: `s10_thermal: ... at most N kHz` at each cap
 change, and every 10 s the temperatures, rates, loads and the number of changes.
 
-Only 6 of the 8 cores start today; the two M4 cores are not brought up.
+Six of the 8 cores run: the two M4 (MPIDR 0x100, 0x101), the two A75 (0x400, 0x500) and two A55 (0x200, 0x300). The other
+two A55 are not started.
 
 ## Shader cache
 

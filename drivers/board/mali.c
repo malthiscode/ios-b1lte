@@ -2836,7 +2836,8 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 		bool seen[4] = { false, false, false, true };
 
 		for (unsigned i = 0; span && i < topology->num_cpus && i < 16; i++) {
-			uint32_t core = (topology->cpus[i].phys_id >> 8) & 0xff, g = core < 4 ? 0 : (core < 6 ? 1 : 2);
+			/* 0x100 and 0x101 are the M4s; the A55 that also answers to 0x100 is never started (s10-hardware-research.md, 5) */
+			uint32_t core = (topology->cpus[i].phys_id >> 8) & 0xff, g = core == 1 ? 2 : (core < 4 ? 0 : 1);
 			uint64_t idle = 0, used;
 
 			if (!ml_cpu_idle_time((int)i, &idle)) {

@@ -165,7 +165,7 @@ call(unsigned number, void *data, size_t size)
 	uint64_t b2l_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   /* B1L-0301 */
 	kern_return_t result = IOConnectCallStructMethod(connection, number, data, size, data, &returned);
 	b2l_rtt_note(number, b2l_t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-	if (b2l_drm_calls++ < 6 || result != 0)
+	if (b2l_drm_calls++ < 6 || (result != 0 && result != kIOReturnTimeout))   /* (a timeout: "not done yet", asked at every poll) */
 		b2l_drm_say("b2l-drm: request %#x (%zu bytes) -> %#x", number, size, result);
 
 	switch (result) {
@@ -552,7 +552,20 @@ drmSyncobjReset(int fd, const uint32_t *handles, uint32_t count)
 	return 0;
 }
 
-/* As libdrm's: 0, or minus an errno (ETIME: not done by the deadline, a moment of Mesa's clock). */
+/*
+ * As libdrm's: 0, or minus an errno, left in errno too (ETIME: not done by the deadline, a moment of Mesa's clock).
+ * Vulkan's runtime tells "not done yet" from a failure by errno alone (vk_drm_syncobj.c) and gives the device up on one.
+ */
+static int
+wait_result(int error)
+{
+	if (error == 0) {
+		return 0;
+	}
+	errno = error == ETIMEDOUT ? ETIME : error;
+	return -errno;
+}
+
 int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_nsec, unsigned flags,
     uint32_t *first_signaled)
@@ -564,13 +577,13 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_nsec, 
 
 	(void)fd;
 	if (opened != PANFROST) {
-		return -ENOSYS;
+		return wait_result(ENOSYS);
 	}
 	pthread_mutex_lock(&lock);
 	for (unsigned i = 0; i < count; i++) {
 		if ((fence = syncobj(handles[i])) == NULL) {
 			pthread_mutex_unlock(&lock);
-			return -EINVAL;
+			return wait_result(EINVAL);
 		}
 		if (i == 0 || (all ? *fence > seq : *fence < seq)) {
 			seq = *fence;
@@ -580,7 +593,7 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_nsec, 
 	pthread_mutex_unlock(&lock);
 	error = wait_job(seq, timeout_nsec);
 	if (error != 0) {
-		return error == ETIMEDOUT ? -ETIME : -error;
+		return wait_result(error);
 	}
 	if (first_signaled != NULL) {
 		*first_signaled = first;

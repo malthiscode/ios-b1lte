@@ -211,7 +211,7 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned cou
 	(void)flags;
 	int error = wait_job(b2l_last_submitted(), timeout_nsec);
 	if (error != 0) {
-		return error == ETIMEDOUT ? -ETIME : -error;
+		return wait_result(error);
 	}
 	if (first_signaled != NULL) {
 		*first_signaled = 0;

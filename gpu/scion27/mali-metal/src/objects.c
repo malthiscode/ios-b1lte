@@ -5840,6 +5840,32 @@ mmd_encoder_discard(NmbEncoder *e)
 
 static void mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first);
 
+/* The encoder's pass, ended and put in its command buffer. False: refused, the encoder unchanged but for the pass. */
+static bool
+mo_pass_close(NmbEncoder *e)
+{
+   NmbCommandBuffer *cb = e->cb;
+   struct mmd_pass rec = {.pass = e->pass, .xr = e->xr, .nr_xr = e->nr_xr};
+   if (!mm_pass_end(e->pass, &rec.vtc_jc, &rec.frag_jc))
+      return false;
+   (void)mm_pass_record_jobs(e->pass, rec.vtc_jc, rec.frag_jc); /* P3: checked at the submit and after the wait */
+   if (cb->nr_passes == cb->cap_passes) {
+      unsigned cap = cb->cap_passes ? cb->cap_passes * 2 : 4;
+      struct mmd_pass *n = realloc(cb->passes, cap * sizeof(*n));
+      if (!n) {
+         MMD_REFUSE("mali-metal: out of memory");
+         return false;
+      }
+      cb->passes = n;
+      cb->cap_passes = cap;
+   }
+   cb->passes[cb->nr_passes++] = rec;
+   e->xr = NULL; /* the pass's now */
+   e->nr_xr = 0;
+   e->pass = NULL;
+   return true;
+}
+
 bool
 mmd_encoder_end(NmbEncoder *e)
 {
@@ -5851,27 +5877,10 @@ mmd_encoder_end(NmbEncoder *e)
       mo_blits_to_gpu(cb, first); /* P7: the ones the GPU can do, as passes */
       return true;
    }
-   struct mmd_pass rec = {.pass = e->pass, .xr = e->xr, .nr_xr = e->nr_xr};
-   if (!mm_pass_end(e->pass, &rec.vtc_jc, &rec.frag_jc)) {
+   if (!mo_pass_close(e)) {
       mmd_encoder_discard(e);
       return false;
    }
-   (void)mm_pass_record_jobs(e->pass, rec.vtc_jc, rec.frag_jc); /* P3: checked at the submit and after the wait */
-   if (cb->nr_passes == cb->cap_passes) {
-      unsigned cap = cb->cap_passes ? cb->cap_passes * 2 : 4;
-      struct mmd_pass *n = realloc(cb->passes, cap * sizeof(*n));
-      if (!n) {
-         mmd_encoder_discard(e);
-         MMD_REFUSE("mali-metal: out of memory");
-         return false;
-      }
-      cb->passes = n;
-      cb->cap_passes = cap;
-   }
-   cb->passes[cb->nr_passes++] = rec;
-   e->xr = NULL; /* the pass's now */
-   e->nr_xr = 0;
-   e->pass = NULL;
    cb->open = NULL;
    mo_encoder_return(cb, e);
    return true;
@@ -7692,8 +7701,22 @@ mmd_compute_dispatch(NmbEncoder *e, const uint64_t size[3], const uint64_t per_g
    struct mm_image *null_3d = e->kernel->textures_3d ? mo_null_image(e->cb->queue->device, true) : null_image;
    if (!null_image || !null_3d)
       return false;
-   for (unsigned i = 0; i < MM_MAX_TEXTURES; i++) /* mo_null_image */
+   for (unsigned i = 0; i < MM_MAX_TEXTURES; i++) { /* mo_null_image */
       d.textures[i] = e->textures[i] ? e->textures[i] : (e->kernel->textures_3d >> i) & 1 ? null_3d : null_image;
+      d.null_textures |= e->textures[i] ? 0 : 1u << i;
+   }
+   if (mm_pass_dispatch_needs_flush(e->pass, &d)) {
+      if (e->nr_xr) { /* their copies in and out belong to one pass */
+         MMD_REFUSE("mali-metal: not supported: an encoder that samples what it wrote, with a texture kept in a shadow");
+         return false;
+      }
+      struct mm_pass *next = mm_compute_begin(e->cb->queue->device->dev);
+      if (!next || !mo_pass_close(e)) {
+         mm_pass_destroy(next);
+         return false;
+      }
+      e->pass = next;
+   }
    mo_samplers_bind(&e->kernel->samplers, e->samplers, d.samplers, d.sampler_count);
    mm_set_call("compute_dispatch");
    if (!mm_pass_dispatch(e->pass, &d))

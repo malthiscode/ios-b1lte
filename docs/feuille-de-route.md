@@ -207,6 +207,11 @@ Notre Mu UEFI, le loader et le noyau HakiOS d'oosexgang, identité iPhone12,1, i
       faisait tourner sans fin un fil de SpringBoard. Gain au déverrouillage pas encore mesuré.
 - [ ] Heure de l'écran de verrouillage : toujours absente sur boot-hw4.
 - [ ] Cache de shaders persistant : CoreAnimation recompile 24 shaders (24 s) à chaque démarrage (`/var` en RAM).
+- [ ] `cameracaptured` qui plantait en boucle (préchargement des shaders de capture) : corrigé dans
+      `libhakios-capture.dylib`, pas encore démarré sur le téléphone.
+- [ ] Lampe torche (`torch=3 s10_torch=1`) : pilote porté de l'ancien noyau, pas encore essayé.
+- [ ] Caméra arrière S5K2L4 (`cam=5 s10_cam=2`, tables Samsung dans `fw/camera-s5k2l4.s10`) : pilote porté, pas encore
+      essayé ; photo agrandie depuis 2016 x 1512 ; mise au point (`s10_cam_focus=1`) jamais essayée.
 - [ ] Boutons, rétroéclairage (`buttons=0 backlight=0` pour l'instant).
 - [ ] Rendu : iOS dessine en 828 x 1792 (iPhone 11, 2x), mis à l'échelle par le processeur (bilinéaire) sur 1440 x 3040.
 - [ ] USB du loader : les commandes fastboot restent sans réponse.

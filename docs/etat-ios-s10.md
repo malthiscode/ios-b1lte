@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 13 h 20. Image sur le téléphone : `boot-hw6`.
+Mis à jour le 22 décembre 2026, 13 h 40. Image sur le téléphone : `boot-hw6`.
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Signe | Sens |
@@ -20,9 +20,9 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | Shaders | ne plus rien compiler pendant l'usage | 🔄 |
 | Dictaphone | des enregistrements qui se relisent | 🔄 le son arrive à iOS, le fichier est vide |
 | Appareil photo | reprendre celui de l'ancien noyau | 🔄 |
-| Vidéo matérielle et modem | savoir ce qui est faisable, et comment | 🔄 recherche seulement |
+| Vidéo matérielle, modem, capteurs, batterie | savoir ce qui est faisable, et comment | recherche finie, rien d'écrit encore |
 
-**Attend ta décision :** l'image système pour le son des écouteurs Bluetooth est prête. La flasher efface `userdata`.
+**À tester par toi :** le son des écouteurs Bluetooth, le composant manquant est installé.
 
 ## La fiche du téléphone
 
@@ -31,11 +31,11 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | Fonction | État | Détail |
 |---|---|---|
 | Démarrer iOS jusqu'à l'écran d'accueil | ✅ | |
-| Processeur | 🟡 | 6 cœurs sur 8 à la dernière mesure, les 2 plus rapides ne démarrent pas |
+| Processeur | 🟡 | 6 cœurs sur 8 : les 4 rapides et 2 des 4 économes ; la fréquence des 2 plus rapides est mal gérée, correction demandée |
 | Fréquences et limite de chaleur | ✅ | le processeur ralentit à partir de 83 °C |
 | Garder ses données après un redémarrage | ⬜ | réglages, photos et cache de shaders sont en mémoire vive, donc perdus |
 | Vraie veille écran éteint | ⬜ | |
-| Batterie : niveau et charge affichés | ⬜ | |
+| Batterie : niveau affiché | ⬜ | un des prochains chantiers rapides, en lecture seule |
 | Code de verrouillage | ⬜ | |
 
 ### Écran et graphismes
@@ -50,21 +50,23 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
 | Fond d'écran | 🟡 | apparaît plusieurs minutes après le démarrage |
 | Horloge de l'écran de verrouillage | 🟡 | une version simple s'affiche au démarrage, puis disparaît |
-| Icônes du centre de contrôle | 🟡 | certaines manquent |
+| Centre de contrôle | 🟡 | les petits boutons ronds sous luminosité et volume sont vides, sauf à certains démarrages |
 | Shaders prêts d'avance | 🟡 | 401 dans l'image, les autres se compilent à la première utilisation |
 
 ### Réseau
 
 | Fonction | État | Détail |
 |---|---|---|
-| Wi-Fi : trouver et rejoindre un réseau | ✅ | réseaux ouverts et WPA2 |
+| Wi-Fi : trouver et rejoindre un réseau | 🟡 | marche (ouverts et WPA2), mais peine encore à se connecter |
 | Wi-Fi : internet | ✅ | 24 Mo reçus et l'heure réglée par le réseau, d'après le journal |
 | Wi-Fi : tenue et débit | 🟡 | des paquets perdus à l'envoi pendant un gros téléchargement |
 | Wi-Fi : réseaux WPA3 seulement | ⬜ | refusés |
 | Bluetooth : trouver et connecter un appareil | ✅ | |
-| Bluetooth : son dans les écouteurs | 🟡 | il manquait un composant, l'image corrigée n'est pas flashée |
-| Données mobiles, appels, SMS | ⬜ | recherche en cours |
-| GPS | ⬜ | |
+| Bluetooth : son dans les écouteurs | 🟡 | le composant manquant est installé, à tester |
+| Données mobiles | ⬜ | réaliste, compter plusieurs semaines |
+| SMS | ⬜ | probable après les données |
+| Appels | ⬜ | incertain |
+| GPS | ⬜ | difficile, dépend d'un programme fermé de Broadcom |
 | NFC | ⬜ | |
 
 ### Son et vibrations
@@ -84,7 +86,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 | Caméra arrière | ⬜ | marchait en aperçu sur l'ancien noyau, à reprendre |
 | Autres caméras | ⬜ | téléobjectif et grand-angle répondaient sur l'ancien noyau |
 | Lampe torche | ⬜ | marchait sur l'ancien noyau |
-| Décodage vidéo matériel | ⬜ | recherche en cours |
+| Décodage vidéo matériel | ⬜ | faisable d'après un pilote qui marche sur le Galaxy S9 |
 
 ### Boutons, capteurs et prises
 

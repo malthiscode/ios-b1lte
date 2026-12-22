@@ -965,12 +965,10 @@ static const char *
 mm_air_unsupported(nir_shader *nir, uint32_t *ubo_mask)
 {
    *ubo_mask = 0;
-   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.num_images)
-      return "texture writes and read-write textures (v6 has them as attribute images, which the encoder does not "
-             "bind)";
-   if (nir->info.num_images)
-      return "texture writes and read-write textures (v6 has them as attribute images, which the encoder does not "
-             "bind)";
+   const bool images = nir->info.stage == MESA_SHADER_COMPUTE && nir->info.num_images <= MM_MAX_TEXTURES;
+   if (nir->info.num_images && !images)
+      return "texture writes and read-write textures (v6 has them as attribute images, which the encoder binds for "
+             "kernels only)";
    if (nir->info.num_ssbos)
       return "device buffers left after their lowering to the driver's table";
    if (nir->info.num_ubos > MM_MAX_BUFFERS)
@@ -983,10 +981,17 @@ mm_air_unsupported(nir_shader *nir, uint32_t *ubo_mask)
                if (mm_simd_group_intrinsic(intr->intrinsic))
                   return "SIMD-group functions (Bifrost's groups are 4 threads, and a kernel written for Apple's 32 "
                          "sizes its arrays by that)";
-               if (nir_intrinsic_infos[intr->intrinsic].name &&
-                   strstr(nir_intrinsic_infos[intr->intrinsic].name, "image"))
-                  return "texture writes and read-write textures (v6 has them as attribute images, which the encoder "
-                         "does not bind)";
+               if (images && (intr->intrinsic == nir_intrinsic_image_load ||
+                              intr->intrinsic == nir_intrinsic_image_store)) {
+                  const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+                  if (!nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) >= MM_MAX_TEXTURES)
+                     return "a written texture chosen at run time";
+                  if (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_MS)
+                     return "writes to a texture buffer or a multisample texture";
+               } else if (nir_intrinsic_infos[intr->intrinsic].name &&
+                          strstr(nir_intrinsic_infos[intr->intrinsic].name, "image")) {
+                  return "texture atomics";
+               }
                if (intr->intrinsic == nir_intrinsic_load_constant)
                   return "constant data left after its lowering to a uniform buffer";
                if (intr->intrinsic == nir_intrinsic_load_ubo) {
@@ -1128,10 +1133,65 @@ struct mm_tex_query_lower {
    bool dynamic_index; /* a texture chosen at run time */
 };
 
+/* texture `index`'s words of the table */
+static nir_def *
+tex_query_entry(nir_builder *b, struct mm_tex_query_lower *st, unsigned index)
+{
+   st->textures |= BITFIELD_BIT(index);
+   return nir_load_ubo(b, 4, 32, nir_imm_int(b, st->table), nir_imm_int(b, MM_KT_TEXTURES + 16 * index),
+                       .align_mul = 16, .align_offset = 0, .range_base = 0, .range = MM_KT_BYTES);
+}
+
+static nir_def *
+tex_query_size(nir_builder *b, nir_def *e, enum glsl_sampler_dim dim, bool is_array, nir_def *lod, unsigned comps)
+{
+   const unsigned dims = glsl_get_sampler_dim_coordinate_components(dim);
+   nir_def *c[4];
+   unsigned n = 0;
+   for (unsigned i = 0; i < dims && i < 3; i++) {
+      nir_def *v = nir_channel(b, e, i);
+      if (lod)
+         v = nir_umax(b, nir_ushr(b, v, nir_u2u32(b, lod)), nir_imm_int(b, 1));
+      c[n++] = v;
+   }
+   if (is_array)
+      c[n++] = nir_channel(b, e, 2); /* the layer count: not shifted by the level */
+   nir_def *res = nir_vec(b, c, MIN2(n, comps));
+   return res->num_components < comps ? nir_pad_vector_imm_int(b, res, 0, comps) : res;
+}
+
+/* the same questions about a texture the kernel writes (NIR's image_size, image_levels, image_samples) */
+static bool
+lower_image_query(nir_builder *b, nir_intrinsic_instr *intr, struct mm_tex_query_lower *st)
+{
+   if (intr->intrinsic != nir_intrinsic_image_size && intr->intrinsic != nir_intrinsic_image_levels &&
+       intr->intrinsic != nir_intrinsic_image_samples)
+      return false;
+   if (!nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) >= MM_MAX_TEXTURES) {
+      st->dynamic_index = true;
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *res;
+   if (intr->intrinsic == nir_intrinsic_image_samples) {
+      res = nir_imm_int(b, 1);
+   } else {
+      nir_def *e = tex_query_entry(b, st, nir_src_as_uint(intr->src[0]));
+      res = intr->intrinsic == nir_intrinsic_image_levels
+               ? nir_channel(b, e, 3)
+               : tex_query_size(b, e, nir_intrinsic_image_dim(intr), nir_intrinsic_image_array(intr),
+                                intr->src[1].ssa, intr->def.num_components);
+   }
+   nir_def_replace(&intr->def, nir_u2uN(b, res, intr->def.bit_size));
+   return true;
+}
+
 static bool
 lower_tex_query(nir_builder *b, nir_instr *instr, void *data)
 {
    struct mm_tex_query_lower *st = data;
+   if (instr->type == nir_instr_type_intrinsic)
+      return lower_image_query(b, nir_instr_as_intrinsic(instr), st);
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
@@ -1148,30 +1208,11 @@ lower_tex_query(nir_builder *b, nir_instr *instr, void *data)
       st->dynamic_index = true;
       return false;
    }
-   st->textures |= BITFIELD_BIT(tex->texture_index);
-   const unsigned offset = MM_KT_TEXTURES + 16 * tex->texture_index;
-   nir_def *e = nir_load_ubo(b, 4, 32, nir_imm_int(b, st->table), nir_imm_int(b, offset), .align_mul = 16,
-                             .align_offset = 0, .range_base = 0, .range = MM_KT_BYTES);
-   nir_def *res;
-   if (tex->op == nir_texop_query_levels) {
-      res = nir_channel(b, e, 3);
-   } else {
-      const unsigned dims = glsl_get_sampler_dim_coordinate_components(tex->sampler_dim);
-      nir_def *lod = nir_steal_tex_src(tex, nir_tex_src_lod);
-      nir_def *c[4];
-      unsigned n = 0;
-      for (unsigned i = 0; i < dims && i < 3; i++) {
-         nir_def *v = nir_channel(b, e, i);
-         if (lod)
-            v = nir_umax(b, nir_ushr(b, v, nir_u2u32(b, lod)), nir_imm_int(b, 1));
-         c[n++] = v;
-      }
-      if (tex->is_array)
-         c[n++] = nir_channel(b, e, 2); /* the layer count: not shifted by the level */
-      res = nir_vec(b, c, MIN2(n, tex->def.num_components));
-      if (res->num_components < tex->def.num_components)
-         res = nir_pad_vector_imm_int(b, res, 0, tex->def.num_components);
-   }
+   nir_def *e = tex_query_entry(b, st, tex->texture_index);
+   nir_def *res = tex->op == nir_texop_query_levels
+                     ? nir_channel(b, e, 3)
+                     : tex_query_size(b, e, tex->sampler_dim, tex->is_array, nir_steal_tex_src(tex, nir_tex_src_lod),
+                                      tex->def.num_components);
    if (res->bit_size != tex->def.bit_size)
       res = nir_u2uN(b, res, tex->def.bit_size);
    nir_def_replace(&tex->def, res);
@@ -1648,11 +1689,6 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
       nir->info.shared_size = info.threadgroup_bytes;
       air_lower_panfrost_nir(nir);
       const int const_ubo = air_lower_constant_data_to_ubo(nir, &info);
-      if (nir->info.num_images) {
-         mm_set_error("mali-metal: not supported: function %s: texture writes and read-write textures (v6 has them "
-                      "as attribute images, which the encoder does not bind)", fn->entry);
-         goto fail_ctx;
-      }
       struct mm_kernel_lower kl = {.table = (int)nir->info.num_ubos};
       NIR_PASS(_, nir, nir_lower_ssbo, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_kernel_table, nir_metadata_control_flow, &kl);

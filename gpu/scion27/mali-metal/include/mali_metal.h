@@ -567,11 +567,15 @@ struct mm_dispatch {
    struct mm_image *textures[MM_MAX_TEXTURES];
    struct mm_sampler *samplers[MM_MAX_TEXTURES];
    uint32_t texture_count, sampler_count;
+   uint32_t null_textures; /* bit n: textures[n] stands in for none bound, and nothing is written to it */
 };
 /* A compute pass: dispatches only, in one vertex/tiler chain of COMPUTE jobs, each after the one before (Metal's serial
  * dispatch). mm_pass_end gives that chain and no fragment chain. */
 struct mm_pass *mm_compute_begin(struct mm_device *);
 bool mm_pass_dispatch(struct mm_pass *, const struct mm_dispatch *);
+/* The dispatch samples a texture this pass has already written: the shader cores' caches are only cleaned and
+ * invalidated at the ends of a chain (JS_CONFIG), so it belongs to a new pass. */
+bool mm_pass_dispatch_needs_flush(const struct mm_pass *, const struct mm_dispatch *);
 /* The words of a dispatch's job, for the tests: the COMPUTE job, its thread storage and its driver table. */
 struct mm_dispatch_report {
    uint64_t job, thread_storage, table, wls, scratch;

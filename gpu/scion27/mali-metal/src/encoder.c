@@ -3343,6 +3343,101 @@ mm_wls_props(const struct mm_gpu *gpu)
 }
 
 bool
+mm_pass_dispatch_needs_flush(const struct mm_pass *pass, const struct mm_dispatch *d)
+{
+   const struct pan_shader_info *info = &d->kernel->cs.info;
+   for (unsigned t = 0; t < info->texture_count && t < d->texture_count; t++) {
+      const struct mm_image *img = d->textures[t];
+      if (!img || (info->images_used >> t) & 1)
+         continue;
+      const uint64_t start = img->plane.base, end = start + img->plane.layout.data_size_B;
+      for (unsigned i = 0; i < pass->nr_uses; i++) {
+         if (pass->uses[i].written && pass->uses[i].gpu < end && start < pass->uses[i].gpu + pass->uses[i].size)
+            return true;
+      }
+   }
+   return pass->uses_all && pass->dispatches;
+}
+
+/* The textures a kernel writes: v6 and v7 have them as attributes, two records of an attribute buffer each (the
+ * address, the sizes and strides), as PanVK's prepare_attr_buf_descs and Gallium's emit_image_bufs write them, and
+ * an empty record that ends the prefetch (Gallium). An unbound one is a record of no bytes: writes go nowhere. */
+static bool
+mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used, uint64_t *attributes,
+               uint64_t *buffers)
+{
+   const unsigned count = util_last_bit64(used);
+   if (!count)
+      return true;
+   if (count > d->texture_count) {
+      mm_set_error("mali-metal: the kernel writes texture %u; the dispatch binds %u", count - 1, d->texture_count);
+      return false;
+   }
+   struct pan_ptr a = pan_pool_alloc_desc_array(&pass->pool.base, count, ATTRIBUTE);
+   struct pan_ptr b = pan_pool_alloc_desc_array(&pass->pool.base, 2 * count + 1, ATTRIBUTE_BUFFER);
+   if (!a.cpu || !b.cpu)
+      return false;
+   struct mali_attribute_packed *attr = a.cpu;
+   struct mali_attribute_buffer_packed *buf = b.cpu;
+   for (unsigned i = 0; i < count; i++) {
+      const struct mm_image *img = d->textures[i];
+      const bool bound = (used >> i) & 1 && img && !((d->null_textures >> i) & 1);
+      if (!bound) {
+         pan_pack(&attr[i], ATTRIBUTE, cfg) {
+            cfg.buffer_index = 2 * i;
+            cfg.offset_enable = false;
+            cfg.format = GENX(pan_format_from_pipe_format)(PIPE_FORMAT_R8G8B8A8_UNORM)->hw;
+         }
+         pan_pack(&buf[2 * i], ATTRIBUTE_BUFFER, cfg)
+            ;
+         pan_pack(&buf[2 * i + 1], ATTRIBUTE_BUFFER, cfg)
+            ;
+         continue;
+      }
+      const struct pan_image_view *v = &img->view;
+      const struct pan_image_props *p = &img->image.props;
+      const struct pan_image_slice_layout *s = &img->plane.layout.slices[v->first_level];
+      const bool three_d = p->dim == MALI_TEXTURE_DIMENSION_3D;
+      const uint64_t slice = three_d ? s->tiled_or_linear.surface_stride_B : img->plane.layout.array_stride_B;
+      const uint64_t address = img->plane.base + s->offset_B + v->first_layer_or_z_slice * slice;
+      uint32_t size[4];
+      mm_texture_size_entry(img, size);
+      if (img->memoryless || util_format_is_compressed(v->format) || util_format_is_srgb(v->format) ||
+          (address & 63)) {
+         mm_set_error("mali-metal: not supported: a kernel writing texture %u, %s", i,
+                      img->memoryless ? "which is memoryless"
+                                      : (address & 63) ? "whose address is off 64 bytes"
+                                                       : util_format_name(v->format));
+         return false;
+      }
+      pan_pack(&attr[i], ATTRIBUTE, cfg) {
+         cfg.buffer_index = 2 * i;
+         cfg.offset_enable = false;
+         cfg.format = GENX(pan_format_from_pipe_format)(v->format)->hw;
+      }
+      pan_pack(&buf[2 * i], ATTRIBUTE_BUFFER, cfg) {
+         cfg.type = MALI_ATTRIBUTE_TYPE_3D_LINEAR;
+         cfg.pointer = address;
+         cfg.stride = util_format_get_blocksize(v->format);
+         cfg.size = size[2] > 1 ? slice * size[2] : s->size_B;
+      }
+      pan_cast_and_pack(&buf[2 * i + 1], ATTRIBUTE_BUFFER_CONTINUATION_3D, cfg) {
+         cfg.s_dimension = size[0];
+         cfg.t_dimension = size[1];
+         cfg.r_dimension = size[2];
+         cfg.row_stride = s->tiled_or_linear.row_stride_B;
+         if (size[2] > 1)
+            cfg.slice_stride = slice;
+      }
+   }
+   pan_pack(&buf[2 * count], ATTRIBUTE_BUFFER, cfg)
+      ;
+   *attributes = a.gpu;
+   *buffers = b.gpu;
+   return true;
+}
+
+bool
 mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
 {
    const struct mm_kernel *k = d->kernel;
@@ -3448,6 +3543,10 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
       samplers = t.gpu;
    }
 
+   uint64_t attributes = 0, attribute_buffers = 0;
+   if (!mm_emit_images(pass, d, info->images_used, &attributes, &attribute_buffers))
+      return false;
+
    /* Uniform buffers: the kernel's constant buffers by Metal index, its constant data, the driver's table. */
    uint64_t ubos = 0;
    if (info->ubo_count) {
@@ -3551,6 +3650,8 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
    pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {
       cfg.state = k->rsd;
       cfg.thread_storage = tsd.gpu;
+      cfg.attributes = attributes;
+      cfg.attribute_buffers = attribute_buffers;
       cfg.uniform_buffers = ubos;
       cfg.push_uniforms = push;
       cfg.textures = textures;
@@ -3569,6 +3670,10 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
    /* What it reads and may write, for the cache maintenance of imported memory. */
    for (unsigned i = 0; i < info->texture_count; i++)
       mm_pass_use_image(pass, d->textures[i], false, MM_USE_TEXTURE, i);
+   u_foreach_bit64(i, info->images_used) {
+      if (!((d->null_textures >> i) & 1))
+         mm_pass_use_image(pass, d->textures[i], true, MM_USE_TEXTURE, i);
+   }
    for (unsigned i = 0; i < MM_MAX_BUFFERS; i++) {
       if (d->buffers[i].size && d->buffers[i].gpu)
          mm_pass_use(pass, d->buffers[i].gpu, d->buffers[i].size, (k->device_buffers >> i) & 1, MM_USE_COMPUTE, i);

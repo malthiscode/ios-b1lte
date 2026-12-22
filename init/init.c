@@ -1154,7 +1154,7 @@ var_apfs_format(int force)
 		printf("  the empty data volume: its first block is no container's\n");
 		goto out;
 	}
-	bzero(buf, 4096);
+	memset(buf, 0, 4096);
 	memcpy(buf, VAR_APFS_UNFINISHED, sizeof(VAR_APFS_UNFINISHED));
 	if (pwrite(fd, buf, 4096, 0) != 4096) {
 		printf("  the empty data volume: writing it: %s\n", strerror(errno));
@@ -1176,7 +1176,7 @@ var_apfs_format(int force)
 				goto out;
 			}
 			if (to == 0) {
-				bzero(buf, 4096);
+				memset(buf, 0, 4096);
 				memcpy(buf, VAR_APFS_UNFINISHED, sizeof(VAR_APFS_UNFINISHED));
 			}
 			if (pwrite(fd, buf, n, to) != (ssize_t)n) {

@@ -159,6 +159,58 @@ diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
  
  	/* Less any necessary allocation padding... */
  	data_range_size = kmem_allocation_to_claim_size(data_range_size);
+@@ -3304,6 +3309,51 @@ kmem_range_init(void)
+ }
+ STARTUP(KMEM, STARTUP_RANK_THIRD, kmem_range_init);
+ 
++/*
++ * HakiOS: who has the addresses of the shared data range, in one line: in use, the largest hole, then the five
++ * VM_KERN_MEMORY_* tags (mach/vm_statistics.h: 3 IOKit, 20 ramfs, 29 kalloc) that hold the most, with their entries.
++ */
++void hakios_data_range_text(char *out, size_t length);
++void
++hakios_data_range_text(char *out, size_t length)
++{
++	const struct mach_vm_range *range = kmem_range(KMEM_RANGE_ID_DATA_SHARED);
++	uint32_t pages[VM_KERN_MEMORY_COUNT] = { }, entries[VM_KERN_MEMORY_COUNT] = { };
++	vm_map_offset_t end = range->min_address, hole = 0, used = 0;
++	size_t at;
++
++	vm_map_ilk_lock_shared(kernel_map);
++	for (vm_map_entry_t entry = vm_map_first_entry(kernel_map); entry != vm_map_to_entry(kernel_map); entry = entry->vme_next) {
++		if (entry->vme_start < range->min_address || entry->vme_end > range->max_address) {
++			continue;
++		}
++		const uint32_t tag = VME_ALIAS(entry) % VM_KERN_MEMORY_COUNT;
++
++		hole = MAX(hole, entry->vme_start - end);
++		end = entry->vme_end;
++		used += entry->vme_end - entry->vme_start;
++		pages[tag] += (uint32_t)atop(entry->vme_end - entry->vme_start);
++		entries[tag]++;
++	}
++	vm_map_ilk_unlock_shared(kernel_map);
++	hole = MAX(hole, range->max_address - end);
++	at = (size_t)scnprintf(out, length, "%llu of %llu MB, largest hole %llu MB;", (uint64_t)used >> 20,
++	    (range->max_address - range->min_address) >> 20, (uint64_t)hole >> 20);
++	for (int i = 0; i < 5; i++) {
++		uint32_t most = 0;
++
++		for (uint32_t tag = 1; tag < VM_KERN_MEMORY_COUNT; tag++) {
++			most = pages[tag] > pages[most] ? tag : most;
++		}
++		if (pages[most] == 0) {
++			break;
++		}
++		at += (size_t)scnprintf(out + at, length - at, " tag %u %llu MB in %u", most, (uint64_t)ptoa(pages[most]) >> 20,
++		    entries[most]);
++		pages[most] = 0;
++	}
++}
++
+ /*
+  *	kmem_init:
+  *
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c

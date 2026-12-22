@@ -371,6 +371,20 @@ say_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg
 	}
 	return 0;
 }
+/* What holds the kernel's shared data addresses (IOSurfaces, GPU buffers, ramfs): one line, also said every minute. */
+extern void hakios_data_range_text(char *out, size_t length);     /* osfmk/vm/vm_kern.c */
+static int
+data_range_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[256];
+
+	hakios_data_range_text(text, sizeof(text));
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, data_range, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    data_range_sysctl, "A", "the kernel's shared data addresses: in use, the largest hole, the tags that hold the most");
+
 /* B1L-0486: the id of the surface the panel still shows after a flip that did not wait, 0 once it took the new one
  * (B2LFramebuffer.cpp); the Metal driver reads it before drawing into a display surface */
 static uint32_t b2l_fb_zc_busy(void) { return 0; }    /* HakiOS port: no zero-copy scan-out flip yet */
@@ -2632,6 +2646,10 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 		    gMaliFailed, gMaliShown, mali_va.taken * MALI_VA_GRANULE >> 20);
 		{
 			b2l_mali_mem_report();
+			char range[256];
+
+			hakios_data_range_text(range, sizeof(range));
+			printf("mali mem: the kernel's shared data range: %s\n", range);
 		}
 		lck_mtx_lock(&kept_lock);
 		for (uint32_t i = kept_next > KEPT_LINES ? kept_next - KEPT_LINES : 0; i < kept_next; i++) {

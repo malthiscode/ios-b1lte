@@ -13,6 +13,10 @@ The checkpoint rings' first blocks (the container superblocks' own ring, whole) 
 over an older volume, what is not written there would be read as that volume's last checkpoint. Without apfsprogs' mkapfs
 (it wants Linux) MKAPFS may be this repository's own tools/apfs/mkapfs.py; macOS's fsck_apfs finds its volumes sound.
 
+The node limit of the internal pool's free queue is raised to what the kernel's writer may need: Apple's (3 nodes for 64 GiB)
+is less than apfs_w_queues_full asks for once a container has some 120 chunks (15 GiB), and the kernel then committed at
+every single change.
+
 init/init.c (var_apfs=1) writes them into /dev/rufs_darwin_var when its block 0 is no container yet.
 """
 import os
@@ -28,6 +32,39 @@ def fnv(data, h=0xcbf29ce484222325):
     for b in data:
         h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
     return h
+
+
+def fletcher64(block):
+    lo = hi = 0
+    for (w,) in struct.iter_unpack('<I', block[8:]):
+        lo = (lo + w) % 0xffffffff
+        hi = (hi + lo) % 0xffffffff
+    c1 = 0xffffffff - (lo + hi) % 0xffffffff
+    c2 = 0xffffffff - (lo + c1) % 0xffffffff
+    return struct.pack('<Q', c2 << 32 | c1)
+
+
+def raise_ip_limit(img, nx):
+    """The space manager's internal-pool free queue, given room for three transactions that change every chunk."""
+    first, count = struct.unpack_from('<Q', nx, 120)[0], struct.unpack_from('<I', nx, 108)[0] & 0x7fffffff
+    done = 0
+    with open(img, 'r+b') as f:
+        for b in range(first, first + min(count, 64)):
+            f.seek(b * BS)
+            block = bytearray(f.read(BS))
+            if struct.unpack_from('<I', block, 24)[0] & 0xffff != 5:       # the space manager's object type
+                continue
+            if fletcher64(block) != block[:8]:
+                sys.exit('mkvarapfs: the space manager in block %d has a wrong checksum' % b)
+            chunks, cibs = struct.unpack_from('<QI', block, 56)
+            limit = 3 * (chunks + cibs + 8) // 142 + 2
+            struct.pack_into('<H', block, 224, max(limit, struct.unpack_from('<H', block, 224)[0]))
+            block[:8] = fletcher64(block)
+            f.seek(b * BS)
+            f.write(block)
+            done += 1
+    if done != 1:
+        sys.exit('mkvarapfs: %d space managers in the checkpoint' % done)
 
 
 def main():
@@ -55,6 +92,8 @@ def main():
             blocks += over
         else:
             subprocess.run([mkapfs, '-s', '-L', 'Data', img], check=True, stdout=subprocess.DEVNULL)
+        with open(img, 'rb') as f:
+            raise_ip_limit(img, f.read(BS))
         fd = os.open(img, os.O_RDONLY)
         runs, at, size = [], 0, blocks * BS
         while at < size:

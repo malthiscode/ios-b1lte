@@ -244,6 +244,7 @@ struct NmbFunction {
    uint64_t type;
    struct mm_air_function *air; /* NULL: a built-in function */
    unsigned refs;               /* holders past the frontend's (the archive-miss warmer's jobs) */
+   char *specialized_name;      /* MTLFunctionDescriptor.specializedName, what a linked function is called by; or NULL */
 };
 
 /* The call a refusal below this point belongs to (mm_set_refusal_hook), for errors raised in src/air.c and the
@@ -3645,7 +3646,7 @@ mmd_function_new(NmbLibrary *l, const char *name)
 }
 
 /* newFunctionWithName:constantValues:error: and newFunctionWithDescriptor:error: (its constant values; a specialized
- * name is only a label, and options ask nothing a render function needs here). */
+ * name is what a pipeline that links the function calls it by, and options ask nothing a render function needs). */
 NmbFunction *
 mmd_function_new_specialized(NmbLibrary *l, const char *name, const struct NmbConstant *constants, uint32_t count)
 {
@@ -3696,12 +3697,17 @@ NmbFunction *
 mmd_function_new_with_descriptor(NmbLibrary *l, const char *name, const char *specialized_name, uint64_t options,
                                  const struct NmbConstant *constants, uint32_t count, bool has_constants)
 {
-   (void)specialized_name;
    if (options & ~1ull) { /* MTLFunctionOptionCompileToBinary: compiled at pipeline creation anyway */
       MMD_REFUSE("mali-metal: not supported: function options 0x%llx", (unsigned long long)options);
       return NULL;
    }
-   return has_constants ? mmd_function_new_specialized(l, name, constants, count) : mmd_function_new(l, name);
+   NmbFunction *f = has_constants ? mmd_function_new_specialized(l, name, constants, count) : mmd_function_new(l, name);
+   if (f && specialized_name && !(f->specialized_name = strdup(specialized_name))) {
+      mmd_function_release(f);
+      MMD_REFUSE("mali-metal: out of memory");
+      return NULL;
+   }
+   return f;
 }
 
 void
@@ -3711,6 +3717,7 @@ mmd_function_release(NmbFunction *f)
    if (!f || __atomic_fetch_sub(&f->refs, 1, __ATOMIC_ACQ_REL) != 0)
       return;
    mm_air_function_destroy(f->air);
+   free(f->specialized_name);
    free(f);
 }
 
@@ -3795,8 +3802,47 @@ mo_samplers_bind(const struct mo_samplers *s, struct mm_sampler *const bound[MM_
       out[i] = s->own[i] ? s->own[i] : bound[i] ? bound[i] : s->filler;
 }
 
+/* MTLLinkedFunctions, its functions and privateFunctions: *AIR becomes a copy of the function with them linked in,
+ * which the caller destroys (*OWNED). Binary functions and groups (calls through a visible function table) are refused. */
+static bool
+mo_link(const char *call, const struct NmbLinkedFunctions *l, const struct mm_air_function **air,
+        struct mm_air_function **owned)
+{
+   const uint32_t n = l->function_count + l->private_function_count;
+   if (l->binary_function_count || l->group_count) {
+      MO_REFUSE(call, "mali-metal: not supported: %u linked binary functions, %u groups", l->binary_function_count,
+                l->group_count);
+      return false;
+   }
+   if (!n)
+      return true;
+   const char *names[32];
+   const struct mm_air_function *functions[32];
+   if (n > 32 || !*air) {
+      MO_REFUSE(call, "mali-metal: not supported: %u linked functions%s", n, *air ? "" : " in a built-in function");
+      return false;
+   }
+   for (uint32_t i = 0; i < n; i++) {
+      const NmbFunction *f = i < l->function_count ? l->functions[i] : l->private_functions[i - l->function_count];
+      if (!f || !f->air) {
+         MO_REFUSE(call, "mali-metal: not supported: linked function %u is not one of a library", i);
+         return false;
+      }
+      names[i] = f->specialized_name ? f->specialized_name : mm_air_function_name(f->air);
+      functions[i] = f->air;
+   }
+   mm_set_call(call);
+   *owned = mm_air_function_link(*air, names, functions, n);
+   if (!*owned)
+      return false;
+   mm_set_call(NULL);
+   *air = *owned;
+   return true;
+}
+
 static NmbRenderPipeline *
-mo_render_pipeline(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
+mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc,
+                          const struct mm_air_function *vs_air, const struct mm_air_function *fs_air)
 {
    if (!desc->vertex || !desc->fragment) {
       MO_REFUSE("render_pipeline_new", "mali-metal: not supported: a render pipeline without a vertex and a fragment function");
@@ -3813,20 +3859,18 @@ mo_render_pipeline(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
       return NULL;
    }
    if ((desc->depth_format && !mo_has_depth(desc->depth_format)) ||
-       (desc->stencil_format && !mo_has_stencil(desc->stencil_format)) || desc->samples > 1 ||
-       desc->vertex_linked.function_count || desc->fragment_linked.function_count) {
+       (desc->stencil_format && !mo_has_stencil(desc->stencil_format)) || desc->samples > 1) {
       MO_REFUSE("render_pipeline_new", "mali-metal: not supported: this render pipeline (depth format %llu, stencil format %llu, "
-                 "%llu samples, %llu/%llu linked functions; one sample, no linked functions)",
+                 "%llu samples; one sample)",
                  (unsigned long long)desc->depth_format, (unsigned long long)desc->stencil_format,
-                 (unsigned long long)desc->samples, (unsigned long long)desc->vertex_linked.function_count,
-                 (unsigned long long)desc->fragment_linked.function_count);
+                 (unsigned long long)desc->samples);
       return NULL;
    }
    struct mm_pipeline_desc pd = {
       .vs = desc->vertex->kind,
       .fs = desc->fragment->kind,
-      .vs_air = desc->vertex->air,
-      .fs_air = desc->fragment->air,
+      .vs_air = vs_air,
+      .fs_air = fs_air,
       .solid_color = {1, 1, 1, 1},
    };
    /* Blending through mali-metal/tables, per attachment: the fixed-function unit's equation, or a blend shader where
@@ -3907,9 +3951,9 @@ mo_render_pipeline(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
    mm_set_call("render_pipeline_new");
    if (!(rp->p = mm_pipeline_new(d->dev, &pd)))
       goto fail;
-   rp->fs_3d = mo_textures_3d(desc->fragment->air);
+   rp->fs_3d = mo_textures_3d(fs_air);
    mm_pipeline_counts(rp->p, &rp->fs_tex_count, &rp->fs_samp_count);
-   if (!mo_samplers_make(d, "render_pipeline_new", desc->fragment->air, &rp->fs_samplers))
+   if (!mo_samplers_make(d, "render_pipeline_new", fs_air, &rp->fs_samplers))
       goto fail;
    mm_set_call(NULL);
    return rp;
@@ -3918,6 +3962,21 @@ fail:
    mm_pipeline_destroy(rp->p);
    free(rp);
    return NULL;
+}
+
+static NmbRenderPipeline *
+mo_render_pipeline(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc)
+{
+   const struct mm_air_function *vs = desc->vertex ? desc->vertex->air : NULL;
+   const struct mm_air_function *fs = desc->fragment ? desc->fragment->air : NULL;
+   struct mm_air_function *vs_linked = NULL, *fs_linked = NULL;
+   NmbRenderPipeline *rp = NULL;
+   if (mo_link("render_pipeline_new", &desc->vertex_linked, &vs, &vs_linked) &&
+       mo_link("render_pipeline_new", &desc->fragment_linked, &fs, &fs_linked))
+      rp = mo_render_pipeline_linked(d, desc, vs, fs);
+   mm_air_function_destroy(vs_linked);
+   mm_air_function_destroy(fs_linked);
+   return rp;
 }
 
 /* newRenderPipelineStateWithDescriptor: -- timed for nmb_device_work_stats (count, total, longest, failed). */

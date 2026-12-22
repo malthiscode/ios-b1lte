@@ -71,6 +71,10 @@ struct mm_air_function {
    unsigned num_fc_values;
    bool specialized;
    uint8_t fc_hash[32];
+   /* mm_air_function_link: the visible functions a pipeline links into this one, and their hash for the key */
+   struct air_linked_function *linked;
+   unsigned num_linked;
+   uint8_t link_hash[32];
 };
 
 /* P5: what a function can read of each constant buffer, by Metal index: its `air.buffer_size` (a `constant T &`), 0
@@ -597,6 +601,47 @@ mm_air_function_specialize(const struct mm_air_library *l, const char *name, con
    return f;
 }
 
+/* MTLLinkedFunctions: a copy of F whose calls of visible functions find FUNCTIONS by NAMES. */
+struct mm_air_function *
+mm_air_function_link(const struct mm_air_function *f, const char *const *names,
+                     const struct mm_air_function *const *functions, unsigned count)
+{
+   void *ctx = ralloc_context(NULL);
+   struct mm_air_function *n = ralloc_memdup(ctx, f, sizeof(*f));
+   struct mesa_blake3 b;
+   blake3_hash h;
+   n->ctx = ctx;
+   n->bitcode = ralloc_memdup(ctx, f->bitcode, f->size);
+   n->linked = rzalloc_array(ctx, struct air_linked_function, count);
+   n->num_linked = count;
+   _mesa_blake3_init(&b);
+   for (unsigned i = 0; i < count; i++) {
+      const struct mm_air_function *g = functions[i];
+      n->linked[i] = (struct air_linked_function){
+         .name = ralloc_strdup(ctx, names[i]), .bitcode = ralloc_memdup(ctx, g->bitcode, g->size), .size = g->size,
+         .fc_values = g->fc_values, .num_fc_values = g->num_fc_values,
+      };
+      _mesa_blake3_update(&b, names[i], strlen(names[i]) + 1);
+      _mesa_blake3_update(&b, &g->size, sizeof(g->size));
+      _mesa_blake3_update(&b, g->bitcode, g->size);
+      _mesa_blake3_update(&b, g->fc_hash, sizeof(g->fc_hash));
+   }
+   _mesa_blake3_final(&b, h);
+   memcpy(n->link_hash, h, sizeof(n->link_hash));
+   /* the interface again: the linked functions' own samplers are the pipeline's too */
+   const char *err = NULL;
+   struct air_to_nir_options opts = {.interface_only = true, .interface_inline_samplers = true,
+                                     .fc_values = n->fc_values, .num_fc_values = n->num_fc_values,
+                                     .linked = n->linked, .num_linked = count};
+   if (!air_to_nir(ctx, n->bitcode, n->size, n->entry, &opts, mm_air_nir_options(n->stage), &n->info, &err)) {
+      mm_set_error("mali-metal: not supported: function %s with %u linked functions: %s", n->entry, count,
+                   err ? err : "unreadable");
+      ralloc_free(ctx);
+      return NULL;
+   }
+   return n;
+}
+
 unsigned
 mm_air_function_constant_count(const struct mm_air_function *f)
 {
@@ -649,6 +694,8 @@ mm_air_function_type(const struct mm_air_function *f)
       return 2;
    case MESA_SHADER_COMPUTE:
       return 3; /* MTLFunctionTypeKernel */
+   case MESA_SHADER_NONE:
+      return 5; /* MTLFunctionTypeVisible: linked into a pipeline (mm_air_function_link) */
    default:
       return 0;
    }
@@ -1049,6 +1096,21 @@ mm_noperspective_mask(const struct mm_air_function *vs_fn, const struct mm_air_f
    return mask;
 }
 
+/* how many of the fragment function's inputs the vertex function does not write */
+unsigned
+mm_air_varyings_missing(const struct mm_air_function *vs, const struct mm_air_function *fs)
+{
+   unsigned missing = 0;
+   for (unsigned i = 0; i < fs->info.num_varyings; i++) {
+      const struct air_varying *f = &fs->info.varyings[i];
+      bool found = f->slot < VARYING_SLOT_VAR0;
+      for (unsigned j = 0; j < vs->info.num_varyings && !found; j++)
+         found = f->name && vs->info.varyings[j].name && !strcmp(f->name, vs->info.varyings[j].name);
+      missing += !found;
+   }
+   return missing;
+}
+
 /* What Metal gives a kernel at dispatch time, from the driver's table (MM_KT_*): the threadgroup size and the grid,
  * which Bifrost has only as the job's INVOCATION fields, and each `device` buffer's address and length. nir_lower_ssbo
  * has made every device access a global one at load_ssbo_address(index) + offset. */
@@ -1299,6 +1361,8 @@ mm_air_cache_key(uint64_t gpu_id, const struct mm_air_function *fn, const struct
    _mesa_blake3_update(&b, fn->bitcode, fn->size);
    if (fn->info.computed_indices) /* entries from before the indices were computed read every one as 0 */
       _mesa_blake3_update(&b, "indices", 7);
+   if (fn->num_linked)
+      _mesa_blake3_update(&b, fn->link_hash, sizeof(fn->link_hash));
    if (fn->specialized) {
       _mesa_blake3_update(&b, "specialized", 11);
       _mesa_blake3_update(&b, fn->fc_hash, sizeof(fn->fc_hash));
@@ -1411,7 +1475,7 @@ mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const st
       /* fold_through_scratch: Bifrost's postprocess turns scratch back into values anyway; doing it inside the
        * function-constant folding lets a flag that went through a stack struct fold its branches before panfrost
        * optimises the dead ones (QuartzCore's fixed_frag: about 1.9 s a pipeline to about 1.1 s on an x86 host) */
-      struct air_to_nir_options opts = {.fold_through_scratch = true};
+      struct air_to_nir_options opts = {.fold_through_scratch = true, .linked = fn->linked, .num_linked = fn->num_linked};
       struct air_shader_info info;
       nir_shader *nir;
       if (fn->specialized) {
@@ -1714,7 +1778,7 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
       /* fold_through_scratch: Bifrost's postprocess turns scratch back into values anyway; doing it inside the
        * function-constant folding lets a flag that went through a stack struct fold its branches before panfrost
        * optimises the dead ones (QuartzCore's fixed_frag: about 1.9 s a pipeline to about 1.1 s on an x86 host) */
-      struct air_to_nir_options opts = {.fold_through_scratch = true};
+      struct air_to_nir_options opts = {.fold_through_scratch = true, .linked = fn->linked, .num_linked = fn->num_linked};
       struct air_shader_info info;
       nir_shader *nir;
       if (fn->specialized) {

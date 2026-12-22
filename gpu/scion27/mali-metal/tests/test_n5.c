@@ -733,6 +733,75 @@ fcs_translate(void *ctx, bool tint, bool through_scratch)
    return nir;
 }
 
+/* the fragment function compiled against VS: its code */
+static bool
+fs_code(struct mm_device *dev, struct mm_fake_gpu *f, const struct mm_air_function *vs, const struct mm_air_function *fs,
+        void **code, uint32_t *size)
+{
+   const enum pipe_format rts[MM_MAX_COLORS] = {PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT};
+   struct pan_varying_layout layout;
+   struct mm_shader v, s;
+   if (!mm_compile_air(dev, vs, fs, NULL, &layout, NULL, &v) || !mm_compile_air(dev, fs, vs, &layout, NULL, rts, &s))
+      return false;
+   const void *c = n5_cpu(f, s.code, s.code_size);
+   *code = c ? malloc(s.code_size) : NULL;
+   if (*code)
+      memcpy(*code, c, s.code_size);
+   *size = s.code_size;
+   return *code != NULL;
+}
+
+/* MTLLinkedFunctions: mm_rtexpr_fs calls mm_custom behind a function constant. Linked to a function that returns its
+ * argument, the code is the code without the call; linked to one that inverts it, it is not: the linked function is in
+ * the shader's code, not only accepted (RenderBox's custom effects are one fragment function, linked). */
+static void
+test_linked_functions(void)
+{
+   struct mm_fake_gpu *f = mm_fake_gpu_new();
+   struct mm_device *dev = mm_device_new(&f->gpu);
+   struct mm_air_library *vl = mm_air_library_new(mm_tri_vs_bc, mm_tri_vs_bc_size, true);
+   struct mm_air_library *rl = mm_air_library_new(mm_rtexpr_fs_bc, mm_rtexpr_fs_bc_size, true);
+   struct mm_air_library *cl = mm_air_library_new(mm_custom_vis_bc, mm_custom_vis_bc_size, true);
+   struct mm_air_function *vs = vl ? mm_air_function_new(vl, "mm_tri_vs") : NULL, *base[2] = {NULL}, *vis[2] = {NULL};
+   CHECK(vs && rl && cl, "libraries: %s", mm_last_error());
+   for (unsigned i = 0; i < 2 && rl && cl; i++) {
+      const struct mm_function_constant k[3] = {{.index = 0, .type = 29}, {.index = 1, .type = 53, .bytes = {1}},
+                                                {.index = 2, .type = 53, .bytes = {i}}};
+      const struct mm_function_constant v = {.index = 0, .type = 53, .bytes = {i}};
+      base[i] = mm_air_function_specialize(rl, "mm_rtexpr_fs", k, 3);
+      vis[i] = mm_air_function_specialize(cl, "mm_custom_vis", &v, 1);
+      CHECK(base[i] && vis[i], "mm_rtexpr_fs %s the call, mm_custom_vis %s: %s", i ? "with" : "without",
+            i ? "inverting" : "returning its argument", mm_last_error());
+   }
+   if (vs && base[0] && base[1] && vis[0] && vis[1]) {
+      const char *name = "mm_custom";
+      void *code[3] = {NULL};
+      uint32_t size[3] = {0};
+      CHECK(fs_code(dev, f, vs, base[0], &code[0], &size[0]), "without the call: %s", mm_last_error());
+      for (unsigned i = 0; i < 2; i++) {
+         struct mm_air_function *l = mm_air_function_link(base[1], &name, (const struct mm_air_function *const *)&vis[i], 1);
+         CHECK(l && fs_code(dev, f, vs, l, &code[1 + i], &size[1 + i]), "linked: %s", mm_last_error());
+         mm_air_function_destroy(l);
+      }
+      CHECK(code[0] && code[1] && size[0] == size[1] && !memcmp(code[0], code[1], size[0]),
+            "a call of a function that returns its argument is no call (%u, %u bytes)", size[0], size[1]);
+      CHECK(code[1] && code[2] && (size[1] != size[2] || memcmp(code[1], code[2], size[1])),
+            "the inverting one's body is in the code, its constant its own (%u, %u bytes)", size[1], size[2]);
+      for (unsigned i = 0; i < 3; i++)
+         free(code[i]);
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      mm_air_function_destroy(base[i]);
+      mm_air_function_destroy(vis[i]);
+   }
+   mm_air_function_destroy(vs);
+   mm_air_library_destroy(vl);
+   mm_air_library_destroy(rl);
+   mm_air_library_destroy(cl);
+   mm_device_destroy(dev);
+   mm_fake_gpu_destroy(f);
+}
+
 static void
 test_fold_through_scratch(void)
 {
@@ -1035,5 +1104,6 @@ mm_test_n5(void)
    test_blend_shaders();
    test_n5_calls();
    test_fold_through_scratch();
+   test_linked_functions();
    test_cache_portable();
 }

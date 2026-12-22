@@ -4964,8 +4964,10 @@ link_functions(struct air_ctx *c, bool interface_only)
          l->plan = c->global_plan;
          l->fc = c->fc_resolved;
          l->num_fc = c->num_fc_resolved;
-         if (!c->error[0])
+         if (!c->error[0]) {
+            materialise_globals(c); /* the initializers write them */
             run_static_initializers(c);
+         }
       }
       c->m = m;
       c->global_plan = plan;
@@ -6689,6 +6691,15 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
     * module's function is one node like any other (stitch_graph).
     */
    bool stitch = options && options->stitch;
+   if (stage == MESA_SHADER_NONE && options && options->interface_only &&
+       !options->library_wrapper && !options->stitch) {
+      /* asked only what it is: a function a pipeline can link (air_to_nir_options.linked), with no interface of its own */
+      const struct air_function *vis = visible_function_of(c.m, &entry);
+      c.info->stage = MESA_SHADER_NONE;
+      c.info->entry_point = ralloc_strdup(mem_ctx, vis && vis->base.name ? vis->base.name : "");
+      ralloc_free(ctx);
+      return nir_shader_create(mem_ctx, MESA_SHADER_COMPUTE, nir_options);
+   }
    if (stage == MESA_SHADER_NONE) {
       if (!options || !(options->library_wrapper || options->stitch)) {
          if (error)

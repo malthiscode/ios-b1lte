@@ -287,6 +287,7 @@ bool mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, con
 bool mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,
                     const struct pan_varying_layout *vs_layout, struct pan_varying_layout *vs_layout_out,
                     const enum pipe_format *rt_formats, struct mm_shader *out);
+unsigned mm_air_varyings_missing(const struct mm_air_function *vs, const struct mm_air_function *fs);
 /* its shader cache key (the file <key>.bin), and a function's AIR: the host's cache tools (mmtest/cachekeys.c) */
 void mm_air_cache_key(uint64_t gpu_id, const struct mm_air_function *fn, const struct mm_air_function *linked,
                       const struct pan_varying_layout *vs_layout, const enum pipe_format *rt_formats, uint8_t out[32]);

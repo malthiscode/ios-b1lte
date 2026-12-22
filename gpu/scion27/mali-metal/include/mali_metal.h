@@ -319,6 +319,10 @@ struct mm_function_constant {
 };
 struct mm_air_function *mm_air_function_specialize(const struct mm_air_library *, const char *name,
                                                    const struct mm_function_constant *, unsigned count);
+/* MTLLinkedFunctions: a copy of the function that calls FUNCTIONS by NAMES (their specialized names where they have
+ * one). The function and FUNCTIONS must outlive it: it points at their constants' values. */
+struct mm_air_function *mm_air_function_link(const struct mm_air_function *, const char *const *names,
+                                             const struct mm_air_function *const *functions, unsigned count);
 /* How many function constants the function declares (the tests). */
 unsigned mm_air_function_constant_count(const struct mm_air_function *);
 void mm_air_function_destroy(struct mm_air_function *);

@@ -342,6 +342,11 @@ test_device_buffers(void)
                   f2.device_buffers == fsh.device_buffers,
                "a process with an empty cache takes both shaders from the image's read-only directory (%u found there, "
                "%u compiled): %s", other->ro_hits, other->air_compiles, mm_last_error());
+         struct mm_device *third = mm_device_new(&fg->gpu);
+         mm_device_set_cache(third, cdir);
+         CHECK(mm_compile_air(third, v0, f0, NULL, &layout2, NULL, &v2) && third->ro_hits == 1,
+               "a process whose own cache has the entry too takes the image's (an older driver may have made its own)");
+         mm_device_destroy(third);
          mm_cache_ro_override(NULL);
          struct mm_shader v3;
          CHECK(mm_compile_air(other, v0, f0, NULL, &layout2, NULL, &v3) && other->ro_hits == 2,

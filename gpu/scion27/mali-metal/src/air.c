@@ -875,16 +875,17 @@ mm_cache_load(struct mm_device *dev, const blake3_hash key, struct pan_shader_in
    void *bytes = NULL;
    uint32_t size = 0;
    bool ok = false;
-   if (dev->cache[0]) {
-      mm_cache_path(dev, key, path, sizeof(path));
-      ok = mm_cache_read(path, key, info, layout, &bytes, &size);
-   }
-   const char *ro = ok ? NULL : mm_cache_ro_dir();
+   /* the image's entry before this device's own: one an older driver compiled wrong stays in its cache for ever */
+   const char *ro = mm_cache_ro_dir();
    if (ro) {
       _mesa_blake3_format(hex, key);
       snprintf(path, sizeof(path), "%s/%s.bin", ro, hex);
       ok = mm_cache_read(path, key, info, layout, &bytes, &size);
       dev->ro_hits += ok;
+   }
+   if (!ok && dev->cache[0]) {
+      mm_cache_path(dev, key, path, sizeof(path));
+      ok = mm_cache_read(path, key, info, layout, &bytes, &size);
    }
    if (!ok)
       return false;

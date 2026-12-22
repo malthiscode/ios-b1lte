@@ -590,7 +590,8 @@ static const struct glsl_type *
 param_glsl_type(struct air_ctx *c, const struct air_type *t)
 {
    unsigned bits = air_nir_bit_size(c, t);
-   return glsl_vector_type(bits == 16 ? GLSL_TYPE_FLOAT16 :
+   return glsl_vector_type(bits == 1 ? GLSL_TYPE_BOOL :
+                           bits == 16 ? GLSL_TYPE_FLOAT16 :
                            bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
                            air_nir_components(t));
 }
@@ -2446,6 +2447,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
+   /* A table of visible functions (RenderBox's uber_fragment, for an app's own shaders): a null pointer. The driver
+    * refuses a pipeline with linked functions before it is translated, so there is nothing to put in the table, and
+    * the calls through it stand behind a constant of the pipeline that says so (has_function_table). */
+   if (md_key(node, "air.visible_function_table") >= 0) {
+      c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
+      return true;
+   }
+
    /* the one thing left that is not an error: an argument nothing reads */
    if (md_key(node, "air.arg_unused") >= 0) {
       c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
@@ -3555,8 +3564,17 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
-      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
-         return air_error(c, "instruction: a call through a pointer");
+      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name) {
+         const struct air_val *to = air_get(c, callee);
+         const struct air_type *t = in->base.type;
+         if (!to || to->kind != AIR_VAL_PTR || to->ptr.class != AIR_PTR_NONE || !t ||
+             t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_POINTER)
+            return air_error(c, "instruction: a call through a pointer");
+         air_note(c, "a call out of an empty table of visible functions is undef");
+         if (t->kind != AIR_TYPE_VOID)
+            air_set(c, &in->base, air_val_ssa(c, nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t))));
+         return true;
+      }
       return air_translate_call(c, in, callee->name);
    }
    case AIR_OP_RET:

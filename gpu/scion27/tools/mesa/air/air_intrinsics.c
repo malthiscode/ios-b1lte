@@ -2663,6 +2663,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   /* out of a table of visible functions, always empty here (translate_input) */
+   if (!strncmp(name, "air.get_function_pointer_visible_function_table", 47)) {
+      air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE }));
+      return true;
+   }
    /* air.get_read_sampler(): the sampler operand the iOS 26+ form of air.read_texture_* carries (texture, read
     * sampler, coordinate, ...). A read takes no filtering and no addressing, so the value means nothing to a texel
     * fetch: it is given a placeholder here and texture_op skips the operand. */

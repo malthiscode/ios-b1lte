@@ -230,6 +230,85 @@ pipeline_of(NmbDevice *dev, const void *bc, size_t size, const char *name)
    return cp;
 }
 
+/* Texture indices computed from function constants (mm_locexpr_cs: src at s, dst at d + 1, a third one absent): the
+ * records are the destination's at its own index and nobody's at the source's. Read as 0, every one of them, before:
+ * VideoToolbox's scaler wrote over its source and the poster stayed black. The destination is sRGB, which the attribute
+ * unit cannot encode: bound as its linear twin, the kernel told by the driver's table. */
+static void
+test_computed_textures(NmbDevice *dev, struct mm_fake_gpu *f, NmbQueue *q)
+{
+   const int32_t s = 1, d = 2, u = 0;
+   const struct NmbConstant k[3] = {{.type = 29, .index = 0, .bytes = &s, .length = 4},
+                                    {.type = 29, .index = 1, .bytes = &d, .length = 4},
+                                    {.type = 29, .index = 2, .bytes = &u, .length = 4}};
+   NmbLibrary *l = mmd_library_new(dev, mm_locexpr_cs_bc, mm_locexpr_cs_bc_size, true);
+   for (unsigned with_u = 0; with_u < 2; with_u++) {
+      NmbFunction *fn = l ? mmd_function_new_specialized(l, "mm_locexpr_cs", k, 2 + with_u) : NULL;
+      NmbComputePipeline *cp = fn ? mmd_compute_pipeline_new(dev, fn) : NULL;
+      struct mm_air_binding b[8];
+      const unsigned n = fn ? mm_air_function_bindings(mm_function_air(fn), b, 8) : 0;
+      CHECK(cp && n == 2 + with_u && b[0].index == 1 && b[n - 1].index == 3 && (!with_u || b[1].index == 0),
+            "mm_locexpr_cs: textures at s = 1 and d + 1 = 3%s (%u bindings): %s", with_u ? ", and u = 0" : ", no third",
+            n, mmd_last_error());
+      struct NmbTextureDescriptor td = {.type = 2, .format = 70, .width = 8, .height = 8, .levels = 1, .samples = 1,
+                                        .usage = 3};
+      NmbTexture *src = mmd_texture_new(dev, &td);
+      td.format = 73;
+      NmbTexture *alt = mmd_texture_new(dev, &td);
+      td.format = 71 /* RGBA8Unorm_sRGB */;
+      NmbTexture *dst = mmd_texture_new(dev, &td);
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      NmbEncoder *e = mmd_compute_encoder_new(cb);
+      const uint64_t one[3] = {1, 1, 1}, l88[3] = {8, 8, 1};
+      const unsigned subs = f->nr_submits;
+      CHECK(cp && src && dst && mmd_compute_set_pipeline(e, cp) && mmd_encoder_set_texture(e, 0, alt, 0) &&
+               mmd_encoder_set_texture(e, 0, src, 1) && mmd_encoder_set_texture(e, 0, dst, 3) &&
+               mmd_compute_dispatch(e, one, l88, false) && mmd_encoder_end(e) && mmd_command_buffer_commit(cb) &&
+               mmd_command_buffer_wait(cb, 1000) == 0 && f->nr_submits == subs + 1,
+            "a dispatch into an sRGB texture at a computed index: %s", mmd_last_error());
+      if (f->nr_submits == subs + 1) {
+         char *text = NULL;
+         CHECK(mm_test_decode(f, f->submits[subs].vtc_jc, &text), "pandecode:\n%s", text ? text : "");
+         free(text);
+         pan_section_unpack(cpu_of(f, f->submits[subs].vtc_jc, pan_size(COMPUTE_JOB)), COMPUTE_JOB, DRAW, draw);
+         const struct mali_attribute_packed *at = cpu_of(f, draw.attributes, 4 * pan_size(ATTRIBUTE));
+         const struct mali_attribute_buffer_packed *ab =
+            cpu_of(f, draw.attribute_buffers, 9 * pan_size(ATTRIBUTE_BUFFER));
+         const struct mali_texture_packed *tx = cpu_of(f, draw.textures, 2 * pan_size(TEXTURE));
+         const uint32_t *table = NULL;
+         for (unsigned i = 0; i < 8 && !table; i++) { /* the table: the one uniform buffer of its size */
+            const struct mali_uniform_buffer_packed *ub = cpu_of(f, draw.uniform_buffers, (i + 1) * pan_size(UNIFORM_BUFFER));
+            if (!ub)
+               break;
+            pan_unpack(&ub[i], UNIFORM_BUFFER, uc);
+            if (uc.entries == MM_KT_BYTES / 16)
+               table = cpu_of(f, uc.pointer, MM_KT_BYTES);
+         }
+         CHECK(at && ab && tx && table, "the dispatch's records");
+         if (at && ab && tx && table) {
+            pan_unpack(&at[3], ATTRIBUTE, a3);
+            pan_unpack(&ab[0], ATTRIBUTE_BUFFER, b0);
+            pan_unpack(&ab[2], ATTRIBUTE_BUFFER, b1);
+            pan_unpack(&ab[6], ATTRIBUTE_BUFFER, b3);
+            pan_unpack(&tx[1], TEXTURE, t1);
+            CHECK(b3.pointer && b3.type == MALI_ATTRIBUTE_TYPE_3D_LINEAR && !b1.pointer && (b0.pointer != 0) == with_u &&
+                     t1.width == 8 && t1.surfaces,
+                  "written: texture 3%s; texture 1, the source, is only read", with_u ? " and 0" : "");
+            CHECK(a3.format == GENX(pan_format_from_pipe_format)(PIPE_FORMAT_R8G8B8A8_UNORM)->hw &&
+                     table[MM_KT_SRGB_WRITES / 4] == 0x8,
+                  "the sRGB destination: its linear format, and the table's bit 3 (0x%x)", table[MM_KT_SRGB_WRITES / 4]);
+         }
+      }
+      mmd_command_buffer_release(cb);
+      mmd_texture_release(src);
+      mmd_texture_release(alt);
+      mmd_texture_release(dst);
+      mmd_compute_pipeline_release(cp);
+      mmd_function_release(fn);
+   }
+   mmd_library_release(l);
+}
+
 static void
 test_compute_abi(void)
 {
@@ -380,6 +459,7 @@ test_compute_abi(void)
    mmd_command_buffer_release(cb);
    mmd_texture_release(wt);
    mmd_compute_pipeline_release(wp);
+   test_computed_textures(dev, f, q);
 
    mmd_sampler_release(smp);
    mmd_texture_release(tex);

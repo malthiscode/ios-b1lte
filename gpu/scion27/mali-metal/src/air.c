@@ -33,6 +33,7 @@
 #include "lib/pan_blend.h"
 #include "lib/pan_shader.h"
 #include "nir_air.h"
+#include "nir_format_convert.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
 #include "util/mesa-blake3.h"
@@ -376,6 +377,8 @@ mm_air_function_bindings(const struct mm_air_function *fn, struct mm_air_binding
    unsigned n = 0;
    for (unsigned i = 0; fn && i < fn->info.num_resources && n < max; i++) {
       const struct air_resource *r = &fn->info.resources[i];
+      if (r->absent)
+         continue;
       struct mm_air_binding b = {.index = r->index, .size = r->size, .air_kind = r->kind, .type_name = r->type_name};
       switch (r->kind) {
       case AIR_RESOURCE_CONSTANT_BUFFER:
@@ -383,6 +386,7 @@ mm_air_function_bindings(const struct mm_air_function *fn, struct mm_air_binding
          b.kind = 0;
          break;
       case AIR_RESOURCE_TEXTURE:
+      case AIR_RESOURCE_IMAGE: /* a texture the function writes */
          b.kind = 1;
          b.one_d = r->type_name && strstr(r->type_name, "texture1d");
          break;
@@ -580,6 +584,15 @@ mm_air_function_specialize(const struct mm_air_library *l, const char *name, con
                    err ? err : "refused");
       mm_air_function_destroy(f);
       return NULL;
+   }
+   if (f->info.computed_indices) { /* the interface with the values: its indices, and which arguments exist */
+      struct air_to_nir_options opts = {.interface_only = true, .interface_inline_samplers = true,
+                                        .fc_values = f->fc_values, .num_fc_values = count};
+      if (!air_to_nir(f->ctx, f->bitcode, f->size, f->entry, &opts, mm_air_nir_options(f->stage), &f->info, &err)) {
+         mm_set_error("mali-metal: not supported: function %s: %s", f->entry, err ? err : "unreadable");
+         mm_air_function_destroy(f);
+         return NULL;
+      }
    }
    return f;
 }
@@ -1092,6 +1105,28 @@ lower_kernel_table(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* A kernel's write into an sRGB texture: the attribute unit that stores it has no sRGB encoding (Vulkan and Gallium
+ * offer none either), Metal encodes. The texture is bound as its linear twin and the colour encoded here where the
+ * table says the bound one is sRGB (AegirPoster's compute_convert_xrsrgb_to_p3 writes an RGBA8Unorm_sRGB one). */
+static bool
+lower_srgb_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_store ||
+       nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) != nir_type_float || intr->src[3].ssa->num_components < 3)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *mask = nir_load_ubo(b, 1, 32, nir_imm_int(b, *(const int *)data), nir_imm_int(b, MM_KT_SRGB_WRITES),
+                                .align_mul = 16, .align_offset = MM_KT_SRGB_WRITES % 16, .range_base = 0,
+                                .range = MM_KT_BYTES);
+   nir_def *srgb = nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, mask, nir_u2u32(b, intr->src[0].ssa)), 1), 0);
+   nir_def *v = intr->src[3].ssa, *c[4];
+   nir_def *e = nir_f2fN(b, nir_format_linear_to_srgb(b, nir_f2f32(b, nir_trim_vector(b, v, 3))), v->bit_size);
+   for (unsigned i = 0; i < v->num_components; i++)
+      c[i] = i < 3 ? nir_bcsel(b, srgb, nir_channel(b, e, i), nir_channel(b, v, i)) : nir_channel(b, v, i);
+   nir_src_rewrite(&intr->src[3], nir_vec(b, c, v->num_components));
+   return true;
+}
+
 /* MTLPipelineOptionFailOnBinaryArchiveMiss with archives listed (objects.c): this thread's creation may use what the
  * shader cache holds and nothing else; a function it would have to compile is a miss (a failure, not a refusal),
  * which the caller answers as Metal does: nil and an error, after which CoreAnimation makes the pipeline again
@@ -1262,6 +1297,8 @@ mm_air_cache_key(uint64_t gpu_id, const struct mm_air_function *fn, const struct
    _mesa_blake3_update(&b, &stage, sizeof(stage));
    _mesa_blake3_update(&b, fn->entry, strlen(fn->entry) + 1);
    _mesa_blake3_update(&b, fn->bitcode, fn->size);
+   if (fn->info.computed_indices) /* entries from before the indices were computed read every one as 0 */
+      _mesa_blake3_update(&b, "indices", 7);
    if (fn->specialized) {
       _mesa_blake3_update(&b, "specialized", 11);
       _mesa_blake3_update(&b, fn->fc_hash, sizeof(fn->fc_hash));
@@ -1640,11 +1677,19 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
    const mesa_shader_stage stage = MESA_SHADER_COMPUTE;
    _mesa_blake3_init(&b);
    _mesa_blake3_update(&b, "mali-metal air kernel", 21);
+   for (unsigned i = 0; i < fn->info.num_resources; i++) {
+      if (fn->info.resources[i].kind == AIR_RESOURCE_IMAGE) { /* entries from before lower_srgb_write do not encode */
+         _mesa_blake3_update(&b, "srgb writes", 11);
+         break;
+      }
+   }
    _mesa_blake3_update(&b, sizes, sizeof(sizes));
    _mesa_blake3_update(&b, &gpu_id, sizeof(gpu_id));
    _mesa_blake3_update(&b, &stage, sizeof(stage));
    _mesa_blake3_update(&b, fn->entry, strlen(fn->entry) + 1);
    _mesa_blake3_update(&b, fn->bitcode, fn->size);
+   if (fn->info.computed_indices) /* entries from before the indices were computed read every one as 0 */
+      _mesa_blake3_update(&b, "indices", 7);
    if (fn->specialized) {
       _mesa_blake3_update(&b, "specialized", 11);
       _mesa_blake3_update(&b, fn->fc_hash, sizeof(fn->fc_hash));
@@ -1692,6 +1737,7 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
       struct mm_kernel_lower kl = {.table = (int)nir->info.num_ubos};
       NIR_PASS(_, nir, nir_lower_ssbo, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_kernel_table, nir_metadata_control_flow, &kl);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_srgb_write, nir_metadata_control_flow, &kl.table);
       if (kl.dynamic_index) {
          mm_set_error("mali-metal: not supported: function %s: a device buffer chosen at run time", fn->entry);
          goto fail_ctx;

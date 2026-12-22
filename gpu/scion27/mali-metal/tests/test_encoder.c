@@ -1287,6 +1287,56 @@ static const struct twin mrt_twins[] = {
    {"colour 1's blend off in the draw that writes it", mut_mrt_blend_off, false},
 };
 
+/* RenderBox's shapes: a target number computed from a function constant, read and written; a target that is not there;
+ * a visible function nobody linked; more own samplers than Metal has slots for. */
+static void
+test_renderbox_shapes(void)
+{
+   struct fixture x;
+   if (!fixture_init(&x))
+      return;
+   struct mm_air_library *vl = mm_air_library_new(mm_tri_vs_bc, mm_tri_vs_bc_size, true);
+   struct mm_air_library *rl = mm_air_library_new(mm_rtexpr_fs_bc, mm_rtexpr_fs_bc_size, true);
+   struct mm_air_library *sl = mm_air_library_new(mm_samp17_fs_bc, mm_samp17_fs_bc_size, true);
+   struct mm_air_function *vs = vl ? mm_air_function_new(vl, "mm_tri_vs") : NULL;
+   CHECK(vs && rl && sl, "libraries: %s", mm_last_error());
+   struct mm_pipeline_desc pdesc = {
+      .vs_air = vs, .color_formats = MRT_PIXEL_FORMATS,
+      .attribute_count = 2, .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16},
+   };
+   for (unsigned n = 0; n < 3 && vs; n += 2) {
+      for (unsigned more = 0; more < 2; more++) {
+         const struct mm_function_constant k[3] = {{.index = 0, .type = 29, .bytes = {n}},
+                                                   {.index = 1, .type = 53, .bytes = {more}}, {.index = 2, .type = 53}};
+         struct mm_air_function *fs = mm_air_function_specialize(rl, "mm_rtexpr_fs", k, 3);
+         pdesc.fs_air = fs;
+         struct mm_pipeline *p = fs ? mm_pipeline_new(x.dev, &pdesc) : NULL;
+         const uint32_t want = 1u << n | more << 1;
+         const uint32_t wr = p ? (uint32_t)(p->fs.info.outputs_written >> FRAG_RESULT_DATA0) & 0xff : 0;
+         const uint32_t rd = p ? (p->fs.info.fs.outputs_read >> FRAG_RESULT_DATA0) & 0xff : 0;
+         CHECK(p && wr == want && rd == want, "[[color(n)]] with n = %u, %s: reads and writes targets 0x%x (0x%x, 0x%x): %s",
+               n, more ? "[[color(1)]] there" : "[[color(1)]] absent", want, rd, wr, mm_last_error());
+         mm_pipeline_destroy(p);
+         mm_air_function_destroy(fs);
+      }
+   }
+   struct mm_air_function *sf = sl ? mm_air_function_new(sl, "mm_samp17_fs") : NULL;
+   uint32_t api = 0, own = 0;
+   struct mm_own_sampler st[MM_MAX_TEXTURES];
+   CHECK(sf && mm_air_function_samplers(sf, &api, &own, st) && api == 0x1 && own == 0xe,
+         "17 samplers of 3 states: 1 bound (0x%x), 3 own (0x%x): %s", api, own, mm_last_error());
+   pdesc.fs_air = sf;
+   struct mm_pipeline *p = sf && vs ? mm_pipeline_new(x.dev, &pdesc) : NULL;
+   CHECK(p, "and it compiles: %s", mm_last_error());
+   mm_pipeline_destroy(p);
+   mm_air_function_destroy(sf);
+   mm_air_function_destroy(vs);
+   mm_air_library_destroy(vl);
+   mm_air_library_destroy(rl);
+   mm_air_library_destroy(sl);
+   fixture_finish(&x);
+}
+
 static void
 test_mrt(void)
 {
@@ -1898,6 +1948,7 @@ mm_test_encoder(void)
    test_function_constants();
    test_load();
    test_mrt();
+   test_renderbox_shapes();
    test_levels();
    test_scratch();
    test_vertex_textures();

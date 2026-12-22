@@ -255,6 +255,7 @@ struct mm_pass {
  * each), then from byte 32, 16 bytes a Metal buffer index, the address and the length of a `device` buffer. */
 #define MM_KT_GROUP_SIZE 0
 #define MM_KT_GROUPS 16
+#define MM_KT_SRGB_WRITES 28 /* bit n: the texture the kernel writes at n is an sRGB one (lower_srgb_write) */
 #define MM_KT_BUFFERS 32
 /* then, 16 bytes a texture slot, what a texture size query reads (as PanVK's v6 load_tex_size reads the TEXTURE
  * descriptor's fields, and Gallium's v6 PAN_SYSVAL_TEXTURE_SIZE): the bound texture's width, height, depth or layer

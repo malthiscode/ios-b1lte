@@ -3402,8 +3402,7 @@ mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used,
       const uint64_t address = img->plane.base + s->offset_B + v->first_layer_or_z_slice * slice;
       uint32_t size[4];
       mm_texture_size_entry(img, size);
-      if (img->memoryless || util_format_is_compressed(v->format) || util_format_is_srgb(v->format) ||
-          (address & 63)) {
+      if (img->memoryless || util_format_is_compressed(v->format) || (address & 63)) {
          mm_set_error("mali-metal: not supported: a kernel writing texture %u, %s", i,
                       img->memoryless ? "which is memoryless"
                                       : (address & 63) ? "whose address is off 64 bytes"
@@ -3413,7 +3412,7 @@ mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used,
       pan_pack(&attr[i], ATTRIBUTE, cfg) {
          cfg.buffer_index = 2 * i;
          cfg.offset_enable = false;
-         cfg.format = GENX(pan_format_from_pipe_format)(v->format)->hw;
+         cfg.format = GENX(pan_format_from_pipe_format)(util_format_linear(v->format))->hw; /* MM_KT_SRGB_WRITES */
       }
       pan_pack(&buf[2 * i], ATTRIBUTE_BUFFER, cfg) {
          cfg.type = MALI_ATTRIBUTE_TYPE_3D_LINEAR;
@@ -3487,6 +3486,10 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
    uint32_t *tw = table.cpu;
    memcpy(tw + MM_KT_GROUP_SIZE / 4, l, 12);
    memcpy(tw + MM_KT_GROUPS / 4, g, 12);
+   u_foreach_bit64(i, info->images_used) {
+      if (i < d->texture_count && d->textures[i] && util_format_is_srgb(d->textures[i]->view.format))
+         tw[MM_KT_SRGB_WRITES / 4] |= BITFIELD_BIT(i);
+   }
    u_foreach_bit(i, k->device_buffers) {
       const struct mm_buffer_binding *b = &d->buffers[i];
       uint64_t addr = b->gpu;

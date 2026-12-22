@@ -14,6 +14,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Chantier | But | État |
 |---|---|---|
+| Agrandissement de l'image par le GPU | libérer environ 20 ms de processeur par image | 🔄 priorité GPU |
 | Safari et Wi-Fi | ouvrir des pages, tester vraiment le Wi-Fi | 🔄 Safari plante à chaque page, piste trouvée |
 | Écran de verrouillage | horloge visible, fond d'écran dès le démarrage | 🔄 cause inconnue |
 | Shaders | ne plus rien compiler pendant l'usage | 🔄 |
@@ -41,7 +42,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Affichage | 🟡 | dessiné en 828 x 1792, puis agrandi par le processeur, ce qui coûte environ 20 ms par image |
+| Affichage | 🔄 | dessiné en 828 x 1792, puis agrandi par le processeur, ce qui coûte environ 20 ms par image ; le GPU doit prendre le relais |
 | Tactile multipoint | ✅ | |
 | Luminosité | ✅ | le curseur marche |
 | Luminosité automatique | ⬜ | demande le capteur de lumière |
@@ -112,7 +113,7 @@ Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 ## La suite, dans l'ordre
 
 1. **Internet utilisable :** Safari ouvre des pages, le Wi-Fi tient plusieurs minutes sans coupure.
-2. **Écran fiable :** horloge, fond d'écran au démarrage, agrandissement fait par le matériel.
+2. **Écran rapide et fiable :** agrandissement fait par le GPU d'abord, puis horloge et fond d'écran au démarrage.
 3. **Shaders :** remplir le cache de l'image, puis le garder d'un démarrage à l'autre.
 4. **Son complet :** Dictaphone, écouteurs Bluetooth, clavier.
 5. **Appareil photo et lampe torche.**

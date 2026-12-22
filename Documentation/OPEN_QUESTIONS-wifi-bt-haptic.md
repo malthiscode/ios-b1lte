@@ -92,3 +92,19 @@ HakiOS, or what nobody checked.
   `tools/wifi-test.sh` does it, once the small image has net_test's `serve` job.
 - **Reading iOS's log.** /private/var/db/diagnostics (Persist, timesync, version.plist) pulled into a .logarchive opens in the
   Mac's `log show` with an Info.plist of OSArchiveVersion 5; the phone's shared cache is ios27/dyld-strip, not dsc-24B119.
+
+## boot-hw11: the Wi-Fi page, joining again, white icons
+
+- **The 10 s blocks of the Wi-Fi page.** Seen: Settings' main thread in `wifiPasswordSharingAvailability`, "timed out" 10.00 s
+  later, four times; sharingd's main thread silent from its start; identityservicesd's main thread waiting 10 s and more on
+  mobileactivationd, which aborted at every question in our libhakios-mad. 033a60f3 mends the last. Not run yet. That sharingd
+  waits for identityservicesd (IDSContinuity, in SDActivityAdvertiser's init) is read from its code, no stack was taken.
+- **Joining again.** Seen: the known networks are written to the plist and the password to the keychain at the first join; before
+  it wifid says EmptyKnownNetworksList. By the code both outlive a reboot with var_apfs=1: init removes neither, and
+  MiniAppleKeyStore wraps with a fixed pattern (so the password lies in the flash as good as in plaintext). At the second boot
+  securityd must not say "SecDbMetadataKeyStore: unable to use key". Not known: a join after Wi-Fi off and on, or after the
+  network was out of range, within one boot; no log read holds one.
+- **White icons.** Seen: iconservicesagent is refused a Metal device (`-iconservicesagent` in /var/local/mtl2-clients), CoreImage
+  then has no renderer and CoreUI fails 17 times to draw the glyph of an icon ("failed to produce foreground layer"). That
+  these are the white icons on the screen is likely, not checked.
+- **spaceattributiond** ends by itself every 10 s: /private/var does not say it maps clones (VOL_CAP_FMT_CLONE_MAPPING). Left.

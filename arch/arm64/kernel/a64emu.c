@@ -37,6 +37,8 @@
 #include <machine/atomic.h>
 
 bool hakios_a64emu(arm_context_t *context);
+bool hakios_user_cache_op(arm_saved_state_t *state, uint64_t esr);
+int hakios_user_cache_line(user_addr_t line, bool instruction);        /* machine_routines_asm.s */
 
 enum {
 	EMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_KINDS
@@ -44,7 +46,7 @@ enum {
 static const char *const emu_names[EMU_KINDS] = {
 	"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPR/LDAPUR/STLUR", "FJCVTZS", "SB"
 };
-static uint64_t emu_count[EMU_KINDS];
+static uint64_t emu_count[EMU_KINDS], cache_ops;
 
 static uint64_t
 xreg(arm_saved_state_t *ss, unsigned n, bool sp)
@@ -285,5 +287,33 @@ hakios_a64emu(arm_context_t *context)
 			    (unsigned long long)pc, (unsigned long long)n + 1);
 		}
 	}
+	return true;
+}
+
+/*
+ * EL0's cache maintenance by address, trapped (SCTLR_EL1.UCI clear) on cores whose instruction fetches do not see the
+ * D-cache: cpu.c's hakios_user_cache_init() says which and why. IC IVAU cleans the D-cache's line first; DC CVAC, CVAU,
+ * CVAP and CIVAC all clean and invalidate. An address of the kernel's half, or with nothing behind it, has nothing to maintain.
+ */
+bool
+hakios_user_cache_op(arm_saved_state_t *ss, uint64_t esr)
+{
+	/* a trapped SYS #3, C7, Cm, #1, Xt: op0 [21:20] 1, op2 [19:17] 1, op1 [16:14] 3, CRn [13:10] 7, Rt [9:5], CRm [4:1] */
+	unsigned rt = (esr >> 5) & 31, crm = (esr >> 1) & 15;
+	uint64_t line;
+
+	if ((esr & 0x3ffc01) != 0x12dc00 || (crm != 5 && crm != 10 && crm != 11 && crm != 12 && crm != 14)) {
+		return false;
+	}
+	line = xreg(ss, rt, false) & 0x00ffffffffffffc0ULL;             /* (without the tag of the top byte) */
+	if ((line >> 47) == 0) {
+		uint64_t n = os_atomic_inc_orig(&cache_ops, relaxed);
+
+		(void)hakios_user_cache_line((user_addr_t)line, crm == 5);
+		if (n == 0) {
+			printf("a64emu: pid %d: first cache operation of user space done here (CRm %u)\n", task_pid(current_task()), crm);
+		}
+	}
+	set_saved_state_pc(ss, get_saved_state_pc(ss) + 4);
 	return true;
 }

@@ -425,6 +425,39 @@ against_the_processor(void)
 }
 #endif
 
+/* a trapped IC IVAU or DC: the line of the register's address, its tag off, and the next instruction; anything else is left */
+static user_addr_t cache_line_at;
+static int cache_line_kind;
+
+int
+hakios_user_cache_line(user_addr_t line, bool instruction)
+{
+	cache_line_at = line;
+	cache_line_kind = instruction;
+	return 0;
+}
+
+static void
+user_cache_ops(void)
+{
+	const uint64_t ic_ivau_x9 = 0x6212dc00 | 9 << 5 | 5 << 1, dc_civac_x9 = 0x6212dc00 | 9 << 5 | 14 << 1;
+	uint64_t pc;
+
+	thread_at(0xd50b7529);
+	pc = get_saved_state_pc(&context.ss);
+	X(9) = 0x5a00000d771180c4;
+	CHECK(hakios_user_cache_op(&context.ss, ic_ivau_x9) && cache_line_at == 0xd771180c0 && cache_line_kind == 1 &&
+	    get_saved_state_pc(&context.ss) == pc + 4, "IC IVAU: line %#llx kind %d", (unsigned long long)cache_line_at, cache_line_kind);
+	CHECK(hakios_user_cache_op(&context.ss, dc_civac_x9) && cache_line_kind == 0, "DC CIVAC: kind %d", cache_line_kind);
+	cache_line_at = 1;
+	X(9) = 0xffffffe000000000;
+	CHECK(hakios_user_cache_op(&context.ss, ic_ivau_x9) && cache_line_at == 1, "a kernel address: %#llx", (unsigned long long)cache_line_at);
+	pc = get_saved_state_pc(&context.ss);
+	/* MRS X9, CTR_EL0 (a read), and DC ZVA (op2 1, CRm 4) */
+	CHECK(!hakios_user_cache_op(&context.ss, 0x62340001 | 9 << 5) && !hakios_user_cache_op(&context.ss, 0x6212dc00 | 9 << 5 | 4 << 1) &&
+	    get_saved_state_pc(&context.ss) == pc, "another trap was taken");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -432,6 +465,7 @@ main(int argc, char **argv)
 		{ "acquire_load_whole", acquire_load_whole }, { "ldraa_load_whole", ldraa_load_whole },
 		{ "release_store_whole", release_store_whole }, { "unaligned_and_bad", unaligned_and_bad },
 		{ "pac_unallocated_left", pac_unallocated_left }, { "each_instruction", each_instruction },
+		{ "user_cache_ops", user_cache_ops },
 #if defined(__aarch64__)
 		{ "against_the_processor", against_the_processor },
 #endif

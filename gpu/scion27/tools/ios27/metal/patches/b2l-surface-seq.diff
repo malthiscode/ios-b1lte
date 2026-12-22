@@ -81,9 +81,9 @@
 + // B2L (0508: CoreAnimation logged 48 failed command buffers with an empty error): the driver's own words, the first 40
 + if(!self.failedLocally&&nmb_command_buffer_status(_handle)==(uint64_t)MTLCommandBufferStatusError){static std::atomic<int> said{0};
 +  if(said++<40){char text[512]={};nmb_command_buffer_error(_handle,text,sizeof text);NBLOG(@"native-metal: B2L command buffer failed: '%s' (%@)",text,self.label);}}
+  if(sweetSurfNoteOn() && !self.failedLocally)for(id t in _surfaces)
+   if([t isKindOfClass:[NBTexture class]])sweetSurfNote([(NBTexture *)t surface],[(NBTexture *)t pixelFormat],[_writtenSurfaces containsObject:t]);
   // Actual GPU completion (or a local refusal that never submitted) is the
-  // release point. A retained completed command must not pin every old frame.
-  if(_lazyTextures.count){NSArray *lazy=[_lazyTextures allObjects];[_lazyTextures removeAllObjects];[NBTexture lazySurfacesDone:lazy];}[_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_resourceOwners removeAllObjects];
 @@ -1852,6 +1891,8 @@
   @synchronized(gInFlight){[gInFlight addObject:self];}
   if(!self.encodeFailure) {

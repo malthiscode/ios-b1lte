@@ -241,7 +241,7 @@ parse_r(char *line, struct r_line *r)
 /* The journal's S lines: "name=BASE->ALIAS" -- a function the process specialized (newFunctionWithName:
  * constantValues:) under a name of its own (QuartzCore's VfxXh is fixed_vert_lph_spc with its constants; the R lines
  * carry the constants and name the alias). The alias is what an R line says; the library has BASE. */
-#define MAX_ALIASES 256
+#define MAX_ALIASES 4096
 static struct {
    char alias[96], base[96];
 } aliases[MAX_ALIASES];

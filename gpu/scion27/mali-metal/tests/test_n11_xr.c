@@ -891,9 +891,69 @@ test_p7_gpu_blits(void)
    mm_gpu_blit_on_fake = 0;
 }
 
+/* BGR10_XR_sRGB over a surface that says it is BGRA (HakiOS's 'w30r'): passes of the GPU copy between it and the
+ * shadow, before a pass that loads or samples it and after one that stores it; the CPU converts nothing. */
+static void
+test_xr_over_bgra(void)
+{
+   struct n11_frame fr;
+   uint8_t *mem = NULL;
+   if (!n11_open(&fr) || posix_memalign((void **)&mem, 16384, 16384)) {
+      CHECK(false, "the frame: %s", mmd_last_error());
+      n11_close(&fr);
+      return;
+   }
+   memset(mem, 0x5a, 16384);
+   mm_gpu_blit_on_fake = 1; /* the passes are what is checked, not their pixels */
+   NmbBuffer *sbuf = mmd_buffer_new_no_copy(fr.dev, mem, 16384, 0);
+   const struct NmbTextureDescriptor td = {.type = 2, .format = 555, .width = W, .height = H, .levels = 1, .samples = 1};
+   const struct NmbTextureDescriptor od = {.type = 2, .format = 80, .width = W, .height = H, .levels = 1, .samples = 1,
+                                           .usage = 0x5};
+   const struct NmbSurfacePlane sp = {.offset = 4096, .bytes_per_row = PITCH, .pixel_format = 0x42475241};
+   NmbTexture *xr = sbuf ? mmd_texture_new_iosurface(sbuf, &td, &sp) : NULL, *out = mmd_texture_new(fr.dev, &od);
+   NmbRenderPipeline *rp = n11_pipeline(&fr, 80);
+   CHECK(xr && out && rp, "BGR10_XR_sRGB over a BGRA surface: %s", mmd_last_error());
+   if (xr && out && rp) {
+      static const struct { bool sampled; uint64_t load, store; unsigned passes; const char *what; } c[] = {
+         {false, 2, 1, 2, "cleared and stored: a copy after"},
+         {false, 1, 1, 3, "loaded and stored: a copy before, one after"},
+         {false, 2, 0, 1, "not stored: no copy"},
+         {true, 2, 1, 2, "sampled by a pass into another texture: a copy before"},
+      };
+      for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+         struct mm_cpu_stats was, now;
+         NmbCommandBuffer *cb = NULL;
+         unsigned sub = 0;
+         mm_objects_cpu_stats(&was);
+         const bool ok = n11_pass_keep(&fr, rp, c[i].sampled ? out : xr, c[i].load, c[i].store, c[i].sampled ? xr : NULL,
+                                       &sub, &cb);
+         mm_objects_cpu_stats(&now);
+         const unsigned chains = fr.f->nr_submits - sub;
+         CHECK(ok, "%s: %s", c[i].what, mmd_last_error());
+         CHECK(chains == c[i].passes, "%s (%u passes)", c[i].what, chains);
+         CHECK(now.synced == was.synced, "%s: the command buffer waits for no CPU conversion", c[i].what);
+         mmd_command_buffer_release(cb);
+      }
+      struct mm_xr_stats st = {0};
+      void *shadow;
+      uint64_t gpu, pitch;
+      mm_objects_texture_xr(xr, &shadow, &gpu, &pitch, &st);
+      CHECK(!st.loads && !st.stores, "no conversion on the CPU (%llu loads, %llu stores)", (unsigned long long)st.loads,
+            (unsigned long long)st.stores);
+   }
+   mmd_render_pipeline_release(rp);
+   mmd_texture_release(out);
+   mmd_texture_release(xr);
+   mmd_buffer_release(sbuf);
+   n11_close(&fr);
+   free(mem);
+   mm_gpu_blit_on_fake = 0;
+}
+
 void
 mm_test_n11_xr(void)
 {
+   test_xr_over_bgra();
    test_xr_sample();
    test_xr_store();
    test_xr_round_trip();

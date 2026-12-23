@@ -2340,6 +2340,9 @@ struct mo_xr {
    NmbBuffer *shadow_buf;
    void *shadow_mem;
    uint64_t shadow_len;
+   /* BGR10_XR over a surface that is plain BGRA (mo_texture_new_bgra), NULL for the others: the surface's own pixels,
+    * the shadow (the texture is a view of it, which holds it), and what the passes between the two sample, alpha 1 */
+   NmbTexture *bgra, *shadow, *bgra_read, *shadow_read;
 };
 
 /* Bytes a pixel of an extended-range format the driver converts over a buffer; 0 for any other format. */
@@ -2771,6 +2774,9 @@ mo_xr_free(struct mo_xr *xr)
       mmd_buffer_release(xr->shadow_buf);
    if (xr->shadow_mem)
       munmap(xr->shadow_mem, xr->shadow_len);
+   mmd_texture_release(xr->shadow_read);
+   mmd_texture_release(xr->bgra_read);
+   mmd_texture_release(xr->bgra);
    free(xr->mirror);
    free(xr->dirty);
    free(xr->to_half);
@@ -2842,6 +2848,60 @@ mo_texture_new_xr(NmbBuffer *b, const struct NmbTextureDescriptor *desc, uint64_
    t->xr = xr;
    t->stale = 0; /* the shadow is converted in full before a pass reads it */
    t->desc.format = desc->format;
+   return t;
+}
+
+/* The texture's pixels with alpha read as 1, as BGR10_XR has none */
+static NmbTexture *
+mo_opaque_view(NmbTexture *t)
+{
+   static const uint8_t rgb1[4] = {2, 3, 4, 1}; /* MTLTextureSwizzle red, green, blue, one */
+   NmbTexture *v = t ? mmd_texture_new_view(t, t->desc.format, 0, NULL, NULL, true) : NULL;
+   if (v && !mm_image_set_swizzle(v->image, rgb1)) {
+      mmd_texture_release(v);
+      return NULL;
+   }
+   return v;
+}
+
+/* BGR10_XR(_sRGB) (554, 555) over a surface that says it is BGRA: HakiOS makes every 'w30r' and '&w3r' surface one
+ * (MiniIOSurface.cpp, surfaceCreate), and whoever else uses it reads four bytes a pixel. XR words there came out as
+ * wrong colours in the Astronomy wallpaper, black as dark blue. The texture is an RGBA16Float shadow, and the GPU
+ * copies between it and the surface's 8 bits, clamped to [0, 1] and sRGB-encoded for 555, in passes of their own
+ * (mo_bgra_passes): no CPU conversion, and no wait for one. */
+static NmbTexture *
+mo_texture_new_bgra(NmbBuffer *b, const struct NmbTextureDescriptor *desc, const struct NmbSurfacePlane *sp)
+{
+   struct NmbTextureDescriptor held = *desc, mem = *desc;
+   held.format = 115; /* MTLPixelFormatRGBA16Float */
+   held.options = 2 << 4; /* private */
+   mem.format = desc->format == 555 ? 81 : 80; /* BGRA8Unorm(_sRGB) */
+   held.usage |= 0x5; /* sampled, a target */
+   mem.usage |= 0x5;
+   struct mo_xr *xr = calloc(1, sizeof(*xr));
+   if (!xr) {
+      MMD_REFUSE("mali-metal: out of memory");
+      return NULL;
+   }
+   pthread_mutex_init(&xr->lock, NULL);
+   xr->buffer = b;
+   xr->gpu = b->bo.gpu + sp->offset;
+   xr->pitch = sp->bytes_per_row;
+   xr->bpp = 4;
+   xr->srgb = desc->format == 555;
+   xr->bgra = mmd_texture_new_on_buffer(b, &mem, sp->offset, sp->bytes_per_row, true);
+   xr->bgra_read = mo_opaque_view(xr->bgra);
+   NmbTexture *shadow = xr->bgra_read ? mo_texture_new_held(b->device, &held) : NULL;
+   xr->shadow = shadow;
+   xr->shadow_read = mo_opaque_view(shadow);
+   NmbTexture *t = xr->shadow_read ? mmd_texture_new_view(shadow, desc->format, 0, NULL, NULL, true) : NULL;
+   mmd_texture_release(shadow); /* its views hold it */
+   if (!t) {
+      mm_set_call("texture_new_iosurface");
+      mo_xr_free(xr);
+      return NULL;
+   }
+   t->xr = xr;
    return t;
 }
 
@@ -3291,6 +3351,8 @@ mmd_texture_new_iosurface(NmbBuffer *b, const struct NmbTextureDescriptor *desc,
                  (unsigned long long)sp->bytes_per_row, (unsigned long long)desc->width);
       return NULL;
    }
+   if ((desc->format == 554 || desc->format == 555) && sp->pixel_format == 0x42475241 /* 'BGRA' */)
+      return mo_texture_new_bgra(b, desc, sp);
    return mmd_texture_new_on_buffer(b, desc, sp->offset, sp->bytes_per_row, true);
 }
 
@@ -6101,6 +6163,32 @@ mmd_encoder_discard(NmbEncoder *e)
 }
 
 static void mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first);
+static bool mo_gpu_blit_pass(NmbCommandBuffer *cb, NmbTexture *dst, unsigned dl, uint64_t dx, uint64_t dy, uint64_t w,
+                             uint64_t h, NmbTexture *src, unsigned sl, uint64_t sx, uint64_t sy, uint64_t sw_region,
+                             uint64_t sh_region, bool linear);
+
+/* The passes that copy an encoder's BGR10_XR textures over BGRA surfaces: the surface into the shadow before the
+ * encoder's own pass, the shadow into the surface after it. What they do is off the uses' list: the CPU does the rest. */
+static bool
+mo_bgra_passes(NmbCommandBuffer *cb, struct mmd_xr_use *uses, unsigned n, bool after)
+{
+   for (unsigned i = 0; i < n; i++) {
+      struct mmd_xr_use *u = &uses[i];
+      const struct mo_xr *xr = u->t->xr;
+      if (!xr->bgra)
+         continue;
+      const uint64_t w = u->t->desc.width, h = u->t->desc.height;
+      if ((after ? u->store : u->load) &&
+          !mo_gpu_blit_pass(cb, after ? xr->bgra : xr->shadow, 0, 0, 0, w, h, after ? xr->shadow_read : xr->bgra_read, 0,
+                            0, 0, w, h, false))
+         return false;
+      if (after)
+         u->store = u->discard = false;
+      else
+         u->load = false;
+   }
+   return true;
+}
 
 /* The encoder's pass, ended and put in its command buffer. False: refused, the encoder unchanged but for the pass. */
 static bool
@@ -6139,13 +6227,15 @@ mmd_encoder_end(NmbEncoder *e)
       mo_blits_to_gpu(cb, first); /* P7: the ones the GPU can do, as passes */
       return true;
    }
-   if (!mo_pass_close(e)) {
+   struct mmd_xr_use *uses = e->xr; /* the pass's once it is closed */
+   const unsigned nr_uses = e->nr_xr;
+   cb->open = NULL; /* the copies' encoders */
+   if (!mo_bgra_passes(cb, uses, nr_uses, false) || !mo_pass_close(e)) {
       mmd_encoder_discard(e);
       return false;
    }
-   cb->open = NULL;
    mo_encoder_return(cb, e);
-   return true;
+   return mo_bgra_passes(cb, uses, nr_uses, true);
 }
 
 /* The binding table of a stage (0 compute, 1 vertex, 2 fragment) in this encoder: a render encoder's vertex and

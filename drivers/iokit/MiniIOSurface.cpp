@@ -633,8 +633,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * ("SW renderer invalid destination format w30r": the transition comes out black), and
 	 * there is no wide gamut on this panel anyway. The surface is made as ordinary BGRA of
 	 * the same geometry, and says so: whoever uses it reads the format back from the surface.
+	 *
+	 * Not 'l10r', BGR10A2 (Metal's 94): RenderBox draws the glass clock's distances in one, ten bits a colour whatever the
+	 * surface says, and backboardd, told BGRA, read the same words as bytes: lines all over the digits.
 	 */
-	if (format == 'w30r' || format == 'l10r' || format == 'w30R') {
+	if (format == 'w30r' || format == 'w30R') {
 		format = 'BGRA';
 	}
 	/*

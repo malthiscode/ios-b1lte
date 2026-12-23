@@ -45,3 +45,16 @@ kernel void sweet_fetch_grid(texture2d<float, access::read> t [[texture(0)]], de
 	const uint2 at = uint2(r.x + r.z * (2 * c.x + 1) / 16, r.y + r.w * (2 * c.y + 1) / 16);
 	out[c.y * 8 + c.x] = t.read(at);
 }
+
+// ClockProbe.h (SWEET_MTL2_FBPROBE=4): one level of a texture as the GPU reads it, and the half-precision functions the glass shader
+// uses, of each of the 65536 halves.
+kernel void sweet_clock_copy(texture2d<half, access::read> t [[texture(0)]], device half4 *out [[buffer(0)]],
+                             constant uint4 &at [[buffer(1)]], uint2 c [[thread_position_in_grid]]) {
+	if (all(c < at.xy))
+		out[c.y * at.x + c.x] = t.read(c, at.z);
+}
+
+kernel void sweet_clock_math(device half4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+	const half x = as_type<half>(ushort(i));
+	out[i] = half4(1.0h / x, rsqrt(x), sqrt(x), log2(x));
+}

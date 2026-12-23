@@ -91,9 +91,11 @@ static void sweetDrawNotePipelineBound(id encoder,id pipeline) {
  NSString *v=sweetDrawNoteSummaryOf(pipeline);
  sweetDrawNotes(encoder)[@"p"]=v?v:@"(unknown pipeline)";
 }
+#include "ClockProbe.h" // SWEET_MTL2_FBPROBE=4: what the lock screen's glass clock reads
 // At a draw: when a fragment slot holds a texture of formats 500 to 510, say the state (once a pipeline, 24 a process).
 static bool sweetDrawNoteDraw(id encoder,const char *how,NSUInteger count) {
  if(!sweetDrawNoteOn())return false;
+ sweetClockDraw(encoder,how,count);
  NSMutableDictionary *d=objc_getAssociatedObject(encoder,&gDrawNoteKey);
  if(!d)return false;
  if(sweetFetchDrawProbeOn()) {

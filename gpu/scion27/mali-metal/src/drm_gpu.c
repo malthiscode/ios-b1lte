@@ -42,8 +42,14 @@
 #endif
 
 #define MM_DRM_MAX_INFLIGHT 512
+#define MM_DRM_MAX_CHAINS 256 /* the kernel's MALI_CHAINS */
 /* StarbiteMali's IMPORT_HOST: a start and a length on 16 KiB (the kernel's page) */
 #define MM_DRM_IMPORT_PAGE_MASK 16383u
+
+/* hakios-drm's xf86drm.h; the host's starbite-drm has neither */
+int hakios_drm_cache_clean(const void *address, uint64_t size);
+int hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32_t *handles, uint32_t handle_count,
+                           uint32_t out_sync);
 
 struct mm_drm_bo {
    uint32_t handle;
@@ -67,6 +73,7 @@ struct mm_drm_gpu {
    uint32_t vtc_sync;
    uint32_t syncobj[MM_DRM_MAX_INFLIGHT]; /* per submission, the fragment chain's */
    uint64_t seqno;
+   bool no_submit_many; /* the kernel refused hakios_drm_submit_many once */
    /* The buffer list and the sync objects: buffers come and go on the encoding threads while the completion
     * threads submit. */
    pthread_mutex_t lock;
@@ -279,8 +286,6 @@ mm_b2l_import_surface(uint32_t id, const void *base)
    return 0;
 }
 
-int hakios_drm_cache_clean(const void *address, uint64_t size); /* hakios-drm's xf86drm.h; the host's starbite-drm has none */
-
 static void
 b2l_cache_clean(const void *cpu, uint64_t size)
 {
@@ -447,26 +452,35 @@ drm_bo_free(void *impl, struct mm_bo *bo)
       pthread_mutex_unlock(&g->surface_lock);
 }
 
+/* Every live buffer's handle, for the kernel to keep while the jobs run; with the lock held */
+static bool
+drm_list_handles(struct mm_drm_gpu *g)
+{
+   if (g->cap_handles < g->nr_bos) {
+      uint32_t *h = realloc(g->handles, g->nr_bos * sizeof(uint32_t));
+      if (!h) {
+         mm_set_error("mali-metal: out of memory");
+         return false;
+      }
+      g->handles = h;
+      g->cap_handles = g->nr_bos;
+   }
+   for (unsigned i = 0; i < g->nr_bos; i++)
+      g->handles[i] = g->bos[i].handle;
+   return true;
+}
+
 static bool
 drm_submit(void *impl, uint64_t vtc_jc, uint64_t frag_jc, uint64_t *seqno)
 {
    struct mm_drm_gpu *g = impl;
    pthread_mutex_lock(&g->lock); /* one submission at a time, in seqno order */
-   if (g->cap_handles < g->nr_bos) {
-      const unsigned cap = g->nr_bos ? g->nr_bos : 1;
-      uint32_t *h = realloc(g->handles, cap * sizeof(uint32_t));
-      if (!h) {
-         pthread_mutex_unlock(&g->lock);
-         mm_set_error("mali-metal: out of memory");
-         return false;
-      }
-      g->handles = h;
-      g->cap_handles = cap;
+   if (!drm_list_handles(g)) {
+      pthread_mutex_unlock(&g->lock);
+      return false;
    }
    uint32_t *handles = g->handles;
    bool ok = false;
-   for (unsigned i = 0; i < g->nr_bos; i++)
-      handles[i] = g->bos[i].handle;
    drm_host_sync(g, "before the submit");
    g->stats.submits++;
    g->stats.last_submit_vtc = g->stats.last_submit_frag = 0;
@@ -530,6 +544,61 @@ out:
    return ok;
 }
 
+/* A frame's passes in one request instead of two each. One submission number for them: only the last is waited for. */
+static unsigned
+drm_submit_many(void *impl, const uint64_t (*jcs)[2], unsigned n, uint64_t *seqno)
+{
+   struct mm_drm_gpu *g = impl;
+   unsigned done = 0;
+   while (done < n && !__atomic_load_n(&g->no_submit_many, __ATOMIC_RELAXED)) {
+      uint64_t chains[MM_DRM_MAX_CHAINS][2];
+      unsigned nr = 0, end = done;
+      for (; end < n && nr + 2 <= MM_DRM_MAX_CHAINS; end++) {
+         for (unsigned c = 0; c < 2; c++) {
+            if (!jcs[end][c])
+               continue;
+            chains[nr][0] = jcs[end][c];
+            chains[nr++][1] = c ? PANFROST_JD_REQ_FS : 0;
+         }
+      }
+      if (!nr)
+         break; /* (nothing in them: submit's way) */
+      pthread_mutex_lock(&g->lock);
+      const uint64_t s = g->seqno + 1;
+      uint32_t *slot = &g->syncobj[s % MM_DRM_MAX_INFLIGHT];
+      if (!drm_list_handles(g)) {
+         pthread_mutex_unlock(&g->lock);
+         return done;
+      }
+      if (!*slot && drmSyncobjCreate(g->fd, 0, slot)) {
+         mm_set_error("mali-metal: no sync object: %s", strerror(errno));
+         pthread_mutex_unlock(&g->lock);
+         return done;
+      }
+      drm_host_sync(g, "before the submit");
+      const int r = hakios_drm_submit_many(chains, nr, g->handles, g->nr_bos, *slot);
+      if (r != ENOSYS) {
+         g->stats.submits++;
+         g->stats.last_submit_vtc = g->stats.last_submit_frag = r ? -1 : 0;
+         g->stats.last_submit_errno = r;
+      }
+      if (!r)
+         *seqno = g->seqno = s;
+      pthread_mutex_unlock(&g->lock);
+      if (r == ENOSYS) {
+         __atomic_store_n(&g->no_submit_many, true, __ATOMIC_RELAXED); /* an older kernel, or not the window server */
+      } else if (r) {
+         mm_set_error("mali-metal: SUBMIT of passes %u to %u of %u at once: %s", done, end - 1, n, strerror(r));
+         return done;
+      } else {
+         done = end;
+      }
+   }
+   while (done < n && drm_submit(impl, jcs[done][0], jcs[done][1], seqno))
+      done++;
+   return done;
+}
+
 static int
 drm_wait(void *impl, uint64_t seqno, uint64_t timeout_ns)
 {
@@ -583,6 +652,7 @@ static const struct mm_gpu_ops drm_ops = {
    .submit = drm_submit,
    .wait = drm_wait,
    .sync = drm_sync,
+   .submit_many = drm_submit_many,
 };
 
 struct mm_gpu *

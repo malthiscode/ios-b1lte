@@ -94,5 +94,11 @@ struct hakios_drm_surface {
 int hakios_drm_surface(int fd, struct hakios_drm_surface *surface);
 /* this process's range [address, address + size) cleaned and invalidated by the kernel: 0 or an errno */
 int hakios_drm_cache_clean(const void *address, uint64_t size);
+/*
+ * A frame's job chains, each {address, PANFROST_JD_REQ_FS or 0}, queued in order in one call (HakiosMali 0x78: 256 at most, the window server's only); out_sync
+ * is done once the last one is. 0 or an errno, ENOSYS where the kernel does not take it: they go one by one then.
+ */
+int hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32_t *handles,
+    uint32_t handle_count, uint32_t out_sync);
 
 #endif

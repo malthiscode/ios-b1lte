@@ -25,7 +25,7 @@
 
 #define K_FD        K.fd
 #define K_MAX_BOS   1536
-#define K_MAX_SUBS  64
+#define K_MAX_SUBS  512
 #define K_MAX_SYNCS 256
 
 struct k_submit {
@@ -38,6 +38,8 @@ static struct {
    struct mm_fake_gpu *mem;
    int fd; /* /dev/null's, as starbite-drm's */
    bool no_device, fail_submit;
+   bool many; /* takes a frame's chains in one request (hakios_drm_submit_many) */
+   unsigned nr_many, nr_refused;
    struct mm_bo bo[K_MAX_BOS];
    bool live[K_MAX_BOS], noexec[K_MAX_BOS], imported[K_MAX_BOS];
    unsigned nr_bos, params, bad, imports, misaligned, waits;
@@ -942,12 +944,57 @@ test_unmapped_import(void)
    K.mem = NULL;
 }
 
+/* A frame's passes in one request: the same chains in the same order, one wait; the kernel's refusal (once, then one
+ * SUBMIT a chain for good), more chains than a request takes, and a failure. */
+static void
+test_submit_many(void)
+{
+   for (unsigned many = 0; many < 2; many++) {
+      k_reset();
+      K.many = many;
+      struct mm_gpu *g = mm_drm_gpu_open();
+      struct mm_bo bo;
+      CHECK(g && g->ops->bo_new(g->impl, 65536, false, "t", &bo), "a device and a buffer");
+      if (!g)
+         return;
+      static uint64_t jcs[200][2];
+      for (unsigned i = 0; i < 200; i++) {
+         jcs[i][0] = i % 3 ? bo.gpu + i * 64 : 0; /* (a pass that only clears has no vertex chain) */
+         jcs[i][1] = bo.gpu + 32768 + i * 64;
+      }
+      uint64_t seqno = 0;
+      CHECK(g->ops->submit_many(g->impl, jcs, 200, &seqno) == 200 && g->ops->wait(g->impl, seqno, 1000000) == 0,
+            "200 passes (many=%u): %s", many, mm_last_error());
+      CHECK(K.nr_subs == 333 && K.nr_many == (many ? 2u : 0u) && K.nr_refused == !many && K.bad == 0,
+            "333 chains, %u requests, %u refused, %u bad (many=%u)", K.nr_many, K.nr_refused, K.bad, many);
+      bool same = true;
+      for (unsigned i = 0, at = 0; i < 200; i++)
+         for (unsigned c = 0; c < 2; c++)
+            if (jcs[i][c]) {
+               same &= K.sub[at].jc == jcs[i][c] && K.sub[at].requirements == (c ? PANFROST_JD_REQ_FS : 0) && K.sub[at].bos_ok;
+               at++;
+            }
+      CHECK(same, "in order, each with its slot and every live buffer (many=%u)", many);
+      const uint64_t before = seqno;
+      K.nr_subs = 0;
+      K.fail_submit = true;
+      CHECK(g->ops->submit_many(g->impl, jcs, 3, &seqno) == 0 && seqno == before &&
+               strstr(mm_last_error(), many ? "SUBMIT of passes 0 to 2 of 3" : "SUBMIT of the fragment chain"),
+            "a failed one (many=%u): %s", many, mm_last_error());
+      g->ops->bo_free(g->impl, &bo);
+      mm_drm_gpu_close(g);
+      mm_fake_gpu_destroy(K.mem);
+      K.mem = NULL;
+   }
+}
+
 /* P1: a multi-pass pure-GPU command buffer waits once for the whole run (not once per pass); twin A: an intervening CPU
  * blit splits it into two waits; twin B: a job left incomplete on pass 1 of 3 still names pass 1 in the hang report. */
 static void
-test_chained_passes(void)
+test_chained_passes(bool many)
 {
    k_reset();
+   K.many = many;
    NmbDevice *dev = mmd_device_open("panfrost", NULL);
    CHECK(dev != NULL, "chained drm device: %s", mmd_last_error());
    if (!dev)
@@ -977,7 +1024,7 @@ test_chained_passes(void)
       CHECK(mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 && mmd_command_buffer_status(cb) == 4,
             "chained cb completed (split=%u)", split);
       mm_drm_gpu_stats(mm_objects_gpu(dev), &st1);
-      CHECK(st1.submits - st0.submits == 3 && st1.waits - st0.waits == (split ? 2u : 1u) &&
+      CHECK(st1.submits - st0.submits == (many && !split ? 1u : 3u) && st1.waits - st0.waits == (split ? 2u : 1u) &&
                K.waits == (split ? 2u : 1u),
             "3 passes: 3 submits, %u wait(s) (split=%u: got %u waits)", split ? 2u : 1u, split, K.waits);
       mmd_command_buffer_release(cb);
@@ -1523,13 +1570,36 @@ mm_test_drm(void)
    test_failures();
    test_unfinished_jobs();
    test_hang_report();
-   test_chained_passes();
+   test_chained_passes(false);
+   test_chained_passes(true);
+   test_submit_many();
    test_import_cache();
    test_sync_reduction();
    test_res_bo_cache();
    test_bo_free_unlocked();
    test_switches();
    test_log_copy();
+}
+
+/* hakios-drm's request 0x78: the same as one SUBMIT a chain, the sync object done with the last one */
+int hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32_t *handles, uint32_t handle_count,
+                           uint32_t out_sync);
+int
+hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32_t *handles, uint32_t handle_count,
+                       uint32_t out_sync)
+{
+   if (!K.many)
+      return K.nr_refused++, ENOSYS;
+   if (!count || count > 256)
+      return K.bad++, ENOSYS;
+   K.nr_many++;
+   for (uint32_t i = 0; i < count; i++) {
+      struct drm_panfrost_submit s = {.jc = chains[i][0], .requirements = (uint32_t)chains[i][1], .out_sync = out_sync,
+                                      .bo_handles = (uintptr_t)handles, .bo_handle_count = handle_count};
+      if (k_submit(&s))
+         return errno;
+   }
+   return 0;
 }
 
 /* hakios-drm's cache maintenance (the phone's shim); on the host the caller's own clean stands */

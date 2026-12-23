@@ -35,6 +35,7 @@
 #define HAKIOS_GPU_DESCRIBE    0xffffffffu     /* ... asked only what the buffer would be like */
 #define HAKIOS_MALI_WAIT       0x7d            /* HakiosMali's own: wait for a job by its number */
 #define HAKIOS_MALI_CACHE_CLEAN 0x7a           /* HakiosMali's own: clean a range of our pages in one call */
+#define HAKIOS_MALI_SUBMIT_MANY 0x78           /* HakiosMali's own: a frame's job chains in one call */
 #define HAKIOS_MALI_IMPORT     0x7b            /* HakiosMali's own, as StarbiteMali's IMPORT_HOST */
 
 /* The kernel's services, by the names of the Linux drivers they stand in for. */
@@ -431,6 +432,30 @@ submit(struct drm_panfrost_submit *request)
 	submitted = seq > submitted ? seq : submitted;
 	if (request->out_sync != 0 && (fence = syncobj(request->out_sync)) != NULL) {
 		*fence = seq;
+	}
+	pthread_mutex_unlock(&lock);
+	return 0;
+}
+
+int
+hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32_t *handles,
+    uint32_t handle_count, uint32_t out_sync)
+{
+	struct {
+		uint64_t chains, handles;
+		uint32_t count, handle_count;
+		uint64_t seq;
+	} request = { (uint64_t)(uintptr_t)chains, (uint64_t)(uintptr_t)handles, count, handle_count, 0 };
+	uint64_t *fence;
+	int error = call(HAKIOS_MALI_SUBMIT_MANY, &request, sizeof(request));
+
+	if (error != 0) {
+		return error;
+	}
+	pthread_mutex_lock(&lock);
+	submitted = request.seq > submitted ? request.seq : submitted;
+	if ((fence = syncobj(out_sync)) != NULL) {
+		*fence = request.seq;
 	}
 	pthread_mutex_unlock(&lock);
 	return 0;

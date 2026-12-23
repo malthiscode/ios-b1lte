@@ -71,6 +71,16 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_
 }
 
 /* hakios-drm's cache maintenance (the phone's shim); on the host the caller's own clean stands */
+int hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32_t *handles, uint32_t handle_count,
+                           uint32_t out_sync);
+int
+hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32_t *handles, uint32_t handle_count,
+                       uint32_t out_sync)
+{
+   (void)chains, (void)count, (void)handles, (void)handle_count, (void)out_sync;
+   return ENOSYS;
+}
+
 int hakios_drm_cache_clean(const void *address, uint64_t size);
 int
 hakios_drm_cache_clean(const void *address, uint64_t size)

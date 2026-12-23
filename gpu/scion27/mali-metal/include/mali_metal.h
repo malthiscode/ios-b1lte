@@ -69,6 +69,9 @@ struct mm_gpu_ops {
     * imported lines of these GPU ranges cleaned and invalidated (DC CIVAC) -- before a submission, the ranges it uses;
     * after its wait, the ones it wrote. ranges NULL: every imported buffer. NULL where the backend needs none. */
    void (*sync)(void *impl, const struct mm_range *ranges, unsigned n);
+   /* n submissions in order, each {vtc_jc, frag_jc} as submit takes them: how many the GPU has (fewer than n: the next
+    * one failed), seqno the last one's. NULL where the backend has no better way than submit, n times. */
+   unsigned (*submit_many)(void *impl, const uint64_t (*jcs)[2], unsigned n, uint64_t *seqno);
 };
 
 struct mm_gpu {

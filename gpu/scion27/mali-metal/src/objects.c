@@ -5007,6 +5007,29 @@ mo_submit_pass(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned i, uint64_t *s
    return true;
 }
 
+/* Passes [first, end) with nothing for the CPU between them: how many went, as many as the backend takes in one call
+ * (MO_SUBMIT_MANY at most); 0 with cb->error set when the first one failed. */
+#define MO_SUBMIT_MANY 128
+static unsigned
+mo_submit_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned first, unsigned end, uint64_t *seqno)
+{
+   if (!gpu->ops->submit_many || mm_verbose)
+      return mo_submit_pass(cb, gpu, first, seqno) ? 1 : 0;
+   uint64_t jcs[MO_SUBMIT_MANY][2];
+   const unsigned n = end - first < MO_SUBMIT_MANY ? end - first : MO_SUBMIT_MANY;
+   for (unsigned i = 0; i < n; i++) {
+      const struct mmd_pass *rec = &cb->passes[first + i];
+      mo_xr_pass(rec, false);
+      mo_pass_changed(rec, first + i, cb, false);
+      jcs[i][0] = rec->vtc_jc;
+      jcs[i][1] = rec->frag_jc;
+   }
+   const unsigned went = gpu->ops->submit_many(gpu->impl, jcs, n, seqno);
+   if (!went) /* (some went: the caller comes back for the rest) */
+      snprintf(cb->error, sizeof(cb->error), "%s", mm_last_error());
+   return went;
+}
+
 /* A job the kernel took off the GPU (a fault, then a reset) costs its frame, not the process: the command buffer counts
  * as completed. Not the mm_lost_frames + 1st within ten seconds: that one fails, and the frontend's switch starts the
  * process again on the other driver, as a GPU that no longer finishes anything needs. */
@@ -5423,18 +5446,19 @@ mo_submit_thread(void *arg)
          const uint32_t limit = mm_switch_pass_limit();
          const unsigned sync_end = cb->nr_passes < limit ? cb->nr_passes : limit;
          mo_sync_segment(cb, gpu, 0, sync_end, false);
-         for (unsigned i = 0; i < cb->nr_passes; i++) {
-            if (i >= limit)
-               continue;
+         while (cb->submitted_passes < sync_end) {
             uint64_t seqno = 0;
-            if (!mo_submit_pass(cb, gpu, i, &seqno)) {
+            const unsigned n = mo_submit_passes(cb, gpu, cb->submitted_passes, sync_end, &seqno);
+            if (n) {
+               cb->last_seqno = seqno;
+               cb->has_gpu_wait = true;
+               cb->submitted_passes += n;
+               mo_state(q, MO_ROLE_SUBMIT, MO_SUBMITTING, cb->ticket);
+            }
+            if (!n) {
                cb->submit_failed = true;
                break;
             }
-            cb->last_seqno = seqno;
-            cb->has_gpu_wait = true;
-            cb->submitted_passes = i + 1;
-            mo_state(q, MO_ROLE_SUBMIT, MO_SUBMITTING, cb->ticket);
          }
          mo_scheduled(cb);
       }

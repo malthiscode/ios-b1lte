@@ -6265,7 +6265,7 @@ mmd_encoder_discard(NmbEncoder *e)
    mo_encoder_return(cb, e);
 }
 
-static void mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first);
+static bool mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first);
 static bool mo_gpu_blit_pass(NmbCommandBuffer *cb, NmbTexture *dst, unsigned dl, uint64_t dx, uint64_t dy, uint64_t w,
                              uint64_t h, NmbTexture *src, unsigned sl, uint64_t sx, uint64_t sy, uint64_t sw_region,
                              uint64_t sh_region, bool linear);
@@ -6327,8 +6327,7 @@ mmd_encoder_end(NmbEncoder *e)
       cb->open = NULL;
       const unsigned first = e->first_blit;
       mo_encoder_return(cb, e);
-      mo_blits_to_gpu(cb, first); /* P7: the ones the GPU can do, as passes */
-      return true;
+      return mo_blits_to_gpu(cb, first); /* P7: the ones the GPU can do, as passes */
    }
    struct mmd_xr_use *uses = e->xr; /* the pass's once it is closed */
    const unsigned nr_uses = e->nr_xr;
@@ -6981,8 +6980,10 @@ mo_blit_region(const char *call, const NmbTexture *t, uint64_t slice, uint64_t l
    uint32_t lw = 0, lh = 0, ld = 1, pitch;
    uint64_t off, zs;
    uint32_t bw, bh;
-   if (mo_xr_root((NmbTexture *)t)) {
-      /* its shadow is filled and drained at pass boundaries only (N11); a blit on the CPU would see neither */
+   const NmbTexture *root = mo_xr_root((NmbTexture *)t);
+   if (root && !(root->xr->bgra && !strcmp(call, "blit_copy_texture"))) {
+      /* its shadow is filled and drained at pass boundaries only (N11); a blit on the CPU would see neither. A copy
+       * with one over a BGRA surface is a pass (mo_gpu_blit_op). */
       MO_REFUSE(call, "mali-metal: not supported: a blit with an extended-range texture over a buffer (format %llu)",
                 (unsigned long long)t->desc.format);
       return false;
@@ -7066,6 +7067,11 @@ mmd_blit_copy_texture(NmbEncoder *e, NmbTexture *source, uint64_t source_slice, 
    if (mo_block(mo_texture_format(source), &sbw, &sbh) != mo_block(mo_texture_format(destination), &dbw, &dbh)) {
       MO_REFUSE(call, "mali-metal: a texture copy between formats %llu and %llu of other sizes",
                 (unsigned long long)source->desc.format, (unsigned long long)destination->desc.format);
+      return false;
+   }
+   if ((mo_xr_root(source) || mo_xr_root(destination)) && source->desc.format != destination->desc.format) {
+      MO_REFUSE(call, "mali-metal: not supported: a copy between formats %llu and %llu, one extended-range over a "
+                "surface", (unsigned long long)source->desc.format, (unsigned long long)destination->desc.format);
       return false;
    }
    mo_texture_fresh_all(source);
@@ -7516,8 +7522,10 @@ mo_gpu_blit_op(NmbCommandBuffer *cb, const struct mmd_blit_op *op, unsigned *pas
    *passes = 0;
    if (op->kind == MMD_BLIT_COPY_TEXTURE) {
       NmbTexture *st = op->st, *dt = op->dt;
-      if (!st || !dt || mo_xr_root(st) || mo_xr_root(dt) || st->desc.format != dt->desc.format ||
-          !mo_gpu_blit_format(dt->desc.format, true) || st->desc.type != 2 || dt->desc.type != 2 ||
+      /* both sides RGBA16Float in memory (a BGR10_XR texture over a BGRA surface is, with passes of its own around): exact */
+      const bool xr = st && dt && (mo_xr_root(st) || mo_xr_root(dt));
+      if (!st || !dt || st->desc.format != dt->desc.format || (!xr && !mo_gpu_blit_format(dt->desc.format, true)) ||
+          st->desc.type != 2 || dt->desc.type != 2 ||
           st->desc.samples > 1 || dt->desc.samples > 1 || op->sz || op->dz || op->d > 1 || !op->w || !op->h ||
           !mo_texture_cpu(dt) || (mo_texture_owner(st) == mo_texture_owner(dt) && op->sl + st->first_level ==
                                   op->dl + dt->first_level))
@@ -7548,18 +7556,19 @@ mo_gpu_blit_op(NmbCommandBuffer *cb, const struct mmd_blit_op *op, unsigned *pas
 }
 
 /* At the end of a blit encoder: its blits from FIRST on, each made passes where the GPU can, the rest left on the CPU
- * at the place they now take (after any pass made before them). */
-static void
+ * at the place they now take (after any pass made before them). False: a copy with an extended-range texture over a
+ * surface that the GPU did not take, which the CPU cannot do; it is dropped. */
+static bool
 mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first)
 {
-   if (mm_gpu_blit_mutation == 1 || (cb->queue->device->fake && !mm_gpu_blit_on_fake))
-      return;
+   const bool cpu = mm_gpu_blit_mutation == 1 || (cb->queue->device->fake && !mm_gpu_blit_on_fake);
+   bool ok = true;
    unsigned keep = first;
    const unsigned n = cb->nr_blits;
    for (unsigned i = first; i < n; i++) {
       struct mmd_blit_op op = cb->blits[i];
       unsigned passes = 0;
-      const bool gpu = mo_gpu_blit_op(cb, &op, &passes);
+      const bool gpu = !cpu && mo_gpu_blit_op(cb, &op, &passes);
       if (passes) {
          pthread_mutex_lock(&mo_cpu.lock);
          mo_cpu.gpu_blits += gpu;
@@ -7568,11 +7577,19 @@ mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first)
       }
       if (gpu)
          continue;
+      if (op.kind == MMD_BLIT_COPY_TEXTURE && (mo_xr_root(op.st) || mo_xr_root(op.dt))) {
+         ok = false;
+         continue;
+      }
       op.at = cb->nr_passes;
       cb->blits[keep++] = op;
    }
    cb->nr_blits = keep;
    mm_set_error("%s", "");
+   if (!ok)
+      MO_REFUSE("blit_copy_texture", "mali-metal: not supported: a copy with an extended-range texture over a surface "
+                "that the GPU cannot make");
+   return ok;
 }
 
 struct mm_image *

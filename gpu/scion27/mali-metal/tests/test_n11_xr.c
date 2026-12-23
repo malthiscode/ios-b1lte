@@ -891,6 +891,51 @@ test_p7_gpu_blits(void)
    mm_gpu_blit_on_fake = 0;
 }
 
+/* A field of a decoded chain, NULL when it is not there: the text after KEY, in what follows the first AFTER */
+static const char *
+n11_field(const char *text, const char *after, const char *key)
+{
+   const char *at = text ? strstr(text, after) : NULL;
+   at = at ? strstr(at, key) : NULL;
+   return at ? at + strlen(key) : NULL;
+}
+
+/* What the GPU does for the copy in submission SB (the fake one runs no shader), all taken from its descriptors: the
+ * texels at the sampled address, of the format and swizzle there, encoded as the render target there says, at its
+ * address. SRC and DST are the memory those two addresses must name. */
+static bool
+n11_run_copy(struct n11_frame *fr, const struct mm_fake_submit *sb, uint64_t src_gpu, const uint8_t *src,
+             uint64_t dst_gpu, uint8_t *dst, unsigned w, unsigned h)
+{
+   char *v = NULL, *f = NULL;
+   bool ok = sb->vtc_jc && sb->frag_jc && mm_test_decode(fr->f, sb->vtc_jc, &v) && mm_test_decode(fr->f, sb->frag_jc, &f);
+   const char *format = n11_field(v, "Texture:", "Format (v7): "), *swizzle = n11_field(v, "Texture:", "Swizzle: "),
+              *from = n11_field(v, "Texture:", "Pointer: "), *stride = n11_field(v, "Texture:", "Row stride: "),
+              *wb = n11_field(f, "Writeback Format: ", "Format: "), *srgb = n11_field(f, "Writeback Format: ", "sRGB: "),
+              *order = n11_field(f, "Writeback Format: ", "Swizzle: "), *to = n11_field(f, "Writeback Format: ", "Base: "),
+              *row = n11_field(f, "Writeback Format: ", "Row Stride: ");
+   ok = ok && format && swizzle && from && stride && wb && srgb && order && to && row &&
+        !strncmp(format, "RGBA16F RGBA", 12) && strstr(swizzle, "(RGB1)") == strchr(swizzle, '(') &&
+        !strncmp(wb, "R8G8B8A8", 8) && strstr(order, "(BGRA)") == strchr(order, '(') &&
+        strtoull(from, NULL, 0) == src_gpu && strtoull(to, NULL, 0) == dst_gpu;
+   for (unsigned y = 0; ok && y < h; y++)
+      for (unsigned x = 0; x < w; x++) {
+         uint16_t in[4];
+         memcpy(in, src + y * strtoull(stride, NULL, 0) + x * 8, 8);
+         uint8_t *out = dst + y * strtoull(row, NULL, 0) + x * 4;
+         for (unsigned c = 0; c < 3; c++) {
+            float l = fminf(fmaxf(n11_half(in[c]), 0.0f), 1.0f);
+            if (!strncmp(srgb, "true", 4))
+               l = l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1.0f / 2.4f) - 0.055f;
+            out[2 - c] = (uint8_t)(l * 255.0f + 0.5f);
+         }
+         out[3] = 255;
+      }
+   free(v);
+   free(f);
+   return ok;
+}
+
 /* BGR10_XR_sRGB over a surface that says it is BGRA (HakiOS's 'w30r'): passes of the GPU copy between it and the
  * shadow, before a pass that loads or samples it and after one that stores it; the CPU converts nothing. */
 static void
@@ -934,6 +979,65 @@ test_xr_over_bgra(void)
          CHECK(now.synced == was.synced, "%s: the command buffer waits for no CPU conversion", c[i].what);
          mmd_command_buffer_release(cb);
       }
+      /* the pixels: black, white, linear grey, a red, beyond both ends of the range; and what the surface held without
+       * its format (0, as the frontend passed for a single plane): the XR word, black as BGRA's blue 128, the
+       * dark-blue sky of the Astronomy wallpapers */
+      static const uint16_t half[5][4] = {{0, 0, 0, 0x3c00}, {0x3c00, 0x3c00, 0x3c00, 0x3c00},
+                                          {0x3800, 0x3800, 0x3800, 0x3c00}, {0x3c00, 0, 0, 0x3c00},
+                                          {0xb800, 0x4000, 0, 0x3c00}};
+      static const uint8_t want[5][4] = {{0, 0, 0, 255}, {255, 255, 255, 255}, {188, 188, 188, 255}, {0, 0, 255, 255},
+                                         {0, 255, 0, 255}};
+      struct NmbSurfacePlane unsaid = sp;
+      unsaid.pixel_format = 0;
+      NmbTexture *was = mmd_texture_new_iosurface(sbuf, &td, &unsaid);
+      CHECK(was, "BGR10_XR_sRGB over a surface of no format: %s", mmd_last_error());
+      for (unsigned twin = 0; was && twin < 2; twin++) {
+         NmbTexture *t = twin ? was : xr;
+         struct mm_xr_stats xs;
+         void *from;
+         uint64_t from_gpu, from_pitch;
+         unsigned sub = 0;
+         mm_objects_texture_xr(t, &from, &from_gpu, &from_pitch, &xs);
+         for (unsigned y = 0; y < H; y++)
+            for (unsigned x = 0; x < W; x++)
+               memcpy((uint8_t *)from + y * from_pitch + x * 8, half[y], 8);
+         bool ok = n11_pass(&fr, rp, t, 2, 1, NULL, &sub);
+         if (!twin)
+            ok = ok && n11_run_copy(&fr, &fr.f->submits[(sub + 1) % MM_FAKE_MAX_SUBMITS], from_gpu, from,
+                                    mmd_buffer_gpu_address(sbuf) + sp.offset, mem + sp.offset, W, H);
+         unsigned good = 0;
+         for (unsigned y = 0; y < H; y++)
+            for (unsigned x = 0; x < W; x++)
+               good += !memcmp(mem + sp.offset + y * PITCH + x * 4, want[y], 4);
+         const uint8_t *px = mem + sp.offset;
+         if (!twin)
+            CHECK(ok && good == W * H, "the surface holds the colours as BGRA8 sRGB: %u of %u pixels: %s", good, W * H,
+                  mmd_last_error());
+         else
+            CHECK(ok && good == 0 && px[0] == 128 && px[1] == 1 && px[2] == 6,
+                  "twin: without the surface's format, black is blue %u, green %u, red %u", px[0], px[1], px[2]);
+      }
+      mmd_texture_release(was);
+      /* a copy between it and a plain BGR10_XR texture, either way, is passes too: Core Animation's own copy of a layer */
+      struct NmbTextureDescriptor pd = td;
+      pd.usage = 0x5;
+      NmbTexture *plain = mmd_texture_new(fr.dev, &pd);
+      static const uint64_t at[3] = {0, 0, 0}, size[2][3] = {{W, H, 1}, {4, 2, 1}};
+      static const struct { bool to, part; unsigned passes; } b[] = {{true, false, 2}, {true, true, 3}, {false, false, 2}};
+      for (unsigned i = 0; plain && i < sizeof(b) / sizeof(b[0]); i++) {
+         NmbCommandBuffer *cb = mmd_command_buffer_new(fr.q);
+         NmbEncoder *e = cb ? mmd_blit_encoder_new(cb) : NULL;
+         const unsigned sub = fr.f->nr_submits;
+         const bool ok = e && mmd_blit_copy_texture(e, b[i].to ? plain : xr, 0, 0, at, size[b[i].part],
+                                                    b[i].to ? xr : plain, 0, 0, at) &&
+                         mmd_encoder_end(e) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0;
+         CHECK(ok && fr.f->nr_submits - sub == b[i].passes, "a copy %s the surface, %s: %u passes of %u: %s",
+               b[i].to ? "to" : "from", b[i].part ? "a part" : "whole", fr.f->nr_submits - sub, b[i].passes,
+               mmd_last_error());
+         mmd_command_buffer_release(cb);
+      }
+      CHECK(plain, "a plain BGR10_XR_sRGB texture: %s", mmd_last_error());
+      mmd_texture_release(plain);
       struct mm_xr_stats st = {0};
       void *shadow;
       uint64_t gpu, pitch;

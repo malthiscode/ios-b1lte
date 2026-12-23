@@ -270,6 +270,12 @@ bool mm_image_is_3d(const struct mm_image *);
 void mm_image_level_3d(const struct mm_image *, unsigned level, uint32_t *depth, uint64_t *z_stride);
 struct mm_image *mm_image_new_view(const struct mm_image *, uint64_t mtl_format, unsigned first_level,
                                    unsigned last_level);
+/* An array of 2D images or (cube) cubes, `layers` counting their faces; a view of some of the layers (0: all) */
+struct mm_image *mm_image_new_layers(struct mm_device *, uint64_t mtl_format, bool cube, uint32_t width, uint32_t height,
+                                     unsigned layers, unsigned levels, uint64_t gpu_base);
+uint64_t mm_image_size_layers(uint64_t mtl_format, uint32_t width, uint32_t height, unsigned layers, unsigned levels);
+struct mm_image *mm_image_new_view_layers(const struct mm_image *, uint64_t mtl_format, unsigned first_level,
+                                          unsigned last_level, unsigned first_layer, unsigned layers, bool cube);
 unsigned mm_image_levels(const struct mm_image *);
 void mm_image_level(const struct mm_image *, unsigned level, uint32_t *width, uint32_t *height, uint64_t *offset,
                     uint32_t *row_pitch);

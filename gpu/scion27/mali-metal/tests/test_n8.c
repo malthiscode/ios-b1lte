@@ -550,11 +550,11 @@ test_texture_3d(void)
       free(text);
       mmd_command_buffer_release(cb);
    }
-   /* a 3D texture is no colour attachment here */
+   /* a 3D texture's z slices are targets (test_texture_layers), those it has */
    pass->colors[0].texture = t;
+   pass->colors[0].depth_plane = D;
    cb = mmd_command_buffer_new(q);
-   CHECK(t && !mmd_render_encoder_new(cb, pass) && strstr(mmd_last_error(), "a 3D texture as colour attachment"),
-         "twin: a 3D texture as a colour attachment: refused by name");
+   CHECK(t && !mmd_render_encoder_new(cb, pass), "twin: a pass into z slice 5 of 5: refused");
    mmd_command_buffer_release(cb);
 
    free(pass);
@@ -587,16 +587,12 @@ n8_on_refusal(const char *call, const char *reason)
    snprintf(n8_refused_call, sizeof(n8_refused_call), "%s", call ? call : "(encoder)");
 }
 
-/* the render target a clear pass into TARGET packs */
+/* the first colour target of the fragment job submitted SUBS-th */
 static bool
-n8_target(NmbDevice *dev, NmbQueue *q, NmbTexture *target, struct MALI_RGB_RENDER_TARGET *rt)
+n8_target_of(struct mm_fake_gpu *f, unsigned subs, struct MALI_RGB_RENDER_TARGET *rt)
 {
-   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
-   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
-   const unsigned subs = f->nr_submits;
-   bool ok = clear_pass(cb, target) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 &&
-             f->nr_submits > subs;
-   const void *job = ok ? n8_cpu(f, f->submits[subs % MM_FAKE_MAX_SUBMITS].frag_jc, pan_size(FRAGMENT_JOB)) : NULL;
+   const void *job = f->nr_submits > subs
+                        ? n8_cpu(f, f->submits[subs % MM_FAKE_MAX_SUBMITS].frag_jc, pan_size(FRAGMENT_JOB)) : NULL;
    const uint8_t *fbd = NULL;
    if (job) {
       pan_section_unpack(job, FRAGMENT_JOB, PAYLOAD, p);
@@ -606,8 +602,216 @@ n8_target(NmbDevice *dev, NmbQueue *q, NmbTexture *target, struct MALI_RGB_RENDE
       pan_cast_and_unpack(fbd + pan_size(FRAMEBUFFER), RGB_RENDER_TARGET, t);
       *rt = t;
    }
-   mmd_command_buffer_release(cb);
    return fbd;
+}
+
+/* Arrays, cubes and cube arrays (Maps' VectorKit aborts without its 8x8 RGBA8 cube: "VectorKit received null texture
+ * from Metal"): every slice of every level its own memory, by the CPU, a blit, a view, a render pass and the
+ * descriptor the GPU samples through. */
+static void
+test_texture_layers(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbQueue *q = mmd_queue_new(dev);
+   enum { S = 8, LEVELS = 4 };
+   static const struct {
+      unsigned type, length, slices;
+   } kinds[] = {{3, 5, 5}, {5, 1, 6}, {6, 2, 12}};
+   NmbTexture *cube = NULL;
+   for (unsigned k = 0; k < 3; k++) {
+      struct NmbTextureDescriptor td = {.type = kinds[k].type, .format = 70 /* RGBA8Unorm */, .width = S, .height = S,
+                                        .depth = 1, .levels = LEVELS, .samples = 1, .array_length = kinds[k].length,
+                                        .usage = 5};
+      NmbTexture *t = mmd_texture_new(dev, &td);
+      struct NmbTextureDescriptor got = {0};
+      if (t)
+         mmd_texture_describe(t, &got);
+      CHECK(t && got.type == td.type && got.array_length == td.array_length, "type %u: %s", kinds[k].type,
+            mmd_last_error());
+      if (!t)
+         continue;
+      /* slice s of level l holds 16 s + l + 1 all over */
+      uint8_t px[S * S * 4];
+      bool ok = true;
+      for (unsigned s = 0; s < kinds[k].slices; s++)
+         for (unsigned l = 0; l < LEVELS; l++) {
+            const uint64_t all[6] = {0, 0, 0, S >> l, S >> l, 1};
+            memset(px, 16 * s + l + 1, sizeof(px));
+            ok = ok && mmd_texture_replace(t, all, l, s, px, (S >> l) * 4, 0, sizeof(px));
+         }
+      for (unsigned s = 0; s < kinds[k].slices; s++)
+         for (unsigned l = 0; l < LEVELS; l++) {
+            const uint64_t all[6] = {0, 0, 0, S >> l, S >> l, 1};
+            memset(px, 0, sizeof(px));
+            ok = ok && mmd_texture_get_bytes(t, px, (S >> l) * 4, 0, sizeof(px), all, l, s) &&
+                 px[0] == 16 * s + l + 1 && px[(S >> l) * (S >> l) * 4 - 1] == 16 * s + l + 1;
+         }
+      CHECK(ok, "type %u: each slice of each level keeps its own bytes: %s", kinds[k].type, mmd_last_error());
+      const uint64_t all[6] = {0, 0, 0, S, S, 1};
+      CHECK(!mmd_texture_replace(t, all, 0, kinds[k].slices, px, S * 4, 0, sizeof(px)),
+            "twin: type %u, a slice past the last: refused", kinds[k].type);
+
+      /* slice 4 as a 2D view, from level 1 */
+      const uint64_t lv[2] = {1, 2}, sl[2] = {4, 1}, l1[6] = {0, 0, 0, S / 2, S / 2, 1};
+      NmbTexture *v = mmd_texture_new_view(t, 70, 2, lv, sl, false);
+      CHECK(v && mmd_texture_get_bytes(v, px, S * 2, 0, sizeof(px), l1, 0, 0) && px[0] == 16 * 4 + 2,
+            "type %u: a 2D view of slice 4, level 1 (0x%02x): %s", kinds[k].type, px[0], mmd_last_error());
+      mmd_texture_release(v);
+      const uint64_t far[2] = {4, kinds[k].slices};
+      CHECK(!mmd_texture_new_view(t, 70, 3, lv, far, false) && strstr(mmd_last_error(), "slices"),
+            "twin: type %u, a view past the last slice: refused", kinds[k].type);
+
+      /* a pass into slice 4 (a cube's +Z), level 1: the GPU's target is that slice's memory */
+      struct NmbRenderPassDescriptor pass = {0};
+      pass.colors[0] = (struct NmbPassAttachment){.texture = t, .level = 1, .slice = 4, .load = 1, .store = 1};
+      pass.width = pass.height = S / 2;
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      const unsigned subs = f->nr_submits;
+      NmbEncoder *e = mmd_render_encoder_new(cb, &pass);
+      struct MALI_RGB_RENDER_TARGET rt = {0};
+      ok = e && mmd_encoder_end(e) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 &&
+           n8_target_of(f, subs, &rt);
+      const uint8_t *mem = ok ? n8_cpu(f, rt.writeback_buffer.base, 4) : NULL;
+      CHECK(mem && mem[0] == 16 * 4 + 2, "type %u: a pass into slice 4, level 1 (0x%02x): %s", kinds[k].type,
+            mem ? mem[0] : 0, mmd_last_error());
+      mmd_command_buffer_release(cb);
+      pass.colors[0].slice = kinds[k].slices;
+      cb = mmd_command_buffer_new(q);
+      CHECK(!mmd_render_encoder_new(cb, &pass), "twin: type %u, a pass past the last slice: refused", kinds[k].type);
+      mmd_command_buffer_release(cb);
+
+      /* a blit into slice 2 from slice 1, then every slice's mipmaps from its own level 0 */
+      cb = mmd_command_buffer_new(q);
+      e = mmd_blit_encoder_new(cb);
+      const uint64_t o[3] = {0, 0, 0}, size[3] = {S, S, 1};
+      ok = e && mmd_blit_copy_texture(e, t, 1, 0, o, size, t, 2, 0, o) && mmd_blit_generate_mipmaps(e, t) &&
+           mmd_encoder_end(e) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0;
+      for (unsigned s = 0; ok && s < kinds[k].slices; s++) {
+         const uint64_t last[6] = {0, 0, 0, 1, 1, 1};
+         const unsigned want = 16 * (s == 2 ? 1 : s) + 1;
+         ok = mmd_texture_get_bytes(t, px, 4, 0, sizeof(px), last, LEVELS - 1, s) && px[0] == want;
+      }
+      CHECK(ok, "type %u: slice 1 copied to 2, and the mipmaps of each slice: %s", kinds[k].type, mmd_last_error());
+      mmd_command_buffer_release(cb);
+      if (kinds[k].type == 5)
+         cube = t;
+      else
+         mmd_texture_release(t);
+   }
+   struct NmbTextureDescriptor bad = {.type = 5, .format = 70, .width = 8, .height = 4, .levels = 1, .samples = 1};
+   CHECK(!mmd_texture_new(dev, &bad), "twin: a cube of 8x4 faces: refused");
+   bad = (struct NmbTextureDescriptor){.type = 3, .format = 70, .width = 8, .height = 8, .levels = 1, .samples = 1,
+                                       .array_length = 2049};
+   CHECK(!mmd_texture_new(dev, &bad), "twin: 2049 layers: refused");
+
+   /* a z slice of a 3D texture as a target */
+   struct NmbTextureDescriptor td3 = {.type = 7, .format = 70, .width = 4, .height = 4, .depth = 3, .levels = 1,
+                                      .samples = 1, .usage = 5};
+   NmbTexture *t3 = mmd_texture_new(dev, &td3);
+   uint8_t z3[3 * 64];
+   for (unsigned i = 0; i < sizeof(z3); i++)
+      z3[i] = 0x30 + i / 64;
+   const uint64_t whole[6] = {0, 0, 0, 4, 4, 3};
+   struct NmbRenderPassDescriptor p3 = {.width = 4, .height = 4};
+   p3.colors[0] = (struct NmbPassAttachment){.texture = t3, .depth_plane = 2, .load = 1, .store = 1};
+   NmbCommandBuffer *c3 = mmd_command_buffer_new(q);
+   const unsigned subs3 = f->nr_submits;
+   bool ok3 = t3 && mmd_texture_replace(t3, whole, 0, 0, z3, 16, 64, sizeof(z3));
+   NmbEncoder *e3 = ok3 ? mmd_render_encoder_new(c3, &p3) : NULL;
+   struct MALI_RGB_RENDER_TARGET rt3 = {0};
+   ok3 = e3 && mmd_encoder_end(e3) && mmd_command_buffer_commit(c3) && mmd_command_buffer_wait(c3, 1000) == 0 &&
+         n8_target_of(f, subs3, &rt3);
+   const uint8_t *m3 = ok3 ? n8_cpu(f, rt3.writeback_buffer.base, 4) : NULL;
+   CHECK(m3 && m3[0] == 0x32, "a pass into z slice 2 of a 3D texture (0x%02x): %s", m3 ? m3[0] : 0, mmd_last_error());
+   mmd_command_buffer_release(c3);
+   mmd_texture_release(t3);
+
+   /* a draw sampling texturecube 1, bound and not */
+   NmbLibrary *vl = mmd_library_new(dev, mm_tint_vs_bc, mm_tint_vs_bc_size, true);
+   NmbLibrary *fl = mmd_library_new(dev, mm_cube_fs_bc, mm_cube_fs_bc_size, true);
+   NmbFunction *vs = vl ? mmd_function_new(vl, "mm_tint_vs") : NULL;
+   NmbFunction *fs = fl ? mmd_function_new(fl, "mm_cube_fs") : NULL;
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   rpd->vertex = vs;
+   rpd->fragment = fs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+   rpd->vertex_inputs = 1;
+   rpd->attributes[0] = (struct NmbVertexAttribute){29, 0, 0};
+   rpd->attributes[1] = (struct NmbVertexAttribute){29, 8, 0};
+   rpd->layouts[0] = (struct NmbVertexLayout){16, 1, 1};
+   NmbRenderPipeline *rp = vs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
+   CHECK(rp, "mm_cube_fs's pipeline: %s", mmd_last_error());
+   struct NmbTextureDescriptor ttd = {.type = 2, .format = 80, .width = 64, .height = 64, .levels = 1, .samples = 1};
+   NmbTexture *target = mmd_texture_new(dev, &ttd);
+   struct NmbSamplerDescriptor sd = {.min_filter = 1, .mag_filter = 1, .normalized = 1, .lod_max = 1000};
+   NmbSampler *smp = mmd_sampler_new(dev, &sd);
+   const float pos[16] = {-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1}, offset[2] = {0, 0};
+   NmbBuffer *vbo = mmd_buffer_new(dev, sizeof(pos), 0, pos);
+   struct NmbRenderPassDescriptor pass = {.width = 64, .height = 64};
+   pass.colors[0] = (struct NmbPassAttachment){.texture = target, .load = 2, .store = 1};
+   for (unsigned run = 0; run < 2 && rp && cube; run++) {
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      NmbEncoder *e = mmd_render_encoder_new(cb, &pass);
+      const unsigned subs = f->nr_submits;
+      bool ok = e && mmd_render_set_pipeline(e, rp) && mmd_encoder_set_buffer(e, 1, vbo, 0, 0) &&
+                mmd_encoder_set_bytes(e, 1, offset, sizeof(offset), 1) && mmd_encoder_set_sampler(e, 2, smp, 0) &&
+                (run || mmd_encoder_set_texture(e, 2, cube, 1)) && mmd_render_draw(e, 4, 0, 4, 1, 0) &&
+                mmd_encoder_end(e) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0;
+      struct n8_jobs j;
+      const struct mali_texture_packed *tex = NULL;
+      if (ok && n8_jobs(f, subs, &j)) {
+         pan_section_unpack(j.tiler, TILER_JOB, DRAW, dd);
+         tex = dd.textures ? n8_cpu(f, dd.textures, 2 * pan_size(TEXTURE)) : NULL;
+      }
+      CHECK(tex, "a draw sampling texturecube 1, %s: %s", run ? "unbound" : "bound", mmd_last_error());
+      if (tex) {
+         pan_unpack(&tex[1], TEXTURE, t1);
+         CHECK(t1.dimension == MALI_TEXTURE_DIMENSION_CUBE && t1.width == (run ? 1 : S) && t1.array_size == 1,
+               "slot 1 is a cube (dimension %u, %u wide, %u cubes)", t1.dimension, t1.width, t1.array_size);
+         /* the faces in Metal's order, each with its levels: face 3's level 0 holds 16 * 3 + 1 */
+         const struct mali_surface_with_stride_packed *sws =
+            run ? NULL : n8_cpu(f, t1.surfaces, 6 * LEVELS * pan_size(SURFACE_WITH_STRIDE));
+         bool faces = sws;
+         for (unsigned i = 0; faces && i < 6 * LEVELS; i++) {
+            pan_unpack(&sws[i], SURFACE_WITH_STRIDE, sf);
+            const uint8_t *m = n8_cpu(f, sf.pointer, 4);
+            faces = m && m[0] == 16 * (i / LEVELS == 2 ? 1 : i / LEVELS) + 1; /* generate_mipmaps: level 0's value */
+         }
+         CHECK(run || faces, "the GPU's six faces of four levels are the bytes put there");
+      }
+      char *text = NULL;
+      CHECK(mm_test_decode(f, f->submits[subs % MM_FAKE_MAX_SUBMITS].vtc_jc, &text), "pandecode:\n%s", text ? text : "");
+      free(text);
+      mmd_command_buffer_release(cb);
+   }
+   free(rpd);
+   mmd_render_pipeline_release(rp);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mmd_library_release(vl);
+   mmd_library_release(fl);
+   mmd_sampler_release(smp);
+   mmd_buffer_release(vbo);
+   mmd_texture_release(target);
+   mmd_texture_release(cube);
+   mmd_queue_release(q);
+   mmd_device_release(dev);
+}
+
+/* the render target a clear pass into TARGET packs */
+static bool
+n8_target(NmbDevice *dev, NmbQueue *q, NmbTexture *target, struct MALI_RGB_RENDER_TARGET *rt)
+{
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   const unsigned subs = f->nr_submits;
+   const bool ok = clear_pass(cb, target) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 &&
+                   n8_target_of(f, subs, rt);
+   mmd_command_buffer_release(cb);
+   return ok;
 }
 
 static void
@@ -918,6 +1122,7 @@ mm_test_n8(void)
    test_signals_after();
    test_instanced();
    test_texture_3d();
+   test_texture_layers();
    test_held_xr();
    test_private_formats();
    test_pipeline_formats();

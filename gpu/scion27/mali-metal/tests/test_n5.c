@@ -842,7 +842,7 @@ test_n5_calls(void)
 
 /* What the folding left: if-nodes, instructions, and whether any is a sine (the tinted branch's). */
 struct fcs_census {
-   unsigned ifs, instrs, sines;
+   unsigned ifs, instrs, sines, cosines;
 };
 
 static struct fcs_census
@@ -858,6 +858,8 @@ fcs_count(nir_shader *nir)
             c.instrs++;
             if (i->type == nir_instr_type_alu && nir_instr_as_alu(i)->op == nir_op_fsin)
                c.sines++;
+            if (i->type == nir_instr_type_alu && nir_instr_as_alu(i)->op == nir_op_fcos)
+               c.cosines++;
          }
       }
    }
@@ -954,11 +956,12 @@ test_fold_through_scratch(void)
 {
    glsl_type_singleton_init_or_ref(); /* a device holds this; these translations run without one */
    void *ctx = ralloc_context(NULL);
-   /* the twin first: without the option the flag stays behind its scratch round trip, the branch and the sine kept */
+   /* the twin first: without the option the scratch and its stores stay; the branch folds as the shader is
+    * translated (scratch_known: before it, the branch and the sine were kept here) */
    nir_shader *opaque = fcs_translate(ctx, false, false);
    struct fcs_census o = opaque ? fcs_count(opaque) : (struct fcs_census){0};
-   CHECK(opaque && opaque->scratch_size && o.ifs == 1 && o.sines == 1,
-         "without fold_through_scratch: the scratch kept (%u bytes), one branch (%u), its sine (%u)",
+   CHECK(opaque && opaque->scratch_size && o.ifs == 0 && o.sines == 0,
+         "without fold_through_scratch: the scratch kept (%u bytes), no branch (%u), no sine (%u)",
          opaque ? opaque->scratch_size : 0, o.ifs, o.sines);
    /* tint false: no scratch, no branch, no sine, and what is stored is float4(0.25) */
    nir_shader *off = fcs_translate(ctx, false, true);
@@ -993,6 +996,32 @@ test_fold_through_scratch(void)
          "tint true through scratch: no scratch (%u), no branch (%u), the sine kept (%u)", on ? on->scratch_size : 0,
          b.ifs, b.sines);
    CHECK(a.instrs < o.instrs, "folding through scratch leaves less (%u instructions, %u without)", a.instrs, o.instrs);
+   /* a flag something may change before the branch on it: both sides kept, unless every path leaves one constant */
+   static const struct {
+      const char *name;
+      const void *bc;
+      size_t size;
+      unsigned sines, cosines;
+   } changed[] = {
+      {"scf_edges", mm_scratchcf0_bc, mm_scratchcf0_bc_size, 1, 1},
+      {"scf_loop", mm_scratchcf1_bc, mm_scratchcf1_bc_size, 1, 1},
+      {"scf_index", mm_scratchcf2_bc, mm_scratchcf2_bc_size, 1, 1},
+      {"scf_call", mm_scratchcf3_bc, mm_scratchcf3_bc_size, 1, 1},
+      {"scf_same", mm_scratchcf4_bc, mm_scratchcf4_bc_size, 1, 0},
+      {"scf_callset", mm_scratchcf5_bc, mm_scratchcf5_bc_size, 0, 1},
+   };
+   for (unsigned i = 0; i < 6; i++) {
+      struct air_function_constant_value v = {.index = 0, .name = "tint", .type = 53, .bytes = {1}};
+      struct air_to_nir_options opts = {.fold_through_scratch = true};
+      struct air_shader_info info;
+      const char *err = NULL;
+      nir_shader *nir = air_to_nir_specialized(ctx, changed[i].bc, changed[i].size, changed[i].name, &opts,
+                                               pan_get_nir_shader_compiler_options(6, MESA_SHADER_FRAGMENT, false),
+                                               &info, &v, 1, &err);
+      const struct fcs_census n = nir ? fcs_count(nir) : (struct fcs_census){0};
+      CHECK(nir && n.sines == changed[i].sines && n.cosines == changed[i].cosines, "%s: %u sines, %u cosines: %s",
+            changed[i].name, n.sines, n.cosines, err ? err : "");
+   }
    ralloc_free(ctx);
    glsl_type_singleton_decref();
 

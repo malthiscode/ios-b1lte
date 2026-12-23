@@ -172,6 +172,60 @@ cond_const(struct air_ctx *c, nir_def *def, bool *val)
    return true;
 }
 
+/* -- constants that go through the stack ---------------------------------- */
+
+/* QuartzCore's fixed_frag copies its function constants into a struct on the stack and branches on what it loads back.
+ * Each scratch byte whose value is known where the translation stands is kept (air_ctx.scratch_known), so that such a
+ * load is an immediate, its branch folds (translate_body), and the blocks it leaves out are never translated: only
+ * nir_lower_scratch_to_var found that before, once all of the shader had been built. */
+static void
+scratch_known_forget(struct air_ctx *c)
+{
+   if (c->scratch_known_size)
+      memset(c->scratch_known, 0, c->scratch_known_size * sizeof(*c->scratch_known));
+}
+
+static nir_def *
+scratch_known_load(struct air_ctx *c, nir_def *off, unsigned comps, unsigned bits)
+{
+   uint64_t at;
+   const unsigned eb = bits / 8;
+   if (!uint_const(c, off, &at) || at + (uint64_t)comps * eb > c->scratch_known_size)
+      return NULL;
+   nir_const_value v[NIR_MAX_VEC_COMPONENTS] = {0};
+   for (unsigned i = 0; i < comps * eb; i++) {
+      const uint16_t k = c->scratch_known[at + i];
+      if (!k)
+         return NULL;
+      v[i / eb].u64 |= (uint64_t)(k & 0xff) << (8 * (i % eb));
+   }
+   return nir_build_imm(&c->b, comps, bits, v);
+}
+
+static void
+scratch_known_store(struct air_ctx *c, nir_def *off, nir_def *value)
+{
+   uint64_t at;
+   const unsigned eb = value->bit_size / 8, bytes = value->num_components * eb;
+   if (!uint_const(c, off, &at)) {   /* anywhere */
+      scratch_known_forget(c);
+      return;
+   }
+   if (at + bytes > c->scratch_known_size) {
+      if (at + bytes > c->scratch_size) {   /* past the stack: undefined */
+         scratch_known_forget(c);
+         return;
+      }
+      c->scratch_known = rerzalloc(c->mem_ctx, c->scratch_known, uint16_t, c->scratch_known_size, c->scratch_size);
+      c->scratch_known_size = c->scratch_size;
+   }
+   nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+   const bool known = def_const(value, v, 16, c->nir->info.float_controls_execution_mode);
+   for (unsigned i = 0; i < bytes; i++)
+      c->scratch_known[at + i] =
+         known ? 0x100 | (uint8_t)(nir_const_value_as_uint(v[i / eb], value->bit_size) >> (8 * (i % eb))) : 0;
+}
+
 /* Two things the module-scope half of this file decides and the INSTRUCTION half
  * needs: plan_global_folding's verdict for one global, and the name and
  * required-ness of a function constant by index. Both are declared here because
@@ -1013,7 +1067,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
       break;
    case AIR_PTR_SCRATCH:
-      res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
+      res = scratch_known_load(c, off, comps, bits);
+      if (!res)
+         res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
    case AIR_PTR_CONSTANT_DATA:
       res = nir_load_constant(&c->b, comps, bits, off, .base = 0, .range = c->nir->constant_data_size,
@@ -1101,6 +1157,7 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
    case AIR_PTR_SCRATCH:
       nir_store_scratch(&c->b, value, off, .align_mul = align,
                         .write_mask = BITFIELD_MASK(comps));
+      scratch_known_store(c, off, value);
       return true;
    case AIR_PTR_NONE:
       air_note(c, "a store through a null pointer (an argument the function constants leave out) writes nothing");
@@ -4286,7 +4343,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * caller's def here is the cross-function def/use that the globals used to
     * cause.
     */
-   bool specialised = false;
+   /* A pipeline with function constants takes a translation per call: with that call's constants, and what the stack
+    * holds there, most of a callee's branches fold. (argv NULL: a static initializer, called once.) */
+   bool specialised = !argv || (c->options && c->options->num_fc_values);
    for (unsigned i = 0; i < f->num_args; i++) {
       /* A struct holding a pointer counts as one too: CoreImage passes a
        * texture and a sampler as metal::texture2d and metal::sampler, which
@@ -4331,6 +4390,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    }
 
    struct hash_entry *e = specialised ? NULL : _mesa_hash_table_search(c->fns, f);
+   /* one translation serves every call of an unspecialised callee, whatever the stack holds there */
+   if (!specialised)
+      scratch_known_forget(c);
    if (e)
       return e->data;
 
@@ -4577,10 +4639,18 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          air_set(c, &f->args[i], v);
          continue;
       }
-      air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
+      nir_def *arg = nir_load_param(&c->b, pidx++);
+      nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+      if (specialised && argv && argv[i]->kind == AIR_VAL_SSA && argv[i]->def->bit_size == arg->bit_size &&
+          argv[i]->def->num_components == arg->num_components &&
+          def_const(argv[i]->def, v, 16, c->nir->info.float_controls_execution_mode))
+         arg = nir_build_imm(&c->b, arg->num_components, arg->bit_size, v);
+      air_set(c, &f->args[i], air_val_ssa(c, arg));
    }
    if (ok)
       ok = translate_body(c);
+   if (!specialised)
+      scratch_known_forget(c);
 
    c->b = saved_b;
    c->fn = saved_fn;
@@ -5582,6 +5652,61 @@ phi_tree_store(struct air_ctx *c, const struct air_val *v, const struct air_val 
    return true;
 }
 
+/* What scratch holds at the entry of a block: what every edge taken into it agrees on. */
+struct scratch_in {
+   uint16_t *known;
+   unsigned size;
+};
+
+static void
+scratch_known_edge(struct air_ctx *c, struct scratch_in *to)
+{
+   if (!to->known) {
+      to->known = ralloc_array(c->mem_ctx, uint16_t, MAX2(c->scratch_known_size, 1));
+      to->size = c->scratch_known_size;
+      if (to->size)
+         memcpy(to->known, c->scratch_known, to->size * sizeof(uint16_t));
+      return;
+   }
+   for (unsigned i = 0; i < to->size; i++)   /* the current array only grows */
+      if (to->known[i] != c->scratch_known[i])
+         to->known[i] = 0;
+}
+
+static void
+scratch_known_enter(struct air_ctx *c, const struct scratch_in *in)
+{
+   scratch_known_forget(c);
+   if (in->size)
+      memcpy(c->scratch_known, in->known, in->size * sizeof(uint16_t));
+}
+
+/* A phi to which every edge taken gives the same constant: that constant, so that a branch on it folds too. Not for a
+ * loop's header, whose back edges are not translated yet. */
+static nir_def *
+phi_const(struct air_ctx *c, const struct air_inst *in, const bool *live, const int *taken_succ, unsigned my_block)
+{
+   nir_const_value first[NIR_MAX_VEC_COMPONENTS], v[NIR_MAX_VEC_COMPONENTS];
+   nir_def *def = NULL;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !live[in->targets[k]->index])
+         continue;
+      const int taken = taken_succ[in->targets[k]->index];
+      if (taken >= 0 && taken != (int)my_block)
+         continue;
+      nir_def *d = air_get_ssa(c, in->operands[k]);
+      if (!d || !def_const(d, def ? v : first, 16, c->nir->info.float_controls_execution_mode))
+         return NULL;
+      if (def && (d->num_components != def->num_components || d->bit_size != def->bit_size))
+         return NULL;
+      for (unsigned i = 0; def && i < d->num_components; i++)
+         if (nir_const_value_as_uint(v[i], d->bit_size) != nir_const_value_as_uint(first[i], d->bit_size))
+            return NULL;
+      def = def ? def : d;
+   }
+   return def ? nir_build_imm(&c->b, def->num_components, def->bit_size, first) : NULL;
+}
+
 static bool
 translate_body(struct air_ctx *c)
 {
@@ -5675,10 +5800,28 @@ translate_body(struct air_ctx *c)
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
 
+   /* a loop's header: a block some edge enters from a later one */
+   bool *header = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   unsigned *place = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
+   struct scratch_in *scratch_in = rzalloc_array(c->mem_ctx, struct scratch_in, MAX2(f->num_blocks, 1));
+   struct scratch_in scratch_out = {0};   /* at the function's returns */
+   for (unsigned oi = 0; oi < num_order; oi++)
+      place[order[oi]] = oi;
+   for (unsigned oi = 0; oi < num_order; oi++) {
+      const struct air_block *b = &f->blocks[order[oi]];
+      const struct air_inst *t = b->insts[b->num_insts - 1];
+      for (unsigned k = 0; k < t->num_targets; k++)
+         header[t->targets[k]->index] |= place[t->targets[k]->index] <= oi;
+   }
+
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
       if (!live[bi])
          continue;
+      if (header[bi])
+         scratch_known_forget(c);
+      else if (oi)
+         scratch_known_enter(c, &scratch_in[bi]);
       const struct air_block *blk = &f->blocks[bi];
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
@@ -5695,6 +5838,13 @@ translate_body(struct air_ctx *c)
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
          const bool tree = in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY;
+         nir_def *k = tree || header[bi] ? NULL : phi_const(c, in, live, taken_succ, bi);
+         if (c->error[0])
+            return false;
+         if (k) {
+            air_set(c, &in->base, air_val_ssa(c, k));
+            continue;
+         }
          air_set(c, &in->base, tree ? phi_tree_load(c, e->data) : air_val_ssa(c, nir_load_reg(&c->b, e->data)));
       }
 
@@ -5734,6 +5884,7 @@ translate_body(struct air_ctx *c)
       case AIR_OP_RET:
          if (!emit_return(c, term))
             return false;
+         scratch_known_edge(c, &scratch_out);
          nir_goto(&c->b, c->b.impl->end_block);
          break;
       case AIR_OP_BR:
@@ -5879,7 +6030,11 @@ translate_body(struct air_ctx *c)
             strcat(c->error, where);
          return false;
       }
+      for (unsigned k = 0; k < term->num_targets; k++)
+         if (taken_succ[bi] < 0 || taken_succ[bi] == (int)term->targets[k]->index)
+            scratch_known_edge(c, &scratch_in[term->targets[k]->index]);
    }
+   scratch_known_enter(c, &scratch_out);
 
    /* the phi stores, now that every value exists */
    for (unsigned bi = 0; bi < f->num_blocks; bi++) {

@@ -286,6 +286,8 @@ struct air_ctx {
    } *outputs;
 
    unsigned scratch_size;
+   uint16_t *scratch_known;   /* where the translation stands, each scratch byte's constant value | 0x100, or 0 */
+   unsigned scratch_known_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
 

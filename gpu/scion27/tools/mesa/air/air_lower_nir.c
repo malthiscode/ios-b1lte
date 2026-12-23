@@ -38,6 +38,20 @@ widen_half_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Metal's [[position]] is at the pixel's centre. Panfrost makes load_frag_coord from the integer pixel, and leaves the
+ * half to its caller (nir_lower_frag_coord_to_pixel_coord). Not nir_lower_wpos_center: with sample shading that gives
+ * the sample's place, where Metal still gives the centre ("air.center"). */
+static bool
+centre_position(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_frag_coord)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *centre = nir_fadd(b, &intr->def, nir_imm_vec4(b, 0.5f, 0.5f, 0.0f, 0.0f));
+   nir_def_rewrite_uses_after(&intr->def, centre);
+   return true;
+}
+
 void
 air_lower_panfrost_nir(nir_shader *nir)
 {
@@ -46,6 +60,8 @@ air_lower_panfrost_nir(nir_shader *nir)
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_system_values);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, centre_position, nir_metadata_control_flow, NULL);
 
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       nir_lower_compute_system_values_options cs_opts = {

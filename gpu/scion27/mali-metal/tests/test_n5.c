@@ -946,6 +946,50 @@ test_fold_through_scratch(void)
    mmd_device_release(dev);
 }
 
+/* [[position]] is at the pixel's centre: every use of the hardware's integer place goes through + (0.5, 0.5, 0, 0) */
+static void
+test_position_centre(void)
+{
+   glsl_type_singleton_init_or_ref();
+   void *ctx = ralloc_context(NULL);
+   struct air_to_nir_options opts = {0};
+   struct air_shader_info info;
+   const char *err = NULL;
+   nir_shader *nir = air_to_nir_specialized(ctx, mm_pos_fs_bc, mm_pos_fs_bc_size, "mm_pos_fs", &opts,
+                                            pan_get_nir_shader_compiler_options(7, MESA_SHADER_FRAGMENT, false), &info,
+                                            NULL, 0, &err);
+   CHECK(nir, "mm_pos_fs translates: %s", err ? err : "?");
+   unsigned reads = 0, uses = 0, centred = 0;
+   if (nir) {
+      air_lower_panfrost_nir(nir);
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(b, impl) {
+            nir_foreach_instr(i, b) {
+               if (i->type != nir_instr_type_intrinsic ||
+                   nir_instr_as_intrinsic(i)->intrinsic != nir_intrinsic_load_frag_coord)
+                  continue;
+               reads++;
+               nir_foreach_use(use, &nir_instr_as_intrinsic(i)->def) {
+                  uses++;
+                  nir_alu_instr *alu = nir_src_use_instr(use)->type == nir_instr_type_alu
+                                          ? nir_instr_as_alu(nir_src_use_instr(use)) : NULL;
+                  if (!alu || alu->op != nir_op_fadd)
+                     continue;
+                  const nir_src *half = &alu->src[&alu->src[0].src == use ? 1 : 0].src;
+                  centred += nir_src_is_const(*half) && nir_src_comp_as_float(*half, 0) == 0.5 &&
+                             nir_src_comp_as_float(*half, 1) == 0.5 && nir_src_comp_as_float(*half, 2) == 0.0 &&
+                             nir_src_comp_as_float(*half, 3) == 0.0;
+               }
+            }
+         }
+      }
+   }
+   CHECK(reads == 1 && uses && centred == uses, "[[position]] is at the pixel's centre (%u read, %u of %u uses centred)",
+         reads, centred, uses);
+   ralloc_free(ctx);
+   glsl_type_singleton_decref();
+}
+
 /* The entries of DIR/mali-metal, sorted by name (at most 8). */
 static unsigned
 cache_entries(const char *dir, char names[8][80])
@@ -1170,6 +1214,7 @@ mm_test_n5(void)
    test_blend_shaders();
    test_n5_calls();
    test_fold_through_scratch();
+   test_position_centre();
    test_linked_functions();
    test_cache_portable();
 }

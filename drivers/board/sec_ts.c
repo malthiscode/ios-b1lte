@@ -4,7 +4,9 @@
  * sequence and event format. The S10's UEFI (Mu, B2LTouchDxe) powers the chip and sets the bus's timings; this
  * driver reuses them and never changes a voltage, a clock or the chip's firmware.
  *
- * Only with touchscreen=1 on the board "beyond1lte". Polled every 10 ms (no interrupt); every finger the chip
+ * Only with touchscreen=1 on the board "beyond1lte". The chip's attention line (gpa1-0, low while it has events; the
+ * phone's device tree) is looked at every 4 ms and the chip read only when it is low, once the line has proved to say
+ * what the reads find; until then, and if it stops doing so, the chip is read every 10 ms. Every finger the chip
  * reports (its touch ids 1 to 10) goes to /dev/hakios-touch as finger id - 1.
  */
 #include <kern/clock.h>
@@ -14,6 +16,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include "kernel.h"
 #include "board.h"
@@ -24,13 +27,26 @@
 #define EVENT_SIZE      8
 #define FINGERS         16              /* a 4-bit touch id */
 #define COORD_MAX       4095
+#define ALIVE_PHYS      0x15850000ULL   /* the pins of the always-on block */
+#define GPA1_DAT        0x24
+#define LINE_PROVED     8               /* reads in a row with events and the line low before them */
+#define LINE_CHECK_US   500000          /* the chip read all the same this often, to catch a line that lies */
 
-static volatile uint8_t *i2c;
+static volatile uint8_t *i2c, *alive;
 static uint32_t timeout_us = 100000;
 static uint8_t last_command;
 static unsigned transfer_logs;
 static const char *last_stage = "not started";
 static uint64_t events_read, events_posted, transfers_failed;
+static uint32_t line_agrees;
+static uint64_t chip_reads, chip_read_us;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, touch_line, CTLFLAG_RD | CTLFLAG_LOCKED, &line_agrees, 0,
+    "reads in a row that found events with the touch chip's line low (8: the line is trusted)");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_reads, CTLFLAG_RD | CTLFLAG_LOCKED, &chip_reads, "reads of the touch chip");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_read_us, CTLFLAG_RD | CTLFLAG_LOCKED, &chip_read_us,
+    "microseconds from the start of those reads to their events handed on");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_events, CTLFLAG_RD | CTLFLAG_LOCKED, &events_posted, "touch events handed on");
 
 static struct {
 	bool down;
@@ -113,7 +129,7 @@ message(uint8_t *buf, unsigned n, bool read)
 			return true;
 		}
 		if (at == before || at == n) {
-			spin_us(1);
+			sleep_us(100);          /* (a byte takes about 25 us, and the controller holds 64) */
 		}
 	}
 	if (at == n && (r(0x24) & 0x80) && (read || (r(0x30) & 0x100))) {
@@ -238,7 +254,7 @@ sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	unsigned attempts = 0, failures = 0;
 	uint32_t panic_s = 0;
-	uint64_t start = now_us();
+	uint64_t start = now_us(), last_read = 0;
 	bool ready = false;
 
 	/* sec_ts_panic=S: after S seconds, a panic that says how the touch screen went (the log is then kept) */
@@ -259,6 +275,14 @@ sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 				continue;
 			}
 		}
+		bool low = (*(volatile uint32_t *)(alive + GPA1_DAT) & 1) == 0;
+		uint64_t now = now_us();
+
+		if (!low && line_agrees >= LINE_PROVED && now - last_read < LINE_CHECK_US) {
+			sleep_ms(4);
+			continue;
+		}
+		last_read = now;
 		/* the first event, then up to 31 more in one read (READ_ONE, READ_ALL) */
 		uint8_t events[32][EVENT_SIZE] = {{0}};
 		bool ok = command(0x60, events[0], EVENT_SIZE);
@@ -276,6 +300,13 @@ sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 				}
 			}
 		}
+		chip_reads++;
+		chip_read_us += now_us() - now;
+		if (ok && low != (events[0][0] != 0)) {
+			line_agrees = 0;
+		} else if (ok && low && line_agrees < LINE_PROVED) {
+			line_agrees++;
+		}
 		if (!ok) {
 			transfers_failed++;
 		}
@@ -290,7 +321,7 @@ sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 			attempts = 0;
 			ready = false;
 		}
-		sleep_ms(10);
+		sleep_ms(line_agrees >= LINE_PROVED ? 4 : 10);
 	}
 }
 
@@ -310,6 +341,7 @@ hakios_sec_ts_init(void)
 		return;
 	}
 	i2c = (volatile uint8_t *)ml_io_map(HSI2C_PHYS, 0x1000);
+	alive = (volatile uint8_t *)ml_io_map(ALIVE_PHYS, 0x1000);
 	hakios_say("sec_ts: HSI2C at 0x%llx, slave address 0x%x, timings 0x%x 0x%x\n", HSI2C_PHYS, r(0x70) >> 10 & 0x3ff,
 	    r(0x60), r(0x64));
 	if (kernel_thread_start(sec_ts_thread, NULL, &thread) == KERN_SUCCESS) {

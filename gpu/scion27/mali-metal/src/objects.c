@@ -1676,7 +1676,7 @@ static const struct {
    uint64_t value;
 } mo_answers[] = {
    /* Apple's private counts */
-   {"gpuCoreCount", MO_COUNT, 18}, /* MP18 */
+   {"gpuCoreCount", MO_COUNT, 12}, /* MP12 */
    {"maxVertexAmplificationCount", MO_COUNT, 1},
    {"deviceLinearTextureAlignmentBytes", MO_COUNT, MO_LINEAR_ALIGN},
    {"linearTextureAlignmentBytes", MO_COUNT, MO_LINEAR_ALIGN},
@@ -1764,8 +1764,8 @@ static const struct {
    {1001, "Apple1"}, {1002, "Apple2"}, {1003, "Apple3"}, {3001, "Common1"}, {3002, "Common2"},
 };
 static const char mo_waived[] =
-   "depth and stencil loaded, stored or sampled; MSAA other than 2 (drawn as 4) or 4 samples, stored and resolved at once, or resolved from float; 1D texture arrays; "
-   "compressed formats (PVRTC, ETC2); SIMD-group functions; YCbCr planes";
+   "depth and stencil loaded, stored or sampled; MSAA other than 2 (drawn as 4) or 4 samples, or resolved from float; 1D texture arrays; "
+   "compressed formats (PVRTC, ETC2); SIMD-group functions; YCbCr planes; argument buffers; indirect draws and dispatches; vertex textures";
 
 const char *
 mmd_device_answer_selector(size_t index, uint32_t *kind)

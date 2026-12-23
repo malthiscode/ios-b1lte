@@ -120,7 +120,7 @@ test_device_queries(void)
    CHECK(answer(dev, "maxFragmentTextures", 0) == MM_MAX_TEXTURES, "maxFragmentTextures");
    CHECK(answer(dev, "maxVertexTextures", 0) == 0, "no vertex textures");
    CHECK(answer(dev, "maxTextureWidth2D", 0) == 16384, "maxTextureWidth2D");
-   CHECK(answer(dev, "gpuCoreCount", 0) == 18, "18 cores");
+   CHECK(answer(dev, "gpuCoreCount", 0) == 12, "12 cores");
    CHECK(answer(dev, "isFramebufferReadSupported", 0) == 1, "framebuffer fetch");
    CHECK(answer(dev, "supportsTileShaders", 0) == 0 && answer(dev, "supportsExtendedXR10Formats", 0) == 0,
          "no tile shaders, no XR10");

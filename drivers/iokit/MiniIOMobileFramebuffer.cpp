@@ -256,7 +256,7 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
  */
 static TUNABLE(uint32_t, gScaleByGPU, "fb_gpu", 0);
 #define SCALE_MS        100
-#define SCALE_REST      60
+#define SCALE_REST      5
 #define SCALE_FAULTS    3
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)
@@ -611,6 +611,7 @@ public:
 	bool            fPipeScaled, fScanoutOK, fDecon;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
+	uint64_t        fStatSettle;                    /* waited for the panel to take the frame before (flipSettle) */
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
 	uint64_t        fDiffPixels;
@@ -2743,13 +2744,27 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	uint64_t scannedAt = 0;
 	bool stretched = false;
 	if (fFlipCount != 0 && fGraphics) {
+		bool tried = false;
+
+		/* DECON's three buffers: the one neither on the panel nor flushed is stretched into before the wait for the panel
+		 * to take the frame before, not after it, so the swap behind this one is taken that much earlier */
+		if (fDecon && fFlipCount == 3 && fFront < 3 && fPending < 3 && fPending != fFront &&
+		    scanoutOf(swap, surfaces, &scannedAt) == NULL) {
+			flipTo = 3 - fFront - fPending;
+			stretched = scaleByGPU(swap, surfaces, flipTo);
+			tried = true;
+		}
+		const uint64_t settling = mach_absolute_time();
 		flipSettle();
+		fStatSettle += mach_absolute_time() - settling;
 		if (fFlipCount != 0) {
-			scanned = scanoutOf(swap, surfaces, &scannedAt);
+			scanned = tried ? NULL : scanoutOf(swap, surfaces, &scannedAt);
 			if (scanned == NULL) {
-				flipTo = flipBack();
+				if (!tried) {
+					flipTo = flipBack();
+					stretched = scaleByGPU(swap, surfaces, flipTo);
+				}
 				fBase = fFlipVirt[flipTo];
-				stretched = scaleByGPU(swap, surfaces, flipTo);
 			}
 		}
 	}
@@ -2996,19 +3011,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
 		}
 		if (fDecon && fStatScaled + fStatDrawnHere != 0) {
-			uint64_t own, slept, here;
+			uint64_t own, slept, here, settle;
 
+			absolutetime_to_nanoseconds(fStatSettle, &settle);
 			absolutetime_to_nanoseconds(fStatScaleOwn, &own);
 			absolutetime_to_nanoseconds(fStatScaleWait, &slept);
 			absolutetime_to_nanoseconds(fStatDrawnTime, &here);
 			/* (a frame drawn here keeps fb_threads processors for its time; the GPU's keeps one, for its own part) */
 			printf("MiniIOMobileFramebuffer: stretched (fb_gpu=%u): %u frames by the GPU, %llu us of it each, %llu us waited, %llu us of "
-			    "one processor; %u by the processors, %llu us each on %u of them; %u late, %u failed so far\n", gScaleByGPU,
+			    "one processor; %u by the processors, %llu us each on %u of them; %u late, %u failed so far; %llu us a frame "
+			    "waited for the panel to take the one before\n", gScaleByGPU,
 			    fStatScaled, fStatScaled ? fStatScaleGPU / fStatScaled / 1000 : 0, fStatScaled ? slept / fStatScaled / 1000 : 0,
 			    fStatScaled ? own / fStatScaled / 1000 : 0, fStatDrawnHere, fStatDrawnHere ? here / fStatDrawnHere / 1000 : 0,
-			    fThreads, fStatScaleLate, fScaleFaults);
+			    fThreads, fStatScaleLate, fScaleFaults, settle / fStatFrames / 1000);
 			fStatScaled = fStatDrawnHere = fStatScaleLate = 0;
-			fStatScaleOwn = fStatScaleWait = fStatScaleGPU = fStatDrawnTime = 0;
+			fStatScaleOwn = fStatScaleWait = fStatScaleGPU = fStatDrawnTime = fStatSettle = 0;
 		}
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",

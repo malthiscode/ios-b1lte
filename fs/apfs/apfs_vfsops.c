@@ -1463,6 +1463,21 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		strlcpy(fsap->f_vol_name, am->am_vol.name, MAXPATHLEN);
 		VFSATTR_SET_SUPPORTED(fsap, f_vol_name);
 	}
+	/*
+	 * CoreServicesInternal drops from its requests, on every volume, what the root volume does not list
+	 * here: without the access time it calls no answer complete, no URL is a directory, and Files crashes.
+	 */
+	if (VFSATTR_IS_ACTIVE(fsap, f_attributes)) {
+		vol_attributes_attr_t *attr = &fsap->f_attributes;
+
+		attr->validattr.commonattr = ATTR_CMN_VALIDMASK;
+		attr->validattr.volattr = ATTR_VOL_VALIDMASK;
+		attr->validattr.dirattr = ATTR_DIR_VALIDMASK;
+		attr->validattr.fileattr = ATTR_FILE_VALIDMASK;
+		attr->validattr.forkattr = 0;
+		attr->nativeattr = attr->validattr;
+		VFSATTR_SET_SUPPORTED(fsap, f_attributes);
+	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_uuid)) {
 		memcpy(fsap->f_uuid, am->am_nx.uuid, sizeof(fsap->f_uuid));
 		VFSATTR_SET_SUPPORTED(fsap, f_uuid);

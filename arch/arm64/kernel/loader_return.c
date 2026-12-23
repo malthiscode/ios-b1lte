@@ -1145,6 +1145,33 @@ hk_crash_report(const char *name, int pid, int sig)
 	}
 }
 
+/* the return addresses of the current thread's user stack, on one line, the shared cache's slide taken off */
+void hk_trace_frames(void);
+
+void
+hk_trace_frames(void)
+{
+	struct arm_saved_state *ss = find_user_regs(current_thread());
+	uint64_t slide = current_task()->task_shared_region_slide, fp, frame[2], pc;
+	char line[170];
+	int at = 0;
+
+	if (ss == NULL || !is_saved_state64(ss)) {
+		return;
+	}
+	line[0] = '\0';
+	fp = get_saved_state_fp(ss);
+	for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && copyin((user_addr_t)fp, frame, sizeof(frame)) == 0; i++) {
+		pc = HK_USER_ADDR(frame[1]);
+		at += scnprintf(line + at, sizeof(line) - at, " %llx", pc >= 0x180000000ull && pc < 0x300000000ull ? pc - slide : pc);
+		if (frame[0] <= fp) {
+			break;
+		}
+		fp = frame[0];
+	}
+	hakios_tl("hakios:   from%s\n", line);
+}
+
 /*
  * hakios: where the threads of a few processes are when the run ends: each thread's user pc and lr
  * and the return addresses of its frame chain (read from its own memory), with the shared cache's

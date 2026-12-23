@@ -208,18 +208,20 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  
  #define VFS_DFLT_ATTR_CMN_EXT   (ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |  \
  	                         ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID |  \
-@@ -988,6 +997,10 @@ getattrlist_findnamecomp(const char *mn, const char **np, ssize_t *nl)
+@@ -988,6 +997,12 @@ getattrlist_findnamecomp(const char *mn, const char **np, ssize_t *nl)
  }
  
  
 +/* hakios: boot-arg trace_attr, below */
 +extern void hakios_tl(const char *format, ...) __printflike(1, 2);
++extern void hk_trace_frames(void);
 +const char *attr_trace_wanted(void);
++void attr_trace_path(const char *what, user_addr_t upath, int error);
 +
  static int
  getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
      user_addr_t attributeBuffer, size_t bufferSize, uint64_t options,
-@@ -1730,6 +1743,17 @@ out:
+@@ -1730,6 +1745,18 @@ out:
  		vnode_putname(cnp);
  	}
  	kfree_data(ab.base, ab.allocated);
@@ -232,12 +234,13 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 +			    mnt != NULL ? mnt->mnt_vfsstat.f_fsid.val[0] : 0, alp->commonattr, alp->volattr,
 +			    (unsigned long long)options, error, error == 0 ? ab.actual.commonattr : 0,
 +			    error == 0 ? ab.actual.volattr : 0);
++			hk_trace_frames();
 +		}
 +	}
  	VFS_DEBUG(ctx, vp, "ATTRLIST - returning %d", error);
  
  	if (root_vp != NULL) {
-@@ -2846,6 +2870,60 @@ out:
+@@ -2846,6 +2873,78 @@ out:
  	return error;
  }
  
@@ -246,8 +249,9 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 + * fgetattrlist and getattrlistbulk for and what it gets (common and extended-common attributes,
 + * options, the full path built for ATTR_CMN_FULLPATH): a newer userland asks for paths in ways this
 + * kernel may answer differently; fsgetpath too (bsd/vfs/vfs_syscalls.c), and every request about a volume or
-+ * its root, which is what CoreFoundation's file references are made of. At most 1500 lines a boot, with
-+ * tl_console=1 on the console too.
++ * its root, which is what CoreFoundation's file references are made of, with the user stack it came from;
++ * statfs, and a getattrlist whose path is not found. At most 1500 requests a boot, with tl_console=1 on the
++ * console too.
 + */
 +const char *
 +attr_trace_wanted(void)
@@ -293,12 +297,29 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 +	    name, proc_selfpid(), vname, alp->commonattr, alp->forkattr, options, error,
 +	    error == 0 && abp != NULL ? abp->actual.commonattr : 0, error == 0 && abp != NULL ? abp->actual.forkattr : 0,
 +	    fullpath != NULL ? fullpath : "-");
++	if (vp != NULL && vnode_isvroot(vp)) {
++		hk_trace_frames();
++	}
++}
++
++void
++attr_trace_path(const char *what, user_addr_t upath, int error)
++{
++	const char *name = attr_trace_wanted();
++	char path[81] = "";
++	size_t got;
++
++	if (name != NULL) {
++		(void)copyinstr(upath, path, sizeof(path) - 1, &got);
++		hakios_tl("hakios: %s %s[%d] -> %d [%s]\n", what, name, proc_selfpid(), error, path);
++		hk_trace_frames();
++	}
 +}
 +
  static errno_t
  vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
      uint64_t options, struct vnode_attr *vap, __unused void *fndesc,
-@@ -3165,6 +3243,7 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
+@@ -3165,6 +3264,7 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
  	}
  
  out:
@@ -306,7 +327,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  	if (vname) {
  		vnode_putname(vname);
  	}
-@@ -3513,6 +3592,9 @@ out:
+@@ -3513,6 +3613,9 @@ out:
  	}
  	kfree_type(struct vnode_attr, va);
  
@@ -316,6 +337,16 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
  	VFS_DEBUG(ctx, vp, "ATTRLIST - returning %d", error);
  	return error;
  }
+@@ -3601,6 +3704,9 @@ getattrlistat_internal(vfs_context_t ctx, user_addr_t path,
+ 	error = nameiat(&nd, fd);
+ 
+ 	if (error) {
++		if (UIO_SEG_IS_USER_SPACE(pathsegflg)) {
++			attr_trace_path("getattrlist", path, error);
++		}
+ 		return error;
+ 	}
+ 
 diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
 --- a/bsd/vfs/vfs_conf.c
 +++ b/bsd/vfs/vfs_conf.c
@@ -535,7 +566,40 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -14427,6 +14427,14 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -3749,6 +3749,8 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+  *	munge_statfs:EFAULT
+  */
+ /* ARGSUSED */
++extern void attr_trace_path(const char *what, user_addr_t upath, int error); /* hakios: trace_attr, bsd/vfs/vfs_attrlist.c */
++
+ int
+ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ {
+@@ -3762,6 +3764,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ 	    UIO_USERSPACE, uap->path, ctx);
+ 	error = namei(&nd);
+ 	if (error != 0) {
++		attr_trace_path("statfs", uap->path, error);
+ 		return error;
+ 	}
+ 	vp = nd.ni_vp;
+@@ -3770,6 +3773,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+ 	vnode_put(vp);
++	attr_trace_path("statfs", uap->path, error);
+ 
+ 	return error;
+ }
+@@ -3895,6 +3899,7 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
+ 
+ out:
+ 	kfree_type(typeof(*__nameidata_statfs64), __nameidata_statfs64);
++	attr_trace_path("statfs64", uap->path, error);
+ 
+ 	return error;
+ }
+@@ -14427,6 +14432,14 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  	int error;
  
  	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
@@ -550,12 +614,13 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return EINVAL;
  	}
  
-@@ -14456,6 +14464,17 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -14456,6 +14469,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  
  	*retval = (user_ssize_t)length; /* may be superseded by error */
  out:
 +	{
 +		/* hakios: boot-arg trace_attr (bsd/vfs/vfs_attrlist.c) */
++		extern void hk_trace_frames(void);
 +		extern const char *attr_trace_wanted(void);
 +		extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 +		const char *name = attr_trace_wanted();
@@ -563,12 +628,13 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 +		if (name != NULL) {
 +			hakios_tl("hakios: fsgetpath %s[%d] fsid %#x obj %#llx opt %#x -> %d [%.80s]\n",
 +			    name, proc_selfpid(), fsid.val[0], objid, options, error, error == 0 ? realpath : "-");
++			hk_trace_frames();
 +		}
 +	}
  	kfree_data(realpath, bufsize);
  	return error;
  }
-@@ -15525,3 +15544,40 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+@@ -15525,3 +15551,40 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
  
  	return error;
  }

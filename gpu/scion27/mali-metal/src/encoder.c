@@ -1532,6 +1532,26 @@ mm_image_new_view_layers(const struct mm_image *of, uint64_t mtl_format, unsigne
    return img;
 }
 
+/* What a shader reads of the image, by channel (MTLTextureSwizzle: zero, one, red, green, blue, alpha). Before the image's
+ * first use: its descriptor is written anew. As a render target the image has none (Metal refuses the two together). */
+bool
+mm_image_set_swizzle(struct mm_image *img, const uint8_t mtl[4])
+{
+   static const uint8_t pipe[] = {PIPE_SWIZZLE_0, PIPE_SWIZZLE_1, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z,
+                                  PIPE_SWIZZLE_W};
+   for (unsigned i = 0; i < 4; i++) {
+      if (mtl[i] >= ARRAY_SIZE(pipe)) {
+         mm_set_error("mali-metal: %u is no MTLTextureSwizzle", mtl[i]);
+         return false;
+      }
+   }
+   for (unsigned i = 0; i < 4; i++)
+      img->view.swizzle[i] = pipe[mtl[i]];
+   mm_image_payload_free(img);
+   img->payload_cpu = NULL;
+   return mm_image_emit(img);
+}
+
 void
 mm_image_destroy(struct mm_image *img)
 {

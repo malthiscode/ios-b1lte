@@ -7334,6 +7334,18 @@ mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first)
    mm_set_error("%s", "");
 }
 
+struct mm_image *
+mm_objects_texture_image(const NmbTexture *t)
+{
+   return t->image;
+}
+
+__attribute__((visibility("default"))) bool
+mm_texture_set_swizzle(NmbTexture *t, const uint8_t mtl[4])
+{
+   return mm_image_set_swizzle(t->image, mtl);
+}
+
 uint64_t
 mm_objects_texture_base(const NmbTexture *t)
 {

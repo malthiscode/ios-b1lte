@@ -279,6 +279,7 @@ struct mm_image *mm_image_new_view_layers(const struct mm_image *, uint64_t mtl_
 unsigned mm_image_levels(const struct mm_image *);
 void mm_image_level(const struct mm_image *, unsigned level, uint32_t *width, uint32_t *height, uint64_t *offset,
                     uint32_t *row_pitch);
+bool mm_image_set_swizzle(struct mm_image *, const uint8_t mtl[4]);
 void mm_image_destroy(struct mm_image *);
 /* generateMipmapsForTexture on the CPU for any filterable colour format (src/encoder.c, Mesa's util_format): whether
  * the format can, and one level from the level above it (sizes and row pitches in bytes). */
@@ -549,6 +550,10 @@ void mm_objects_cpu_stats(struct mm_cpu_stats *out);
 /* Tests: a texture's GPU address (its memory's first byte; a view's, its texture's level 0) */
 struct NmbTexture;
 uint64_t mm_objects_texture_base(const struct NmbTexture *);
+struct mm_image *mm_objects_texture_image(const struct NmbTexture *);
+/* MTLTextureDescriptor.swizzle or a view's, for the frontend, which looks it up by name (the bridge's ABI has none): on a
+ * texture just made. A view starts with its texture's. */
+bool mm_texture_set_swizzle(struct NmbTexture *, const uint8_t mtl[4]);
 /* A pass whose jobs the GPU did not finish, decoded enough to say which job of which draw (always, not MM_VERBOSE's
  * dump): the chains' jobs by type and exception status, the first unfinished one and the draw it belongs to (its
  * pipeline's functions, vertex range, instances and their padded size, indices, primitive), the framebuffer and its

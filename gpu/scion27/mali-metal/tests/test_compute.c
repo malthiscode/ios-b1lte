@@ -615,6 +615,23 @@ test_texture_1d(void)
       mm_image_destroy(img);
    }
    CHECK(!mm_image_new_dim(dev, 55, true, 64, 2, 1, bo.gpu, 256), "a 1D image two rows high is no image");
+   /* a grey and alpha bitmap (RenderBox: RG8 read as red, red, red, green), and a view of it */
+   struct mm_image *grey = mm_image_new_dim(dev, 30, false, 64, 64, 1, bo.gpu, 128);
+   const uint8_t rrrg[4] = {2, 2, 2, 3}, rgba[4] = {2, 3, 4, 5}, none[4] = {2, 2, 2, 6};
+   CHECK(grey && mm_image_set_swizzle(grey, rrrg), "a swizzle: %s", mm_last_error());
+   struct mm_image *of_grey = grey ? mm_image_new_view(grey, 30, 0, 0) : NULL;
+   CHECK(of_grey, "a view of it: %s", mm_last_error());
+   if (of_grey) {
+      const unsigned want = PIPE_SWIZZLE_X | PIPE_SWIZZLE_X << 3 | PIPE_SWIZZLE_X << 6 | PIPE_SWIZZLE_Y << 9;
+      pan_unpack(&grey->texture, TEXTURE, a);
+      pan_unpack(&of_grey->texture, TEXTURE, b);
+      CHECK(a.swizzle == want && b.swizzle == want, "red, red, red, green in both descriptors (%x, %x)", a.swizzle, b.swizzle);
+      CHECK(mm_image_set_swizzle(of_grey, rgba) && !mm_image_set_swizzle(of_grey, none), "6 is no swizzle");
+      pan_unpack(&of_grey->texture, TEXTURE, c);
+      CHECK(c.swizzle != want, "the view's own replaces it");
+   }
+   mm_image_destroy(of_grey);
+   mm_image_destroy(grey);
    f->gpu.ops->bo_free(f->gpu.impl, &bo);
    mm_device_destroy(dev);
    mm_fake_gpu_destroy(f);

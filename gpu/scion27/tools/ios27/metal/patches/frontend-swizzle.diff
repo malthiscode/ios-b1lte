@@ -1,0 +1,123 @@
+--- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm	2026-12-23 12:26:57
++++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm	2026-12-23 12:27:10
+@@ -205,7 +205,10 @@
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
+ @property(nonatomic) int responsibleProcess;
+ @end
+-@interface NBTexture : NBObject
++@interface NBTexture : NBObject {
++ MTLTextureSwizzleChannels _swizzle;BOOL _swizzled;
++}
++- (void)setSwizzle:(MTLTextureSwizzleChannels)s;
+ @property(nonatomic) NmbTexture *handle;
+ @property(nonatomic) NmbTextureDescriptor descriptor;
+ @property(nonatomic) NmbTextureDescriptor requestDescriptor;
+@@ -336,8 +339,10 @@
+  }
+  return buffer;
+ }
++static const MTLTextureSwizzleChannels kPlainSwizzle={MTLTextureSwizzleRed,MTLTextureSwizzleGreen,MTLTextureSwizzleBlue,MTLTextureSwizzleAlpha};
++static bool sameSwizzle(MTLTextureSwizzleChannels a,MTLTextureSwizzleChannels b) {return memcmp(&a,&b,sizeof a)==0;}
+ static void noteSwizzle(MTLTextureSwizzleChannels s,MTLPixelFormat format) {
+- if(s.red!=MTLTextureSwizzleRed || s.green!=MTLTextureSwizzleGreen || s.blue!=MTLTextureSwizzleBlue || s.alpha!=MTLTextureSwizzleAlpha)
++ if(!nmd_texture_set_swizzle && !sameSwizzle(s,kPlainSwizzle))
+   NBLOG_IGNORED(@"texture swizzle %u %u %u %u, format %lu",s.red,s.green,s.blue,s.alpha,(unsigned long)format);
+ }
+ // iOS 27: SWEET_MTL2_DEXR=1 (mtl2-env) holds the extended-range formats (BGRA10_XR 552/553, BGR10_XR 554/555) of
+@@ -491,7 +496,14 @@
+ - (BOOL)isMemoryless {return self.storageMode==MTLStorageModeMemoryless;}
+ - (MTLTextureCompressionType)compressionType {return MTLTextureCompressionTypeLossless;}
+ - (NSUInteger)compressionFootprint {return 0;}
+-- (MTLTextureSwizzleChannels)swizzle {return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,MTLTextureSwizzleGreen,MTLTextureSwizzleBlue,MTLTextureSwizzleAlpha);}
++- (MTLTextureSwizzleChannels)swizzle {return _swizzled?_swizzle:kPlainSwizzle;}
++// What shaders read of a texture just made, by channel. Metal's rule for a view: its own if it is given one, else its texture's.
++- (void)setSwizzle:(MTLTextureSwizzleChannels)s {
++ if(sameSwizzle(s,self.swizzle) || !nmd_texture_set_swizzle)return;
++ const uint8_t c[4]={(uint8_t)s.red,(uint8_t)s.green,(uint8_t)s.blue,(uint8_t)s.alpha};
++ if(!nmd_texture_set_swizzle(self.handle,c)){NBLOG_TEXTURE(@"native-metal: swizzle refused: %@",lastError());return;}
++ _swizzle=s;_swizzled=YES;_noRecycle=YES;
++}
+ - (uint32_t)swizzleKey {return 0;}
+ - (IOSurfaceRef)iosurface {return _surface?_surface:_turnedSurface;}
+ - (NSUInteger)iosurfacePlane {return _surfacePlane;}
+@@ -535,6 +547,7 @@
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;view.parentHeap=_parentHeap;
+  if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;}
++ [view setSwizzle:self.swizzle];
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+@@ -550,7 +563,9 @@
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
+  noteSwizzle(swizzle,format);
+- return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices];
++ id<MTLTexture> v=[self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices];
++ [(NBTexture *)v setSwizzle:swizzle];
++ return v;
+ }
+ - (id<MTLTexture>)newTextureViewWithDescriptor:(id)d {
+  if(!d)return nil;
+@@ -558,14 +573,14 @@
+  const MTLPixelFormat df=[desc pixelFormat];
+  const MTLPixelFormat format=(df!=MTLPixelFormatInvalid)?(self.pixelFormat==MTLPixelFormatRGBA16Float?dexr(df):df):self.pixelFormat;
+  const MTLTextureType type=[desc textureType];
+- if([d respondsToSelector:@selector(swizzle)])noteSwizzle([desc swizzle],format);
++ const MTLTextureSwizzleChannels swizzle=[d respondsToSelector:@selector(swizzle)]?[desc swizzle]:self.swizzle;
+  NSRange levels=[desc levelRange],slices=[desc sliceRange];
+  if(!levels.length)levels=NSMakeRange(0,MAX((NSUInteger)1,self.mipmapLevelCount));
+  if(!slices.length) {
+   const NSUInteger mult=([self textureType]==MTLTextureTypeCube || [self textureType]==MTLTextureTypeCubeArray)?6:1;
+   slices=NSMakeRange(0,MAX((NSUInteger)1,self.arrayLength*mult));
+  }
+- return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices];
++ return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices swizzle:swizzle];
+ }
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+@@ -682,7 +697,7 @@
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
+  if(!handle){NBLOG_TEXTURE(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;[texture setSwizzle:d.swizzle];
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;
+  if(buffer.surfaceOwner)texture.surface=(IOSurfaceRef)CFRetain(buffer.surfaceOwner);
+  return texture;
+@@ -695,7 +710,7 @@
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
+  if(!handle){NBLOG_TEXTURE(@"native-metal: linear texture refused: %@",lastError());return nil;}
+- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;[texture setSwizzle:d.swizzle];
+  texture.buffer=self;texture.offset=offset;texture.rowBytes=row;
+  if(self.surfaceOwner)texture.surface=(IOSurfaceRef)CFRetain(self.surfaceOwner);
+  return (id<MTLTexture>)texture;
+@@ -2231,7 +2246,7 @@
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor,true,"heap"))return nil;
+  NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);
+  if(!handle){if(!strstr(nmb_last_error(),"OutOfMemory(Heap)"))NBLOG_TEXTURE(@"native-metal: heap texture refused: %@",lastError());return nil;}
+- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;[texture setSwizzle:d.swizzle];
+  texture.parentHeap=(id<MTLHeap>)self;return (id<MTLTexture>)texture;
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {return [self textureWithDescriptor:d offset:UINT64_MAX];}
+@@ -2826,7 +2841,7 @@
+  if(!handle){if(!notSupported() || !seenRefusedTexture(req))NBLOG_TEXTURE(@"native-metal: texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;
+  texture.requestDescriptor=req;texture.hasRequestDescriptor=YES;
+- NmbTextureDescriptor actual=req;nmb_texture_describe(handle,&actual);texture.descriptor=actual;
++ NmbTextureDescriptor actual=req;nmb_texture_describe(handle,&actual);texture.descriptor=actual;[texture setSwizzle:d.swizzle];
+  return (id<MTLTexture>)texture;
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+@@ -2910,7 +2925,7 @@
+  NmbTexture *handle=nmb_texture_new_iosurface(buffer.handle,&descriptor,&sp);
+  noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG_TEXTURE(@"native-metal: texture over iosurface (plane %lu/%lu fmt %u ostype 0x%x) refused: %@",(unsigned long)plane,(unsigned long)planeCount,(unsigned)descriptor.format,(unsigned)IOSurfaceGetPixelFormat(surface),lastError());return nil;}
+- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;[texture setSwizzle:d.swizzle];
+  texture.buffer=buffer;texture.offset=(NSUInteger)offset;texture.rowBytes=(NSUInteger)rowBytes;
+  texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;[texture lazyAdopt:request plane:sp buffer:buffer];
+  if(sweetYCbCrFormat(descriptor.format))sweetYCbCrMade(descriptor.format,surface,plane);

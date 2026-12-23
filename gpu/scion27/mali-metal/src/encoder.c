@@ -1992,8 +1992,9 @@ mm_blend_shader_locked(struct mm_device *dev, const struct pan_blend_shader_key 
 /* The RENDERER_STATE fields a depth/stencil state changes, alone in a descriptor (ds NULL: no test, no writes). The fields
  * are the pipeline's only through this function, so a draw's state is its pipeline's words with these exchanged. */
 static void
-mm_pack_ds_fields(const struct pan_shader_info *fs, const struct mm_draw *d, struct mali_renderer_state_packed *out)
+mm_pack_ds_fields(const struct mm_pipeline *p, const struct mm_draw *d, struct mali_renderer_state_packed *out)
 {
+   const struct pan_shader_info *fs = &p->fs.info;
    const struct mmt_depth_stencil_state *ds = d ? d->ds : NULL;
    struct MALI_MULTISAMPLE_MISC ms = {.depth_function = MALI_FUNC_ALWAYS};
    struct MALI_STENCIL_MASK_MISC sm = {.stencil_mask_front = 0xFF, .stencil_mask_back = 0xFF};
@@ -2013,7 +2014,7 @@ mm_pack_ds_fields(const struct pan_shader_info *fs, const struct mm_draw *d, str
    const bool passes = !ds || (!ds->depth_test_enable &&
                                (!ds->stencil_enable || (side[0].compare_function == MALI_FUNC_ALWAYS &&
                                                         side[1].compare_function == MALI_FUNC_ALWAYS)));
-   const struct pan_earlyzs_state earlyzs = pan_earlyzs_get(pan_earlyzs_analyze(fs, PAN_ARCH), writes, false, passes,
+   const struct pan_earlyzs_state earlyzs = pan_earlyzs_get(pan_earlyzs_analyze(fs, PAN_ARCH), writes, p->alpha_to_coverage, passes,
                                                             PAN_EARLYZS_ZS_TILEBUF_NOT_READ);
    const bool bias = d && (d->depth_bias[0] != 0 || d->depth_bias[1] != 0);
    pan_pack(out, RENDERER_STATE, cfg) {
@@ -2054,13 +2055,13 @@ mm_draw_fs_state(struct mm_pass *pass, const struct mm_draw *d)
    if (!t.cpu)
       return 0;
    struct mali_renderer_state_packed none, now;
-   mm_pack_ds_fields(&p->fs.info, NULL, &none);
+   mm_pack_ds_fields(p, NULL, &none);
    struct mm_draw plain;
    if (!zs) { /* no attachment: no test, whatever the state says */
       plain = (struct mm_draw){.query = d->query};
       d = &plain;
    }
-   mm_pack_ds_fields(&p->fs.info, d, &now);
+   mm_pack_ds_fields(p, d, &now);
    uint32_t w[ARRAY_SIZE(p->fs_state)];
    memcpy(w, p->fs_state, sizeof(w));
    for (unsigned i = 0; i < ARRAY_SIZE(now.opaque); i++)
@@ -2081,7 +2082,7 @@ mm_pack_fs_state(struct mm_pipeline *p)
    /* panfrost_prepare_fs_state() for: no depth/stencil, no MSAA, no alpha-to-coverage, colour targets blended by the
     * fixed-function unit (mali-metal/tables' equation) or written whole (OPAQUE). Forward pixel kill only when every
     * target of the pass is written whole and nothing reads the destination (pan_allow_forward_pixel_to_kill). */
-   bool fpk = fs->fs.can_fpk && !fs->fs.outputs_read;
+   bool fpk = fs->fs.can_fpk && !fs->fs.outputs_read && !p->alpha_to_coverage;
    for (unsigned rt = 0; rt < p->rt_count; rt++) {
       const struct mm_blend_state *b = &p->blend[rt];
       if (p->rt_formats[rt] == PIPE_FORMAT_NONE)
@@ -2090,7 +2091,7 @@ mm_pack_fs_state(struct mm_pipeline *p)
       fpk &= ((fs->outputs_written >> (FRAG_RESULT_DATA0 + rt)) & 1) && !b->load_destination && b->color_mask == 0xf;
    }
    fpk &= (fs->outputs_written >> FRAG_RESULT_DATA0) & 1;
-   const struct pan_earlyzs_state earlyzs = pan_earlyzs_get(pan_earlyzs_analyze(fs, PAN_ARCH), false, false, true,
+   const struct pan_earlyzs_state earlyzs = pan_earlyzs_get(pan_earlyzs_analyze(fs, PAN_ARCH), false, p->alpha_to_coverage, true,
                                                             PAN_EARLYZS_ZS_TILEBUF_NOT_READ);
    struct mali_renderer_state_packed rsd;
    pan_pack(&rsd, RENDERER_STATE, cfg) {
@@ -2120,7 +2121,7 @@ mm_pack_fs_state(struct mm_pipeline *p)
       cfg.multisample_misc.fixed_function_depth_range_fixed = true;
       cfg.multisample_misc.shader_depth_range_fixed = true;
       cfg.stencil_mask_misc.stencil_enable = false;
-      cfg.stencil_mask_misc.alpha_to_coverage = false;
+      cfg.stencil_mask_misc.alpha_to_coverage = p->alpha_to_coverage;
       cfg.stencil_mask_misc.alpha_test_compare_function = MALI_FUNC_ALWAYS;
       cfg.stencil_mask_misc.stencil_mask_front = 0xFF;
       cfg.stencil_mask_misc.stencil_mask_back = 0xFF;
@@ -2148,6 +2149,8 @@ mm_pack_fs_state(struct mm_pipeline *p)
             cfg.internal.mode = MALI_BLEND_MODE_OFF;
             continue;
          }
+         const bool opaque = b->opaque && !p->alpha_to_one; /* the opaque mode goes past the unit that sets alpha to 1 */
+         cfg.alpha_to_one = p->alpha_to_one;
          cfg.srgb = util_format_is_srgb(format);
          cfg.load_destination = on && b->load_destination;
          cfg.round_to_fb_precision = true;
@@ -2162,9 +2165,9 @@ mm_pack_fs_state(struct mm_pipeline *p)
             continue;
          }
          cfg.equation = eq;
-         cfg.internal.mode = !on ? MALI_BLEND_MODE_OFF : b->opaque ? MALI_BLEND_MODE_OPAQUE : MALI_BLEND_MODE_FIXED_FUNCTION;
+         cfg.internal.mode = !on ? MALI_BLEND_MODE_OFF : opaque ? MALI_BLEND_MODE_OPAQUE : MALI_BLEND_MODE_FIXED_FUNCTION;
          cfg.internal.fixed_function.num_comps = 4;
-         cfg.internal.fixed_function.alpha_zero_nop = !b->opaque && b->alpha_zero_nop;
+         cfg.internal.fixed_function.alpha_zero_nop = !b->opaque && !p->alpha_to_one && b->alpha_zero_nop;
          cfg.internal.fixed_function.alpha_one_store = !b->opaque && b->alpha_one_store;
          cfg.internal.fixed_function.conversion.memory_format = GENX(pan_dithered_format_from_pipe_format)(format, false);
 #if PAN_ARCH >= 7
@@ -2238,6 +2241,8 @@ mm_pipeline_new(struct mm_device *dev, const struct mm_pipeline_desc *desc)
    memcpy(p->rt_formats, rt_formats, sizeof(rt_formats));
    p->rt_count = rt_count;
    p->samples = desc->samples > 1 ? desc->samples : 1;
+   p->alpha_to_coverage = desc->alpha_to_coverage && p->samples > 1;
+   p->alpha_to_one = desc->alpha_to_one;
    for (unsigned rt = 0; rt < MM_MAX_COLORS; rt++) {
       if (desc->blend[rt].set) {
          p->blend[rt] = desc->blend[rt];
@@ -2296,6 +2301,10 @@ mm_pipeline_new(struct mm_device *dev, const struct mm_pipeline_desc *desc)
                           ((p->fs.info.outputs_written >> (FRAG_RESULT_DATA0 + rt)) & 1);
       if (!b->shader || !writes || !b->color_mask)
          continue;
+      if (p->alpha_to_one) {
+         mm_set_error("mali-metal: not supported: alpha to one with a blend shader (colour attachment %u)", rt);
+         goto fail;
+      }
       struct pan_blend_equation eq;
       if (!mm_blend_equation(b, p->rt_formats[rt], &eq)) {
          mm_set_error("mali-metal: a blend equation outside Metal's on colour attachment %u", rt);

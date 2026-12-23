@@ -4083,6 +4083,8 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
       .solid_color = {1, 1, 1, 1},
       .samples = (uint32_t)mo_samples(desc->samples),
       .two_samples = desc->samples == 2,
+      .alpha_to_coverage = desc->alpha_to_coverage,
+      .alpha_to_one = desc->alpha_to_one,
    };
    /* Blending through mali-metal/tables, per attachment: the fixed-function unit's equation, or a blend shader where
     * v6 needs one (MIN/MAX, a constant colour, a target format the tile buffer cannot blend). */

@@ -1769,6 +1769,7 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,BuiltRenderDescripto
       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
  }
  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=d.rasterSampleCount;
+ p->alpha_to_coverage=d.alphaToCoverageEnabled;p->alpha_to_one=d.alphaToOneEnabled; // mali-metal draws them; metal2vulkan does not
  if(d.alphaToCoverageEnabled || d.alphaToOneEnabled)NBLOG_IGNORED(@"alpha to coverage %d, alpha to one %d (%@)",d.alphaToCoverageEnabled,d.alphaToOneEnabled,d.label);
  p->topology=d.inputPrimitiveTopology;p->rasterization=d.rasterizationEnabled;
  p->max_vertex_call_stack_depth=d.maxVertexCallStackDepth;p->max_fragment_call_stack_depth=d.maxFragmentCallStackDepth;

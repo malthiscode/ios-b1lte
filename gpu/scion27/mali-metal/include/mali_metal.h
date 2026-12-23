@@ -385,6 +385,8 @@ struct mm_pipeline_desc {
    uint32_t buffer_stride[4];
    float solid_color[4]; /* MM_FS_SOLID only */
    uint32_t samples; /* a pixel: 1 (or 0), or 4 */
+   bool alpha_to_coverage; /* attachment 0's alpha chooses the samples covered: several samples a pixel only */
+   bool alpha_to_one;      /* each attachment's alpha is 1 for its blending and its writes */
    bool two_samples; /* Metal's pipeline has 2 of them: a function that writes a mask of samples is refused */
    /* Each colour attachment's blending, as mali-metal/tables translates Metal's (fixed function only; set: false is
     * blending off with every channel written). */

@@ -1623,6 +1623,23 @@ test_samples(void)
    CHECK(r.multisample_misc.multisample_enable && !r.multisample_misc.evaluate_per_sample, "4 samples, shaded once a pixel");
    CHECK(b.multisample_misc.evaluate_per_sample && b.preload.fragment.sample_mask_id, "a blend shader runs once a sample");
    CHECK(!o.multisample_misc.multisample_enable && !o.multisample_misc.evaluate_per_sample, "one sample");
+   CHECK(!r.stencil_mask_misc.alpha_to_coverage, "no alpha to coverage unasked");
+   /* alpha to coverage and to one */
+   pdesc.alpha_to_coverage = pdesc.alpha_to_one = true;
+   pdesc.samples = 4;
+   CHECK(!mm_pipeline_new(x.dev, &pdesc) && strstr(mm_last_error(), "alpha to one with a blend shader"), "%s", mm_last_error());
+   memset(pdesc.blend, 0, sizeof(pdesc.blend));
+   struct mm_pipeline *ac = mm_pipeline_new(x.dev, &pdesc);
+   CHECK(ac, "alpha to coverage: %s", mm_last_error());
+   if (ac) {
+      struct MALI_RENDERER_STATE a = draw_state(x.f, ac->fs_rsd);
+      CHECK(a.stencil_mask_misc.alpha_to_coverage && !a.properties.allow_forward_pixel_to_kill, "alpha covers");
+      struct mali_blend_packed *blend =
+         (struct mali_blend_packed *)((char *)mm_fake_gpu_cpu(x.f, ac->fs_rsd, 96) + pan_size(RENDERER_STATE));
+      pan_unpack(blend, BLEND, bl);
+      CHECK(bl.alpha_to_one && bl.internal.mode == MALI_BLEND_MODE_FIXED_FUNCTION, "alpha one");
+      mm_pipeline_destroy(ac);
+   }
 
    struct mm_draw d = {
       .pipeline = p, .primitive = MM_PRIM_TRIANGLE_STRIP, .vertex_count = 4, .vertex_buffers = {x.vbo.gpu},

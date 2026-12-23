@@ -171,6 +171,7 @@ struct mm_pipeline {
    enum pipe_format rt_formats[MM_MAX_COLORS]; /* PIPE_FORMAT_NONE: no attachment */
    unsigned rt_count;                            /* the last attachment + 1, at least 1 */
    unsigned samples;                             /* 1 or 4 */
+   bool alpha_to_coverage, alpha_to_one;
    struct mm_blend_state blend[MM_MAX_COLORS];
    struct pan_varying_layout vs_layout;
    /* Packed once: the VS RSD, the FS RSD + BLEND, the varying ATTRIBUTE records (VS then FS). */

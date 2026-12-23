@@ -423,6 +423,16 @@ air_val_ptr(struct air_ctx *c, struct air_ptr ptr)
    return v;
 }
 
+/* Is a pointer of this class an offset that a register can carry or a condition choose? Into memory it is; so is a null
+ * one, which a buffer that the constants leave out is (RenderBox's gradients step one round a loop): what is read
+ * through it stays undefined. */
+static bool
+offset_is_number(enum air_ptr_class cl)
+{
+   return cl == AIR_PTR_NONE || cl == AIR_PTR_UBO || cl == AIR_PTR_SSBO || cl == AIR_PTR_SHARED ||
+          cl == AIR_PTR_SCRATCH || cl == AIR_PTR_CONSTANT_DATA;
+}
+
 static struct air_val *
 air_val_ptr_select(struct air_ctx *c, nir_def *cond,
                    struct air_val *a, struct air_val *b)
@@ -3293,8 +3303,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          const enum air_ptr_class cl = pa->ptr.class;
          if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR && cl == pb->ptr.class &&
              pa->ptr.binding == pb->ptr.binding && !pa->ptr.is_image && !pb->ptr.is_image &&
-             (cl == AIR_PTR_UBO || cl == AIR_PTR_SSBO || cl == AIR_PTR_SHARED || cl == AIR_PTR_SCRATCH ||
-              cl == AIR_PTR_CONSTANT_DATA)) {
+             offset_is_number(cl)) {
             struct air_ptr p = pa->ptr;
             nir_def *zero = nir_imm_int(&c->b, 0);
             p.offset = nir_bcsel(&c->b, pc, pa->ptr.offset ? nir_u2u32(&c->b, pa->ptr.offset) : zero,
@@ -5513,8 +5522,7 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
     * while translating, which a value known only at run time cannot be
     */
    const enum air_ptr_class cl = first->ptr.class;
-   if (first->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_SHARED &&
-                               cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA))
+   if (first->ptr.is_image || !offset_is_number(cl))
       return air_error(c, "instruction: a phi of a pointer that is not into memory (class %u) "
                           "and changes round a loop or is computed twice", (unsigned)cl);
    nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));

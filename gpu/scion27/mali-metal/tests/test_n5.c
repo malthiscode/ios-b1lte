@@ -915,12 +915,16 @@ test_fold_through_scratch(void)
    if (!dev)
       return;
    NmbLibrary *vl = mmd_library_new(dev, mm_tri_vs_bc, mm_tri_vs_bc_size, true);
-   NmbLibrary *fl = mmd_library_new(dev, mm_fcscratch_fs_bc, mm_fcscratch_fs_bc_size, true);
+   /* a buffer a constant leaves out, stepped round a loop (RenderBox's gradients), beside the same shader with it */
+   const char *const names[] = {"mm_fcscratch_fs", "mm_nullphi_fs"};
+   NmbLibrary *fls[] = {mmd_library_new(dev, mm_fcscratch_fs_bc, mm_fcscratch_fs_bc_size, true),
+                        mmd_library_new(dev, mm_nullphi_fs_bc, mm_nullphi_fs_bc_size, true)};
    NmbFunction *vs = vl ? mmd_function_new(vl, "mm_tri_vs") : NULL;
-   for (int tint = 0; tint < 2; tint++) {
-      const uint8_t t = tint;
-      const struct NmbConstant k = {.type = 53 /* MTLDataTypeBool */, .name = "tint", .bytes = &t, .length = 1};
-      NmbFunction *fs = fl ? mmd_function_new_specialized(fl, "mm_fcscratch_fs", &k, 1) : NULL;
+   for (int n = 0; n < 4; n++) {
+      NmbLibrary *fl = fls[n / 2];
+      const uint8_t t = n & 1;
+      const struct NmbConstant k = {.type = 53 /* MTLDataTypeBool */, .name = n / 2 ? "has" : "tint", .bytes = &t, .length = 1};
+      NmbFunction *fs = fl ? mmd_function_new_specialized(fl, names[n / 2], &k, 1) : NULL;
       struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
       rpd->vertex = vs;
       rpd->fragment = fs;
@@ -930,13 +934,14 @@ test_fold_through_scratch(void)
       rpd->attributes[1] = (struct NmbVertexAttribute){29, 8, 30};
       rpd->layouts[30] = (struct NmbVertexLayout){16, 1, 1};
       NmbRenderPipeline *rp = vs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
-      CHECK(rp, "mm_fcscratch_fs specialized (tint %d) builds through the driver: %s", tint, mmd_last_error());
+      CHECK(rp, "%s specialized (%d) builds through the driver: %s", names[n / 2], t, mmd_last_error());
       mmd_render_pipeline_release(rp);
       free(rpd);
       mmd_function_release(fs);
    }
    mmd_function_release(vs);
-   mmd_library_release(fl);
+   mmd_library_release(fls[0]);
+   mmd_library_release(fls[1]);
    mmd_library_release(vl);
    mmd_device_release(dev);
 }

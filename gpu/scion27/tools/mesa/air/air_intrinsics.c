@@ -1666,6 +1666,8 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       uint64_t bytes;
       if (!air_const_uint(in->operands[3], &bytes))
          return air_error(c, "intrinsic: memcpy of a run-time length");
+      if (src->ptr.class == AIR_PTR_SLOT)
+         return air_slot_copy(c, dst, src, bytes);
       /* in 4-byte pieces, which is what every memcpy in the corpus is a
        * multiple of (they copy float vectors out of constant buffers)
        */

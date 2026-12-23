@@ -353,6 +353,7 @@ slot_base(struct air_ctx *c, const struct air_val *v, unsigned *index)
 }
 
 static struct air_val *air_val_agg(struct air_ctx *c, unsigned n);
+static struct air_val *air_val_ptr_select(struct air_ctx *c, nir_def *cond, struct air_val *a, struct air_val *b);
 
 /* A pointer into a slot at a byte offset the translator knows: class SLOT, a
  * binding in range, and an offset that is constant or absent.
@@ -464,6 +465,92 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
    return NULL;
 }
 
+
+/* A pointer a slot holds, at its byte offset; val NULL where nothing was written. */
+struct slot_pointer {
+   uint64_t off;
+   const struct air_type *type;
+   struct air_val *val;
+};
+
+static void
+slot_pointers(struct air_ctx *c, const struct air_type *t, struct air_val *v, uint64_t off, unsigned depth,
+              struct slot_pointer **out, unsigned *n)
+{
+   if (t->kind == AIR_TYPE_POINTER) {
+      *out = reralloc(c->mem_ctx, *out, struct slot_pointer, *n + 1);
+      (*out)[(*n)++] = (struct slot_pointer) { off, t, v };
+      return;
+   }
+   if (depth == 32 || !type_has_pointer(t, 8))
+      return;
+   const bool array = t->kind == AIR_TYPE_ARRAY;
+   const uint64_t count = array ? t->count : t->num_members;
+   for (uint64_t i = 0; i < count; i++) {
+      const struct air_type *et = array ? t->elem : t->members[i];
+      slot_pointers(c, et, v && v->kind == AIR_VAL_AGG && i < v->num_elems ? v->elems[i] : NULL,
+                    off + (array ? i * air_type_alloc_size(c->m, et) : air_struct_member_offset(c->m, t, i)),
+                    depth + 1, out, n);
+   }
+}
+
+/* memcpy out of a slot: Photos' fragment_main copies its arrays of textures into a local struct. */
+bool
+air_slot_copy(struct air_ctx *c, const struct air_val *dst, const struct air_val *src, uint64_t bytes)
+{
+   unsigned d, s, n = 0;
+   uint64_t doff, soff, copied = 0;
+   struct slot_pointer *ptrs = NULL;
+   if (!slot_at_const(c, dst, &d, &doff) || !slot_at_const(c, src, &s, &soff) || c->slots[d].init)
+      return air_error(c, "intrinsic: memcpy of pointers but between two places known here");
+   slot_pointers(c, c->slots[s].type, c->slots[s].val, 0, 0, &ptrs, &n);
+   for (unsigned i = 0; i < n; i++) {
+      if (ptrs[i].off < soff || ptrs[i].off >= soff + bytes)
+         continue;
+      struct air_val **cell = slot_cell(c, d, doff + ptrs[i].off - soff, ptrs[i].type);
+      if (!cell)
+         return air_error(c, "intrinsic: memcpy of pointers between two different types");
+      *cell = ptrs[i].val;
+      copied += 8;
+   }
+   return copied == bytes || air_error(c, "intrinsic: memcpy of a local that holds pointers and numbers");
+}
+
+/* A pointer read out of a slot as one or as the 64-bit integer LLVM may carry it in, at an index that may be computed:
+ * then a choice between the pointers of its type. NULL without an error: not such a load. */
+static struct air_val *
+slot_pointer_load(struct air_ctx *c, const struct air_val *p, const struct air_inst *in)
+{
+   const struct air_type *want = in->base.type;
+   if (p->kind != AIR_VAL_PTR || p->ptr.class != AIR_PTR_SLOT || p->ptr.binding >= c->num_slots)
+      return NULL;
+   if (want->kind == AIR_TYPE_INT && want->bits == 64) {
+      /* the integer's own type says nothing: the pointer before its bitcast does */
+      const struct air_value *v = in->operands[0];
+      while (air_value_as_inst(v) && air_value_as_inst(v)->op == AIR_OP_CAST)
+         v = air_value_as_inst(v)->operands[0];
+      want = v->type->kind == AIR_TYPE_POINTER ? v->type->elem : NULL;
+      while (want && (want->kind == AIR_TYPE_STRUCT || want->kind == AIR_TYPE_ARRAY))
+         want = want->kind == AIR_TYPE_ARRAY ? want->elem : want->num_members ? want->members[0] : NULL;
+   }
+   if (!want || want->kind != AIR_TYPE_POINTER || type_is_function_ptr(want))
+      return NULL;
+
+   nir_const_value at[NIR_MAX_VEC_COMPONENTS];
+   const bool known = !p->ptr.offset || def_const(p->ptr.offset, at, 16, c->nir->info.float_controls_execution_mode);
+   const uint64_t off = known && p->ptr.offset ? nir_const_value_as_uint(at[0], p->ptr.offset->bit_size) : 0;
+   struct slot_pointer *ptrs = NULL;
+   struct air_val *res = NULL;
+   unsigned n = 0;
+   slot_pointers(c, c->slots[p->ptr.binding].type, c->slots[p->ptr.binding].val, 0, 0, &ptrs, &n);
+   for (unsigned i = n; i-- > 0;) {
+      if (ptrs[i].type != want || !ptrs[i].val || (known && ptrs[i].off != off))
+         continue;
+      res = !res ? ptrs[i].val :
+            air_val_ptr_select(c, nir_ieq_imm(&c->b, p->ptr.offset, ptrs[i].off), ptrs[i].val, res);
+   }
+   return res;
+}
 
 /* -- values ------------------------------------------------------------- */
 
@@ -2307,7 +2394,32 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.indirect_buffer") >= 0)
       return translate_argument_buffer(c, node, param);
 
-   if (md_key(node, "air.texture") >= 0) {
+   /* `array<texture2d<half>, 3> t [[texture(8)]]`: a pointer to an array of handles, one binding each */
+   const bool tex = md_key(node, "air.texture") >= 0;
+   uint64_t handles = 1;
+   if ((tex || md_key(node, "air.sampler") >= 0) && li >= 0)
+      md_int(node, li + 2, &handles);
+   if (handles != 1) {
+      const struct air_type *at = t->kind == AIR_TYPE_POINTER ? t->elem : NULL;
+      if (!at || at->kind != AIR_TYPE_ARRAY || at->count != handles || at->elem->kind != AIR_TYPE_POINTER)
+         return air_error(c, "interface: %u textures or samplers in a parameter that is not an array of them",
+                          (unsigned)handles);
+      const bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+      const bool read = !tex || md_key(node, "air.sample") >= 0 || md_key(node, "air.read") >= 0;
+      struct air_val *v = air_val_agg(c, (unsigned)handles);
+      for (unsigned i = 0; i < handles; i++) {
+         add_resource(c, !tex ? AIR_RESOURCE_SAMPLER : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, location + i,
+                      0, read, write, param, node);
+         v->elems[i] = air_val_ptr(c, (struct air_ptr) { .class = tex ? AIR_PTR_TEXTURE : AIR_PTR_SAMPLER,
+                                                         .binding = location + i, .is_image = write });
+      }
+      const unsigned slot = new_slot(c, at, NULL);
+      c->slots[slot].val = v;
+      c->params[param] = air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_SLOT, .binding = slot, .pointee = at });
+      return !c->error[0];
+   }
+
+   if (tex) {
       uint64_t index = location;
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
@@ -3645,6 +3757,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return false;
       unsigned slot;
       struct air_ptr bytes;
+      struct air_val *held = slot_pointer_load(c, p, in);
+      if (held) {
+         air_set(c, &in->base, held);
+         return true;
+      }
       if (slot_number(c, p, in->base.type, &bytes)) {
          nir_def *res = air_load_ptr(c, bytes, in->base.type, in->align);
          if (!res)
@@ -4327,6 +4444,34 @@ slot_arg_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n
    return slot_leaves(c, c->slots[v->ptr.binding].val, out, n);
 }
 
+/* A callee has its own copy of a slot it is given: what it writes there does not come back. Each place it wrote is
+ * emptied in the caller, whose next read of it is then refused by name and not answered with the old value. */
+static struct air_val *
+slot_tree_clone(struct air_ctx *c, const struct air_val *v)
+{
+   if (!v || v->kind != AIR_VAL_AGG)
+      return (struct air_val *)v;
+   struct air_val *n = air_val_agg(c, v->num_elems);
+   for (unsigned i = 0; i < v->num_elems; i++)
+      n->elems[i] = slot_tree_clone(c, v->elems[i]);
+   return n;
+}
+
+static void
+slot_tree_forget(struct air_val **caller, const struct air_val *before, const struct air_val *after)
+{
+   if (!*caller || before == after)
+      return;
+   if ((*caller)->kind != AIR_VAL_AGG || !after || after->kind != AIR_VAL_AGG ||
+       after->num_elems != (*caller)->num_elems) {
+      *caller = NULL;
+      return;
+   }
+   for (unsigned i = 0; i < after->num_elems; i++)
+      slot_tree_forget(&(*caller)->elems[i], before && before->kind == AIR_VAL_AGG ? before->elems[i] : NULL,
+                       after->elems[i]);
+}
+
 static struct air_val *
 rebind_here(struct air_ctx *c, struct air_val *v, unsigned arg)
 {
@@ -4616,6 +4761,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                                           nir_var_function_temp, ret_glsl, 0);
    }
    unsigned pidx = nret;
+   struct air_val **given = rzalloc_array(c->mem_ctx, struct air_val *, f->num_args + 1);
    for (unsigned i = 0; i < f->num_args && ok; i++) {
       if (!is_param[i]) {
          if (ptr_offset_to_pass(argv[i])) {
@@ -4657,6 +4803,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                .pointee = argv[i]->ptr.pointee ? argv[i]->ptr.pointee : st,
             };
             c->slots[sp.binding].val = inner;
+            given[i] = slot_tree_clone(c, inner);
             air_set(c, &f->args[i], air_val_ptr(c, sp));
             continue;
          }
@@ -4697,6 +4844,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    }
    if (ok)
       ok = translate_body(c);
+   for (unsigned i = 0; i < f->num_args && ok; i++) {
+      if (!given[i])
+         continue;
+      c->slot_writes = reralloc(c->mem_ctx, c->slot_writes, struct air_slot_write, c->num_slot_writes + 1);
+      c->slot_writes[c->num_slot_writes++] = (struct air_slot_write) {
+         argv[i]->ptr.binding, given[i], c->slots[air_get(c, &f->args[i])->ptr.binding].val };
+   }
    if (!specialised)
       scratch_known_forget(c);
 
@@ -4864,6 +5018,7 @@ call_with(struct air_ctx *c, const struct air_function *f, const char *name, str
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
    bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
    struct air_val **ptrs = ret_struct ? rzalloc_array(c->mem_ctx, struct air_val *, MAX2(rt->num_members, 1)) : NULL;
+   const unsigned first_write = c->num_slot_writes;
    nir_function *fn = chosen ? translate_choice(c, chosen_type, argv, is_param) :
                                translate_callee(c, f, argv, is_param, ptrs);
    c->m = m;
@@ -4945,6 +5100,12 @@ call_with(struct air_ctx *c, const struct air_function *f, const char *name, str
       return air_error(c, "intrinsic: a call of %s built with %u sources for %u "
                           "parameters", name, idx, call->num_params);
    nir_builder_instr_insert(&c->b, &call->instr);
+   while (c->num_slot_writes > first_write) { /* once the arguments are read out of the slots */
+      const struct air_slot_write *w = &c->slot_writes[--c->num_slot_writes];
+      struct air_slot *own = &c->slots[w->slot];
+      own->val = slot_tree_clone(c, own->val);
+      slot_tree_forget(&own->val, w->given, w->left);
+   }
 
    if (ret_struct) {
       struct air_val *agg = air_val_agg(c, rt->num_members);

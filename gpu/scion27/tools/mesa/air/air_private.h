@@ -263,6 +263,12 @@ struct air_ctx {
       uint32_t scratch;                 /* are in scratch, at this offset, and only its pointers are in val */
    } *slots;
    unsigned num_slots;
+   /* What callees were given of their callers' slots and what they left there, until the call is made (call_with). */
+   struct air_slot_write {
+      unsigned slot;
+      const struct air_val *given, *left;
+   } *slot_writes;
+   unsigned num_slot_writes;
 
    /* The reserved texture slot the null texture lives in, or -1 before anything
     * has asked for one. Allocated once per shader and shared by every
@@ -339,6 +345,8 @@ void air_note(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
  * (air_intrinsics.c).
  */
 int air_null_texture_slot(struct air_ctx *c);
+
+bool air_slot_copy(struct air_ctx *c, const struct air_val *dst, const struct air_val *src, uint64_t bytes);
 
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);

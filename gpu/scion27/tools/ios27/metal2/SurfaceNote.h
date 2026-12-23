@@ -4,9 +4,23 @@
 // (`drew`; also a texture bound with shader write usage) or read (`read`), with the least, mean and most of each channel over a 32 x 32 grid. The lock screen's clock is
 // drawn by SpringBoard into a BGR10A2 surface and read by backboardd: the same surface ID in both processes tells which of
 // them loses it. Said again for a surface only when what it holds changed; 200 lines a process. Reading only.
+// SWEET_MTL2_SURFNOTE=2: also the pixels of each BGR10A2 surface drawn, the 24 first a process, tight 4-byte rows, in
+// /var/local/m2v-cache/surf-PID-NN-ID-WxH.raw (a bad digit can then be read bit by bit on the Mac).
 static bool sweetSurfNoteOn() {
- static const bool on=[]{const char *e=getenv("SWEET_MTL2_SURFNOTE");return e && *e=='1';}();
+ static const bool on=[]{const char *e=getenv("SWEET_MTL2_SURFNOTE");return e && (*e=='1' || *e=='2');}();
  return on;
+}
+static void sweetSurfDump(const uint8_t *p,size_t w,size_t h,size_t row,uint32_t id) {
+ static const bool on=[]{const char *e=getenv("SWEET_MTL2_SURFNOTE");return e && *e=='2';}();
+ static std::atomic<unsigned> count{0};
+ if(!on || w*h>1u<<20)return;
+ const unsigned n=count++;
+ if(n>=24)return;
+ char path[128];snprintf(path,sizeof path,"/var/local/m2v-cache/surf-%d-%02u-%u-%zux%zu.raw",getpid(),n,id,w,h);
+ FILE *f=fopen(path,"wb");
+ if(!f)return;
+ for(size_t y=0;y<h;y++)if(fwrite(p+y*row,4,w,f)!=w)break;
+ fclose(f);
 }
 static void sweetSurfNote(IOSurfaceRef surface,uint64_t format,bool drew) {
  static std::mutex lock;static std::unordered_map<uint64_t,uint64_t> last;static unsigned lines=0;
@@ -27,14 +41,15 @@ static void sweetSurfNote(IOSurfaceRef surface,uint64_t format,bool drew) {
    }
   }
  }
- IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,nullptr);
- if(!p)return;
- const uint32_t id=IOSurfaceGetID(surface);
- {
+ const uint32_t id=IOSurfaceGetID(surface);bool say=p!=nullptr;
+ if(say) {
   std::lock_guard<std::mutex> hold(lock);uint64_t &was=last[(uint64_t)id<<1|drew];
-  if(was==hash || lines>=200)return;
-  was=hash;lines++;
+  if(was==hash || lines>=200)say=false;
+  else{was=hash;lines++;}
  }
+ if(say && ten && drew)sweetSurfDump(p,w,h,row,id);
+ IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,nullptr);
+ if(!say)return;
  char t[256];
  snprintf(t,sizeof t,"native-metal: surface %u %s: %zux%zu f%llu, least/mean/most by channel from the low bits: %u/%llu/%u %u/%llu/%u %u/%llu/%u %u/%llu/%u",
           id,drew?"drew":"read",w,h,(unsigned long long)format,least[0],sum[0]/1024,most[0],least[1],sum[1]/1024,most[1],

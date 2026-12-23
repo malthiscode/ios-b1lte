@@ -45,10 +45,15 @@ if [ -z "${NOPATCH:-}" ]; then
 	$CC -std=c11 -O2 -g -Wall -Werror -I$M2 -c $M2/NativeMetalDispatch.c -o $W/src27/nmd.o || exit 1
 	NMD_OBJ=$W/src27/nmd.o
 fi
-$CC -x objective-c++ -std=c++17 -fobjc-arc -O2 -g -Wall -Wno-deprecated-declarations -Wno-unused-function -bundle \
-	-o "$B/StarbiteMetal" $M2/HotMetal2.mm $M2/NativeBridgeMetalFrontend.mm -x none $NMD_OBJ "$BRIDGE" \
-	-Wl,-dead_strip -lc++ -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
-	-framework CoreFoundation 2>&1 | grep -v "was built for newer 'iOS' version" | grep -E "error|warning: unused" | head -20 || true
+FW="-Wl,-dead_strip -lc++ -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation"
+rm -f $W/src27/HotMetal2.o $W/src27/NativeBridgeMetalFrontend.o
+for f in HotMetal2 NativeBridgeMetalFrontend; do
+	$CC -x objective-c++ -std=c++17 -fobjc-arc -O2 -g -Wall -Wno-deprecated-declarations -Wno-unused-function -c $M2/$f.mm \
+		-o $W/src27/$f.o 2>&1 | grep -E "error|warning: unused" | head -20 || true
+done
+MM_OBJ="$W/src27/HotMetal2.o $W/src27/NativeBridgeMetalFrontend.o $NMD_OBJ"
+$CC -O2 -g -bundle -o "$B/StarbiteMetal" $MM_OBJ "$BRIDGE" $FW 2>&1 |
+	grep -v "was built for newer 'iOS' version" | grep error | head -20 || true
 [ -f "$B/StarbiteMetal" ] || exit 1
 # PanVK is linked with -undefined dynamic_lookup: a symbol it uses and nothing defines (not weak) links here and fails at dlopen() on
 # the phone, which the plug-in reports as "device refused: LoaderNotFound" (17 Nov: a PanVK whose objects named the DRM shim's
@@ -69,6 +74,23 @@ codesign -f -s - "$B/libvulkan_panfrost.dylib" 2>/dev/null
 if [ "${NATIVE_METAL:-1}" != 0 ]; then
 	TARGETS=dylib W=$W tools/ios27/metal2/mk-mmtest.sh || exit 1
 	cp $W/stage/libmali_metal.dylib "$B/libmali_metal.dylib"
+	# A plain arm64 slice beside each arm64e one, for the apps that are not Apple's: their dyld takes no arm64e library. The
+	# code is the same plain arm64 (nothing here signs a pointer: the arm64e above is only the header's mark). The plug-in's
+	# has mali-metal alone: metal2vulkan's functions answer 0 there (20 MB saved), so such an app gets no device from it.
+	if [ -n "$NMD_OBJ" ]; then
+		echo 'unsigned long long nmb_absent(void) { return 0; }' > $W/src27/absent.c
+		$CC -O2 -c $W/src27/absent.c -o $W/src27/absent.o
+		aliases=$(nm -u $MM_OBJ | grep -E '^_nmb_' | sort -u | sed 's/^/-Wl,-alias,_nmb_absent,/')
+		# shellcheck disable=SC2086
+		$CC -O2 -bundle -o $W/sym/StarbiteMetal.arm64 $MM_OBJ $W/src27/absent.o $aliases $FW || exit 1
+		xcrun strip -x $W/sym/StarbiteMetal.arm64 -o $W/src27/StarbiteMetal.arm64
+		xcrun strip -x $W/sym/libmali_metal.dylib -o $W/src27/libmali_metal.dylib.arm64
+		for f in StarbiteMetal libmali_metal.dylib; do
+			xcrun lipo -create "$B/$f" $W/src27/$f.arm64 -output $W/src27/$f.fat || exit 1
+			mv $W/src27/$f.fat "$B/$f"
+		done
+		codesign -f -s - "$B/libmali_metal.dylib" 2>/dev/null
+	fi
 fi
 codesign -f -s - "$B" 2>/dev/null
 $CC -O2 -Wall -o $W/stage/m2vtest tools/ios27/metal2/m2vtest.c "$BRIDGE" -Wl,-dead_strip -lc++ 2>&1 | grep -E "error" || true

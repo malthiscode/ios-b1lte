@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 23 décembre 2026, 9 h 45. Image sur le téléphone : `boot-hw18`.
+Mis à jour le 23 décembre 2026, 10 h 05. Image sur le téléphone : `boot-hw19`.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -20,15 +20,15 @@ Tout le travail porte sur **le pilote GPU natif** : le fond d'écran, l'horloge,
 |---|---|---|---|
 | PanVK et choix au démarrage | ⏸️ | Volume bas au démarrage choisit PanVK. Il garde le GPU depuis `boot-hw15`, affiche fond d'écran et icônes, mais il est lent, l'horloge est brouillée et les widgets sont vides | plus de corrections : il sert de modèle pour le pilote natif |
 | Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
-| Fond d'écran, widgets | 🔄 | affichés par le pilote natif depuis `boot-hw16`. Le fond d'écran arrive environ 4 minutes après le démarrage ; des petits traits apparaissent parfois dans les images | supprimer le retard et les traits ; aperçus de Maps |
+| Fond d'écran, widgets | 🔄 | affichés ; pendant le défilement, un rectangle autour d'un widget ne montre parfois que le fond d'écran, le temps d'un flash | trouver la passe en cause ; aperçus de Maps |
 | Horloge de l'écran de verrouillage | 🔄 | bien dessinée au premier affichage, abîmée dès qu'un chiffre change (vu par le propriétaire) | trouver ce qui reste de l'ancien chiffre |
-| Fluidité | 🔄 | 50 à 58 images par seconde vues sur quelques mouvements de `boot-hw18` ; restent des blocages. Deux causes : des tâches ratées du GPU (30 dans la capture du 23 au matin) et des shaders manquants | nouveau pilote, puis mesurer contre `boot-hw16` |
+| Fluidité | 🔄 | même parcours : 39 % d'images en retard sur `boot-hw16`, 17 % sur `boot-hw18` ; aucune tâche ratée du GPU vue sur `boot-hw19` | mesurer `boot-hw19` et `boot-hw20` ; Control Center lent après une attente ; noyau à 65 % d'un cœur |
 | Capture d'écran d'iOS | ⬜ | Power + Volume haut arrivent au noyau, aucune photo trouvée | voir ce qu'iOS en fait |
 | Photos | 🟡 | s'ouvre sur `boot-hw16` (vu par le propriétaire), après s'être fermée au premier essai du même démarrage | vérifier qu'elle s'ouvre dès le premier essai après un redémarrage |
-| Icônes | 🔄 | dessinées sans GPU, encore 65 % d'un cœur au deuxième démarrage. Sur le GPU, leur programme dépassait sa limite de mémoire. Le shader refusé est corrigé dans le code | essayer avec le nouveau pilote ; voir pourquoi elles sont refaites |
+| Icônes | 🟡 | gardées dans le stockage permanent, plus refaites ; toutes présentes dans la bibliothèque d'apps | essayer leur dessin par le GPU quand il en faudra de nouvelles ; vérifier Réglages |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
-| Shaders | 🔄 | les gros sont dans le stockage permanent ; un fichier de shaders ajoutable par USB est écrit | refaire tous les shaders avec le nouveau compilateur ; finir les refus |
+| Shaders | 🔄 | 956 fichiers dans un seul paquet, lu par le pilote ; environ 35 encore préparés sur le téléphone, dont un de 0,9 seconde | les ajouter ; réparer le dégradé des widgets, refusé |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.

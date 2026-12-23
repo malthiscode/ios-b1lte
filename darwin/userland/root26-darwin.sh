@@ -208,9 +208,12 @@ sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\
 # done the way iOS 26's SetupAssistant and SpringBoard read it (with iOS 16.5's file unlocking started
 # Setup.app, whose screen the software renderer cannot draw)
 cp -r "$US/var" "$T/var"
-# SETUP=1 (the default): no purplebuddy state at all, so a new data volume starts with the setup assistant as an
-# iPhone does -- with boot-arg setup=1, which lets SpringBoard show it (inject26.c); SETUP=0: marked done, as before
-if [ "${SETUP:-1}" = 1 ]; then
+# SETUP=0 (the default): marked done, at every boot (an 'F' line below: a data volume kept on the flash has a file
+# without SetupDone). SetupDone is what iOS 27 reads; ForceNoBuddy counts on Apple's internal builds alone. Without it
+# fileproviderd "is not instantiating file providers until setup has been run": Files has no "On My iPhone".
+# SETUP=1, only together with boot-arg setup=1, which lets SpringBoard show the setup assistant (inject_sb.c): no
+# purplebuddy state at all, so a new data volume starts with it as an iPhone does
+if [ "${SETUP:-0}" = 1 ]; then
 	rm -f "$T/var/mobile/Library/Preferences/com.apple.purplebuddy.plist"
 else
 python3 - "$T/var/mobile/Library/Preferences/com.apple.purplebuddy.plist" <<'PY'
@@ -225,7 +228,8 @@ fi
 printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
 (cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
-	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
+	case $f in */com.apple.purplebuddy.plist) kind=F ;; *) kind=f ;; esac
+	printf '%s\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $kind $owner $owner "$f" "$f"
 done >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # hakios-metal's cache of compiled stages (HakiosMetalCA.m: HM_CACHE_DIR), written by every process that draws with

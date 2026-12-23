@@ -1740,25 +1740,29 @@ scratch_pass(struct fixture *x, struct mm_pipeline *a, struct mm_pipeline *b, st
       .max_threads_per_wg = x->f->gpu.max_threads_per_wg ? x->f->gpu.max_threads_per_wg
                             : (x->f->gpu.max_threads_per_core ? x->f->gpu.max_threads_per_core : 384),
    };
-   struct pan_tls_info tls = {0};
-   uint64_t scratch = 0;
-   if (spill) {
-      tls.tls.size = spill;
-      tls.tls.ptr = scratch = pass->scratch;
-      const unsigned size =
-         pan_get_total_stack_size(spill, pan_query_thread_tls_alloc(&props), pan_query_core_id_range(&props));
-      if (!scratch)
-         PROBLEM(c, "the pass's shaders spill %u bytes a thread, and the pass has no scratch", spill);
-      else
-         at(c, scratch, size, "scratch for every thread");
+   for (unsigned slot = 0; slot < MM_SLOTS; slot++) { /* the fragment threads' storage, and the vertex jobs' */
+      const unsigned bytes = slot == MM_SLOT_FRAGMENT ? MAX2(a->fs.info.tls_size, b ? b->fs.info.tls_size : 0)
+                                                      : MAX2(a->vs.info.tls_size, b ? b->vs.info.tls_size : 0);
+      struct pan_tls_info tls = {0};
+      if (bytes) {
+         tls.tls.size = bytes;
+         tls.tls.ptr = pass->scratch[slot] ? pass->scratch[slot]->bo.gpu : 0;
+         const unsigned size =
+            pan_get_total_stack_size(bytes, pan_query_thread_tls_alloc(&props), pan_query_core_id_range(&props));
+         if (!tls.tls.ptr)
+            PROBLEM(c, "the pass's shaders spill %u bytes a thread, and the pass has no scratch", bytes);
+         else
+            at(c, tls.tls.ptr, size, "scratch for every thread");
+      }
+      struct mali_local_storage_packed want;
+      GENX(pan_emit_tls)(&tls, &want);
+      if (twin) /* the twin: the descriptor as it was before scratch, which must differ from ours when a shader spills */
+         memset(&want, 0, sizeof(want)), GENX(pan_emit_tls)(&(struct pan_tls_info){0}, &want);
+      const void *tsd = at(c, slot == MM_SLOT_FRAGMENT ? pass->tls.gpu : pass->vs_tls.gpu, pan_size(LOCAL_STORAGE),
+                           "thread storage");
+      if (tsd)
+         words_differ(c, "thread storage", tsd, &want, pan_size(LOCAL_STORAGE));
    }
-   struct mali_local_storage_packed want;
-   GENX(pan_emit_tls)(&tls, &want);
-   if (twin) /* the twin: the descriptor as it was before scratch, which must differ from ours when a shader spills */
-      memset(&want, 0, sizeof(want)), GENX(pan_emit_tls)(&(struct pan_tls_info){0}, &want);
-   const void *tsd = at(c, pass->tls.gpu, pan_size(LOCAL_STORAGE), "thread storage");
-   if (tsd)
-      words_differ(c, "thread storage", tsd, &want, pan_size(LOCAL_STORAGE));
    unsigned jobs = 0;
    for (uint64_t va = vtc; va;) {
       const void *j = at(c, va, pan_size(JOB_HEADER), "job");
@@ -1767,7 +1771,7 @@ scratch_pass(struct fixture *x, struct mm_pipeline *a, struct mm_pipeline *b, st
       pan_section_unpack(j, COMPUTE_JOB, HEADER, hd);
       if (hd.type == MALI_JOB_TYPE_VERTEX) {
          pan_section_unpack(j, COMPUTE_JOB, DRAW, dr);
-         if (dr.thread_storage != pass->tls.gpu)
+         if (dr.thread_storage != pass->vs_tls.gpu)
             PROBLEM(c, "a vertex job's thread storage is 0x%llx, not the pass's", (unsigned long long)dr.thread_storage);
          jobs++;
       } else if (hd.type == MALI_JOB_TYPE_TILER) {
@@ -1832,6 +1836,63 @@ test_vertex_textures(void)
       mm_pass_destroy(pass);
    }
    pipe->vs.info.texture_count = pipe->vs.info.sampler_count = 0;
+   mm_pipeline_destroy(pipe);
+   fixture_finish(&x);
+}
+
+/* Spilling passes share the device's scratch, one buffer a job slot: two passes in flight at once (the second's vertex
+ * jobs beside the first's fragment jobs) never have a buffer in common across the slots, a larger need leaves the
+ * buffer of the pass in flight alone, and all of it goes back. */
+static void
+test_shared_scratch(void)
+{
+   struct fixture x;
+   if (!fixture_init(&x))
+      return;
+   struct mm_pipeline *pipe = mm_pipeline_new(x.dev, &(struct mm_pipeline_desc){
+      .vs = MM_VS_POS_UV, .fs = MM_FS_TEXTURED, .color_formats = {MM_FMT_BGRA8_UNORM}, .attribute_count = 2,
+      .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16}});
+   struct mm_pass_desc pd = {.colors = {{.image = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_STORE}}};
+   struct mm_draw d = {
+      .pipeline = pipe, .primitive = MM_PRIM_TRIANGLE_STRIP, .vertex_count = 4, .vertex_buffers = {x.vbo.gpu},
+      .vertex_buffer_size = {64}, .textures = {x.texture}, .samplers = {x.sampler}, .texture_count = 1, .sampler_count = 1,
+   };
+   const uint32_t need[3][MM_SLOTS] = {{588, 64}, {300, 64}, {2000, 0}}; /* bytes a thread: fragment, vertex */
+   struct mm_pass *p[3] = {0};
+   uint64_t vtc[3], frag[3], vs[3] = {0}, fs[3] = {0};
+   for (unsigned i = 0; i < 3; i++) {
+      p[i] = mm_pass_begin(x.dev, &pd);
+      CHECK(p[i] && mm_pass_draw(p[i], &d), "a pass: %s", mm_last_error());
+      if (!p[i])
+         goto out;
+      memcpy(p[i]->max_tls, need[i], sizeof(need[i])); /* as if its shaders spilled that much */
+   }
+   for (unsigned i = 0; i < 3; i++) {
+      CHECK(mm_pass_end(p[i], &vtc[i], &frag[i]), "its end: %s", mm_last_error());
+      pan_cast_and_unpack(p[i]->tls.cpu, LOCAL_STORAGE, f);
+      pan_cast_and_unpack(p[i]->vs_tls.cpu, LOCAL_STORAGE, v);
+      fs[i] = f.tls_base_pointer;
+      vs[i] = v.tls_base_pointer;
+      CHECK(f.tls_size >= pan_get_stack_shift(need[i][0]) && fs[i], "%u bytes a fragment thread", need[i][0]);
+      /* the tiler job's fragment threads and the vertex job each point at their own descriptor */
+      char *text = NULL;
+      CHECK(mm_test_decode(x.f, vtc[i], &text), "pandecode:\n%s", text);
+      free(text);
+   }
+   CHECK(fs[0] == fs[1] && vs[0] == vs[1] && vs[0] && vs[0] != fs[0], "one buffer a slot, never both slots' (%llx %llx %llx %llx)",
+         (unsigned long long)fs[0], (unsigned long long)fs[1], (unsigned long long)vs[0], (unsigned long long)vs[1]);
+   CHECK(fs[2] != fs[0] && !vs[2], "a larger one of its own, and none for a slot that spills nothing");
+   mm_device_scratch_trim(x.dev);
+   CHECK(mm_fake_gpu_cpu(x.f, fs[0], 4096) && mm_fake_gpu_cpu(x.f, vs[0], 4096) && mm_fake_gpu_cpu(x.f, fs[2], 4096),
+         "a trim leaves the passes in flight theirs");
+   mm_pass_destroy_done(p[0], true);
+   p[0] = NULL;
+   CHECK(mm_fake_gpu_cpu(x.f, fs[1], 4096), "the first pass done: the second still has it");
+out:
+   for (unsigned i = 0; i < 3; i++)
+      mm_pass_destroy_done(p[i], true);
+   CHECK(!x.dev->scratch[0] && !x.dev->scratch[1] && !mm_fake_gpu_cpu(x.f, fs[0], 4096) &&
+            !mm_fake_gpu_cpu(x.f, vs[0], 4096) && !mm_fake_gpu_cpu(x.f, fs[2], 4096), "and then all of it is given back");
    mm_pipeline_destroy(pipe);
    fixture_finish(&x);
 }
@@ -2016,6 +2077,7 @@ mm_test_encoder(void)
    test_renderbox_shapes();
    test_levels();
    test_scratch();
+   test_shared_scratch();
    test_vertex_textures();
    test_many_pass_ranges();
 }

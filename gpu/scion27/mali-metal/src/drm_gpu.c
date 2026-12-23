@@ -661,7 +661,7 @@ mm_bo_kind(const char *name)
 {
    if (!name)
       return MM_BO_KIND_OTHER;
-   if (!strcmp(name, "mm-pass") || !strcmp(name, "mm-compute"))
+   if (!strcmp(name, "mm-pass") || !strcmp(name, "mm-scratch") || !strcmp(name, "mm-compute"))
       return MM_BO_KIND_PASS;
    if (!strcmp(name, "mm-state"))
       return MM_BO_KIND_STATE;

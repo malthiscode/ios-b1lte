@@ -692,7 +692,12 @@ static uint64_t
 mo_trim_keep(NmbDevice *d, const char *why, uint64_t keep_pass, uint64_t keep_res)
 {
    unsigned np = 0, nr = 0;
-   const uint64_t bp = mm_device_bo_cache_trim_to(d->dev, keep_pass, &np);
+   uint64_t bp = mm_device_bo_cache_trim_to(d->dev, keep_pass, &np);
+   if (keep_res <= d->deep_keep_res) { /* not after a short sit: making it again is milliseconds of the next frame */
+      const uint64_t scratch = mm_device_scratch_trim(d->dev);
+      bp += scratch;
+      np += scratch != 0;
+   }
    const uint64_t br = mo_res_cache_trim_to(d, keep_res, &nr);
    pthread_mutex_lock(&d->trim_lock);
    d->trimmed_bytes += bp + br;

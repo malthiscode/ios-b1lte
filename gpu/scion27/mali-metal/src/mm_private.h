@@ -81,12 +81,22 @@ struct mm_blend_shader {
    uint64_t code;
 };
 
+/* The memory the threads of one job slot spill to: every pass's jobs on that slot use the device's, as big as the
+ * largest asked for. The kernel runs a slot's chains one after the other, so no two that run together share it; it goes
+ * with the last pass that names it. */
+struct mm_scratch {
+   struct mm_bo bo;
+   unsigned refs; /* the device's own and the passes' (tables_lock) */
+};
+enum { MM_SLOT_FRAGMENT, MM_SLOT_VERTEX, MM_SLOTS };
+
 struct mm_device {
    struct mm_gpu *gpu;
    const struct pan_model *model;
    unsigned tiler_max_levels;
    bool glsl_types; /* holds a reference on Mesa's GLSL type cache */
    struct mm_bo tiler_heap;
+   struct mm_scratch *scratch[MM_SLOTS];
    struct mm_bo sample_positions;
    struct mm_pool state; /* pipelines, textures, samplers: packed once */
    struct mm_pool code;  /* shader binaries: executable, never across a 16 MB line */
@@ -213,13 +223,13 @@ struct mm_pass {
    struct pan_tls_info tls_info;
    struct pan_tiler_context tiler_ctx;
    struct pan_jc vtc_jc;
-   struct pan_ptr tls, tiler_heap_desc, tiler_ctx_desc, fbd, frag_job;
+   struct pan_ptr tls, vs_tls, tiler_heap_desc, tiler_ctx_desc, fbd, frag_job;
    uint32_t draws;
    uint32_t skipped; /* draws an experiment left out (mm_sw) */
    uint32_t rt_written_mask; /* bit rt: at least one draw writes attachment rt with non-zero color mask */
    uint32_t rt_read_mask;    /* bit rt: at least one draw blends or framebuffer-fetches attachment rt */
-   uint32_t max_tls; /* the most scratch a thread of the pass's draws spills, bytes (0: none) */
-   uint64_t scratch; /* its scratch memory, sized at the end of the pass (0: none) */
+   uint32_t max_tls[MM_SLOTS]; /* the most scratch a thread of the pass's draws spills on a slot, bytes (0: none) */
+   struct mm_scratch *scratch[MM_SLOTS]; /* taken at the end of the pass */
    uint32_t jobs;
    bool ended;
    bool compute;        /* mm_compute_begin: dispatches, no targets */

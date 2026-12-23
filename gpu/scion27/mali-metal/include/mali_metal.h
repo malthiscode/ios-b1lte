@@ -617,6 +617,8 @@ void mm_device_bo_cache_refusals(struct mm_device *, uint64_t *double_owned, uin
 uint64_t mm_device_bo_cache_trim(struct mm_device *, unsigned *count);
 /* P8: the oldest go back until at most `keep` bytes stay */
 uint64_t mm_device_bo_cache_trim_to(struct mm_device *, uint64_t keep, unsigned *count);
+/* The spilling shaders' scratch too; the bytes given back now (a pass in flight keeps its own until it ends) */
+uint64_t mm_device_scratch_trim(struct mm_device *);
 /* P3: destroyed images' texture payloads waiting for the next image of their size, and how many were reused */
 void mm_device_payload_stats(struct mm_device *, unsigned *free_count, uint64_t *reuses);
 /* P3 tests: the device's pass cache directly (put a buffer, take one of `size`); with mm_cache_mutation set the

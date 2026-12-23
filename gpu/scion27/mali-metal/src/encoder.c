@@ -1088,11 +1088,23 @@ mm_device_shader_stats(const struct mm_device *dev, unsigned *compiles, unsigned
    *stores = dev->cache_stores;
 }
 
+/* One hold on it less (tables_lock held) */
+static void
+mm_scratch_unref(struct mm_device *dev, struct mm_scratch *s)
+{
+   if (!s || --s->refs)
+      return;
+   dev->gpu->ops->bo_free(dev->gpu->impl, &s->bo);
+   free(s);
+}
+
 void
 mm_device_destroy(struct mm_device *dev)
 {
    if (!dev)
       return;
+   if (dev->locks)
+      mm_device_scratch_trim(dev);
    mm_pool_finish(&dev->state);
    mm_pool_finish(&dev->code);
    if (dev->locks)
@@ -2450,11 +2462,13 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
    pass->tls = pan_pool_alloc_desc(&pass->pool.base, LOCAL_STORAGE);
    pass->tiler_heap_desc = pan_pool_alloc_desc(&pass->pool.base, TILER_HEAP);
    pass->tiler_ctx_desc = pan_pool_alloc_desc(&pass->pool.base, TILER_CONTEXT);
-   if (!pass->tls.cpu || !pass->tiler_heap_desc.cpu || !pass->tiler_ctx_desc.cpu) {
+   pass->vs_tls = pan_pool_alloc_desc(&pass->pool.base, LOCAL_STORAGE);
+   if (!pass->tls.cpu || !pass->vs_tls.cpu || !pass->tiler_heap_desc.cpu || !pass->tiler_ctx_desc.cpu) {
       mm_pass_destroy(pass);
       return NULL;
    }
    GENX(pan_emit_tls)(&pass->tls_info, pass->tls.cpu);
+   GENX(pan_emit_tls)(&pass->tls_info, pass->vs_tls.cpu);
 
    /* The tiler: jm_emit_tiler_desc() / panvk cmd_prepare_tiler_context(). */
    pan_cast_and_pack(pass->tiler_heap_desc.cpu, TILER_HEAP, heap) {
@@ -3006,7 +3020,7 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
       cfg.attribute_buffers = attr_bufs.gpu;
       cfg.varyings = p->vs_varying_count ? p->varyings : 0;
       cfg.varying_buffers = cfg.varyings ? vary_bufs.gpu : 0;
-      cfg.thread_storage = pass->tls.gpu;
+      cfg.thread_storage = pass->vs_tls.gpu;
       cfg.offset_start = first; /* both jobs, as panvk: the vertex job shades the vertices the tiler reads */
       cfg.instance_size = instances > 1 ? padded : 1;
       cfg.uniform_buffers = ubos[0];
@@ -3144,7 +3158,8 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
                         i);
       }
    }
-   pass->max_tls = MAX3(pass->max_tls, p->vs.info.tls_size, p->fs.info.tls_size);
+   pass->max_tls[MM_SLOT_VERTEX] = MAX2(pass->max_tls[MM_SLOT_VERTEX], p->vs.info.tls_size);
+   pass->max_tls[MM_SLOT_FRAGMENT] = MAX2(pass->max_tls[MM_SLOT_FRAGMENT], p->fs.info.tls_size);
    for (unsigned rt = 0; rt < p->rt_count && rt < MM_MAX_COLORS; rt++) {
       if (p->rt_formats[rt] == PIPE_FORMAT_NONE)
          continue;
@@ -3159,27 +3174,71 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
 
 static struct pan_kmod_dev_props mm_wls_props(const struct mm_gpu *gpu);
 
-/* Scratch for the pass's spills, as panvk_per_arch(cmd_close_batch): once the pass's draws are known, memory for the
- * largest spill of a thread times every thread the cores run at once, and the thread storage descriptor the vertex and
- * tiler jobs point at written again with it (a v6 framebuffer has none of its own). Without this a shader that spills
- * stores through address 0. */
+/* Scratch of at least `size` bytes for a job slot, held until mm_scratch_put; NULL with mm_set_error. */
+static struct mm_scratch *
+mm_scratch_get(struct mm_device *dev, unsigned slot, uint64_t size)
+{
+   pthread_mutex_lock(&dev->tables_lock);
+   struct mm_scratch *s = dev->scratch[slot];
+   if (!s || s->bo.size < size) {
+      struct mm_scratch *more = calloc(1, sizeof(*more));
+      if (more && !dev->gpu->ops->bo_new(dev->gpu->impl, size, false, "mm-scratch", &more->bo)) {
+         free(more);
+         more = NULL;
+      }
+      if (more) {
+         more->refs = 1;
+         dev->scratch[slot] = more;
+         mm_scratch_unref(dev, s);
+      }
+      s = more;
+   }
+   if (s)
+      s->refs++;
+   pthread_mutex_unlock(&dev->tables_lock);
+   return s;
+}
+
+/* The device's own hold on its scratch goes (memory pressure, a long idle): the next spilling pass makes it again. */
+uint64_t
+mm_device_scratch_trim(struct mm_device *dev)
+{
+   uint64_t bytes = 0;
+   pthread_mutex_lock(&dev->tables_lock);
+   for (unsigned slot = 0; slot < MM_SLOTS; slot++) {
+      if (dev->scratch[slot] && dev->scratch[slot]->refs == 1)
+         bytes += dev->scratch[slot]->bo.size;
+      mm_scratch_unref(dev, dev->scratch[slot]);
+      dev->scratch[slot] = NULL;
+   }
+   pthread_mutex_unlock(&dev->tables_lock);
+   return bytes;
+}
+
+/* Scratch for the pass's spills: once its draws are known, memory for the largest spill of a thread times every thread
+ * the cores run at once (pan_get_total_stack_size), and the thread storage descriptors its jobs point at written again
+ * with it: the vertex jobs' own, and the one of the fragment threads. Without this a shader that spills stores through
+ * address 0. */
 static bool
 mm_pass_scratch(struct mm_pass *pass)
 {
-   if (!pass->max_tls)
-      return true;
    const struct pan_kmod_dev_props props = mm_wls_props(pass->dev->gpu);
-   const unsigned size =
-      pan_get_total_stack_size(pass->max_tls, pan_query_thread_tls_alloc(&props), pan_query_core_id_range(&props));
-   struct pan_ptr scratch = pan_pool_alloc_aligned(&pass->pool.base, size, 4096);
-   if (!scratch.cpu) {
-      mm_set_error("mali-metal: out of memory for %u bytes of scratch (the pass's shaders spill %u bytes a thread)",
-                   size, pass->max_tls);
-      return false;
+   for (unsigned slot = 0; slot < MM_SLOTS; slot++) {
+      if (!pass->max_tls[slot])
+         continue;
+      const unsigned size = pan_get_total_stack_size(pass->max_tls[slot], pan_query_thread_tls_alloc(&props),
+                                                     pan_query_core_id_range(&props));
+      struct mm_scratch *s = pass->scratch[slot] = mm_scratch_get(pass->dev, slot, size);
+      if (!s) {
+         mm_set_error("mali-metal: out of memory for %u bytes of scratch (the pass's shaders spill %u bytes a thread)",
+                      size, pass->max_tls[slot]);
+         return false;
+      }
+      struct pan_tls_info info = {.tls = {.ptr = s->bo.gpu, .size = pass->max_tls[slot]}};
+      if (slot == MM_SLOT_FRAGMENT)
+         pass->tls_info = info;
+      GENX(pan_emit_tls)(&info, slot == MM_SLOT_FRAGMENT ? pass->tls.cpu : pass->vs_tls.cpu);
    }
-   pass->tls_info.tls.size = pass->max_tls;
-   pass->tls_info.tls.ptr = pass->scratch = scratch.gpu;
-   GENX(pan_emit_tls)(&pass->tls_info, pass->tls.cpu);
    return true;
 }
 
@@ -3714,6 +3773,10 @@ mm_pass_destroy_done(struct mm_pass *pass, bool gpu_done)
       return;
    pass->pool.recycle = gpu_done;
    mm_pool_finish(&pass->pool);
+   pthread_mutex_lock(&pass->dev->tables_lock);
+   for (unsigned slot = 0; slot < MM_SLOTS; slot++)
+      mm_scratch_unref(pass->dev, pass->scratch[slot]);
+   pthread_mutex_unlock(&pass->dev->tables_lock);
    free(pass->expect);
    free(pass->notes);
    free(pass->uses);
@@ -4322,5 +4385,6 @@ mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_j
           (unsigned long long)(h->size >> 10), (unsigned long long)bottom, (unsigned long long)top,
           (unsigned long long)plist, (unsigned long long)pass->frame_shader_code);
    mm_log("mali-metal: hang:   thread storage 0x%llx: scratch %u bytes a thread at 0x%llx", (unsigned long long)pass->tls.gpu,
-          pass->max_tls, (unsigned long long)pass->scratch);
+          pass->max_tls[MM_SLOT_FRAGMENT],
+          pass->scratch[MM_SLOT_FRAGMENT] ? (unsigned long long)pass->scratch[MM_SLOT_FRAGMENT]->bo.gpu : 0);
 }

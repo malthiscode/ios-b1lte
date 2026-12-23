@@ -1,0 +1,85 @@
+--- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
++++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
+@@ -365,6 +365,12 @@
+   held!=d.pixelFormat?" (held as RGBA16Float)":"",(unsigned long)d.usage,(unsigned long)d.storageMode,(unsigned long)d.textureType,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount);
+  sm2_logs(line);
+ }
++// A texture over a surface refused by one of the checks below, which else gives its caller a nil without a word.
++static id nilSurface(IOSurfaceRef s,NSUInteger plane,int line) {
++ NBLOG_TEXTURE(@"native-metal: texture over surface %u refused at line %d: %zux%zu ostype 0x%x, plane %lu of %zu, %zu bytes a row, %zu in all",IOSurfaceGetID(s),line,
++  IOSurfaceGetWidth(s),IOSurfaceGetHeight(s),(unsigned)IOSurfaceGetPixelFormat(s),(unsigned long)plane,IOSurfaceGetPlaneCount(s),IOSurfaceGetBytesPerRow(s),IOSurfaceGetAllocSize(s));
++ return nil;
++}
+ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,bool deviceMemory=false,const char *how="memory") {
+  if(!d)return false;
+  noteSwizzle(d.swizzle,d.pixelFormat);
+@@ -2863,13 +2869,13 @@
+   ((void(*)(id,SEL,NSUInteger))objc_msgSend)(own,@selector(setRotation:),0);
+   own.width=sw;own.height=sh;own.usage=d.usage|MTLTextureUsageRenderTarget;
+   NBTexture *target=(NBTexture *)[(id<MTLDevice>)self newTextureWithDescriptor:own iosurface:surface plane:plane];
+-  if(!target)return nil;
+-  if(!sweetTurnPipeline(target.pixelFormat,turn))return nil;
++  if(!target)return nilSurface(surface,plane,__LINE__);
++  if(!sweetTurnPipeline(target.pixelFormat,turn))return nilSurface(surface,plane,__LINE__);
+   MTLTextureDescriptor *shape=[d copy];
+   ((void(*)(id,SEL,NSUInteger))objc_msgSend)(shape,@selector(setRotation:),0);
+   shape.storageMode=MTLStorageModePrivate;shape.usage=d.usage|MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+   NBTexture *picture=(NBTexture *)[(id<MTLDevice>)self newTextureWithDescriptor:shape];
+-  if(!picture)return nil;
++  if(!picture)return nilSurface(surface,plane,__LINE__);
+   picture.turnedTarget=target;picture.turn=turn;picture.turnedSurface=(IOSurfaceRef)CFRetain(surface);picture.noRecycle=YES;
+   static std::atomic<int> said{0};
+   if(said.fetch_add(1)<4){char line[200];snprintf(line,sizeof line,"native-metal: turned texture %lux%lu fmt %lu turn %lu over surface %u (%zux%zu)",
+@@ -2877,35 +2883,35 @@
+   return (id<MTLTexture>)picture;
+  }
+  const size_t planeCount=IOSurfaceGetPlaneCount(surface);
+- if(planeCount>2 || (planeCount?plane>=planeCount:plane!=0))return nil;
++ if(planeCount>2 || (planeCount?plane>=planeCount:plane!=0))return nilSurface(surface,plane,__LINE__);
+  void *rawBase=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
+- if(!page || (page&(page-1)) || !rawBase || !allocation)return nil;
++ if(!page || (page&(page-1)) || !rawBase || !allocation)return nilSurface(surface,plane,__LINE__);
+  void *base=(void *)((uintptr_t)rawBase&~(page-1));
+  const size_t lead=(uintptr_t)rawBase-(uintptr_t)base;
+- if(allocation>SIZE_MAX-lead-(page-1))return nil;
++ if(allocation>SIZE_MAX-lead-(page-1))return nilSurface(surface,plane,__LINE__);
+  const size_t bytes=(lead+allocation+page-1)&~(page-1);
+  uint64_t offset=0,rowBytes=0;
+  if(planeCount) {
+   void *planeBase=IOSurfaceGetBaseAddressOfPlane(surface,plane);
+-  if(!planeBase || (uintptr_t)planeBase<(uintptr_t)rawBase)return nil;
++  if(!planeBase || (uintptr_t)planeBase<(uintptr_t)rawBase)return nilSurface(surface,plane,__LINE__);
+   const size_t rawOffset=(uintptr_t)planeBase-(uintptr_t)rawBase;
+-  if(rawOffset>=allocation)return nil;
++  if(rawOffset>=allocation)return nilSurface(surface,plane,__LINE__);
+   offset=(uint64_t)((uintptr_t)planeBase-(uintptr_t)base);
+   rowBytes=(uint64_t)IOSurfaceGetBytesPerRowOfPlane(surface,plane);
+  } else {
+   offset=(uint64_t)lead;
+   rowBytes=(uint64_t)IOSurfaceGetBytesPerRow(surface);
+  }
+- if(!rowBytes)return nil;
++ if(!rowBytes)return nilSurface(surface,plane,__LINE__);
+  NmbSurfacePlane sp={};
+  sp.offset=offset;sp.bytes_per_row=rowBytes;sp.planar=planeCount>0;
+  char matrixBuf[64]={};
+  if(planeCount==2) {
+   void *chromaBase=IOSurfaceGetBaseAddressOfPlane(surface,1);
+-  if(!chromaBase || (uintptr_t)chromaBase<(uintptr_t)rawBase)return nil;
++  if(!chromaBase || (uintptr_t)chromaBase<(uintptr_t)rawBase)return nilSurface(surface,plane,__LINE__);
+   const size_t rawChroma=(uintptr_t)chromaBase-(uintptr_t)rawBase;
+   const uint64_t chromaRow=(uint64_t)IOSurfaceGetBytesPerRowOfPlane(surface,1);
+-  if(rawChroma>=allocation || !chromaRow)return nil;
++  if(rawChroma>=allocation || !chromaRow)return nilSurface(surface,plane,__LINE__);
+   sp.has_ycbcr=true;
+   sp.pixel_format=(uint32_t)IOSurfaceGetPixelFormat(surface);
+   sp.plane=(uint64_t)plane;
+@@ -2920,7 +2926,7 @@
+    CFRelease(mv);
+   }
+  }
+- NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer)return nil;
++ NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer)return nilSurface(surface,plane,__LINE__);
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;const NmbTextureDescriptor request=descriptor;
+  NmbTexture *handle=nmb_texture_new_iosurface(buffer.handle,&descriptor,&sp);
+  noteFormat((uint32_t)descriptor.format,handle!=nullptr);

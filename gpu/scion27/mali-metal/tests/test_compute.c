@@ -370,6 +370,9 @@ test_level_write(NmbDevice *dev, struct mm_fake_gpu *f, NmbQueue *q)
    CHECK(!pipeline_of(dev, mm_handles_called_cs_bc, mm_handles_called_cs_bc_size, "mm_handles_cs") &&
             strstr(mmd_last_error(), "has not been written"),
          "what a callee changed in such a struct, refused: %s", mmd_last_error());
+   CHECK(!pipeline_of(dev, mm_argbuf_cs_bc, mm_argbuf_cs_bc_size, "mm_argbuf_cs") &&
+            strstr(mmd_last_error(), "out of the argument buffer at index 0"),
+         "a texture in an argument buffer, refused: %s", mmd_last_error());
    NmbComputePipeline *p = pipeline_of(dev, mm_level_cs_bc, mm_level_cs_bc_size, "mm_level_cs");
    CHECK(p, "a write at a level the kernel reads: %s", mmd_last_error());
    struct NmbTextureDescriptor td = {.type = 2, .format = 73 /* RGBA8Uint */, .width = 24, .height = 8, .levels = 4,

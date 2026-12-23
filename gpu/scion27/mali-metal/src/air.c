@@ -1740,6 +1740,22 @@ b2l_thread_times(double *user, double *sys)
    mach_port_deallocate(mach_task_self(), t);
 }
 
+/* A resource the function reads out of an argument buffer has a slot of its own (nir_air.h) that no encoder fills yet:
+ * it would read a null texture, and draw black without a word. */
+static bool
+mm_argument_buffer_ok(const struct mm_air_function *fn)
+{
+   for (unsigned i = 0; i < fn->info.num_resources; i++) {
+      const struct air_resource *r = &fn->info.resources[i];
+      if (r->argbuf_set != ~0u && !r->absent) {
+         mm_set_error("mali-metal: not supported: %s reads %s out of the argument buffer at index %u", fn->entry,
+                      r->name ? r->name : "a resource", r->argbuf_set);
+         return false;
+      }
+   }
+   return true;
+}
+
 bool
 mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,
                const struct pan_varying_layout *vs_layout, struct pan_varying_layout *vs_layout_out,
@@ -1766,6 +1782,9 @@ mm_compile_air_ms(struct mm_device *dev, const struct mm_air_function *fn, const
       mm_set_error("mali-metal: a fragment function is compiled against its vertex function");
       return false;
    }
+
+   if (!mm_argument_buffer_ok(fn))
+      return false;
 
    /* The key: everything the binary depends on. */
    blake3_hash key;
@@ -2104,6 +2123,8 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
       mm_set_error("mali-metal: %s is not a kernel function", fn->entry);
       return false;
    }
+   if (!mm_argument_buffer_ok(fn))
+      return false;
 
    blake3_hash key;
    struct mesa_blake3 b;

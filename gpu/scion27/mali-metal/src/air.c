@@ -352,7 +352,8 @@ mm_nir_dev_extents(nir_shader *nir, struct mm_dev_ext *ext)
  * ends at 4096 x 16 bytes: the vertices past it read 0, and two faces of the cube each sphere is made of were gone.
  * Such a buffer is read as a `device` one from here on: its address from the driver's table, and only the vertices a
  * draw shades synced (mm_nir_dev_extents). Bit n of the result: buffer n has no air.buffer_size, a load at
- * k x vertex_id + c, and none at an offset of another shape.
+ * k x vertex_id + c, or at an offset bounded past 64 KiB (a ushort [[vertex_id]]: MercuryPoster's
+ * space::rasterizeMeshVertex), and none at an unbounded offset.
  * shortcut: a constant buffer indexed otherwise (by instance, by a value read) still ends at 64 KiB; do the same for
  * it once one is seen larger (its extent is unknown: the whole buffer would be synced before each submit). */
 static uint32_t
@@ -378,7 +379,7 @@ mm_nir_vertex_constants(nir_shader *nir, uint32_t unsized)
                continue;
             if (!mm_dev_linear(nir, ht, nir_get_scalar(intr->src[1].ssa, 0), 0, &k, &cmin, &cmax))
                other |= 1u << i;
-            else if (k)
+            else if (k || cmax + intr->def.num_components * DIV_ROUND_UP(intr->def.bit_size, 8) > 4096 * 16)
                by_vertex |= 1u << i;
          }
       }

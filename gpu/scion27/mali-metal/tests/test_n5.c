@@ -594,11 +594,14 @@ test_vertex_constants(void)
    rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
    NmbRenderPipeline *rp = vs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
    const struct mm_pipeline *p = rp ? mm_objects_pipeline(rp) : NULL;
-   CHECK(p && p->vs.device_buffers == BITFIELD_BIT(2) && !(p->vs.info.ubo_mask & BITFIELD_BIT(2)) &&
+   CHECK(p && p->vs.device_buffers == (BITFIELD_BIT(0) | BITFIELD_BIT(2)) && !(p->vs.info.ubo_mask & 0x5) &&
             (p->vs.info.ubo_mask & BITFIELD_BIT(1)) && p->vs.table_ubo == 3,
-         "mm_vconst_vs: constant buffer 2 read as a device buffer and by no uniform buffer, 1 a uniform buffer (buffers "
+         "mm_vconst_vs: constant buffers 0 and 2 read as device buffers and by no uniform buffer, 1 a uniform buffer (buffers "
          "0x%x, ubo mask 0x%x, table %d): %s", p ? p->vs.device_buffers : 0, p ? p->vs.info.ubo_mask : 0,
          p ? p->vs.table_ubo : 0, mmd_last_error());
+   CHECK(p && (p->vs.dev_known & 1) && p->vs.dev_cmin[0] == 0 && p->vs.dev_end[0] == 65536 * 16,
+         "a ushort vertex_id bounds buffer 0 to 65536 vertices (known %d, end %u)", p ? (int)(p->vs.dev_known & 1) : -1,
+         p ? p->vs.dev_end[0] : 0);
    enum { VERTICES = 6936, PATCH = 289, AT = 32, LAST = VERTICES - PATCH };
    CHECK(p && (p->vs.dev_known >> 2 & 1) && p->vs.dev_kmin[2] == 0 && p->vs.dev_cmin[2] == 0 &&
             (uint64_t)p->vs.dev_kmax[2] * (VERTICES - 1) + p->vs.dev_end[2] >= VERTICES * 16ull &&
@@ -622,7 +625,7 @@ test_vertex_constants(void)
       NmbEncoder *e = mmd_render_encoder_new(cb, pass);
       const unsigned subs = f->nr_submits;
       CHECK(e && mmd_render_set_pipeline(e, rp) && mmd_encoder_set_buffer(e, 1, pb, AT, 2) &&
-               mmd_encoder_set_bytes(e, 1, tint, sizeof(tint), 1) &&
+               mmd_encoder_set_buffer(e, 1, pb, 0, 0) && mmd_encoder_set_bytes(e, 1, tint, sizeof(tint), 1) &&
                mmd_render_draw_indexed(e, 3, 3, 0, ib[far_index], 0, 1, far_index ? 0 : LAST, 0) && mmd_encoder_end(e) &&
                mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0,
             "a draw with %s: %s", how, mmd_last_error());
@@ -630,7 +633,8 @@ test_vertex_constants(void)
       unsigned n = 0;
       const uint8_t *table = draw_ubo(f, subs, MALI_JOB_TYPE_VERTEX, 3, &entries);
       const uint32_t *w = vertex_push(f, subs, &n);
-      CHECK(table && entries == MM_KT_BYTES / 16 && table_entry(table, 2, mmd_buffer_gpu_address(pb) + AT, VERTICES * 16),
+      CHECK(table && entries == MM_KT_BYTES / 16 && table_entry(table, 2, mmd_buffer_gpu_address(pb) + AT, VERTICES * 16) &&
+               table_entry(table, 0, mmd_buffer_gpu_address(pb), AT + VERTICES * 16),
             "%s: the driver's table gives buffer 2 at its offset, all %u bytes of it (%u entries)", how, VERTICES * 16,
             entries);
       CHECK(w && w[3] == LAST, "%s: the raw vertex offset is %u (%u)", how, (unsigned)LAST, w ? w[3] : 0);

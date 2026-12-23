@@ -2008,7 +2008,8 @@ mm_pack_ds_fields(const struct pan_shader_info *fs, const struct mm_draw *d, str
       pan_unpack(&back, STENCIL, b);
       ms = m, sm = s, side[0] = f, side[1] = b;
    }
-   const bool writes = ds && (ds->depth_write_enable || ds->stencil_enable);
+   /* a counted sample must have passed the shader's own discard: late, as if it wrote depth (PanVK) */
+   const bool writes = (ds && (ds->depth_write_enable || ds->stencil_enable)) || (d && d->query);
    const bool passes = !ds || (!ds->depth_test_enable &&
                                (!ds->stencil_enable || (side[0].compare_function == MALI_FUNC_ALWAYS &&
                                                         side[1].compare_function == MALI_FUNC_ALWAYS)));
@@ -2044,7 +2045,8 @@ static uint64_t
 mm_draw_fs_state(struct mm_pass *pass, const struct mm_draw *d)
 {
    const struct mm_pipeline *p = d->pipeline;
-   if (!pan_fb_has_zs(&pass->layout) || (!d->ds && d->depth_bias[0] == 0 && d->depth_bias[1] == 0))
+   const bool zs = pan_fb_has_zs(&pass->layout);
+   if ((!zs || (!d->ds && d->depth_bias[0] == 0 && d->depth_bias[1] == 0)) && !d->query)
       return p->fs_rsd;
    /* shortcut: one copy a draw (up to 128 bytes), keep the last one if a pass ever has thousands of these draws */
    struct pan_ptr t = pan_pool_alloc_desc_aggregate(&pass->pool.base, PAN_DESC(RENDERER_STATE),
@@ -2053,6 +2055,11 @@ mm_draw_fs_state(struct mm_pass *pass, const struct mm_draw *d)
       return 0;
    struct mali_renderer_state_packed none, now;
    mm_pack_ds_fields(&p->fs.info, NULL, &none);
+   struct mm_draw plain;
+   if (!zs) { /* no attachment: no test, whatever the state says */
+      plain = (struct mm_draw){.query = d->query};
+      d = &plain;
+   }
    mm_pack_ds_fields(&p->fs.info, d, &now);
    uint32_t w[ARRAY_SIZE(p->fs_state)];
    memcpy(w, p->fs_state, sizeof(w));
@@ -3248,6 +3255,9 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
       /* panvk_emit_tiler_dcd: the primitives of an instance, padded as a vertex count is */
       cfg.instance_primitive_size = pan_padded_vertex_count(
          DIV_ROUND_UP(instances > 1 ? padded : d->vertex_count, mm_vertices_per_prim(d->primitive)));
+      cfg.occlusion_query = !d->query ? MALI_OCCLUSION_MODE_DISABLED
+                            : d->query_counts ? MALI_OCCLUSION_MODE_COUNTER : MALI_OCCLUSION_MODE_PREDICATE;
+      cfg.occlusion = d->query;
       cfg.uniform_buffers = ubos[1];
       cfg.textures = textures;
       cfg.samplers = samplers;
@@ -3389,6 +3399,40 @@ mm_device_scratch_trim(struct mm_device *dev)
  * the cores run at once (pan_get_total_stack_size), and the thread storage descriptors its jobs point at written again
  * with it: the vertex jobs' own, and the one of the fragment threads. Without this a shader that spills stores through
  * address 0. */
+uint64_t
+mm_pass_query(struct mm_pass *pass, uint64_t *to, bool counting)
+{
+   const struct pan_kmod_dev_props props = mm_wls_props(pass->dev->gpu);
+   const unsigned count = pan_query_core_id_range(&props);
+   struct mm_query *q = realloc(pass->queries, (pass->nr_queries + 1) * sizeof(*q));
+   if (q)
+      pass->queries = q;
+   const struct pan_ptr t = pan_pool_alloc_aligned(&pass->pool.base, 8 * count, 64);
+   if (!q || !t.cpu)
+      return 0;
+   memset(t.cpu, 0, 8 * count);
+   q[pass->nr_queries++] = (struct mm_query){.to = to, .cores = t.cpu, .count = count, .counting = counting};
+   return t.gpu;
+}
+
+bool
+mm_pass_has_queries(const struct mm_pass *pass)
+{
+   return pass->nr_queries;
+}
+
+void
+mm_pass_resolve_queries(const struct mm_pass *pass)
+{
+   for (unsigned i = 0; i < pass->nr_queries; i++) {
+      const struct mm_query *q = &pass->queries[i];
+      uint64_t n = 0;
+      for (unsigned c = 0; c < q->count; c++)
+         n += q->cores[c];
+      *q->to = q->counting ? n : n != 0;
+   }
+}
+
 static bool
 mm_pass_scratch(struct mm_pass *pass)
 {
@@ -3960,6 +4004,7 @@ mm_pass_destroy_done(struct mm_pass *pass, bool gpu_done)
    pthread_mutex_unlock(&pass->dev->tables_lock);
    free(pass->expect);
    free(pass->notes);
+   free(pass->queries);
    free(pass->uses);
    free(pass);
 }

@@ -475,12 +475,19 @@ struct mm_draw {
    const struct mmt_depth_stencil_state *ds;
    uint8_t stencil_ref[2]; /* front, back */
    float depth_bias[3];    /* bias, slope scale, clamp */
+   uint64_t query;         /* mm_pass_query's address (0: the draw's samples are not counted) */
+   bool query_counts;
    /* Optional bitmask of valid indices in buffers[0..1] (objects.c's fast path avoids copying/scanning unused slots). */
    bool buffer_mask_valid;
    uint32_t buffer_mask[2];
 };
 
 struct mm_pass *mm_pass_begin(struct mm_device *, const struct mm_pass_desc *);
+/* A visibility result: the draws that carry the address returned (0: no memory) count the samples that pass their depth
+ * and stencil tests. mm_pass_resolve_queries, once the pass has run, writes each one's sum (or, not counting, 1 or 0) at TO. */
+uint64_t mm_pass_query(struct mm_pass *, uint64_t *to, bool counting);
+bool mm_pass_has_queries(const struct mm_pass *);
+void mm_pass_resolve_queries(const struct mm_pass *);
 bool mm_pass_draw(struct mm_pass *, const struct mm_draw *);
 /* Ends the pass: the vertex/tiler chain (0 when the pass drew nothing) and the fragment chain. The pass's
  * descriptors stay alive (and readable for the tests) until mm_pass_destroy. */

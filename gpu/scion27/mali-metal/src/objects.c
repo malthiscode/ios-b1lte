@@ -411,6 +411,9 @@ struct NmbEncoder {
    bool ds_set;
    uint32_t stencil_ref[2]; /* front, back */
    float depth_bias[3];     /* bias, slope scale, clamp */
+   NmbBuffer *visibility;   /* the pass's visibility result buffer */
+   uint64_t query;          /* setVisibilityResultMode:offset:, mm_pass_query's */
+   bool query_counts;
    float blend_color[4];
    struct mmd_xr_use *xr; /* the extended-range textures over buffers the pass reads or writes (N11) */
    unsigned nr_xr;
@@ -518,6 +521,9 @@ mo_encoder_return(NmbCommandBuffer *cb, NmbEncoder *e)
    e->stencil_ref[0] = e->stencil_ref[1] = 0;
    memset(e->depth_bias, 0, sizeof(e->depth_bias));
    memset(e->blend_color, 0, sizeof(e->blend_color));
+   e->visibility = NULL;
+   e->query = 0;
+   e->query_counts = false;
    cb->free_enc = e;
 }
 
@@ -1757,8 +1763,7 @@ static const struct {
 };
 static const char mo_waived[] =
    "depth and stencil loaded, stored or sampled; MSAA other than 4 samples, stored and resolved at once, or resolved from float; 1D texture arrays; "
-   "compressed formats (PVRTC, ETC2); kernel texture writes, SIMD-group functions; occlusion "
-   "queries; visibility results; YCbCr planes";
+   "compressed formats (PVRTC, ETC2); SIMD-group functions; YCbCr planes";
 
 const char *
 mmd_device_answer_selector(size_t index, uint32_t *kind)
@@ -4035,8 +4040,8 @@ static NmbRenderPipeline *
 mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor *desc,
                           const struct mm_air_function *vs_air, const struct mm_air_function *fs_air)
 {
-   if (!desc->vertex || !desc->fragment) {
-      MO_REFUSE("render_pipeline_new", "mali-metal: not supported: a render pipeline without a vertex and a fragment function");
+   if (!desc->vertex) {
+      MO_REFUSE("render_pipeline_new", "mali-metal: not supported: a render pipeline without a vertex function");
       return NULL;
    }
    _Static_assert(sizeof(desc->colors) / sizeof(desc->colors[0]) == MM_MAX_COLORS, "Metal's colour attachments");
@@ -4051,7 +4056,9 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
    }
    struct mm_pipeline_desc pd = {
       .vs = desc->vertex->kind,
-      .fs = desc->fragment->kind,
+      /* no fragment function: depth, stencil and visibility only (RenderBox's path_edges_vertex marks the stencil).
+       * One of ours runs with every colour write off, below. */
+      .fs = desc->fragment ? desc->fragment->kind : MM_FS_SOLID,
       .vs_air = vs_air,
       .fs_air = fs_air,
       .solid_color = {1, 1, 1, 1},
@@ -4083,6 +4090,10 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
          return NULL;
       }
       pd.color_formats[i] = format;
+      if (!desc->fragment) {
+         pd.blend[i] = (struct mm_blend_state){.set = true, .equation = br.equation_word};
+         continue;
+      }
       if (br.needs_shader) {
          /* v6's fixed-function unit cannot (br.reason): a blend shader of Metal's equation, made with the pipeline */
          pd.blend[i] = (struct mm_blend_state){
@@ -4908,9 +4919,12 @@ mo_has_ops_at(const NmbCommandBuffer *cb, unsigned at)
    return false;
 }
 
+/* The CPU has work after this pass, which what follows it may read: an XR shadow's store, visibility results. */
 static bool
 mo_pass_has_xr_write(const struct mmd_pass *rec)
 {
+   if (mm_pass_has_queries(rec->pass))
+      return true;
    for (unsigned i = 0; i < rec->nr_xr; i++)
       if (rec->xr[i].store || rec->xr[i].discard)
          return true;
@@ -5035,6 +5049,8 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
    if (has_seqno && waited == 0 && status == 4)
       mo_sync_segment(cb, gpu, first, end, true);
    for (unsigned i = first; i < end; i++) {
+      if (waited == 0 && status == 4)
+         mm_pass_resolve_queries(cb->passes[i].pass);
       mo_pass_changed(&cb->passes[i], i, cb, true);
       if (has_seqno && waited == 0 && status == 4)
          mo_xr_pass(&cb->passes[i], true);
@@ -6014,8 +6030,8 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
       MMD_REFUSE("mali-metal: an encoder on a committed command buffer or beside an open one");
       return NULL;
    }
-   if (desc->visibility || desc->array_length > 1) {
-      MMD_REFUSE("mali-metal: not supported: this render pass (no visibility buffer, one layer)");
+   if (desc->array_length > 1) {
+      MMD_REFUSE("mali-metal: not supported: a render pass of %llu layers", (unsigned long long)desc->array_length);
       return NULL;
    }
    struct mm_pass_desc pd = {.width = (uint32_t)desc->width, .height = (uint32_t)desc->height};
@@ -6144,6 +6160,7 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
       if (pd.colors[i].resolve) /* its bytes outside the pass's size stay */
          mo_texture_fresh(desc->resolves[i].texture, (unsigned)desc->resolves[i].level, 1);
    }
+   e->visibility = desc->visibility;
    cb->open = e;
    return e;
 }
@@ -6518,18 +6535,26 @@ mmd_render_set_line_width(NmbEncoder *e, float width)
    return true;
 }
 
-/* setVisibilityResultMode:offset:. Disabled (0) is what a pass without a visibility buffer has; Boolean and
- * Counting need the G72's occlusion counters and a resolve, not written: refused by name. */
+/* setVisibilityResultMode:offset:: 0 disabled, 1 Boolean, 2 Counting. The GPU counts a core at a time into the pass's
+ * memory; the sum goes to the buffer when the pass is done (mm_pass_resolve_queries), a 0 if nothing is drawn. */
 bool
 mmd_render_set_visibility_mode(NmbEncoder *e, uint64_t mode, uint64_t offset)
 {
-   (void)e;
-   if (mode != 0) {
-      MMD_REFUSE("mali-metal: not supported: visibility result mode %llu (offset %llu): occlusion queries",
-                 (unsigned long long)mode, (unsigned long long)offset);
+   e->query = 0;
+   if (mode == 0)
+      return true;
+   uint8_t *to = e->visibility ? e->visibility->bo.cpu : NULL;
+   if (!e->pass || e->compute || mode > 2 || !to || offset % 8 || offset > e->visibility->length ||
+       e->visibility->length - offset < 8) {
+      MMD_REFUSE("mali-metal: visibility result mode %llu at offset %llu of %s", (unsigned long long)mode,
+                 (unsigned long long)offset, to ? "the pass's buffer" : "no buffer");
       return false;
    }
-   return true;
+   e->query_counts = mode == 2;
+   e->query = mm_pass_query(e->pass, (uint64_t *)(to + offset), e->query_counts);
+   if (!e->query)
+      MMD_REFUSE("mali-metal: out of memory");
+   return e->query != 0;
 }
 
 /* setCullMode:, setFrontFacingWinding: and setTriangleFillMode:, translated at the draw by mali-metal/tables (culling
@@ -6636,6 +6661,8 @@ mo_draw(NmbEncoder *e, struct mm_draw *d, uint32_t instances, uint32_t base_inst
    d->stencil_ref[0] = (uint8_t)e->stencil_ref[0];
    d->stencil_ref[1] = (uint8_t)e->stencil_ref[1];
    memcpy(d->depth_bias, e->depth_bias, sizeof(d->depth_bias));
+   d->query = e->query;
+   d->query_counts = e->query_counts;
    for (unsigned s = 0; s < rp->slots; s++) {
       const uint32_t idx = rp->slot_buffer[s];
       d->vertex_buffers[s] = e->vb[idx];

@@ -380,9 +380,8 @@ test_scissor_and_slots(void)
          m3_refusal.calls = 0;
          CHECK(!mmd_render_set_line_width(enc, 2) && m3_refusal.calls == 1 && !strcmp(m3_refusal.call, "render_set_line_width"),
                "line width 2 refuses by name (%s)", m3_refusal.call);
-         CHECK(!mmd_render_set_visibility_mode(enc, 1, 0) && m3_refusal.calls == 2 &&
-                  !strcmp(m3_refusal.call, "render_set_visibility_mode"),
-               "visibility Boolean refuses by name (%s)", m3_refusal.call);
+         CHECK(!mmd_render_set_visibility_mode(enc, 1, 0) && m3_refusal.calls == 1,
+               "a visibility result without a buffer: a failure, not a refusal: %s", mmd_last_error());
       }
       if (round >= 1) {
          CHECK(mmd_render_set_scissor(enc, real), "a scissor again: %s", mmd_last_error());
@@ -489,6 +488,110 @@ static bool
 run_cb(NmbCommandBuffer *cb)
 {
    return mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 && mmd_command_buffer_status(cb) == 4;
+}
+
+/* ---- visibility results, and pipelines without a fragment function ------------------------------------------------- */
+
+static struct mm_fake_gpu *vis_gpu;
+static unsigned vis_draws, vis_modes[8];
+
+/* As the GPU: each draw that is counted adds to its counter of two of the shader cores. */
+static bool
+vis_submit(void *impl, uint64_t vtc, uint64_t frag, uint64_t *seqno)
+{
+   for (uint64_t jc = vtc; jc;) {
+      const void *job = mm_fake_gpu_cpu(vis_gpu, jc, pan_size(TILER_JOB));
+      pan_section_unpack(job, COMPUTE_JOB, HEADER, h);
+      if (h.type == MALI_JOB_TYPE_TILER) {
+         pan_section_unpack(job, TILER_JOB, DRAW, d);
+         uint64_t *cores = d.occlusion ? mm_fake_gpu_cpu(vis_gpu, d.occlusion, 8 * 8) : NULL;
+         if (cores) {
+            cores[0] += 5;
+            cores[7] += 7;
+         }
+         if (vis_draws < 8)
+            vis_modes[vis_draws] = d.occlusion_query;
+         vis_draws++;
+      }
+      jc = h.next;
+   }
+   return blit_orig_ops->submit(impl, vtc, frag, seqno);
+}
+
+static void
+test_visibility(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   vis_gpu = mm_objects_fake_gpu(dev);
+   const float v[] = {-1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0};
+   NmbBuffer *vbo = mmd_buffer_new(dev, sizeof(v), 0, v);
+   struct NmbTextureDescriptor td = {.type = 2, .format = 80, .width = 64, .height = 64, .levels = 1, .samples = 1};
+   NmbTexture *target = mmd_texture_new(dev, &td);
+   NmbLibrary *lib = mmd_library_new(dev, MM_BUILTIN_LIBRARY, strlen(MM_BUILTIN_LIBRARY), false);
+   NmbFunction *vs = lib ? mmd_function_new(lib, "mm_vs_pos_uv") : NULL;
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   rpd->vertex = vs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+   rpd->vertex_inputs = 1;
+   rpd->attributes[0] = (struct NmbVertexAttribute){29, 0, 0};
+   rpd->attributes[1] = (struct NmbVertexAttribute){29, 8, 0};
+   rpd->layouts[0] = (struct NmbVertexLayout){16, 1, 1};
+   NmbRenderPipeline *rp = vs ? mmd_render_pipeline_new(dev, rpd) : NULL;
+   CHECK(rp, "a pipeline without a fragment function: %s", mmd_last_error());
+   uint64_t init[6];
+   memset(init, 0xee, sizeof(init));
+   NmbBuffer *results = mmd_buffer_new(dev, sizeof(init), 0, init), *copy = mmd_buffer_new(dev, sizeof(init), 0, NULL);
+   struct NmbRenderPassDescriptor *pass = calloc(1, sizeof(*pass));
+   pass->colors[0] = (struct NmbPassAttachment){.texture = target, .load = 2, .store = 1};
+   pass->width = pass->height = 64;
+   pass->visibility = results;
+   blit_orig_ops = vis_gpu->gpu.ops;
+   blit_ops = *vis_gpu->gpu.ops;
+   blit_ops.submit = vis_submit;
+   vis_gpu->gpu.ops = &blit_ops;
+   NmbQueue *q = mmd_queue_new(dev);
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   NmbEncoder *e = mmd_render_encoder_new(cb, pass);
+   CHECK(e && mmd_render_set_pipeline(e, rp) && mmd_encoder_set_buffer(e, 1, vbo, 0, 0) &&
+            mmd_render_draw(e, 4, 0, 4, 1, 0) && mmd_render_set_visibility_mode(e, 2, 8) &&
+            mmd_render_draw(e, 4, 0, 4, 1, 0) && mmd_render_draw(e, 4, 0, 4, 1, 0) &&
+            mmd_render_set_visibility_mode(e, 1, 16) && mmd_render_draw(e, 4, 0, 4, 1, 0) &&
+            mmd_render_set_visibility_mode(e, 2, 24) && mmd_render_set_visibility_mode(e, 0, 0) &&
+            mmd_render_draw(e, 4, 0, 4, 1, 0),
+         "draws counted and not: %s", mmd_last_error());
+   CHECK(!mmd_render_set_visibility_mode(e, 2, 12) && !mmd_render_set_visibility_mode(e, 2, 48) &&
+            !mmd_render_set_visibility_mode(e, 3, 0),
+         "an offset off 8 bytes, one past the buffer, a mode Metal has not: refused");
+   CHECK(mmd_encoder_end(e), "%s", mmd_last_error());
+   e = mmd_blit_encoder_new(cb); /* a blit after the pass reads the results */
+   CHECK(e && mmd_blit_copy_buffer(e, results, 0, copy, 0, sizeof(init)) && mmd_encoder_end(e) && run_cb(cb),
+         "commit: %s", mmd_last_error());
+   const uint64_t *r = mmd_buffer_contents(results);
+   CHECK(r[0] == init[0] && r[1] == 24 && r[2] == 1 && r[3] == 0 && r[4] == init[0],
+         "two draws counted, one seen, none drawn: %llu %llu %llu", (unsigned long long)r[1], (unsigned long long)r[2],
+         (unsigned long long)r[3]);
+   CHECK(!memcmp(mmd_buffer_contents(copy), r, sizeof(init)), "and a blit in the same command buffer reads them");
+   CHECK(vis_draws == 5 && !vis_modes[0] && vis_modes[1] == MALI_OCCLUSION_MODE_COUNTER &&
+            vis_modes[2] == MALI_OCCLUSION_MODE_COUNTER && vis_modes[3] == MALI_OCCLUSION_MODE_PREDICATE && !vis_modes[4],
+         "the draws' modes (%u draws)", vis_draws);
+   char *text = NULL;
+   CHECK(vis_gpu->nr_submits && mm_test_decode(vis_gpu, vis_gpu->submits[0].vtc_jc, &text), "pandecode:\n%s", text ? text : "");
+   free(text);
+   mmd_command_buffer_release(cb);
+   vis_gpu->gpu.ops = blit_orig_ops;
+   free(pass);
+   free(rpd);
+   mmd_queue_release(q);
+   mmd_render_pipeline_release(rp);
+   mmd_function_release(vs);
+   mmd_library_release(lib);
+   mmd_texture_release(target);
+   mmd_buffer_release(vbo);
+   mmd_buffer_release(results);
+   mmd_buffer_release(copy);
+   mmd_device_release(dev);
 }
 
 static void
@@ -863,6 +966,7 @@ mm_test_m3(void)
    test_device_queries();
    test_samplers();
    test_scissor_and_slots();
+   test_visibility();
    test_blits();
    test_heaps_archives_linear();
 }

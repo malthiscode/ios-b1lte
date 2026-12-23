@@ -259,6 +259,13 @@ struct mm_pass {
       uint32_t first, range, instances, padded, count, index_size, primitive, textures;
    } *notes;
    unsigned nr_notes, cap_notes;
+   struct mm_query {
+      uint64_t *to;          /* in the caller's buffer */
+      const uint64_t *cores; /* a counter a shader core */
+      unsigned count;
+      bool counting;
+   } *queries;
+   unsigned nr_queries;
 };
 
 /* A kernel (mm_kernel_new). The driver's table, one more uniform buffer past the function's own, holds what Metal

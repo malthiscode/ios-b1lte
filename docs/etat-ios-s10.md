@@ -1,7 +1,7 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 23 décembre 2026, 16 h 35. Image sur le téléphone : `boot-hw27` (flashée à 16 h 26, USB revenu seul après 30 s).
-Prochaine image : `boot-hw28`, avec le pilote GPU corrigé pour les icônes ; pas encore construite.
+Mis à jour le 23 décembre 2026, 17 h. Image sur le téléphone : `boot-hw29` (`boot-hw28` plus une trace pour Fichiers ; USB revenu seul en 30 s sur `boot-hw27` et `boot-hw28`).
+Prochaine image : `boot-hw30`, pour les couleurs de la Terre et les fonds « iOS 27 » ; pas encore construite.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -26,7 +26,7 @@ Tout le travail porte sur **le pilote GPU natif** (fond d'écran, horloge, widge
 | Fluidité | 🔄 | même parcours : 39 % d'images en retard sur `boot-hw16`, 17 % sur `boot-hw18` ; aucune tâche ratée du GPU dans les 90 premières secondes de `boot-hw21` ; `boot-hw21` monte le GPU à sa vitesse maximale permise quand l'interface bouge (effet pas encore mesuré) ; le noyau prenait environ 70 % d'un cœur en permanence : en partie les pilotes du tactile et du stockage qui tournent à vide, le reste inconnu | mesurer `boot-hw21` ; essayer `boot-hw22` (ces deux pilotes dorment au lieu de tourner) ; Control Center lent après une attente |
 | Capture d'écran d'iOS | ⬜ | Power + Volume haut arrivent au noyau, mais la capture ne se déclenche pas, aucune photo trouvée | voir ce qu'iOS en fait |
 | Photos | 🟡 | s'ouvre sur `boot-hw16` (vu par le propriétaire), après s'être fermée au premier essai du même démarrage | vérifier qu'elle s'ouvre dès le premier essai après un redémarrage |
-| Icônes | 🔄 | dessinées par le GPU depuis `boot-hw24` ; dans Réglages, 12 symboles manquent (Wi-Fi, Bluetooth, Batterie…), et App Store, iTunes Store, Fichiers et Forme sont mal dessinés ; iOS garde les icônes ratées | accepter les programmes GPU que Core Image assemble, puis refaire le stock d'icônes |
+| Icônes | ✅ | toutes dessinées par le GPU et correctes sur `boot-hw28`, stock refait à neuf (captures de l'accueil et de Réglages) | refaire le stock tout seul quand le pilote change |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
 | Shaders | 🔄 | paquet frais de 1037 entrées dans `boot-hw21`, lu par le pilote ; dégradés refusés corrigés : compilation vérifiée sur le Mac, image pas encore confirmée sur le téléphone ; nombre encore préparés sur le téléphone pas remesuré | confirmer l'image des dégradés ; remesurer les compilations |
@@ -61,10 +61,10 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Luminosité automatique | ⬜ | demande le capteur de lumière |
 | Interface dessinée par le GPU | 🟡 | animations plus fluides depuis `boot-hw9` ; saccades quand un shader se compile, éléments parfois absents |
 | Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
-| Fond d'écran | 🟡 | affiché ; la galerie « Add New Wallpaper » s'ouvre sans planter sur `boot-hw27` ; la Terre y est encore coupée et les fonds « iOS 27 » y sont noirs |
+| Fond d'écran | 🟡 | affiché ; la galerie s'ouvre sans planter depuis `boot-hw27` ; la Terre est entière sur `boot-hw28`, mais ses couleurs sont fausses, et sa vignette est une vieille image ; les fonds « iOS 27 » sont noirs ; galerie à 30 images par seconde environ, 20 avec la Terre ouverte |
 | Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) |
 | Centre de contrôle | 🟡 | tous les boutons et le verre présents sur une capture de `boot-hw19` ; l'ouverture peut rester lente après une attente |
-| Shaders prêts d'avance | 🟡 | 1037 dans `boot-hw21` (641 dans `boot-hw10`) ; compilations restantes pas remesurées |
+| Shaders prêts d'avance | 🟡 | 1267 dans `boot-hw28` (807 dans `boot-hw26`) ; le service des icônes en compile encore quelques-uns |
 
 ### Réseau
 
@@ -119,7 +119,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Réglages | 🟡 | des icônes sans symbole, voir « Icônes » ; la page Wi-Fi se figeait, pas revérifiée |
+| Réglages | 🟡 | icônes correctes depuis `boot-hw28` ; la page Wi-Fi se figeait, pas revérifiée |
 | Fichiers | 🔄 | plante sur Parcourir ; voir « Fichiers et téléchargements » |
 | Installer une app (`.ipa`) | ✅ | depuis le Mac, par USB, avec l'installateur d'iOS ; app d'essai installée et ouverte sur `boot-hw27` ; pas les apps de l'App Store, chiffrées |
 | Traits sur les emojis et le chronomètre | ✅ | disparus depuis `boot-hw23` (vu par le propriétaire) |

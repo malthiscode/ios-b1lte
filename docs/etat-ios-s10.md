@@ -1,7 +1,7 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 23 décembre 2026, 22 h 35. Image sur le téléphone : `boot-hw32` (nouveau pilote GPU, flashée à 21 h 38).
-Prochaine image : `boot-hw33`, pour les couleurs des planètes ouvertes ; correction en cours.
+Mis à jour le 23 décembre 2026, 23 h 00. Image sur le téléphone : `boot-hw33` (nouveau pilote GPU, flashée à 22 h 55).
+Prochaine image : fluidité des fonds d'écran, aperçus de cartes, Quick Look.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -61,10 +61,10 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Luminosité automatique | ⬜ | demande le capteur de lumière |
 | Interface dessinée par le GPU | 🟡 | animations plus fluides depuis `boot-hw9` ; saccades quand un shader se compile, éléments parfois absents |
 | Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
-| Fond d'écran | 🟡 | sur `boot-hw32`, les fonds « iOS 27 » et les vignettes des planètes sont bien dessinés (vu par le propriétaire) ; une planète ouverte a encore de fausses couleurs et tourne à 20 images par seconde |
+| Fond d'écran | 🟡 | sur `boot-hw33`, les planètes ouvertes ont leurs vraies couleurs (vu par le propriétaire) et les fonds « iOS 27 » sont dessinés ; reste la fluidité, et le fond « iOS 27 » qui prenait 97 % d'un cœur derrière les autres apps sur `boot-hw32` |
 | Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) |
 | Centre de contrôle | 🟡 | tous les boutons et le verre présents sur une capture de `boot-hw19` ; l'ouverture peut rester lente après une attente |
-| Shaders prêts d'avance | 🟡 | 1562 dans `boot-hw32` (1267 dans `boot-hw28`) |
+| Shaders prêts d'avance | 🟡 | 1588 dans `boot-hw33` (1562 dans `boot-hw32`) |
 
 ### Réseau
 

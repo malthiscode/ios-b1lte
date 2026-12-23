@@ -107,10 +107,11 @@ names.update(seen)
 lines = 0
 for name, k in names.items():
     v = vertex.get((k["fc_texcoord_count0"], k["fc_texcoord_count1"], k["fc_vertex_layout"], k["fc_perspective"]))
-    print(f"S t=0 us=1 ok=1 name={BASE}->{name} k=" + " ".join(f"{x}:{y}" for x, y in k.items()) + " | qc")
+    spelled = " ".join(f"{x}:{y}" for x, y in k.items())
+    print(f"S t=0 us=1 ok=1 name={BASE}->{name} k={spelled} | qc")
     for f in formats[k["fc_attachment_count"]] if v else ():
         colours = " ".join(f"c{j}={c}:15:0:1:0:0:1:0:0" for j, c in enumerate(f))
-        print(f"R t=0 tid=1 main=0 us=1 ok=1 samples=1 topo=0 ds=0/0 label={name} {colours} | v {v} | f {name}  | qc")
+        print(f"R t=0 tid=1 main=0 us=1 ok=1 samples=1 topo=0 ds=0/0 label={name} {colours} | v {v} | f {name} {spelled} | qc")
         lines += 1
 print(f"{len(seen)} names of the journal spelled right; {len(names)} names, {lines} pipelines; "
       f"{len(unknown)} shapes left out, a piece of theirs is in no journal: {' '.join(sorted(unknown))}", file=sys.stderr)

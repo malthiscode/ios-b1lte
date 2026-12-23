@@ -6,7 +6,7 @@ file, each distinct body once and deflated. libmali_metal.dylib reads <its read-
 MM_CACHE_VERSION, are refused. An earlier source wins over a later one."""
 import os, struct, subprocess, sys, zlib
 
-VERSION, HEAD = 9, 24           # MM_CACHE_VERSION; "mmshade1", then version, info, layout and code sizes
+VERSION, HEAD = 10, 24           # MM_CACHE_VERSION; "mmshade1", then version, info, layout and code sizes
 PACK = "<8s4IQ"
 COMPILER = int(subprocess.check_output([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                      "../../../mali-metal/tools/compiler-id.py")]), 16)

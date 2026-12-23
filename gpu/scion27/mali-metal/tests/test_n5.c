@@ -573,6 +573,88 @@ mrt_pipeline(NmbDevice *dev, NmbFunction *vs, NmbFunction *fs, uint64_t rgb_op, 
    return p;
 }
 
+/* Vertices read through a `constant` pointer by [[vertex_id]] (NanoUniverse's planets, the Astronomy posters: 6936 of 16
+ * bytes, 24 patches of 289, each drawn at its base vertex): a uniform buffer holds 4096 of them, the rest read 0 and two
+ * faces of each sphere were gone. The buffer is read as a `device` one, whole, and by one path only (mm_vconst_vs reads it
+ * at a constant offset too); the constant buffer beside it, indexed by the instance, stays a uniform buffer. */
+static void
+test_vertex_constants(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbLibrary *vl = mmd_library_new(dev, mm_vconst_vs_bc, mm_vconst_vs_bc_size, true);
+   NmbLibrary *fl = mmd_library_new(dev, mm_devbuf_unused_fs_bc, mm_devbuf_unused_fs_bc_size, true);
+   NmbFunction *vs = vl ? mmd_function_new(vl, "mm_vconst_vs") : NULL;
+   NmbFunction *fs = fl ? mmd_function_new(fl, "mm_devbuf_unused_fs") : NULL;
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   rpd->vertex = vs;
+   rpd->fragment = fs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+   NmbRenderPipeline *rp = vs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
+   const struct mm_pipeline *p = rp ? mm_objects_pipeline(rp) : NULL;
+   CHECK(p && p->vs.device_buffers == BITFIELD_BIT(2) && !(p->vs.info.ubo_mask & BITFIELD_BIT(2)) &&
+            (p->vs.info.ubo_mask & BITFIELD_BIT(1)) && p->vs.table_ubo == 3,
+         "mm_vconst_vs: constant buffer 2 read as a device buffer and by no uniform buffer, 1 a uniform buffer (buffers "
+         "0x%x, ubo mask 0x%x, table %d): %s", p ? p->vs.device_buffers : 0, p ? p->vs.info.ubo_mask : 0,
+         p ? p->vs.table_ubo : 0, mmd_last_error());
+   enum { VERTICES = 6936, PATCH = 289, AT = 32, LAST = VERTICES - PATCH };
+   CHECK(p && (p->vs.dev_known >> 2 & 1) && p->vs.dev_kmin[2] == 0 && p->vs.dev_cmin[2] == 0 &&
+            (uint64_t)p->vs.dev_kmax[2] * (VERTICES - 1) + p->vs.dev_end[2] >= VERTICES * 16ull &&
+            (uint64_t)p->vs.dev_kmax[2] * (VERTICES - 1) + p->vs.dev_end[2] <= VERTICES * 16ull + 16,
+         "the bytes synced reach the last vertex, past 64 KiB, and no further than 16 more (known %d, k %u-%u, c %u, end "
+         "%u)", p ? (int)(p->vs.dev_known >> 2 & 1) : -1, p ? p->vs.dev_kmin[2] : 0, p ? p->vs.dev_kmax[2] : 0,
+         p ? p->vs.dev_cmin[2] : 0, p ? p->vs.dev_end[2] : 0);
+   struct NmbTextureDescriptor td = {.type = 2, .format = 80, .width = 64, .height = 64, .levels = 1, .samples = 1};
+   NmbTexture *target = mmd_texture_new(dev, &td);
+   const uint16_t near[3] = {0, 1, PATCH - 1}, far[3] = {LAST, LAST + 1, VERTICES - 1};
+   const float tint[4] = {1, 0, 0, 1};
+   NmbBuffer *pb = mmd_buffer_new(dev, AT + VERTICES * 16, 0, NULL);
+   NmbBuffer *ib[2] = {mmd_buffer_new(dev, sizeof(near), 0, near), mmd_buffer_new(dev, sizeof(far), 0, far)};
+   NmbQueue *q = mmd_queue_new(dev);
+   struct NmbRenderPassDescriptor *pass = calloc(1, sizeof(*pass));
+   pass->colors[0] = (struct NmbPassAttachment){.texture = target, .load = 2, .store = 1};
+   pass->width = pass->height = 64;
+   for (unsigned far_index = 0; far_index < 2 && rp; far_index++) {
+      const char *how = far_index ? "indices past 4095" : "a base vertex past 4095";
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      NmbEncoder *e = mmd_render_encoder_new(cb, pass);
+      const unsigned subs = f->nr_submits;
+      CHECK(e && mmd_render_set_pipeline(e, rp) && mmd_encoder_set_buffer(e, 1, pb, AT, 2) &&
+               mmd_encoder_set_bytes(e, 1, tint, sizeof(tint), 1) &&
+               mmd_render_draw_indexed(e, 3, 3, 0, ib[far_index], 0, 1, far_index ? 0 : LAST, 0) && mmd_encoder_end(e) &&
+               mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0,
+            "a draw with %s: %s", how, mmd_last_error());
+      uint32_t entries = 0;
+      unsigned n = 0;
+      const uint8_t *table = draw_ubo(f, subs, MALI_JOB_TYPE_VERTEX, 3, &entries);
+      const uint32_t *w = vertex_push(f, subs, &n);
+      CHECK(table && entries == MM_KT_BYTES / 16 && table_entry(table, 2, mmd_buffer_gpu_address(pb) + AT, VERTICES * 16),
+            "%s: the driver's table gives buffer 2 at its offset, all %u bytes of it (%u entries)", how, VERTICES * 16,
+            entries);
+      CHECK(w && w[3] == LAST, "%s: the raw vertex offset is %u (%u)", how, (unsigned)LAST, w ? w[3] : 0);
+      char *text = NULL;
+      CHECK(subs < f->nr_submits && mm_test_decode(f, f->submits[subs].vtc_jc, &text), "pandecode, %s:\n%s", how,
+            text ? text : "");
+      free(text);
+      mmd_command_buffer_release(cb);
+   }
+   free(pass);
+   free(rpd);
+   mmd_queue_release(q);
+   mmd_buffer_release(pb);
+   mmd_buffer_release(ib[0]);
+   mmd_buffer_release(ib[1]);
+   mmd_texture_release(target);
+   mmd_render_pipeline_release(rp);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mmd_library_release(vl);
+   mmd_library_release(fl);
+   mmd_device_release(dev);
+}
+
 static void
 test_blend_shaders(void)
 {
@@ -1211,6 +1293,7 @@ mm_test_n5(void)
    test_vertex_id();
    test_vertex_formats();
    test_device_buffers();
+   test_vertex_constants();
    test_blend_shaders();
    test_n5_calls();
    test_fold_through_scratch();

@@ -44,12 +44,13 @@
 #include "util/u_dynarray.h"
 
 /* Bump when what a cache entry holds, or how a binary is made from AIR, changes (a new Mesa pin or patch too). */
-#define MM_CACHE_VERSION 9 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
+#define MM_CACHE_VERSION 10 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
                             * 4: a fragment function's key holds its targets' formats (framebuffer fetch);
                             * 5: noperspective from the linked fragment function; 6: render functions' device
                             * buffers (the trailer's table and buffer words); 7: fragment functions reserve FAU
                             * words 0-3 (the blend colour); 8: texture size queries through the driver's table
-                            * (the trailer's texture word); 9: [[position]] at the pixel's centre */
+                            * (the trailer's texture word); 9: [[position]] at the pixel's centre;
+                            * 10: vertices read through a `constant` pointer, as through a `device` one */
 static const char mm_cache_magic[8] = "mmshade1";
 
 struct mm_air_library {
@@ -344,6 +345,63 @@ mm_nir_dev_extents(nir_shader *nir, struct mm_dev_ext *ext)
    }
    _mesa_hash_table_destroy(ht, NULL);
    ext->known = BITFIELD_MASK(MM_MAX_BUFFERS) & ~dynamic;
+}
+
+/* A vertex function that reads its vertices through a `constant` pointer by [[vertex_id]] (NanoUniverse's planets:
+ * calliope_patch_tangent_vsh, 6936 vertices of 16 bytes). Metal bounds no constant buffer, a UNIFORM_BUFFER record
+ * ends at 4096 x 16 bytes: the vertices past it read 0, and two faces of the cube each sphere is made of were gone.
+ * Such a buffer is read as a `device` one from here on: its address from the driver's table, and only the vertices a
+ * draw shades synced (mm_nir_dev_extents). Bit n of the result: buffer n has no air.buffer_size, a load at
+ * k x vertex_id + c, and none at an offset of another shape.
+ * shortcut: a constant buffer indexed otherwise (by instance, by a value read) still ends at 64 KiB; do the same for
+ * it once one is seen larger (its extent is unknown: the whole buffer would be synced before each submit). */
+static uint32_t
+mm_nir_vertex_constants(nir_shader *nir, uint32_t unsized)
+{
+   uint32_t by_vertex = 0, other = 0;
+   struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+            if (!nir_src_is_const(intr->src[0])) {
+               other = ~0u;
+               continue;
+            }
+            const uint64_t i = nir_src_as_uint(intr->src[0]);
+            uint64_t k, cmin, cmax;
+            if (i >= MM_MAX_BUFFERS)
+               continue;
+            if (!mm_dev_linear(nir, ht, nir_get_scalar(intr->src[1].ssa, 0), 0, &k, &cmin, &cmax))
+               other |= 1u << i;
+            else if (k)
+               by_vertex |= 1u << i;
+         }
+      }
+   }
+   _mesa_hash_table_destroy(ht, NULL);
+   return by_vertex & ~other & unsized;
+}
+
+static bool
+lower_vertex_constants(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(intr->src[0]))
+      return false;
+   const uint64_t i = nir_src_as_uint(intr->src[0]);
+   if (i >= MM_MAX_BUFFERS || !((*(const uint32_t *)data >> i) & 1))
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = nir_load_ssbo(b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa, intr->src[1].ssa,
+                              .access = ACCESS_NON_WRITEABLE, .align_mul = nir_intrinsic_align_mul(intr),
+                              .align_offset = nir_intrinsic_align_offset(intr));
+   nir_def_replace(&intr->def, v);
+   b->shader->info.num_ssbos = MAX2(b->shader->info.num_ssbos, (unsigned)i + 1);
+   return true;
 }
 
 /* P8: the device extents at the end of a cached binary's code, if it has them */
@@ -1751,6 +1809,13 @@ mm_compile_air_ms(struct mm_device *dev, const struct mm_air_function *fn, const
        * table gives, one more uniform buffer past the constant data's, as a kernel's (lower_kernel_table). */
       struct mm_kernel_lower kl = {.table = -1};
       struct mm_dev_ext dext;
+      if (stage == MESA_SHADER_VERTEX) {
+         uint32_t sizes[MM_MAX_BUFFERS], unsized;
+         mm_air_constant_sizes_raw(fn, sizes, &unsized);
+         uint32_t by_vertex = mm_nir_vertex_constants(nir, unsized);
+         if (by_vertex)
+            NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_constants, nir_metadata_control_flow, &by_vertex);
+      }
       const bool with_dev = mm_dev_mutation != 2 && stage == MESA_SHADER_VERTEX && nir->info.num_ssbos;
       if (with_dev)
          mm_nir_dev_extents(nir, &dext); /* P8: out of the accesses as the translator made them */

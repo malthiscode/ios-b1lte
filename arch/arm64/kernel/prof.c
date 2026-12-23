@@ -44,6 +44,8 @@ static task_t prof_task;
 static uint32_t prof_main_only;
 static thread_t prof_main;
 static char prof_name[17];
+static bool prof_always;                 /* started by the boot-arg */
+static uint32_t prof_once;               /* the USB console's "prof NAME": one report, then the thread ends */
 static int prof_param = 1;
 static LCK_GRP_DECLARE(prof_grp, "hakios_prof");
 static LCK_SPIN_DECLARE(prof_lock, &prof_grp);
@@ -298,7 +300,8 @@ prof_report(void)
 	prof_samples = prof_user = 0;
 	lck_spin_unlock(&prof_lock);
 	ml_set_interrupts_enabled(istate);
-	hakios_tl("dprof: %s: %llu samples (%llu in user code), %llu lost\n", prof_name, samples, user, prof_lost);
+	hakios_tl("dprof: %s: %llu samples (%llu in user code), %llu lost, kernel slide %#lx\n", prof_name, samples, user, prof_lost,
+	    (unsigned long)vm_kernel_slide);
 	for (unsigned t = 0; t < 100 && top[t].count; t++) {
 		hakios_tl("dprof: %c %#llx %u\n", "ulkc"[((top[t].pc & 1) << 1) | ((top[t].pc & 2) >> 1)], top[t].pc & ~3ull,
 		    top[t].count);
@@ -344,6 +347,11 @@ prof_thread(__unused void *arg, __unused wait_result_t wr)
 					task_deallocate(prof_task);
 				}
 				prof_task = prof_find();
+				if (prof_once && prof_task == TASK_NULL) {
+					hakios_tl("dprof: %s: no such process\n", prof_name);
+					os_atomic_store(&prof_once, 0, release);
+					return;
+				}
 			}
 			continue;
 		}
@@ -351,7 +359,8 @@ prof_thread(__unused void *arg, __unused wait_result_t wr)
 			cpu_data_t *cd = cpu_datap(cpu);
 			thread_t t = cd != NULL ? cd->cpu_active_thread : THREAD_NULL;
 
-			if (cpu == cpu_number() || t == THREAD_NULL || get_threadtask(t) != prof_task) {
+			if (cpu == cpu_number() || t == THREAD_NULL || get_threadtask(t) != prof_task ||
+			    (cpu_to_processor(cpu) != PROCESSOR_NULL && t == cpu_to_processor(cpu)->idle_thread)) {
 				continue;
 			}
 			(void)cpu_xcall(cpu, prof_sample_cpu, &prof_param);
@@ -361,6 +370,12 @@ prof_thread(__unused void *arg, __unused wait_result_t wr)
 			prof_report();
 			if (pmu_set != 0) {
 				pmu_report();
+			}
+			if (prof_once) {
+				task_deallocate(prof_task);
+				prof_task = TASK_NULL;
+				os_atomic_store(&prof_once, 0, release);
+				return;
 			}
 		}
 	}
@@ -455,6 +470,7 @@ hakios_prof_start(void)
 	if (!PE_parse_boot_arg_str("hakios_prof", prof_name, sizeof(prof_name)) || prof_name[0] == 0) {
 		return;
 	}
+	prof_always = true;
 	if (strcmp(prof_name, "all") == 0) {
 		if (kernel_thread_start_priority(prof_all_thread, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
@@ -464,5 +480,28 @@ hakios_prof_start(void)
 	prof_pcs = kalloc_data(PROF_SLOTS * sizeof(prof_pcs[0]), Z_WAITOK | Z_ZERO);
 	if (prof_pcs != NULL && kernel_thread_start_priority(prof_thread, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	}
+}
+
+/* The USB console's "prof NAME": one report of NAME (kernel_task as well), hakios_prof_secs after it is found. */
+void hakios_prof_run(const char *name);
+
+void
+hakios_prof_run(const char *name)
+{
+	thread_t thread;
+
+	/* (the boot-arg's profiler never ends: it keeps the samples) */
+	if (name[0] == 0 || prof_always || !os_atomic_cmpxchg(&prof_once, 0, 1, acq_rel)) {
+		return;
+	}
+	if (prof_pcs == NULL) {
+		prof_pcs = kalloc_data(PROF_SLOTS * sizeof(prof_pcs[0]), Z_WAITOK | Z_ZERO);
+	}
+	strlcpy(prof_name, name, sizeof(prof_name));
+	if (prof_pcs != NULL && kernel_thread_start_priority(prof_thread, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	} else {
+		os_atomic_store(&prof_once, 0, release);
 	}
 }

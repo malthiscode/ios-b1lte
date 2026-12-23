@@ -2369,7 +2369,7 @@ console(char *line)
 		    "log (the kernel's log again from its start), shot [N] (the panel's picture, binary: tools/usb-shot.py), "
 		    "camshot [N] [tp] (the S9's front camera, cam_s9=6: tools/usb-shot.py --cam), "
 		    "irshot [N] (the S9's iris camera, iris_s9=5: tools/usb-shot.py --iris), "
-		    "ufs (the storage's ufs=3 summary), "
+		    "ufs (the storage's ufs=3 summary), prof NAME (where a process, or kernel_task, spends its time, 10 s: \"dprof:\" lines), "
 		    "abox [tone [S] | rec [S] | r BLOCK OFF [N] | w BLOCK OFF VALUE | set NAME VALUE] (the S9's speaker path, abox=N; "
 		    "rec: S seconds of the codec's microphone, sent as a camshot's bytes), "
 		    "codec [power | r REG [N] | w REG VALUE] (the S9's audio codec, cs47l93=N), "
@@ -2396,6 +2396,9 @@ console(char *line)
 		console_procs(line, arg);   /* B1L-0377 */
 	} else if (strcmp(line, "top") == 0) {
 		console_top();   /* B1L-0489 */
+	} else if (strcmp(line, "prof") == 0) {
+		extern void hakios_prof_run(const char *name);  /* arch/arm64/kernel/prof.c: "dprof:" lines in the log 10 s later */
+		hakios_prof_run(arg);
 	} else if (strcmp(line, "usb") == 0) {
 		console_usb(arg);
 	} else if (strcmp(line, "uptime") == 0) {

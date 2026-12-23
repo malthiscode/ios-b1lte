@@ -17,6 +17,7 @@
  *   MTLStoreActionDontCare -> no write-back at all (memoryless attachments cost no bandwidth)
  */
 #include <math.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2642,6 +2643,31 @@ mm_varying_buffer(struct mm_pass *pass, struct mali_attribute_buffer_packed *slo
    return t.gpu;
 }
 
+/* A UNIFORM_BUFFER record holds 4096 entries of 16 bytes: what a larger constant buffer has past them reads 0, unless
+ * the function is known to stay below. Said once a function and buffer, never silent. */
+static uint32_t
+mm_ubo_size(const struct mm_shader *sh, const char *stage, unsigned index, uint64_t size)
+{
+   const uint32_t most = 16u << 12;
+   if (size <= most)
+      return (uint32_t)size;
+   if (index < MM_MAX_BUFFERS && sh->ubo_read[index] && sh->ubo_read[index] <= most)
+      return most;
+   static _Atomic(uintptr_t) said[64];
+   for (unsigned i = 0; i < 64; i++) {
+      uintptr_t none = 0;
+      const uintptr_t me = (uintptr_t)sh + index + 1;
+      if (atomic_compare_exchange_strong(&said[i], &none, me)) {
+         mm_log("mali-metal: constant buffer %u of a %s function (code %u B) has %llu bytes bound and an unknown reach: "
+                "cut at %u, reads past that give 0", index, stage, sh->code_size, (unsigned long long)size, most);
+         break;
+      }
+      if (none == me)
+         break;
+   }
+   return most;
+}
+
 /* P5: a constant buffer the GPU cannot read in place (setBytes:, or bound at an offset off 16 bytes: a UNIFORM_BUFFER
  * record's address is in 16-byte units), copied into the pass. Only what the function can read of it is copied
  * (`bound`: its air.buffer_size, mm_shader.ubo_read), not the rest of the buffer: N12.1's render thread spent 76 % of
@@ -3093,7 +3119,7 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
                          stage ? "fragment" : "vertex", i);
             return false;
          }
-         uint32_t size = MIN2(b->size, 16u << 12); /* the descriptor's 4096 16-byte entries */
+         uint32_t size = mm_ubo_size(sh, stage ? "fragment" : "vertex", i, b->size);
          uint64_t addr = b->gpu;
          if (!addr || (addr & 15)) {
             if (!b->cpu) {
@@ -3764,7 +3790,7 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
                mm_set_error("mali-metal: the kernel reads constant buffer %u, which the dispatch does not bind", i);
                return false;
             }
-            size = MIN2(b->size, 16u << 12);
+            size = mm_ubo_size(&k->cs, "kernel", i, b->size);
             addr = b->gpu;
             if (!addr || (addr & 15)) {
                if (!b->cpu) {

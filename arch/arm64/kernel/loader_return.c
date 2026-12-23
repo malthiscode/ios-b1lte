@@ -1075,6 +1075,8 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_ramlog_init);
 
 #define HK_USER_ADDR(a) ((a) & 0x0000007fffffffffULL)  /* without the pointer's signature */
 
+/* drivers/board/input.c: the loader's log, and with tl_console=1 the console (USB), where a crash is read without a restart */
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 void hk_crash_report(const char *name, int pid, int sig);
 
 void
@@ -1093,18 +1095,18 @@ hk_crash_report(const char *name, int pid, int sig)
 	    name, pid, sig, HK_USER_ADDR(get_saved_state_pc(ss)), HK_USER_ADDR(get_saved_state_lr(ss)),
 	    get_saved_state_sp(ss), get_saved_state_far(ss), (unsigned long long)get_saved_state_esr(ss),
 	    (unsigned long long)task->task_shared_region_slide);
-	loader_log_line(line);
+	hakios_tl("%s", line);
 	snprintf(line, sizeof(line), "hakios:   x0 %llx x1 %llx x2 %llx x3 %llx x8 %llx x16 %llx\n",
 	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),
 	    get_saved_state_reg(ss, 3), get_saved_state_reg(ss, 8), get_saved_state_reg(ss, 16));
-	loader_log_line(line);
+	hakios_tl("%s", line);
 	fp = get_saved_state_fp(ss);
 	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
 			break;
 		}
 		snprintf(line, sizeof(line), "hakios:   frame %d: %llx\n", i, HK_USER_ADDR(frame[1]));
-		loader_log_line(line);
+		hakios_tl("%s", line);
 		if (frame[0] <= fp) {
 			break;
 		}
@@ -1137,7 +1139,7 @@ hk_crash_report(const char *name, int pid, int sig)
 					continue;
 				}
 				snprintf(line, sizeof(line), "hakios:   frame image %llx %s\n", info[0], path);
-				loader_log_line(line);
+				hakios_tl("%s", line);
 			}
 		}
 	}

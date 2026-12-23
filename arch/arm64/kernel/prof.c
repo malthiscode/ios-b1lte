@@ -208,7 +208,8 @@ prof_sample_cpu(void *arg __unused)
 	cpu_data_t *cd = getCpuDatap();
 	const arm_saved_state_t *st;
 
-	if (th == THREAD_NULL || get_threadtask(th) != prof_task || (st = (const arm_saved_state_t *)cd->cpu_int_state) == NULL ||
+	/* (an idle processor's own thread is kernel_task's too: no work) */
+	if (th == THREAD_NULL || (th->state & TH_IDLE) || get_threadtask(th) != prof_task || (st = (const arm_saved_state_t *)cd->cpu_int_state) == NULL ||
 	    (prof_main_only && th != prof_main)) {
 		return;
 	}

@@ -1,7 +1,7 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 23 décembre 2026, 10 h 30. Image sur le téléphone : `boot-hw21` (flashée à 10 h 25, USB revenu après 60 s).
-Prochaine image : `boot-hw22`, en construction, pas encore essayée.
+Mis à jour le 23 décembre 2026, 16 h 35. Image sur le téléphone : `boot-hw27` (flashée à 16 h 26, USB revenu seul après 30 s).
+Prochaine image : `boot-hw28`, avec le pilote GPU corrigé pour les icônes ; pas encore construite.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -22,15 +22,15 @@ Tout le travail porte sur **le pilote GPU natif** (fond d'écran, horloge, widge
 | PanVK et choix au démarrage | ⏸️ | Volume bas au démarrage choisit PanVK. Il garde le GPU depuis `boot-hw15`, affiche fond d'écran et icônes, mais il est lent, l'horloge est brouillée et les widgets sont vides | plus de corrections : il sert de modèle pour le pilote natif |
 | Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
 | Fond d'écran, widgets | 🔄 | affichés ; un rectangle autour d'un widget ne montre parfois que le fond d'écran, le temps d'un flash, aussi dans la page Aujourd'hui ; le widget Notes a flashé sur `boot-hw21` ; cause inconnue | trouver la passe en cause ; aperçus de Maps |
-| Horloge de l'écran de verrouillage | 🔄 | bien dessinée au premier affichage, encore abîmée dès qu'un chiffre change (vu par le propriétaire) ; capture des pixels en cours sur `boot-hw21` | trouver ce qui reste de l'ancien chiffre |
+| Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) : le noyau annonçait en 8 bits par couleur une image qui en a 10 | rien |
 | Fluidité | 🔄 | même parcours : 39 % d'images en retard sur `boot-hw16`, 17 % sur `boot-hw18` ; aucune tâche ratée du GPU dans les 90 premières secondes de `boot-hw21` ; `boot-hw21` monte le GPU à sa vitesse maximale permise quand l'interface bouge (effet pas encore mesuré) ; le noyau prenait environ 70 % d'un cœur en permanence : en partie les pilotes du tactile et du stockage qui tournent à vide, le reste inconnu | mesurer `boot-hw21` ; essayer `boot-hw22` (ces deux pilotes dorment au lieu de tourner) ; Control Center lent après une attente |
 | Capture d'écran d'iOS | ⬜ | Power + Volume haut arrivent au noyau, mais la capture ne se déclenche pas, aucune photo trouvée | voir ce qu'iOS en fait |
 | Photos | 🟡 | s'ouvre sur `boot-hw16` (vu par le propriétaire), après s'être fermée au premier essai du même démarrage | vérifier qu'elle s'ouvre dès le premier essai après un redémarrage |
-| Icônes | 🟡 | dessinées par le processeur, pas par le GPU ; essai sur le GPU le 23 décembre de 10 h 11 à 10 h 13 : environ 40 s, puis limite de 384 Mo dépassée, retour au processeur ; cause probable : chaque passe GPU réserve sa propre mémoire de travail (environ 17 Mo) ; **refaites à chaque démarrage** : le nom du dossier d'icônes dépend de l'identité de l'appareil, que notre chargeur tire au hasard à chaque démarrage (trouvé dans le code d'Apple) | une mémoire de travail partagée (en cours) puis nouvel essai GPU ; identité fixe par argument de démarrage : attend la décision du propriétaire ; icônes blanches de Réglages |
+| Icônes | 🔄 | dessinées par le GPU depuis `boot-hw24` ; dans Réglages, 12 symboles manquent (Wi-Fi, Bluetooth, Batterie…), et App Store, iTunes Store, Fichiers et Forme sont mal dessinés ; iOS garde les icônes ratées | accepter les programmes GPU que Core Image assemble, puis refaire le stock d'icônes |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
 | Shaders | 🔄 | paquet frais de 1037 entrées dans `boot-hw21`, lu par le pilote ; dégradés refusés corrigés : compilation vérifiée sur le Mac, image pas encore confirmée sur le téléphone ; nombre encore préparés sur le téléphone pas remesuré | confirmer l'image des dégradés ; remesurer les compilations |
-| Fichiers et téléchargements | 🔄 | Fichiers n'a pas « Sur mon iPhone », Récents est vide, Fichiers prend 54 % d'un cœur quand il est ouvert ; Safari télécharge jusqu'à 100 % mais n'enregistre pas le fichier ; même cause probable (service de fichiers d'iOS et notre volume de données), pas prouvé | un agent cherche |
+| Fichiers et téléchargements | 🔄 | Fichiers s'ouvre sur Récents et Partagés, plante sur Parcourir ; cause inconnue, le rapport de plantage sort par USB depuis `boot-hw26` | lire le rapport |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
@@ -61,8 +61,8 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Luminosité automatique | ⬜ | demande le capteur de lumière |
 | Interface dessinée par le GPU | 🟡 | animations plus fluides depuis `boot-hw9` ; saccades quand un shader se compile, éléments parfois absents |
 | Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
-| Fond d'écran | 🟡 | affiché 3 min 15 s après le redémarrage au plus tard, sur le stockage permanent |
-| Horloge de l'écran de verrouillage | 🟡 | une version simple s'affiche au démarrage, puis disparaît |
+| Fond d'écran | 🟡 | affiché ; la galerie « Add New Wallpaper » s'ouvre sans planter sur `boot-hw27` ; la Terre y est encore coupée et les fonds « iOS 27 » y sont noirs |
+| Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) |
 | Centre de contrôle | 🟡 | tous les boutons et le verre présents sur une capture de `boot-hw19` ; l'ouverture peut rester lente après une attente |
 | Shaders prêts d'avance | 🟡 | 1037 dans `boot-hw21` (641 dans `boot-hw10`) ; compilations restantes pas remesurées |
 
@@ -70,7 +70,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Wi-Fi : trouver et rejoindre un réseau | 🟡 | la fenêtre du mot de passe et la connexion sont rapides depuis `boot-hw13` ; pas de connexion automatique après un redémarrage |
+| Wi-Fi : trouver et rejoindre un réseau | ✅ | se reconnecte tout seul au démarrage depuis `boot-hw27` : adresse reçue en 18 s, une fois sur une |
 | Wi-Fi : internet | ✅ | 24 Mo reçus et l'heure réglée par le réseau, d'après le journal |
 | Wi-Fi : tenue et débit | 🟡 | des paquets perdus à l'envoi pendant un gros téléchargement |
 | Wi-Fi : réseaux WPA3 seulement | ⬜ | refusés |
@@ -111,7 +111,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Rotation de l'écran | ⬜ | demande l'accéléromètre |
 | Capteur de proximité | ⬜ | |
 | Empreinte digitale | ⬜ | |
-| USB : console de diagnostic | 🟡 | se bloquait, correction dans `boot-hw6` ; revenu après 60 s sur `boot-hw21` |
+| USB : console de diagnostic | 🟡 | revenue seule après 30 s sur `boot-hw27`, sans rebrancher ; muette à 16 h 17 sur `boot-hw26`, cause inconnue |
 | USB : fichiers depuis un ordinateur | ⬜ | |
 | Carte SD | ⬜ | |
 
@@ -119,8 +119,10 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 
 | Fonction | État | Détail |
 |---|---|---|
-| Réglages | 🔄 | se fige à l'ouverture de la page Wi-Fi ; des icônes restent blanches, cause inconnue, on regarde |
-| Fichiers | 🔄 | pas de « Sur mon iPhone », Récents vide, 54 % d'un cœur ouvert ; voir « Fichiers et téléchargements » |
+| Réglages | 🟡 | des icônes sans symbole, voir « Icônes » ; la page Wi-Fi se figeait, pas revérifiée |
+| Fichiers | 🔄 | plante sur Parcourir ; voir « Fichiers et téléchargements » |
+| Installer une app (`.ipa`) | ✅ | depuis le Mac, par USB, avec l'installateur d'iOS ; app d'essai installée et ouverte sur `boot-hw27` ; pas les apps de l'App Store, chiffrées |
+| Traits sur les emojis et le chronomètre | ✅ | disparus depuis `boot-hw23` (vu par le propriétaire) |
 | Photos | 🔄 | se ferme dès l'ouverture |
 | News | 🟡 | présente, mais cachée hors États-Unis, Royaume-Uni, Australie et Canada (très probable) |
 | Safari | 🟡 | Google s'affiche ; un téléchargement va à 100 % mais le fichier n'est pas enregistré |

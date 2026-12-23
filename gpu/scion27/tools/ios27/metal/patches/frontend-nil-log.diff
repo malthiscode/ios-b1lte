@@ -62,6 +62,7 @@
 + if(!rowBytes)return nilSurface(surface,plane,__LINE__);
   NmbSurfacePlane sp={};
   sp.offset=offset;sp.bytes_per_row=rowBytes;sp.planar=planeCount>0;
+  sp.pixel_format=(uint32_t)IOSurfaceGetPixelFormat(surface); // one plane too: BGR10_XR over a 'BGRA' surface is written as BGRA
   char matrixBuf[64]={};
   if(planeCount==2) {
    void *chromaBase=IOSurfaceGetBaseAddressOfPlane(surface,1);
@@ -72,7 +73,6 @@
 -  if(rawChroma>=allocation || !chromaRow)return nil;
 +  if(rawChroma>=allocation || !chromaRow)return nilSurface(surface,plane,__LINE__);
    sp.has_ycbcr=true;
-   sp.pixel_format=(uint32_t)IOSurfaceGetPixelFormat(surface);
    sp.plane=(uint64_t)plane;
 @@ -2920,7 +2926,7 @@
     CFRelease(mv);

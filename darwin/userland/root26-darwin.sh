@@ -225,10 +225,27 @@ d.update(SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=99, ForceNoBud
 plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
 PY
 fi
+# launchd's list of disabled services, at every boot: the three misd sets itself, and spaceattributiond, which ends at
+# once ("Space Attribution Framework is NOT supported") on a volume without VOL_CAP_FMT_CLONE_MAPPING, as our APFS
+# truthfully says it is, and is started again every 10 s for the message still waiting
+# shortcut: replaces what iOS wrote there since the last boot, take it out once fs/apfs has clone mapping
+mkdir -p "$T/var/db/com.apple.xpc.launchd"
+cat > "$T/var/db/com.apple.xpc.launchd/disabled.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.bootpd</key><true/>
+	<key>com.apple.dhcp6d</key><true/>
+	<key>com.apple.ftp-proxy-embedded</key><false/>
+	<key>com.apple.spaceattributiond</key><true/>
+</dict>
+</plist>
+PLIST
 printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\t501\t/private/var/mobile/Library/Preferences/ByHost\n' >> "$T/etc/var.skel"
 (cd "$T/var" && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 	case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
-	case $f in */com.apple.purplebuddy.plist) kind=F ;; *) kind=f ;; esac
+	case $f in */com.apple.purplebuddy.plist | */com.apple.xpc.launchd/disabled.plist) kind=F ;; *) kind=f ;; esac
 	printf '%s\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $kind $owner $owner "$f" "$f"
 done >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"

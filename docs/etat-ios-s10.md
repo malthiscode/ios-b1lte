@@ -1,6 +1,6 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 22 décembre 2026, 21 h 10. Image sur le téléphone : `boot-hw16`.
+Mis à jour le 23 décembre 2026, 9 h 45. Image sur le téléphone : `boot-hw18`.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -21,13 +21,14 @@ Tout le travail porte sur **le pilote GPU natif** : le fond d'écran, l'horloge,
 | PanVK et choix au démarrage | ⏸️ | Volume bas au démarrage choisit PanVK. Il garde le GPU depuis `boot-hw15`, affiche fond d'écran et icônes, mais il est lent, l'horloge est brouillée et les widgets sont vides | plus de corrections : il sert de modèle pour le pilote natif |
 | Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
 | Fond d'écran, widgets | 🔄 | affichés par le pilote natif depuis `boot-hw16`. Le fond d'écran arrive environ 4 minutes après le démarrage ; des petits traits apparaissent parfois dans les images | supprimer le retard et les traits ; aperçus de Maps |
-| Horloge de l'écran de verrouillage | 🔄 | affichée par le pilote natif depuis `boot-hw16`, mais avec des bords abîmés, comme avec PanVK | retrouver le rendu net de l'ancien noyau |
-| Fluidité et stockage permanent | 🔄 | défilement bien plus fluide (avis du propriétaire) ; restent des à-coups à l'ouverture des apps et un blocage au verrouillage | mesurer, corriger ; installer le stockage, puis le vérifier sur deux démarrages |
+| Horloge de l'écran de verrouillage | 🔄 | bien dessinée au premier affichage, abîmée dès qu'un chiffre change (vu par le propriétaire) | trouver ce qui reste de l'ancien chiffre |
+| Fluidité | 🔄 | 50 à 58 images par seconde vues sur quelques mouvements de `boot-hw18` ; restent des blocages. Deux causes : des tâches ratées du GPU (30 dans la capture du 23 au matin) et des shaders manquants | nouveau pilote, puis mesurer contre `boot-hw16` |
+| Capture d'écran d'iOS | ⬜ | Power + Volume haut arrivent au noyau, aucune photo trouvée | voir ce qu'iOS en fait |
 | Photos | 🟡 | s'ouvre sur `boot-hw16` (vu par le propriétaire), après s'être fermée au premier essai du même démarrage | vérifier qu'elle s'ouvre dès le premier essai après un redémarrage |
-| Icônes | 🔄 | dessinées sans GPU : c'est ce qui occupe le plus les processeurs depuis le démarrage. Un shader est encore refusé ; il en manque dans Réglages | réparer ce shader, puis les confier au GPU |
+| Icônes | 🔄 | dessinées sans GPU, encore 65 % d'un cœur au deuxième démarrage. Sur le GPU, leur programme dépassait sa limite de mémoire. Le shader refusé est corrigé dans le code | essayer avec le nouveau pilote ; voir pourquoi elles sont refaites |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
-| Shaders | 🔄 | six gros shaders mettaient 24 à 50 secondes chacun à se préparer sur le téléphone ; récupérés | les mettre dans l'image ou le stockage permanent ; finir les refus |
+| Shaders | 🔄 | les gros sont dans le stockage permanent ; un fichier de shaders ajoutable par USB est écrit | refaire tous les shaders avec le nouveau compilateur ; finir les refus |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
@@ -42,7 +43,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Processeur | 🟡 | 6 cœurs sur 8 : les 4 rapides et 2 des 4 économes ; la fréquence des 2 plus rapides est gérée depuis `boot-hw7`, gain pas mesuré |
 | Fréquences et limite de chaleur | ✅ | le processeur ralentit à partir de 83 °C |
 | Horloge interne | ✅ | iOS la lit à 24 MHz depuis `boot-hw9` ; avant, des attentes ne duraient rien |
-| Garder ses données après un redémarrage | 🔄 | réglages, photos, icônes et shaders sont encore en mémoire vive, donc perdus |
+| Garder ses données après un redémarrage | ✅ | stockage permanent de 64 Go depuis `boot-hw18` : un fichier témoin et les shaders retrouvés après redémarrage |
 | Vraie veille écran éteint | ⬜ | |
 | Batterie : niveau affiché | ✅ | la température n'est pas lue |
 | Heure juste sans internet | ✅ | lue sur l'horloge du téléphone |
@@ -58,7 +59,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Luminosité automatique | ⬜ | demande le capteur de lumière |
 | Interface dessinée par le GPU | 🟡 | animations plus fluides depuis `boot-hw9` ; saccades quand un shader se compile, éléments parfois absents |
 | Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
-| Fond d'écran | 🟡 | apparaît plusieurs minutes après le démarrage |
+| Fond d'écran | 🟡 | affiché 3 min 15 s après le redémarrage au plus tard, sur le stockage permanent |
 | Horloge de l'écran de verrouillage | 🟡 | une version simple s'affiche au démarrage, puis disparaît |
 | Centre de contrôle | 🟡 | les petits boutons ronds sous luminosité et volume sont vides, sauf à certains démarrages |
 | Shaders prêts d'avance | 🟡 | 641 dans `boot-hw10` ; 63 compilations encore relevées dans `boot-hw9` |

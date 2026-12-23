@@ -30,7 +30,7 @@ Tout le travail porte sur **le pilote GPU natif** (fond d'écran, horloge, widge
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
 | Shaders | 🔄 | paquet frais de 1037 entrées dans `boot-hw21`, lu par le pilote ; dégradés refusés corrigés : compilation vérifiée sur le Mac, image pas encore confirmée sur le téléphone ; nombre encore préparés sur le téléphone pas remesuré | confirmer l'image des dégradés ; remesurer les compilations |
-| Fichiers et téléchargements | 🟡 | « Parcourir » et « Sur mon iPhone » s'ouvrent sur `boot-hw31` : le noyau ne donnait pas la liste des attributs du disque système | essayer un téléchargement de Safari, puis le retrouver après un redémarrage |
+| Fichiers et téléchargements | 🟡 | « Parcourir » s'ouvre depuis `boot-hw31`, et une musique téléchargée dans Safari apparaît dans Fichiers sur `boot-hw32` (vu par le propriétaire) | trouver ce que Quick Look attend ; vérifier que le fichier reste après un redémarrage |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
@@ -120,12 +120,12 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Fonction | État | Détail |
 |---|---|---|
 | Réglages | 🟡 | icônes correctes depuis `boot-hw28` ; la page Wi-Fi se figeait, pas revérifiée |
-| Fichiers | 🟡 | s'ouvre, « Sur mon iPhone » présent et vide ; enregistrement pas encore essayé |
+| Fichiers | 🟡 | s'ouvre et montre les téléchargements ; l'aperçu (Quick Look) d'une musique met des dizaines de secondes |
 | Installer une app (`.ipa`) | ✅ | depuis le Mac, par USB, avec l'installateur d'iOS ; app d'essai installée et ouverte sur `boot-hw27` ; pas les apps de l'App Store, chiffrées |
 | Traits sur les emojis et le chronomètre | ✅ | disparus depuis `boot-hw23` (vu par le propriétaire) |
 | Photos | 🔄 | se ferme dès l'ouverture |
 | News | 🟡 | présente, mais cachée hors États-Unis, Royaume-Uni, Australie et Canada (très probable) |
-| Safari | 🟡 | Google s'affiche ; un téléchargement va à 100 % mais le fichier n'est pas enregistré |
+| Safari | 🟡 | Google s'affiche ; les téléchargements s'enregistrent dans Fichiers depuis `boot-hw32` |
 | Safari : petits dessins d'une page | 🔄 | loupe et micro de Google parfois traversés de fines lignes horizontales ; nouveau, cause inconnue, on ne sait pas si le GPU ou le processeur les dessine |
 | Safari dessiné par le GPU | ✅ | vu dans le journal du 22 décembre |
 | Météo, Bourse | 🟡 | s'ouvrent, contenu pas vérifié |

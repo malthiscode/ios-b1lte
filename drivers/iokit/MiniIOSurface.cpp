@@ -793,6 +793,21 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
 	}
 	/*
+	 * Core Image asks for rows on 32 bytes. This GPU takes a linear image's rows on 64 only, which our Metal says, and
+	 * Core Image then has no texture of its own surface and says nothing (PosterBoard's end in MPSImageStatisticsMean,
+	 * at Add New Wallpaper). Rounded up where the memory is ours and no size was worked out from the rows asked for.
+	 */
+	if (wrapped == NULL && planeCount == 0 && bpr % MINISURF_ROW_ALIGN != 0 && props->getObject("IOSurfaceAllocSize") == NULL) {
+		static uint32_t said;
+		uint32_t asked = bpr;
+
+		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
+		if (said < 8) {
+			said++;
+			IOLog("MiniIOSurface: %ux%u of %u bytes a pixel: rows of %u bytes asked for, %u given\n", width, height, bpe, asked, bpr);
+		}
+	}
+	/*
 	 * A surface around its maker's memory gets a copy of that memory (`snapshot`, below) with four
 	 * rows to spare after it, and the GPU's side sizes its own copy of one the same way (BoardGPU.cpp
 	 * clientSurfaceBuffer): rows of the maker's bytesPerRow, which nothing above ties to the memory

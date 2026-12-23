@@ -660,6 +660,30 @@ test_vertex_constants(void)
    mmd_device_release(dev);
 }
 
+/* A kernel that indexes a `constant` pointer by its thread, with more bound than a uniform buffer holds (QuartzCore's:
+ * 87 KB): read as a `device` one, whole; the constant buffer beside it, read at a fixed offset, stays a uniform one. */
+static void
+test_kernel_constants(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_fake_gpu_new();
+   struct mm_device *md = mm_device_new(&f->gpu);
+   NmbLibrary *l = mmd_library_new(dev, mm_kconst_cs_bc, mm_kconst_cs_bc_size, true);
+   NmbFunction *fn = l ? mmd_function_new(l, "mm_kconst_cs") : NULL;
+   struct mm_kernel k = {0};
+   const bool ok = fn && mm_compile_air_kernel(md, mm_function_air(fn), &k);
+   CHECK(ok && k.device_buffers == 0x5 && !(k.cs.info.ubo_mask & 0x1) && (k.cs.info.ubo_mask & 0x2),
+         "mm_kconst_cs: buffers 0 and 2 by their addresses, 1 a uniform buffer, the driver's table after it (buffers 0x%x, ubo mask 0x%x): %s",
+         k.device_buffers, k.cs.info.ubo_mask, mmd_last_error());
+   mmd_function_release(fn);
+   mmd_library_release(l);
+   mm_device_destroy(md);
+   mm_fake_gpu_destroy(f);
+   mmd_device_release(dev);
+}
+
 static void
 test_blend_shaders(void)
 {
@@ -1361,6 +1385,7 @@ mm_test_n5(void)
    test_vertex_formats();
    test_device_buffers();
    test_vertex_constants();
+   test_kernel_constants();
    test_blend_shaders();
    test_n5_calls();
    test_fold_through_scratch();

@@ -44,7 +44,7 @@
 #include "util/u_dynarray.h"
 
 /* Bump when what a cache entry holds, or how a binary is made from AIR, changes (a new Mesa pin or patch too). */
-#define MM_CACHE_VERSION 10 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
+#define MM_CACHE_VERSION 11 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
                             * 4: a fragment function's key holds its targets' formats (framebuffer fetch);
                             * 5: noperspective from the linked fragment function; 6: render functions' device
                             * buffers (the trailer's table and buffer words); 7: fragment functions reserve FAU
@@ -354,10 +354,11 @@ mm_nir_dev_extents(nir_shader *nir, struct mm_dev_ext *ext)
  * draw shades synced (mm_nir_dev_extents). Bit n of the result: buffer n has no air.buffer_size, a load at
  * k x vertex_id + c, or at an offset bounded past 64 KiB (a ushort [[vertex_id]]: MercuryPoster's
  * space::rasterizeMeshVertex), and none at an unbounded offset.
- * shortcut: a constant buffer indexed otherwise (by instance, by a value read) still ends at 64 KiB; do the same for
- * it once one is seen larger (its extent is unknown: the whole buffer would be synced before each submit). */
+ * A kernel's (KERNEL) whatever the index: QuartzCore's have 87 KB bound, and a dispatch has no vertex range to sync.
+ * shortcut: a draw's constant buffer indexed otherwise (by instance, by a value read) still ends at 64 KiB; do the same
+ * for it once one is seen larger (its extent is unknown: the whole buffer would be synced before each submit). */
 static uint32_t
-mm_nir_vertex_constants(nir_shader *nir, uint32_t unsized)
+mm_nir_vertex_constants(nir_shader *nir, uint32_t unsized, bool kernel)
 {
    uint32_t by_vertex = 0, other = 0;
    struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
@@ -385,7 +386,7 @@ mm_nir_vertex_constants(nir_shader *nir, uint32_t unsized)
       }
    }
    _mesa_hash_table_destroy(ht, NULL);
-   return by_vertex & ~other & unsized;
+   return (kernel ? by_vertex | other : by_vertex & ~other) & unsized;
 }
 
 static bool
@@ -1813,7 +1814,7 @@ mm_compile_air_ms(struct mm_device *dev, const struct mm_air_function *fn, const
       if (stage == MESA_SHADER_VERTEX) {
          uint32_t sizes[MM_MAX_BUFFERS], unsized;
          mm_air_constant_sizes_raw(fn, sizes, &unsized);
-         uint32_t by_vertex = mm_nir_vertex_constants(nir, unsized);
+         uint32_t by_vertex = mm_nir_vertex_constants(nir, unsized, false);
          if (by_vertex)
             NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_constants, nir_metadata_control_flow, &by_vertex);
       }
@@ -2084,6 +2085,11 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
       nir->info.workgroup_size_variable = true;
       nir->info.shared_size = info.threadgroup_bytes;
       air_lower_panfrost_nir(nir);
+      uint32_t sizes[MM_MAX_BUFFERS], unsized;
+      mm_air_constant_sizes_raw(fn, sizes, &unsized);
+      uint32_t indexed = mm_nir_vertex_constants(nir, unsized, true);
+      if (indexed)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vertex_constants, nir_metadata_control_flow, &indexed);
       const int const_ubo = air_lower_constant_data_to_ubo(nir, &info);
       struct mm_kernel_lower kl = {.table = (int)nir->info.num_ubos};
       NIR_PASS(_, nir, nir_lower_ssbo, NULL);
@@ -2151,6 +2157,8 @@ compiled:;
    out->tg_arg_base = trailer[4];
    out->texture_sizes = trailer[5];
    mm_air_constant_sizes(fn, out->cs.ubo_read);
+   for (unsigned i = 0; i < MM_MAX_BUFFERS; i++) /* what could reach further is a `device` buffer by now */
+      out->cs.ubo_read[i] = out->cs.ubo_read[i] ? out->cs.ubo_read[i] : 4096 * 16;
    const uint32_t code_size = binary.size - tail - csize;
    out->cs.const_ubo = csize ? cubo : -1;
    out->cs.table_ubo = -1; /* the kernel's own (out->table_ubo) is filled at dispatch */

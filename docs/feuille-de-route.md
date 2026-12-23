@@ -21,6 +21,18 @@ Les durées sont des estimations, à revoir à chaque mesure.
 | 9 | Modem | SIM, données mobiles, appels, SMS | le plus gros, le moins documenté | plusieurs semaines |
 | — | Applications | Météo, App Store, Bourse, téléchargements Safari, captures d'écran | au fil de l'eau, entre deux chantiers | — |
 
+## Pilote GPU natif : complet et rapide (depuis le 23 décembre 2026)
+
+But : 60 images par seconde avec de la marge, et un rendu fidèle. Mesuré au départ sur `boot-hw18`, juste après un
+démarrage : GPU occupé 24 à 43 % du temps, 28 à 56 images par seconde, 5,7 à 11 ms par image dans le pilote d'affichage.
+
+- [ ] Rendu juste d'abord : tâches ratées du GPU, horloge, traits des widgets.
+- [ ] Tout ce que le pilote annonce à Metal est fait et testé, ou n'est plus annoncé (4 échantillons, passes sans couleur...).
+- [ ] Shaders : tous ceux connus préparés d'avance ; code plus court pour les plus coûteux.
+- [ ] Liquid Glass : moins de passes et de copies, image identique.
+- [ ] Noyau et processeur : chemin d'affichage, envois groupés au GPU, attentes par interruption.
+- [ ] Icônes dessinées par le GPU, sans dépasser la limite de mémoire.
+
 ## 1. GPU : vitesse et mémoire (en cours : 0503)
 
 - [ ] Lire la vraie fréquence du G76 (compteur de cycles du GPU, registres CMU du 9820 à 0x18400000).

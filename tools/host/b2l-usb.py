@@ -25,9 +25,8 @@ been plugged in again. Everything below is a console line to the kernel; the ans
     apps                          every installed app: ID | name | path | type
     launch BUNDLE_ID [--log S]    open an app (then its log and the rest for S seconds)
     open URL [--log S]            open a URL (settings: App-prefs:root=General, web: https://..., b2ldiag://all)
-    install APP.ipa|APP.app [--launch] [--no-respring]   sideload: copied to /Applications (CRC checked), LaunchServices
-                                  rebuilt, SpringBoard restarted (a few seconds of spinner: without it the icon does not
-                                  show and the others turn grey for a while, B1L-0379)
+    install APP.ipa [--launch]    given to iOS's own installer (tools/host/appinst, in the boot image): a user app, kept
+                                  across restarts; for apps we build (ad-hoc signed)
     uninstall NAME.app [--no-respring]   moved to /private/var/b2l-sideload/removed/, LaunchServices rebuilt
     lsreset [sb]                  LaunchServices rebuilt from /Applications (lsd restarted; "sb": SpringBoard too)
     uiperf [SECONDS] [--sc]       B2L Diag's UI perf (b2ldiag://uiperf) with real finger swipes in its "doigt" phase;
@@ -207,67 +206,43 @@ def sb(p, request, seconds=15):
     return out
 
 
-def install(p, src, launch, respring):
-    if src.endswith('.ipa'):
-        z = zipfile.ZipFile(src)
-        names = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/', n)]
-        if not names:
-            sys.exit('no Payload/NAME.app in the .ipa')
-        app = names[0].split('/')[1]
-        files = []
-        for n in names:
-            info = z.getinfo(n)
-            rel = n[len(f'Payload/{app}/'):]
-            if n.endswith('/'):
-                files.append((rel.rstrip('/'), None, 0))
-            elif ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                print(f'skipped symlink {rel}')
-            else:
-                files.append((rel, z.read(n), (info.external_attr >> 16) & 0o777))
+INBOX = '/private/var/local/appinst'   # tools/host/appinst: /hakios/bin/appinst watch, from the boot image
+
+
+def install(p, src, launch):
+    """an .ipa given to iOS's own installer by appinst; the app lands in the data volume, as any user app"""
+    with zipfile.ZipFile(src) as z:
+        plists = [n for n in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', n)]
+        if len(plists) != 1:
+            sys.exit('no Payload/NAME.app/Info.plist in the .ipa')
+        ident = plistlib.loads(z.read(plists[0]))['CFBundleIdentifier']
+    if not remote_exists(p, INBOX):
+        sys.exit(f'{INBOX} is not on the phone: its boot image has no appinst (tools/host/appinst/build.sh)')
+    name = re.sub(r'[^A-Za-z0-9._-]', '_', ident) + '.ipa'
+    data = open(src, 'rb').read()
+    print(f'{ident}: {len(data)} bytes')
+    push_bytes(p, data, f'{INBOX}/{name}', 0o600)
+    for l in p.lines(620):
+        m = re.search(rf'appinst: {re.escape(name)}: (.*)', l)
+        if m:
+            print(m[1])
+            if m[1].startswith('failed'):
+                sys.exit(1)
+            if m[1] == 'installed':
+                break
     else:
-        app = os.path.basename(src.rstrip('/'))
-        files = []
-        for root, dirs, fs in os.walk(src):
-            for d in dirs:
-                files.append((os.path.relpath(os.path.join(root, d), src), None, 0))
-            for f in fs:
-                full = os.path.join(root, f)
-                if os.path.islink(full):
-                    print(f'skipped symlink {full}')
-                    continue
-                files.append((os.path.relpath(full, src), open(full, 'rb').read(), os.stat(full).st_mode & 0o777))
-    info = plistlib.loads(dict((f[0], f[1]) for f in files if f[1] is not None)['Info.plist'])
-    ident, exe = info['CFBundleIdentifier'], info.get('CFBundleExecutable', '')
-    stamp = time.strftime('%Y%m%d-%H%M%S')
-    stage = f'/private/var/b2l-sideload/{stamp}'
-    final = f'/Applications/{app}'
-    print(f'{app}: {ident}, {sum(1 for f in files if f[1] is not None)} files, '
-          f'{sum(len(f[1]) for f in files if f[1] is not None)} bytes -> {final}')
-    for d in ('/private/var/b2l-sideload', stage, f'{stage}/{app}'):
-        console(p, f'mkdir {d}', r'usb: mkdir .*: (done|exists)', 15)
-    for rel, data, mode in sorted(files, key=lambda f: (f[1] is not None, f[0])):
-        path = f'{stage}/{app}/{rel}'
-        if data is None:
-            console(p, f'mkdir {path}', r'usb: mkdir .*: (done|exists)', 15)
-            continue
-        if rel == exe or data[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe') or mode & 0o111:
-            mode = 0o755
-        else:
-            mode = 0o644
-        if data:
-            push_bytes(p, data, path, mode)
-        print(f'  {rel} ({len(data)})')
-    if remote_exists(p, final):
-        console(p, f'mv {final} {stage}/old-{app}', r'usb: mv .*: (done|error)')
-        print(f'the previous {app} kept in {stage}/old-{app}')
-    m = console(p, f'mv {stage}/{app} {final}', r'usb: mv .*: (done|error)')
-    if m[1] != 'done':
-        sys.exit('the bundle could not be put in /Applications')
-    ls_rebuild(p, ident, True, respring)
+        sys.exit('no answer from appinst in 620 s')
     if launch:
-        for l in sb(p, f'launch {ident}'):
-            print(l)
-    print(f'installed {ident} at {final}')
+        ask_open(p, f'app:{ident}')
+
+
+def ask_open(p, text):
+    """a URL, or app:BUNDLE_ID, opened by appinst"""
+    push_bytes(p, text.encode(), f'{INBOX}/open.url', 0o600)
+    answer = p.wait(r'appinst: open: (done|failed)', 30)[1]
+    print(f'open {text}: {answer}')
+    if answer != 'done':
+        sys.exit(1)
 
 
 def ls_rebuild(p, ident, present, respring):
@@ -390,8 +365,11 @@ def main():
         for l in sb(p, 'apps', 30):
             print(l)
     elif mode in ('launch', 'open'):
-        for l in sb(p, f'{mode} {a[0]}'):
-            print(l)
+        if remote_exists(p, INBOX):
+            ask_open(p, a[0] if mode == 'open' else f'app:{a[0]}')
+        else:
+            for l in sb(p, f'{mode} {a[0]}'):
+                print(l)
         if '--log' in a:   # then the log for N seconds, the port kept open (an app started now logs here)
             for l in p.lines(float(a[a.index('--log') + 1])):
                 print(l, flush=True)
@@ -419,7 +397,7 @@ def main():
                     up, next_swipe = not up, time.time() + 0.6
         print(f'kept in {out}')
     elif mode == 'install':
-        install(p, a[0], '--launch' in a, '--no-respring' not in a)
+        install(p, a[0], '--launch' in a)
     elif mode == 'uninstall':
         app = a[0] if a[0].endswith('.app') else a[0] + '.app'
         final = f'/Applications/{app}'

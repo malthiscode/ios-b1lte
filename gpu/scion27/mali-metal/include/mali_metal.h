@@ -423,10 +423,12 @@ struct mm_pass_color {
    float clear[4];
 };
 
-/* Depth and stencil that live in the tile buffer only: Metal formats (0: none), cleared or undefined at the start of the
- * pass, never read from or written to memory. */
+/* Depth and stencil: Metal formats (0: none). Their images, planes of their own, are needed (and may be memoryless or
+ * NULL otherwise) where the pass loads or stores them; the rest lives in the tile buffer only. */
 struct mm_pass_zs {
    uint32_t depth_format, stencil_format;
+   struct mm_image *depth_image, *stencil_image;
+   bool load_depth, load_stencil, store_depth, store_stencil;
    bool clear_depth, clear_stencil;
    float depth;
    uint8_t stencil;

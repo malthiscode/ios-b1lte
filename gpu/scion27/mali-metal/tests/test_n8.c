@@ -605,6 +605,217 @@ n8_target_of(struct mm_fake_gpu *f, unsigned subs, struct MALI_RGB_RENDER_TARGET
    return fbd;
 }
 
+/* The depth and stencil target of the fragment job submitted SUBS-th, and its frame shaders' DRAWs */
+static bool
+n8_zs_of(struct mm_fake_gpu *f, unsigned subs, struct MALI_ZS_CRC_EXTENSION *zs, struct MALI_FRAMEBUFFER_PARAMETERS *fb)
+{
+   const void *job = f->nr_submits > subs
+                        ? n8_cpu(f, f->submits[subs % MM_FAKE_MAX_SUBMITS].frag_jc, pan_size(FRAGMENT_JOB)) : NULL;
+   if (!job)
+      return false;
+   pan_section_unpack(job, FRAGMENT_JOB, PAYLOAD, p);
+   const uint8_t *fbd = n8_cpu(f, p.framebuffer & ~63ull, pan_size(FRAMEBUFFER) + pan_size(ZS_CRC_EXTENSION));
+   if (!fbd)
+      return false;
+   pan_section_unpack(fbd, FRAMEBUFFER, PARAMETERS, params);
+   pan_cast_and_unpack(fbd + pan_size(FRAMEBUFFER), ZS_CRC_EXTENSION, ext);
+   *zs = ext;
+   *fb = params;
+   return params.has_zs_crc_extension;
+}
+
+/* where a texture descriptor's first surface is */
+static uint64_t
+n8_surface(struct mm_fake_gpu *f, const struct mali_texture_packed *t)
+{
+   pan_unpack(t, TEXTURE, d);
+   const struct mali_surface_with_stride_packed *s = n8_cpu(f, d.surfaces, pan_size(SURFACE_WITH_STRIDE));
+   if (!s)
+      return 0;
+   pan_unpack(s, SURFACE_WITH_STRIDE, u);
+   return u.pointer;
+}
+
+/* Depth and stencil with memory: stored by a pass that draws nothing, loaded by the next one, compared and read by a
+ * fragment function (a shadow map), copied, viewed. */
+static void
+test_depth_textures(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbQueue *q = mmd_queue_new(dev);
+   enum { S = 64 };
+   for (unsigned k = 0; k < 5; k++) {
+      static const struct {
+         uint64_t format, samples;
+         bool z, s;
+      } kinds[] = {{260, 1, true, true}, {252, 1, true, false}, {250, 1, true, false}, {253, 1, false, true},
+                   {260, 4, true, true}};
+      const uint64_t samples = kinds[k].samples;
+      struct NmbTextureDescriptor td = {.type = samples > 1 ? 4 : 2, .format = kinds[k].format, .width = S, .height = S,
+                                        .levels = 1, .samples = samples, .usage = 5, .options = 2 << 4 /* private */};
+      NmbTexture *t = mmd_texture_new(dev, &td);
+      struct NmbTextureDescriptor got = {0};
+      if (t)
+         mmd_texture_describe(t, &got);
+      CHECK(t && got.format == kinds[k].format, "a texture of format %u: %s", (unsigned)kinds[k].format,
+            mmd_last_error());
+      if (!t)
+         continue;
+      struct NmbRenderPassDescriptor pass = {.width = S, .height = S};
+      uint64_t z_at = 0, s_at = 0;
+      for (unsigned load = 0; load < 2; load++) { /* cleared and stored; then loaded, not stored */
+         const struct NmbPassAttachment a = {.texture = t, .load = load ? 1 : 2, .store = !load, .clear = {load ? 0 : 0.25}};
+         if (kinds[k].z)
+            pass.depth = a;
+         if (kinds[k].s) {
+            pass.stencil = a;
+            pass.stencil.clear[0] = 7;
+         }
+         NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+         const unsigned subs = f->nr_submits;
+         NmbEncoder *e = mmd_render_encoder_new(cb, &pass);
+         struct MALI_ZS_CRC_EXTENSION zs;
+         struct MALI_FRAMEBUFFER_PARAMETERS fb;
+         const bool ok = e && mmd_encoder_end(e) && mmd_command_buffer_commit(cb) &&
+                         mmd_command_buffer_wait(cb, 1000) == 0 && n8_zs_of(f, subs, &zs, &fb);
+         CHECK(ok, "format %u, %s: %s", (unsigned)kinds[k].format, load ? "loaded" : "stored", mmd_last_error());
+         if (ok && !load) {
+            z_at = kinds[k].z ? zs.zs.base : 0;
+            s_at = kinds[k].s ? zs.s.base : 0;
+            CHECK(fb.z_write_enable == kinds[k].z && fb.s_write_enable == kinds[k].s && !fb.frame_shader_dcds,
+                  "what it has is written, nothing loaded");
+            CHECK((!kinds[k].z || (fb.z_clear == 0.25f && zs.zs.clean_tile_write_enable &&
+                                   n8_cpu(f, z_at, S * S * samples * (kinds[k].format == 250 ? 2 : 4)))) &&
+                     (!kinds[k].s || (fb.s_clear == 7 && zs.s.clean_tile_write_enable && n8_cpu(f, s_at, S * S * samples))),
+                  "cleared, in every tile, into memory of its own");
+            CHECK(!kinds[k].z || !kinds[k].s || z_at + S * S * 4 * samples <= s_at || s_at + S * S * samples <= z_at,
+                  "the planes do not overlap");
+         } else if (ok) {
+            CHECK(!fb.z_write_enable && !fb.s_write_enable && fb.frame_shader_dcds &&
+                     fb.pre_frame_1 == MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS && !fb.pre_frame_0,
+                  "a depth and stencil frame shader, no colour one");
+            const void *dcds = n8_cpu(f, fb.frame_shader_dcds, 3 * pan_size(DRAW));
+            if (dcds) {
+               pan_cast_and_unpack((const char *)dcds + pan_size(DRAW), DRAW, d);
+               const unsigned n = kinds[k].z + kinds[k].s;
+               const struct mali_texture_packed *tex = n8_cpu(f, d.textures, n * pan_size(TEXTURE));
+               const struct mali_renderer_state_packed *rsd = n8_cpu(f, d.state, pan_size(RENDERER_STATE));
+               CHECK(tex && rsd, "its textures and state");
+               if (tex && rsd) {
+                  pan_unpack(rsd, RENDERER_STATE, r);
+                  CHECK(r.multisample_misc.depth_write_mask == kinds[k].z && r.stencil_mask_misc.stencil_enable == kinds[k].s,
+                        "it writes depth and stencil");
+                  CHECK((!kinds[k].z || n8_surface(f, &tex[0]) == z_at) && (!kinds[k].s || n8_surface(f, &tex[n - 1]) == s_at),
+                        "out of the memory the first pass wrote");
+               }
+            }
+         }
+         char *text = NULL;
+         CHECK(f->nr_submits > subs && mm_test_decode(f, f->submits[subs % MM_FAKE_MAX_SUBMITS].frag_jc, &text),
+               "pandecode:\n%s", text ? text : "");
+         free(text);
+         mmd_command_buffer_release(cb);
+      }
+      mmd_texture_release(t);
+   }
+
+   /* the shadow map: compared, sampled, its stencil through a view; copied with both planes */
+   struct NmbTextureDescriptor td = {.type = 2, .format = 260, .width = S, .height = S, .levels = 1, .samples = 1, .usage = 5};
+   NmbTexture *map = mmd_texture_new(dev, &td), *copy = mmd_texture_new(dev, &td);
+   NmbTexture *view = map ? mmd_texture_new_view(map, 261 /* X32_Stencil8 */, 2, (uint64_t[]){0, 1}, (uint64_t[]){0, 1}, true) : NULL;
+   CHECK(map && copy && view, "a view of the stencil: %s", mmd_last_error());
+   NmbLibrary *vl = mmd_library_new(dev, mm_vtex_vs_bc, mm_vtex_vs_bc_size, true);
+   NmbLibrary *fl = mmd_library_new(dev, mm_shadow_fs_bc, mm_shadow_fs_bc_size, true);
+   NmbFunction *vs = vl ? mmd_function_new(vl, "mm_vtex_vs") : NULL, *fs = fl ? mmd_function_new(fl, "mm_shadow_fs") : NULL;
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   rpd->vertex = vs;
+   rpd->fragment = fs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+   NmbRenderPipeline *rp = vs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
+   CHECK(rp, "mm_shadow_fs's pipeline: %s", mmd_last_error());
+   struct NmbTextureDescriptor ttd = {.type = 2, .format = 80, .width = S, .height = S, .levels = 1, .samples = 1};
+   NmbTexture *target = mmd_texture_new(dev, &ttd);
+   if (rp && view && copy) {
+      struct NmbRenderPassDescriptor pass = {.width = S, .height = S};
+      pass.colors[0] = (struct NmbPassAttachment){.texture = target, .load = 2, .store = 1};
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      NmbEncoder *e = mmd_render_encoder_new(cb, &pass);
+      const unsigned subs = f->nr_submits;
+      const bool ok = e && mmd_render_set_pipeline(e, rp) && mmd_encoder_set_texture(e, 2, map, 0) &&
+                      mmd_encoder_set_texture(e, 2, view, 1) && mmd_render_draw(e, 4, 0, 4, 1, 0) && mmd_encoder_end(e) &&
+                      mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0;
+      struct n8_jobs j;
+      const bool jobs = ok && n8_jobs(f, subs, &j);
+      CHECK(jobs, "a draw that reads depth and stencil: %s", mmd_last_error());
+      uint64_t planes[2] = {0};
+      if (jobs) {
+         pan_section_unpack(j.tiler, TILER_JOB, DRAW, dd);
+         const struct mali_texture_packed *tex = n8_cpu(f, dd.textures, 2 * pan_size(TEXTURE));
+         const struct mali_sampler_packed *smp = n8_cpu(f, dd.samplers, 2 * pan_size(SAMPLER));
+         CHECK(tex && smp, "its textures and samplers");
+         if (tex && smp) {
+            planes[0] = n8_surface(f, &tex[0]);
+            planes[1] = n8_surface(f, &tex[1]);
+            pan_unpack(&smp[0], SAMPLER, s0);
+            pan_unpack(&smp[1], SAMPLER, s1);
+            /* Mali compares the texel with the reference, Metal the reference with the texel: less is greater */
+            CHECK(s0.compare_function == MALI_FUNC_GREATER || s1.compare_function == MALI_FUNC_GREATER,
+                  "the comparison, turned round (%u, %u)", s0.compare_function, s1.compare_function);
+         }
+      }
+      mmd_command_buffer_release(cb);
+      uint8_t *z = (uint8_t *)n8_cpu(f, planes[0], S * S * 4), *s = (uint8_t *)n8_cpu(f, planes[1], S * S);
+      CHECK(z && s && planes[0] != planes[1], "two planes");
+      if (z && s) {
+         memset(z, 0x3e, S * S * 4);
+         memset(s, 9, S * S);
+         cb = mmd_command_buffer_new(q);
+         e = mmd_blit_encoder_new(cb);
+         const uint64_t o[3] = {0, 0, 0}, size[3] = {S, S, 1}, corner[6] = {S - 1, S - 1, 0, 1, 1, 1};
+         CHECK(e && mmd_blit_copy_texture(e, map, 0, 0, o, size, copy, 0, 0, o) && mmd_encoder_end(e) &&
+                  mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0,
+               "a copy: %s", mmd_last_error());
+         mmd_command_buffer_release(cb);
+         NmbTexture *cz = mmd_texture_new_view(copy, 252, 2, (uint64_t[]){0, 1}, (uint64_t[]){0, 1}, true);
+         uint8_t px[4] = {0};
+         CHECK(cz && mmd_texture_get_bytes(cz, px, 4, 0, 4, corner, 0, 0) && px[3] == 0x3e, "the depth copied: %s",
+               mmd_last_error());
+         mmd_texture_release(cz);
+         CHECK(!mmd_texture_get_bytes(copy, px, 4, 0, 4, corner, 0, 0), "twin: the bytes of both at once: refused");
+      }
+   }
+   /* what has no memory is not loaded, stored or read */
+   td.options = 3 << 4;
+   NmbTexture *tile = mmd_texture_new(dev, &td);
+   struct NmbRenderPassDescriptor pass = {.width = S, .height = S};
+   pass.depth = (struct NmbPassAttachment){.texture = tile, .load = 1};
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   CHECK(tile && !mmd_render_encoder_new(cb, &pass) && strstr(mmd_last_error(), "memoryless"),
+         "twin: a memoryless depth loaded: %s", mmd_last_error());
+   pass.depth.load = 2;
+   pass.depth.store = 2;
+   pass.depth.texture = map;
+   CHECK(!mmd_render_encoder_new(cb, &pass) && strstr(mmd_last_error(), "not resolved"), "twin: a depth resolve: %s",
+         mmd_last_error());
+   mmd_command_buffer_release(cb);
+   free(rpd);
+   mmd_render_pipeline_release(rp);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mmd_library_release(vl);
+   mmd_library_release(fl);
+   mmd_texture_release(target);
+   mmd_texture_release(tile);
+   mmd_texture_release(view);
+   mmd_texture_release(copy);
+   mmd_texture_release(map);
+   mmd_queue_release(q);
+   mmd_device_release(dev);
+}
+
 /* Arrays, cubes and cube arrays (Maps' VectorKit aborts without its 8x8 RGBA8 cube: "VectorKit received null texture
  * from Metal"): every slice of every level its own memory, by the CPU, a blit, a view, a render pass and the
  * descriptor the GPU samples through. */
@@ -1192,6 +1403,7 @@ mm_test_n8(void)
    test_instanced();
    test_texture_3d();
    test_texture_layers();
+   test_depth_textures();
    test_held_xr();
    test_private_formats();
    test_pipeline_formats();

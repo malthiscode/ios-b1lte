@@ -13,7 +13,7 @@ nothing. "Phone" means seen on the Galaxy S10+. Everything refused has a log lin
 | Resolve; store and resolve | averaged by the GPU, formats it can average; the second takes a pass more | test_encoder, test_objects | resolve only |
 | Alpha to coverage, alpha to one | several samples only; alpha to one not with a blend shader | test_encoder | no |
 | Blending | all of Metal's factors and operations | test_encoder | yes |
-| Depth, stencil | in the tile buffer only: cleared or don't care, never stored | test_encoder, test_m3 | yes |
+| Depth, stencil | Depth16Unorm, Depth32Float, Stencil8 and both; cleared, loaded, stored, sampled, compared, copied, viewed (X32_Stencil8) | test_n8, test_encoder, test_m3 | in the tile buffer only |
 | Depth bias, visibility results | counting: every sample | test_m3 | no |
 | Pipelines without a fragment function | | test_m3 | no |
 | Textures | 1D, 2D, arrays (2048), cubes and their arrays, 3D (2048 a side), 16384 a side, levels, views, swizzle | test_n8, test_n71 | yes |
@@ -34,7 +34,7 @@ them (Core Image needs Apple2; QuartzCore splits its frames without Apple3). Wha
 
 | Metal | What happens | Who asks here |
 |---|---|---|
-| Depth or stencil loaded, stored or read by a shader | pass or binding refused | nobody seen; shadow maps in 3D apps will |
+| Depth or stencil resolved; Depth32Float_Stencil8 to or from a buffer | pass or copy refused | nobody seen |
 | Argument buffers (tier 1 is Metal's least answer) | no encoder is made, logged; a function that reads one is refused | 4 functions of ClothPhysics, Vista and Metal's debug tools |
 | Indirect draws and dispatches | the call is logged as missing and skipped: **the draw is lost** | nobody seen |
 | Per-instance vertex attributes, more than 8 attributes or 4 vertex buffers | refused | nobody seen |

@@ -1656,7 +1656,7 @@ test_samples(void)
       {"resolved", {.image = tile, .resolve = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_RESOLVE}, {0}, MALI_MSAA_AVERAGE,
        x.target.gpu, 2},
       {"with depth and stencil", {.image = tile, .resolve = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_RESOLVE},
-       {260, 260, true, true, 1, 0}, MALI_MSAA_AVERAGE, x.target.gpu, 2},
+       {.depth_format = 260, .stencil_format = 260, .clear_depth = true, .clear_stencil = true, .depth = 1}, MALI_MSAA_AVERAGE, x.target.gpu, 2},
       {"stored", {.image = kept, .load = MM_LOAD_CLEAR, .store = MM_STORE_STORE}, {0}, MALI_MSAA_LAYERED, bo.gpu, 2},
       {"loaded, resolved, nothing drawn on it", {.image = kept, .resolve = x.rt, .load = MM_LOAD_LOAD, .store = MM_STORE_RESOLVE},
        {0}, MALI_MSAA_AVERAGE, x.target.gpu, 0},

@@ -1386,6 +1386,10 @@ mm_image_create(struct mm_device *dev, uint64_t mtl_format, enum mali_texture_di
       .nr_samples = samples,
       .astc.hdr = util_format_is_astc_hdr(format), /* as PanVK's image view sets it */
    };
+   if (util_format_is_depth_or_stencil(format)) { /* the value in red, as PanVK's views */
+      img->view.swizzle[1] = img->view.swizzle[2] = PIPE_SWIZZLE_0;
+      img->view.swizzle[3] = PIPE_SWIZZLE_1;
+   }
    if (!mm_image_emit(img)) {
       free(img);
       return NULL;
@@ -2491,6 +2495,9 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
    for (unsigned rt = 0; rt < MM_MAX_COLORS && !w0; rt++)
       if (desc->colors[rt].image)
          mm_image_level(desc->colors[rt].image, 0, &w0, &h0, NULL, NULL);
+   const struct mm_pass_zs *zs = &desc->zs;
+   if (!w0 && (zs->depth_image || zs->stencil_image))
+      mm_image_level(zs->depth_image ? zs->depth_image : zs->stencil_image, 0, &w0, &h0, NULL, NULL);
    const unsigned samples = desc->samples > 1 ? desc->samples : 1;
    if (samples != 1 && samples != 4) {
       mm_set_error("mali-metal: not supported: a render pass of %u samples (1 or 4)", samples);
@@ -2547,6 +2554,26 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
       rt_count = rt + 1;
    }
 
+   const enum pipe_format z_format = zs->depth_format == 250 /* MTLPixelFormatDepth16Unorm */ ? PIPE_FORMAT_Z16_UNORM
+                                     : zs->depth_format ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_NONE;
+   const enum pipe_format s_format = zs->stencil_format ? PIPE_FORMAT_S8_UINT : PIPE_FORMAT_NONE;
+   for (unsigned i = 0; i < 2; i++) { /* depth and stencil with memory */
+      if (!(i ? zs->load_stencil || zs->store_stencil : zs->load_depth || zs->store_depth))
+         continue;
+      const struct mm_image *img = i ? zs->stencil_image : zs->depth_image;
+      uint32_t zw = 0, zh = 0;
+      if (img)
+         mm_image_level(img, 0, &zw, &zh, NULL, NULL);
+      if (!img || img->memoryless || zw < width || zh < height || img->view.format != (i ? s_format : z_format) ||
+          img->view.dim != MALI_TEXTURE_DIMENSION_2D || pan_image_view_get_nr_samples(&img->view) != samples) {
+         mm_set_error("mali-metal: a %ux%u pass of %u samples cannot load or store its %s in %s of %ux%u", width, height,
+                      samples, i ? "stencil" : "depth",
+                      !img ? "no image" : img->memoryless ? "a memoryless image" : util_format_short_name(img->view.format),
+                      zw, zh);
+         return NULL;
+      }
+   }
+
    struct mm_pass *pass = calloc(1, sizeof(*pass));
    if (!pass) {
       mm_set_error("mali-metal: out of memory");
@@ -2565,9 +2592,8 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
       .tiling_area_px = pan_fb_bbox_from_xywh(0, 0, width, height),
       .sample_count = samples,
       .rt_count = rt_count,
-      .z_format = desc->zs.depth_format == 250 /* MTLPixelFormatDepth16Unorm */ ? PIPE_FORMAT_Z16_UNORM
-                  : desc->zs.depth_format ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_NONE,
-      .s_format = desc->zs.stencil_format ? PIPE_FORMAT_S8_UINT : PIPE_FORMAT_NONE,
+      .z_format = z_format,
+      .s_format = s_format,
       .tile_rt_budget_B = pan_query_optimal_tib_size(PAN_ARCH, dev->model),
       .tile_z_budget_B = pan_query_optimal_z_tib_size(PAN_ARCH, dev->model),
    };
@@ -2609,13 +2635,27 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
       if (c->load == MM_LOAD_LOAD || c->store == MM_STORE_STORE)
          mm_pass_use_image(pass, c->image, c->store == MM_STORE_STORE, MM_USE_TARGET, rt);
    }
-   if (desc->zs.depth_format && desc->zs.clear_depth) {
-      pass->load.z.in_bounds_load = pass->load.z.border_load = PAN_FB_LOAD_CLEAR;
-      pass->load.z.clear.depth = desc->zs.depth;
-   }
-   if (desc->zs.stencil_format && desc->zs.clear_stencil) {
-      pass->load.s.in_bounds_load = pass->load.s.border_load = PAN_FB_LOAD_CLEAR;
-      pass->load.s.clear.stencil = desc->zs.stencil;
+   for (unsigned i = 0; i < 2; i++) {
+      if (!(i ? zs->stencil_format : zs->depth_format))
+         continue;
+      const struct mm_image *img = i ? zs->stencil_image : zs->depth_image;
+      struct pan_fb_load_target *load = i ? &pass->load.s : &pass->load.z;
+      const bool loads = i ? zs->load_stencil : zs->load_depth, stores = i ? zs->store_stencil : zs->store_depth;
+      if (loads) {
+         *load = pan_fb_load_iview(&img->view);
+         *(i ? &pass->load_s : &pass->load_z) = img;
+      } else if (i ? zs->clear_stencil : zs->clear_depth) {
+         load->in_bounds_load = load->border_load = PAN_FB_LOAD_CLEAR;
+         load->always = stores; /* every tile written, drawn on or not, as a colour's */
+         if (i)
+            load->clear.stencil = zs->stencil;
+         else
+            load->clear.depth = zs->depth;
+      }
+      if (stores)
+         *(i ? &pass->store.s : &pass->store.zs) = pan_fb_store_iview(&img->view);
+      if (loads || stores)
+         mm_pass_use_image(pass, img, stores, MM_USE_TARGET, MM_MAX_COLORS + i);
    }
    GENX(pan_align_fb_tiling_area)(&pass->layout, &pass->store);
 

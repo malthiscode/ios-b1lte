@@ -2444,9 +2444,9 @@ test_iosurface_format_audit(void)
    CHECK(made == n && rendered == n - 2, "every format the bridge accepts over an IOSurface plane: %u of %u made, %u "
          "of %u rendered and stored:%s", made, n, rendered, n - 2, failed);
    /* the known gaps, refused by name (docs/ios27/NATIVE-METAL.md, N13 item 6), so that a change shows: the bfloat
-    * formats (the bridge holds them raw; no texture of them here), the depth formats over a surface plane, and the
+    * formats (the bridge holds them raw; no texture of them here), depth with stencil over a surface plane, and the
     * 4:2:2 one-plane GBGR422/BGRG422 (240, 241) over a '2vuy'/'yuvs' surface. Core Animation's logs show none. */
-   static const uint16_t gaps[] = {26, 66, 116, 250, 252, 260, 240, 241};
+   static const uint16_t gaps[] = {26, 66, 116, 260, 240, 241};
    unsigned named = 0;
    for (unsigned i = 0; sbuf && i < sizeof(gaps) / sizeof(gaps[0]); i++) {
       struct NmbTextureDescriptor gd = {.type = 2, .format = gaps[i], .width = 16, .height = 8, .levels = 1,

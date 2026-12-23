@@ -239,6 +239,7 @@ struct mm_pass {
    struct mm_dispatch_report dbg_dispatch[8];
    uint32_t hierarchy_mask;
    const struct mm_image *load_images[PAN_MAX_RTS]; /* MTLLoadActionLoad: the images the frame shader reads */
+   const struct mm_image *load_z, *load_s;          /* and the depth and stencil ones */
    struct mm_range *uses;                            /* what the pass reads and writes (mm_pass_uses): grown */
    unsigned nr_uses, cap_uses;
    bool uses_all;                                    /* out of memory for uses: every imported buffer is synced */

@@ -32,7 +32,8 @@ mm_pipe_format(uint64_t mtl_format)
    return (enum pipe_format)fi.pipe_format;
 }
 
-/* A Metal pixel format the encoder takes as a sampled texture: the formats above, and the 2D ASTC ones (Metal's 186-236:
+/* A Metal pixel format the encoder takes as a sampled texture: the formats above, depth and stencil in a plane of their
+ * own, and the 2D ASTC ones (Metal's 186-236:
  * LDR, sRGB and HDR, every block size) -- Bifrost v6 samples them as Mesa's pan_format v6 table says (ASTC 2D LDR or
  * HDR, the block size in the surface pointer's low bits, pan_texture's astc_compression_tag). Never a render target. */
 enum pipe_format
@@ -41,6 +42,8 @@ mm_texture_pipe_format(uint64_t mtl_format)
    const enum pipe_format pf = mm_pipe_format(mtl_format);
    if (pf != PIPE_FORMAT_NONE)
       return pf;
+   if (mtl_format == 250 || mtl_format == 252 || mtl_format == 253) /* Depth16Unorm, Depth32Float, Stencil8 */
+      return mtl_format == 250 ? PIPE_FORMAT_Z16_UNORM : mtl_format == 252 ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_S8_UINT;
    struct mmt_pixel_format_info fi;
    if (mtl_format > UINT32_MAX || !mmt_pixel_format((uint32_t)mtl_format, &fi) || !fi.supported || !fi.texturable ||
        fi.planes != 1 || fi.depth_stencil || fi.held_as_rgba16f)
@@ -56,7 +59,7 @@ mm_texture_pipe_format(uint64_t mtl_format)
 bool
 mm_image_compressed_format(uint64_t mtl_format)
 {
-   return mm_pipe_format(mtl_format) == PIPE_FORMAT_NONE && mm_texture_pipe_format(mtl_format) != PIPE_FORMAT_NONE;
+   return util_format_is_compressed(mm_texture_pipe_format(mtl_format));
 }
 
 enum pipe_format

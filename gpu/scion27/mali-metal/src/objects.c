@@ -226,6 +226,7 @@ struct NmbTexture {
     * any of it (mo_texture_fresh), not at all when the first use writes all of it (mo_texture_written) */
    uint16_t stale;
    unsigned first_level; /* a view: its level 0 is this level of the texture whose memory it is */
+   NmbTexture *stencil; /* Depth32Float_Stencil8: its stencil, a Stencil8 texture; `image` and `bo` hold the depth */
 };
 
 struct NmbFence {
@@ -1510,9 +1511,10 @@ static uint32_t
 mo_bytes_per_pixel(uint64_t format)
 {
    struct mmt_pixel_format_info fi;
-   /* the formats mm_pipe_format() takes: uncompressed, one plane, colour, not held as RGBA16F */
+   /* the uncompressed ones of mm_texture_pipe_format() */
    if (format > UINT32_MAX || !mmt_pixel_format((uint32_t)format, &fi) || !fi.supported || fi.block_w != 1 ||
-       fi.block_h != 1 || fi.planes != 1 || fi.held_as_rgba16f || fi.depth_stencil)
+       fi.block_h != 1 || fi.planes != 1 || fi.held_as_rgba16f ||
+       (fi.depth_stencil && format != 250 && format != 252 && format != 253)) /* one of the two, in its own plane */
       return 0;
    return fi.bytes_per_block;
 }
@@ -1584,6 +1586,8 @@ mo_held_format(uint64_t format)
    struct mmt_pixel_format_info fi = {0};
    if (format > UINT32_MAX)
       return format;
+   if (format == 260 /* Depth32Float_Stencil8 */)
+      return 252; /* Depth32Float, beside a Stencil8 texture (NmbTexture.stencil) */
    if (mo_ycc_format(format, NULL))
       return 115; /* a two-plane YCbCr texture's shadow (N13: src/ycbcr.h) */
    if (format >= 576 && format <= 579)
@@ -1635,8 +1639,8 @@ mo_texture_held(const NmbTexture *t, const char *call, const char *what)
 {
    if (mo_texture_format(t) == t->desc.format)
       return false;
-   MO_REFUSE(call, "mali-metal: not supported: %s a texture of format %llu, held as RGBA16Float (its bytes are not "
-             "Metal's)", what, (unsigned long long)t->desc.format);
+   MO_REFUSE(call, "mali-metal: not supported: %s a texture of format %llu, held as %s (its bytes are not "
+             "Metal's)", what, (unsigned long long)t->desc.format, t->stencil ? "two planes" : "RGBA16Float");
    return true;
 }
 
@@ -1758,7 +1762,7 @@ static const struct {
    {1001, "Apple1"}, {1002, "Apple2"}, {1003, "Apple3"}, {3001, "Common1"}, {3002, "Common2"},
 };
 static const char mo_waived[] =
-   "depth and stencil loaded, stored or sampled; MSAA other than 2 (drawn as 4) or 4 samples, or resolved from float; 1D texture arrays; "
+   "depth and stencil resolved; MSAA other than 2 (drawn as 4) or 4 samples, or resolved from float; 1D texture arrays; "
    "compressed formats (PVRTC, ETC2); SIMD-group functions; YCbCr planes; argument buffers; indirect draws and dispatches";
 
 const char *
@@ -2236,10 +2240,8 @@ mmd_texture_new(NmbDevice *d, const struct NmbTextureDescriptor *desc)
    const uint64_t storage = desc ? (desc->options >> 4) & 0xf : 0;
    if (desc && (mo_has_depth(desc->format) || mo_has_stencil(desc->format)) &&
        ((desc->type == 2 && desc->samples <= 1) || (desc->type == 4 && desc->samples == 4)) &&
-       desc->levels <= 1 && desc->array_length <= 1 && desc->width && desc->height &&
-       (storage == 3 /* memoryless */ || storage == 2 /* private */)) {
-      /* depth and stencil live in the tile buffer: no memory and no image. RenderBox's are memoryless; a private one is
-       * taken too, and a pass that loads or stores it is refused (mmd_render_encoder_new) */
+       desc->levels <= 1 && desc->array_length <= 1 && desc->width && desc->height && storage == 3 /* memoryless */) {
+      /* in the tile buffer only: no memory and no image */
       NmbTexture *z = calloc(1, sizeof(*z));
       if (!z) {
          MMD_REFUSE("mali-metal: out of memory");
@@ -2262,8 +2264,16 @@ mmd_texture_new(NmbDevice *d, const struct NmbTextureDescriptor *desc)
    struct NmbTextureDescriptor held = *desc;
    held.format = mo_held_format(desc->format);
    NmbTexture *t = mo_texture_new_held(d, &held);
-   if (t)
-      t->desc.format = desc->format;
+   if (!t)
+      return NULL;
+   t->desc.format = desc->format;
+   if (desc->format == 260) {
+      held.format = 253 /* Stencil8 */;
+      if (!(t->stencil = mo_texture_new_held(d, &held))) {
+         mmd_texture_release(t);
+         return NULL;
+      }
+   }
    return t;
 }
 
@@ -3384,15 +3394,32 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
       return NULL;
    }
    if (!t->image) {
-      MMD_REFUSE("mali-metal: not supported: a view of a depth/stencil texture (format %llu)",
-                 (unsigned long long)t->desc.format);
+      MMD_REFUSE("mali-metal: a view of a memoryless texture (format %llu)", (unsigned long long)t->desc.format);
+      return NULL;
+   }
+   if (t->stencil && format != 252) { /* both planes, or the stencil (X32_Stencil8) */
+      NmbTexture *s = format == 260 || format == 261 ? mmd_texture_new_view(t->stencil, 253, kind, levels, slices, whole)
+                                                     : NULL;
+      NmbTexture *z = s && format == 260 ? mmd_texture_new_view(t, 252, kind, levels, slices, whole) : NULL;
+      if (z) {
+         z->stencil = s;
+         z->desc.format = 260;
+         return z;
+      }
+      if (s && format == 261) {
+         s->desc.format = 261;
+         return s;
+      }
+      mmd_texture_release(s);
+      if (format != 260 && format != 261)
+         MMD_REFUSE("mali-metal: a view as format %llu of a texture of format 260", (unsigned long long)format);
       return NULL;
    }
    const uint64_t first = whole ? 0 : levels[0], count = whole ? t->desc.levels : levels[1];
    /* held formats (mo_held_format) on both sides of a view: a held format views RGBA16Float memory (a held texture's or
     * an RGBA16Float one's, as the frontend's DEXR does), and a held texture is viewed only as RGBA16Float or held */
    const uint64_t held = mo_held_format(format), memory = mo_texture_format(t);
-   const bool held_ok = (held == format || memory == 115) && (memory == t->desc.format || held == 115);
+   const bool held_ok = (held == format || memory == 115) && (memory == t->desc.format || held == 115 || t->stencil);
    /* slices as a 2D texture, an array, or cubes; a whole 3D texture, or a 1D one, as itself */
    const bool sliced = !whole && (t->desc.type == 2 || mo_layered(t->desc.type)) && (kind == 2 || mo_layered(kind));
    const uint64_t have = mo_slices(&t->desc);
@@ -3535,6 +3562,7 @@ mmd_texture_release(NmbTexture *t)
       mmd_texture_release(t->of);
    if (t->keep)
       mmd_texture_release(t->keep);
+   mmd_texture_release(t->stencil);
    mo_xr_free(t->xr);
    mm_image_destroy(t->image);
    mo_heap_drop(&t->heap);
@@ -3571,7 +3599,7 @@ mo_texture_region(const char *call, const NmbTexture *t, const uint64_t region[6
    if (mo_texture_held(t, call, "the CPU's access to"))
       return false;
    if (!t->image) {
-      MO_REFUSE(call, "mali-metal: a depth/stencil texture has no memory to read or write");
+      MO_REFUSE(call, "mali-metal: a memoryless texture has no memory to read or write");
       return false;
    }
    if (t->desc.samples > 1) { /* Metal's rule for replaceRegion: and getBytes: */
@@ -6105,6 +6133,19 @@ mo_store_and_resolve(NmbCommandBuffer *cb, const struct NmbRenderPassDescriptor 
    return e;
 }
 
+/* Recycled memory (N13): a target the pass clears (or does not load) and stores whole is written all over by the tile
+ * writeback, so nothing is zeroed; one it loads, or stores in part, is zeroed first */
+static void
+mo_target_memory(NmbTexture *t, const struct NmbPassAttachment *c, const struct NmbRenderPassDescriptor *desc)
+{
+   const uint64_t lw = t->desc.width >> c->level, lh = t->desc.height >> c->level;
+   if (c->load != 1 && c->store == 1 && mo_texture_owner(t)->desc.type == 2 && desc->width >= (lw ? lw : 1) &&
+       desc->height >= (lh ? lh : 1))
+      mo_texture_written(t, (unsigned)c->level);
+   else if (c->load == 1 || c->store == 1)
+      mo_texture_fresh(t, (unsigned)c->level, 1);
+}
+
 NmbEncoder *
 mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescriptor *desc)
 {
@@ -6128,7 +6169,7 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
       first = desc->colors[i].texture ? desc->colors[i].texture : first;
    const uint64_t samples = first ? first->desc.samples : desc->samples > 1 ? mo_samples(desc->samples) : 1;
    pd.samples = (uint32_t)samples;
-   if (first && !first->image) { /* depth or stencil alone: a texture of one level */
+   if (first && !first->image) { /* memoryless depth or stencil alone: a texture of one level */
       pd.width = pd.width ? pd.width : (uint32_t)first->desc.width;
       pd.height = pd.height ? pd.height : (uint32_t)first->desc.height;
    }
@@ -6142,18 +6183,38 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
                     (unsigned long long)z->texture->desc.samples, (unsigned long long)samples);
          return NULL;
       }
-      if (!(i ? mo_has_stencil(format) : mo_has_depth(format)) || z->load == 1 /* load */ || z->store != 0) {
-         MMD_REFUSE("mali-metal: not supported: %s attachment of format %llu, load %llu, store %llu (in the tile buffer "
-                    "only: clear or don't care, not stored)", i ? "a stencil" : "a depth", (unsigned long long)format,
-                    (unsigned long long)z->load, (unsigned long long)z->store);
+      const bool memory = z->load == 1 /* load */ || z->store == 1 /* store */;
+      if (!(i ? mo_has_stencil(format) : mo_has_depth(format)) || z->load > 2 || z->store > 1 ||
+          (memory && !z->texture->image)) {
+         MMD_REFUSE("mali-metal: not supported: %s attachment of format %llu%s, load %llu, store %llu (load, clear or "
+                    "don't care; store or don't care, not resolved)", i ? "a stencil" : "a depth",
+                    (unsigned long long)format, z->texture->image ? "" : ", memoryless", (unsigned long long)z->load,
+                    (unsigned long long)z->store);
          return NULL;
+      }
+      struct mm_image *img = NULL;
+      if (z->texture->image) {
+         NmbTexture *plane = i && z->texture->stencil ? z->texture->stencil : z->texture;
+         if (!(img = mo_texture_level_image(plane, z->level, z->slice)) || z->depth_plane) {
+            MMD_REFUSE("mali-metal: not supported: %s attachment's level/slice/plane %llu/%llu/%llu",
+                       i ? "a stencil" : "a depth", (unsigned long long)z->level, (unsigned long long)z->slice,
+                       (unsigned long long)z->depth_plane);
+            return NULL;
+         }
+         mo_target_memory(plane, z, desc);
       }
       if (i) {
          pd.zs.stencil_format = (uint32_t)format;
+         pd.zs.stencil_image = img;
+         pd.zs.load_stencil = z->load == 1;
+         pd.zs.store_stencil = z->store == 1;
          pd.zs.clear_stencil = z->load == 2;
          pd.zs.stencil = (uint8_t)(uint32_t)z->clear[0];
       } else {
          pd.zs.depth_format = (uint32_t)format;
+         pd.zs.depth_image = img;
+         pd.zs.load_depth = z->load == 1;
+         pd.zs.store_depth = z->store == 1;
          pd.zs.clear_depth = z->load == 2;
          pd.zs.depth = (float)z->clear[0];
       }
@@ -6227,19 +6288,11 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
          return NULL;
       }
    }
-   /* recycled memory (N13): a target the pass clears (or does not load) and stores whole is written all over by the
-    * tile writeback, so nothing is zeroed; one it loads, or stores in part, is zeroed first */
    for (unsigned i = 0; i < MM_MAX_COLORS; i++) {
       const struct NmbPassAttachment *c = &desc->colors[i];
       if (!c->texture)
          continue;
-      const NmbTexture *o = mo_texture_owner(c->texture);
-      const uint64_t lw = c->texture->desc.width >> c->level, lh = c->texture->desc.height >> c->level;
-      if (c->load != 1 && c->store == 1 && o->desc.type == 2 && desc->width >= (lw ? lw : 1) &&
-          desc->height >= (lh ? lh : 1))
-         mo_texture_written(c->texture, (unsigned)c->level);
-      else if (c->load == 1 || c->store == 1)
-         mo_texture_fresh(c->texture, (unsigned)c->level, 1);
+      mo_target_memory(c->texture, c, desc);
       if (pd.colors[i].resolve) /* its bytes outside the pass's size stay */
          mo_texture_fresh(desc->resolves[i].texture, (unsigned)desc->resolves[i].level, 1);
    }
@@ -6474,8 +6527,7 @@ mmd_encoder_set_texture(NmbEncoder *e, uint32_t stage, NmbTexture *t, uint32_t i
    const unsigned table = stage == 2;
    /* an XR texture over a buffer is read (and, by a kernel that may write it, written) through its shadow */
    if (t && !t->image) {
-      MMD_REFUSE("mali-metal: not supported: a depth/stencil texture read by a shader (format %llu)",
-                 (unsigned long long)t->desc.format);
+      MMD_REFUSE("mali-metal: a memoryless texture read by a shader (format %llu)", (unsigned long long)t->desc.format);
       return false;
    }
    if (t && !mo_xr_note(e, t, true, e->compute && (t->desc.usage & 2 /* MTLTextureUsageShaderWrite */), false))
@@ -7091,6 +7143,10 @@ mmd_blit_copy_texture(NmbEncoder *e, NmbTexture *source, uint64_t source_slice, 
                 "surface", (unsigned long long)source->desc.format, (unsigned long long)destination->desc.format);
       return false;
    }
+   if (source->stencil && destination->stencil &&
+       !mmd_blit_copy_texture(e, source->stencil, source_slice, source_level, source_origin, size, destination->stencil,
+                              destination_slice, destination_level, destination_origin))
+      return false;
    mo_texture_fresh_all(source);
    mo_texture_fresh_all(destination);
    return mo_blit_add(e, call, (struct mmd_blit_op){.kind = MMD_BLIT_COPY_TEXTURE, .st = source, .dt = destination,

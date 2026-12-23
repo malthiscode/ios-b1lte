@@ -1349,8 +1349,9 @@ step_serve(void)
 	say("mali: 9: HakiosMali started: programs can draw with the GPU (Mesa's panfrost; drivers/gpu/hakios.mali.cpp)\n");
 	reached = 9;                            /* (the user client asks hakios_mali_ready()) */
 	{
-		/* HakiOS port: boot-arg mali_irq=N (1 by default): a job's end on the GPU's interrupt, not polled every 50 us */
-		uint32_t want = 1;
+		/* HakiOS port: boot-arg mali_irq=N (2 by default): asleep until the GPU's interrupt; 1 looks for 200 us first, which
+		 * cost 8 % of a processor more at 3400 jobs a second and won no frame */
+		uint32_t want = 2;
 
 		(void)PE_parse_boot_argn("mali_irq", &want, sizeof(want));
 		if (want >= 1 && want <= 2 && b2l_gic_spi(MALI_JOB_INTID, true)) {

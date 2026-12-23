@@ -200,6 +200,11 @@ struct air_ctx {
    nir_deref_instr **ret_fields;
    unsigned num_ret_fields;
 
+   /* ... and its members that hold a pointer, a texture or a sampler, which are resolutions and not numbers: kept as
+    * the callee returned them (its builder's) for the caller to rebind. CoreImage's _ci_sampler_builder returns a
+    * texture, a sampler, the address of a matrix and a float2. Filled by a callee translated for its one call. */
+   struct air_val **ret_ptrs;
+
    /* What each module global resolves to, decided once (plan_globals) and
     * turned into a value in whichever function needs it (materialise_globals).
     * The two are separate because the deciding half has side effects that must

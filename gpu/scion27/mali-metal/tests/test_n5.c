@@ -684,6 +684,94 @@ test_kernel_constants(void)
    mmd_device_release(dev);
 }
 
+/* A kernel stitched of visible functions, in the shape CoreImage gives its own (the symbols of Settings' icons are scaled
+ * by three): an early return, a struct of a texture, a sampler and a buffer's address handed from node to node, a value
+ * loaded from the buffer, a texture written. And each graph that cannot be made is refused, with its reason. */
+static void
+test_stitched_kernel(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_fake_gpu_new();
+   struct mm_device *md = mm_device_new(&f->gpu);
+   const struct {
+      const void *bytes;
+      size_t size;
+   } bc[4] = {{mm_stitch2_bc, mm_stitch2_bc_size}, {mm_stitch3_bc, mm_stitch3_bc_size},
+              {mm_stitch4_bc, mm_stitch4_bc_size}, {mm_stitch5_bc, mm_stitch5_bc_size}};
+   NmbLibrary *l[4];
+   NmbFunction *fns[4];
+   const char *const visible[4] = {"st_out", "st_src", "st_read", "st_write"};
+   for (unsigned i = 0; i < 4; i++) {
+      l[i] = mmd_library_new(dev, bc[i].bytes, bc[i].size, true);
+      /* as CoreImage asks for them: specialized, with no value */
+      fns[i] = l[i] ? mmd_function_new_with_descriptor(l[i], visible[i], NULL, 0, NULL, 0, true) : NULL;
+      CHECK(fns[i], "%s: %s", visible[i], mmd_last_error());
+   }
+#define ST_HEAD "st_out(gridpos,buf0*0);return(n0);st_src(tex1,samp0,buf0@16);"
+   static const struct {
+      const char *text, *why; /* why: NULL: made */
+   } graphs[] = {
+      {ST_HEAD "st_read(n2,buf0*32,gridpos);st_write(tex0,n3,gridpos) => void", NULL},
+      {"st_src(tex1,samp0,buf0@16);st_read(n0,buf0*32,gridpos);st_write(tex0,n1,gridpos) => void", NULL},
+      {ST_HEAD "st_read(n2,buf0*32,gridpos);st_write(tex0,n4,gridpos) => void", "node 4"},
+      {ST_HEAD "st_write(tex0,n2,gridpos) => void", "aggregate"},
+      {"st_src(samp0,samp0,buf0@16) => void", "sampler"},
+      {"st_src(tex1,samp0) => void", "arguments"},
+      {"st_none(gridpos) => void", "st_none"},
+      {"return(n0) => void", ""},
+      {"st_out(in0,buf0*0) => void", "argument"},
+   };
+   uint64_t first = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(graphs) && fns[3]; i++) {
+      const char *name = "stitched";
+      mm_set_error("%s", "");
+      NmbFunction *const turned[4] = {fns[3], fns[2], fns[1], fns[0]};
+      NmbLibrary *sl = mm_library_new_stitched(dev, &name, &graphs[i].text, 1, i ? fns : turned, 4);
+      NmbFunction *fn = sl ? mmd_function_new(sl, name) : NULL;
+      struct mm_kernel k = {0};
+      const bool ok = fn && mmd_function_type(fn) == 3 && mm_compile_air_kernel(md, mm_function_air(fn), &k);
+      if (!graphs[i].why) {
+         CHECK(ok && k.cs.info.ubo_mask & 1 && k.cs.info.texture_count == 2 &&
+                  k.cs.info.attribute_count == 1 && !k.device_buffers,
+               "graph %u is a kernel of a texture, a sampler, an image and a uniform buffer (%u textures, %u samplers, %u "
+               "images, ubo 0x%x): %s", i, k.cs.info.texture_count, k.cs.info.sampler_count, k.cs.info.attribute_count,
+               k.cs.info.ubo_mask, mmd_last_error());
+         CHECK(!i || k.cs.code_size < first, "the early return is code: %u bytes without it, %u with", k.cs.code_size,
+               (unsigned)first);
+         first = k.cs.code_size;
+         NmbLibrary *again = mm_library_new_stitched(dev, &name, &graphs[i].text, 1, i ? turned : fns, 4);
+         NmbFunction *twin = again ? mmd_function_new(again, name) : NULL;
+         size_t na = 0, nb = 0;
+         const void *a = mm_air_function_bitcode(mm_function_air(fn), &na);
+         const void *b = twin ? mm_air_function_bitcode(mm_function_air(twin), &nb) : NULL;
+         CHECK(b && na == nb && !memcmp(a, b, na), "the order the functions came in changes nothing (%zu and %zu bytes)", na,
+               nb);
+         if (twin)
+            mmd_function_release(twin);
+         if (again)
+            mmd_library_release(again);
+      } else {
+         CHECK(!ok && strstr(mmd_last_error(), graphs[i].why), "graph %u is refused for \"%s\": %s", i, graphs[i].why,
+               ok ? "made" : mmd_last_error());
+      }
+      if (fn)
+         mmd_function_release(fn);
+      if (sl)
+         mmd_library_release(sl);
+   }
+   for (unsigned i = 0; i < 4; i++) {
+      if (fns[i])
+         mmd_function_release(fns[i]);
+      if (l[i])
+         mmd_library_release(l[i]);
+   }
+   mm_device_destroy(md);
+   mm_fake_gpu_destroy(f);
+   mmd_device_release(dev);
+}
+
 static void
 test_blend_shaders(void)
 {
@@ -1386,6 +1474,7 @@ mm_test_n5(void)
    test_device_buffers();
    test_vertex_constants();
    test_kernel_constants();
+   test_stitched_kernel();
    test_blend_shaders();
    test_n5_calls();
    test_fold_through_scratch();

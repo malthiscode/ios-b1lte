@@ -482,17 +482,21 @@ enum air_stitch_arg_kind {
    AIR_STITCH_SAMPLER,         /* a sampler bound at index */
    AIR_STITCH_BUFFER,          /* a constant buffer bound at index */
    AIR_STITCH_GRID_POSITION,   /* thread_position_in_grid */
+   AIR_STITCH_GROUP_POSITION,  /* thread_position_in_threadgroup */
 };
 
 struct air_stitch_arg {
    enum air_stitch_arg_kind kind;
    unsigned index;
+   unsigned offset;                      /* AIR_STITCH_BUFFER: bytes past the binding */
+   bool load;                            /* ... and the value there, not its address (InputBufferAddress.dereference) */
 };
 
 struct air_stitch_node {
    const char *function;                 /* the air.visible function this node calls */
    unsigned num_args;
    const struct air_stitch_arg *args;
+   bool early_return;                    /* MTLFunctionStitchingEarlyReturnNode: no function, args[0] the condition */
 };
 
 struct air_stitch_graph {
@@ -500,6 +504,7 @@ struct air_stitch_graph {
    unsigned num_nodes;
    const struct air_stitch_node *nodes;  /* in dependency order */
    unsigned output_node;                 /* whose result the function returns */
+   bool kernel;                          /* no output node: a kernel, which binds its resources and writes through them */
 };
 
 /* One function available to a graph: a module of the library, by name. The
@@ -513,6 +518,17 @@ struct air_stitch_function {
    const void *bitcode;
    size_t size;
 };
+
+/* A stitched library as one block of bytes: graphs, by name and text (air_stitch_parse's), and the functions they
+ * name. air_to_nir takes it where it takes a module, with the graph's name as the entry point, so a runtime keeps,
+ * hashes and caches a stitched function as any other. air_stitch_pack gives a ralloc'd block; the two readers check
+ * every length, and air_stitch_unpack's strings and bitcode point into the block. */
+bool air_stitch_is_packed(const void *data, size_t size);
+void *air_stitch_pack(void *mem_ctx, const char *const *names, const char *const *texts, unsigned num_graphs,
+                      const struct air_stitch_function *functions, unsigned num_functions, size_t *size);
+bool air_stitch_unpack(void *mem_ctx, const void *data, size_t size, const char *const **names,
+                       const char *const **texts, unsigned *num_graphs, struct air_stitch_function **functions,
+                       unsigned *num_functions);
 
 /* A visible function linked into a pipeline (MTLLinkedFunctions.functions, .privateFunctions): NAME is what the
  * shader's air.visible_function_references name it by (MTLFunction.name: the specialized name, where it has one), and

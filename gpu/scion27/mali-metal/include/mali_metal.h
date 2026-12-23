@@ -315,6 +315,8 @@ struct mm_vertex_attribute {
 struct mm_air_library;
 struct mm_air_function;
 struct mm_air_library *mm_air_library_new(const void *bytes, size_t size, bool bare_air);
+struct mm_air_library *mm_air_library_stitch(const char *const *names, const char *const *texts, unsigned num_graphs,
+                                             const struct mm_air_function *const *functions, unsigned count);
 void mm_air_library_destroy(struct mm_air_library *);
 unsigned mm_air_library_count(const struct mm_air_library *);
 const char *mm_air_library_name(const struct mm_air_library *, unsigned index);
@@ -554,6 +556,15 @@ struct mm_image *mm_objects_texture_image(const struct NmbTexture *);
 /* MTLTextureDescriptor.swizzle or a view's, for the frontend, which looks it up by name (the bridge's ABI has none): on a
  * texture just made. A view starts with its texture's. */
 bool mm_texture_set_swizzle(struct NmbTexture *, const uint8_t mtl[4]);
+
+/* newLibraryWithStitchedDescriptor:, looked up by name as the one above: kernels made of a library's visible functions.
+ * TEXTS: the graphs, one node after another ("_ci_early_out(gridpos, buf0*16); return(n0); ... => void", the grammar of
+ * tools/mesa/air/air_stitch.c). The functions may go once it returns. */
+struct NmbDevice;
+struct NmbLibrary;
+struct NmbFunction;
+struct NmbLibrary *mm_library_new_stitched(struct NmbDevice *, const char *const *names, const char *const *texts,
+                                           uint32_t graphs, struct NmbFunction *const *functions, uint32_t count);
 /* A pass whose jobs the GPU did not finish, decoded enough to say which job of which draw (always, not MM_VERBOSE's
  * dump): the chains' jobs by type and exception status, the first unfinished one and the draw it belongs to (its
  * pipeline's functions, vertex range, instances and their padded size, indices, primitive), the framebuffer and its

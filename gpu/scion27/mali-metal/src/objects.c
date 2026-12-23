@@ -3679,6 +3679,38 @@ mmd_library_new(NmbDevice *d, const void *bytes, size_t length, bool air)
    return l;
 }
 
+NmbLibrary *
+mm_library_new_stitched(NmbDevice *d, const char *const *names, const char *const *texts, uint32_t graphs,
+                        NmbFunction *const *functions, uint32_t count)
+{
+   const struct mm_air_function **air = calloc(count ? count : 1, sizeof(*air));
+   NmbLibrary *l = calloc(1, sizeof(*l));
+   bool ok = air && l;
+   if (!ok)
+      MMD_REFUSE("mali-metal: out of memory");
+   for (uint32_t i = 0; ok && i < count; i++) {
+      air[i] = mm_function_air(functions[i]);
+      if (!air[i]) {
+         MMD_REFUSE("mali-metal: not supported: stitching a built-in function");
+         ok = false;
+      }
+   }
+   if (ok) {
+      mm_set_call("library_new_stitched");
+      l->device = d;
+      l->air = mm_air_library_stitch(names, texts, graphs, air, count);
+      ok = l->air != NULL;
+      if (ok)
+         mm_set_call(NULL);
+   }
+   free(air);
+   if (!ok) {
+      free(l);
+      return NULL;
+   }
+   return l;
+}
+
 void
 mmd_library_release(NmbLibrary *l)
 {

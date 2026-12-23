@@ -716,6 +716,8 @@ ret_member_is_number(const struct air_type *m)
 static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
 static bool call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f, const char *name,
                           const struct air_linked *linked);
+static bool call_with(struct air_ctx *c, const struct air_function *f, const char *name, struct air_val **argv,
+                      const struct air_linked *linked, struct air_val **result);
 
 struct air_val *
 air_get(struct air_ctx *c, const struct air_value *v)
@@ -3821,6 +3823,24 @@ store_output(struct air_ctx *c, unsigned i, nir_def *d)
    nir_store_var(&c->b, c->outputs[i].var, d, BITFIELD_MASK(d->num_components));
 }
 
+/* Does this value hold a pointer anywhere inside it? */
+static bool
+val_holds_ptr(const struct air_val *v)
+{
+   if (!v)
+      return false;
+   if (val_is_pointerish(v))
+      return true;
+   if (v->kind != AIR_VAL_AGG)
+      return false;
+   for (unsigned i = 0; i < v->num_elems; i++)
+      if (val_holds_ptr(v->elems[i]))
+         return true;
+   return false;
+}
+
+static bool slot_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n);
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3847,6 +3867,17 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          return air_error(c, "instruction: a returned struct that was never built, "
                              "from a function called in the module");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (!c->ret_fields[i] && c->ret_ptrs && val_holds_ptr(v->elems[i])) {
+            unsigned numbers = 0;
+            if (!slot_leaves(c, v->elems[i], NULL, &numbers) || numbers)
+               return air_error(c, "instruction: field %u of a returned struct holds a pointer beside a number or at "
+                                   "an offset computed at run time", i);
+            if (c->ret_ptrs[i])
+               return air_error(c, "instruction: field %u of a returned struct is a pointer, and the function "
+                                   "returns in more than one place", i);
+            c->ret_ptrs[i] = v->elems[i];
+            continue;
+         }
          if (!c->ret_fields[i] || !v->elems[i])
             continue;
          if (v->elems[i]->kind != AIR_VAL_SSA)
@@ -3947,22 +3978,6 @@ static void materialise_globals(struct air_ctx *c);
 static void plan_globals(struct air_ctx *c);
 static void plan_inline_samplers(struct air_ctx *c);
 static void run_static_initializers(struct air_ctx *c);
-
-/* Does this value hold a pointer anywhere inside it? */
-static bool
-val_holds_ptr(const struct air_val *v)
-{
-   if (!v)
-      return false;
-   if (val_is_pointerish(v))
-      return true;
-   if (v->kind != AIR_VAL_AGG)
-      return false;
-   for (unsigned i = 0; i < v->num_elems; i++)
-      if (val_holds_ptr(v->elems[i]))
-         return true;
-   return false;
-}
 
 /* -- an aggregate handed to a call of a module function -------------------
  *
@@ -4328,7 +4343,7 @@ rebind_here(struct air_ctx *c, struct air_val *v, unsigned arg)
  */
 static nir_function *
 translate_callee(struct air_ctx *c, const struct air_function *f,
-                 struct air_val **argv, bool *is_param)
+                 struct air_val **argv, bool *is_param, struct air_val **ret_ptrs)
 {
    /* A texture, sampler or buffer argument is not a value in this frontend: it
     * is resolved at translation time into a binding, and tex_handle wants an
@@ -4521,6 +4536,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    nir_deref_instr *saved_ret = c->ret_deref;
    nir_deref_instr **saved_ret_fields = c->ret_fields;
    unsigned saved_num_ret_fields = c->num_ret_fields;
+   struct air_val **saved_ret_ptrs = c->ret_ptrs;
    /* a constant of the caller is a def of the caller's impl, so the place
     * constants are built belongs to the function being translated, like the
     * values table above */
@@ -4541,6 +4557,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->ret_deref = NULL;
    c->ret_fields = NULL;
    c->num_ret_fields = 0;
+   c->ret_ptrs = specialised ? ret_ptrs : NULL;
 
    /* this function's own globals, built in its own builder */
    materialise_globals(c);
@@ -4662,6 +4679,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->ret_deref = saved_ret;
    c->ret_fields = saved_ret_fields;
    c->num_ret_fields = saved_num_ret_fields;
+   c->ret_ptrs = saved_ret_ptrs;
    return ok ? fn : NULL;
 }
 
@@ -4704,13 +4722,25 @@ call_function(struct air_ctx *c, const struct air_inst *in, const struct air_fun
    /* resolved in the CALLER's value map, which is the live one here */
    struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,
                                          MAX2(f->num_args, 1));
-   bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
    for (unsigned i = 0; i < f->num_args; i++) {
       argv[i] = air_get(c, in->operands[i + 1]);
       if (!argv[i])
          return false;
    }
+   struct air_val *result = NULL;
+   if (!call_with(c, f, name, argv, linked, &result))
+      return false;
+   if (result)
+      air_set(c, &in->base, result);
+   return true;
+}
 
+/* The call itself, with its arguments resolved: *result is NULL for a function that returns nothing. */
+static bool
+call_with(struct air_ctx *c, const struct air_function *f, const char *name, struct air_val **argv,
+          const struct air_linked *linked, struct air_val **result)
+{
+   bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
    const struct air_module *m = c->m;
    struct air_global_plan *plan = c->global_plan;
    struct air_fc_resolved *fc = c->fc_resolved;
@@ -4721,17 +4751,17 @@ call_function(struct air_ctx *c, const struct air_inst *in, const struct air_fun
       c->fc_resolved = linked->fc;
       c->num_fc_resolved = linked->num_fc;
    }
-   nir_function *fn = translate_callee(c, f, argv, is_param);
+   const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
+   bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
+   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+   struct air_val **ptrs = ret_struct ? rzalloc_array(c->mem_ctx, struct air_val *, MAX2(rt->num_members, 1)) : NULL;
+   nir_function *fn = translate_callee(c, f, argv, is_param, ptrs);
    c->m = m;
    c->global_plan = plan;
    c->fc_resolved = fc;
    c->num_fc_resolved = num_fc;
    if (!fn)
       return false;   /* translate_callee has said why */
-
-   const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
-   bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
 
    nir_variable *tmp = NULL;
    /* One local per member for a struct return, in the member order
@@ -4809,9 +4839,11 @@ call_function(struct air_ctx *c, const struct air_inst *in, const struct air_fun
       for (unsigned i = 0; i < rt->num_members; i++)
          if (fields[i])
             agg->elems[i] = air_val_ssa(c, nir_load_var(&c->b, fields[i]));
-      air_set(c, &in->base, agg);
+         else if (ptrs[i] && !(agg->elems[i] = rebind_here(c, ptrs[i], i)))
+            return false;
+      *result = agg;
    } else if (has_ret) {
-      air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
+      *result = air_val_ssa(c, nir_load_var(&c->b, tmp));
    }
    return true;
 }
@@ -5011,7 +5043,7 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
                re->kind != AIR_TYPE_INT))
       return air_error(c, "library: the return value is neither a scalar nor a vector");
 
-   nir_function *fn = translate_callee(c, f, argv, is_param);
+   nir_function *fn = translate_callee(c, f, argv, is_param, NULL);
    if (!fn)
       return false;   /* translate_callee has said why */
 
@@ -5176,25 +5208,14 @@ visible_function_of(const struct air_module *m, const struct air_md **entry)
 struct stitch_fn {
    const struct air_function *f;
    const struct air_md *entry;        /* its air.visible node */
+   const struct air_md *info;         /* ... and that node's air.stitching_info: result, then arguments */
    struct air_module *m;
    struct air_global_plan *plan;      /* its module's globals, planned */
 };
 
 static bool
-stitch_prepare(struct air_ctx *c, struct stitch_fn *sf, const char *name,
-               struct stitch_fn *done, unsigned num_done)
+stitch_find(struct air_ctx *c, struct stitch_fn *sf, const char *name)
 {
-   /* A function two nodes call is read once: the second node then meets the
-    * same air_function, so translate_callee's cache gives it the same
-    * nir_function and the body is translated once however often it is called.
-    */
-   for (unsigned i = 0; i < num_done; i++) {
-      if (done[i].f && done[i].f->base.name && !strcmp(done[i].f->base.name, name)) {
-         *sf = done[i];
-         return true;
-      }
-   }
-
    const struct air_stitch_function *src = NULL;
    for (unsigned i = 0; i < c->options->num_stitch_functions; i++) {
       const struct air_stitch_function *k = &c->options->stitch_functions[i];
@@ -5219,20 +5240,35 @@ stitch_prepare(struct air_ctx *c, struct stitch_fn *sf, const char *name,
    if (sf->f->base.name && strcmp(sf->f->base.name, name))
       return air_error(c, "stitch: the module given for %s holds %s instead", name,
                        sf->f->base.name);
+   for (unsigned i = 3; i < sf->entry->num_ops; i++) {
+      const char *key = md_str(sf->entry->ops[i], 0);
+      if (key && !strcmp(key, "air.stitching_info"))
+         sf->info = sf->entry->ops[i];
+   }
+   return true;
+}
 
-   /* its module's globals, planned in its own module: plan_globals indexes by
-    * the module's own global numbering, so the plan belongs to the module and
-    * not to the shader, and translate_callee materialises from whichever plan
-    * is current when it runs.
-    */
+/* its module's globals, planned in its own module: plan_globals indexes by
+ * the module's own global numbering, so the plan belongs to the module and
+ * not to the shader, and translate_callee materialises from whichever plan
+ * is current when it runs.
+ */
+static bool
+stitch_plan(struct air_ctx *c, struct stitch_fn *sf)
+{
    const struct air_module *saved_m = c->m;
    struct air_global_plan *saved_plan = c->global_plan;
    c->m = sf->m;
    c->global_plan = NULL;
-   plan_globals(c);
-   sf->plan = c->global_plan;
-   if (!c->error[0])
-      run_static_initializers(c);     /* in the entry point, before any call */
+   if (c->options->interface_only) {
+      if (c->options->interface_inline_samplers)
+         plan_inline_samplers(c);
+   } else {
+      plan_globals(c);
+      sf->plan = c->global_plan;
+      if (!c->error[0])
+         run_static_initializers(c);     /* in the entry point, before any call */
+   }
    c->m = saved_m;
    c->global_plan = saved_plan;
    return !c->error[0];
@@ -5262,18 +5298,177 @@ stitch_result_type(const struct stitch_fn *sf)
    return sf->f->fn_type->elem;
 }
 
+/* What the stitching metadata says of argument a, as the source wrote it: its air.*_type node, or NULL. */
+static const struct air_md *
+stitch_arg_type(const struct stitch_fn *sf, unsigned a)
+{
+   const struct air_md *arg = sf->info && a + 2 < sf->info->num_ops ? sf->info->ops[a + 2] : NULL;
+   const struct air_md *type = arg && arg->num_ops > 1 ? arg->ops[1] : NULL;
+   return type && type->num_ops > 1 ? type->ops[1] : NULL;
+}
+
+/* How many of the module's arguments that one is: Metal passes a struct by value as its fields. `fields` is a
+ * struct's list of air.record_field, or NULL. */
+static unsigned
+stitch_arg_width(const struct stitch_fn *sf, unsigned a, const struct air_md **fields)
+{
+   const struct air_md *t = stitch_arg_type(sf, a);
+   const char *kind = md_str(t, 0);
+   *fields = kind && !strcmp(kind, "air.struct_type") && t->num_ops > 5 ? t->ops[5] : NULL;
+   return *fields ? (*fields)->num_ops : 1;
+}
+
+/* A texture the function writes is an image, with its own binding space (translate_input). */
+static bool
+stitch_arg_writes(const struct stitch_fn *sf, unsigned a)
+{
+   const struct air_md *t = stitch_arg_type(sf, a);
+   const char *access = t && t->num_ops ? md_str(t, t->num_ops - 1) : NULL;
+   return access && (!strcmp(access, "write") || !strcmp(access, "read_write"));
+}
+
+/* The value a graph loads from a bound buffer, whatever its shape: a matrix is an array of vectors here. */
+static struct air_val *
+stitch_load(struct air_ctx *c, unsigned binding, uint64_t offset, const struct air_type *t)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)MIN2(t->count, AIR_MAX_ARG_LEAVES + 1);
+      if (n > AIR_MAX_ARG_LEAVES) {
+         air_error(c, "stitch: a value of %u members loaded from buffer %u", n, binding);
+         return NULL;
+      }
+      struct air_val *agg = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++) {
+         const bool st = t->kind == AIR_TYPE_STRUCT;
+         const struct air_type *et = st ? t->members[i] : t->elem;
+         const uint64_t at = st ? air_struct_member_offset(c->m, t, i) : i * (uint64_t)air_type_alloc_size(c->m, et);
+         if (!(agg->elems[i] = stitch_load(c, binding, offset + at, et)))
+            return NULL;
+      }
+      return agg;
+   }
+   if (!ret_member_is_number(t)) {
+      air_error(c, "stitch: a value that is not a number loaded from buffer %u", binding);
+      return NULL;
+   }
+   struct air_ptr p = { .class = AIR_PTR_UBO, .binding = binding, .pointee = t };
+   nir_def *v = air_load_ptr(c, air_ptr_add(c, p, nir_imm_int(&c->b, (int)offset)), t, air_type_abi_align(c->m, t));
+   return v ? air_val_ssa(c, v) : NULL;
+}
+
+/* A resource the graph binds, checked against what the module's own type says it can be: a bind index that reached
+ * the wrong KIND of resource would still compile and still read bytes. The argument is Metal's wrapper struct
+ * (metal::texture2d, one pointer) or the pointer alone, as CoreImage's own functions take it. */
+static struct air_val *
+stitch_bind(struct air_ctx *c, const struct air_type *t, const struct air_md *arg, const struct air_stitch_arg *src,
+            bool write)
+{
+   const bool wrapped = t->kind == AIR_TYPE_STRUCT && t->num_members == 1;
+   const struct air_type *pt = wrapped ? t->members[0] : t;
+   if (pt->kind != AIR_TYPE_POINTER)
+      return NULL;
+   const char *name = pt->elem && pt->elem->kind == AIR_TYPE_STRUCT && pt->elem->name ? pt->elem->name : "";
+   /* an opaque pointer names nothing: the declared argument (air.stitching_info) does */
+   const char *decl = !pt->elem && arg && arg->num_ops ? md_str(arg, 0) : NULL;
+   const bool is_tex = !strncmp(name, "struct._texture", 15) || !strncmp(name, "struct._depth", 13) ||
+                       (decl && (!strncmp(decl, "air.texture", 11) || !strncmp(decl, "air.depth", 9)));
+   const bool is_samp = !strncmp(name, "struct._sampler", 15) || (decl && !strcmp(decl, "air.sampler_type"));
+   struct air_ptr p = { .binding = src->index };
+   if (src->kind == AIR_STITCH_TEXTURE && is_tex) {
+      p.class = AIR_PTR_TEXTURE;
+      p.is_image = write;
+   } else if (src->kind == AIR_STITCH_SAMPLER && is_samp) {
+      p.class = AIR_PTR_SAMPLER;
+   } else if (src->kind == AIR_STITCH_BUFFER && !is_tex && !is_samp && !wrapped &&
+              (pt->addrspace == 1 || pt->addrspace == 2)) {
+      p.class = pt->addrspace == 2 ? AIR_PTR_UBO : AIR_PTR_SSBO;
+      p.pointee = pt->elem;
+      if (src->offset)
+         p = air_ptr_add(c, p, nir_imm_int(&c->b, src->offset));
+   } else {
+      return NULL;
+   }
+   struct air_val *v = air_val_ptr(c, p);
+   if (!wrapped)
+      return v;
+   struct air_val *agg = air_val_agg(c, 1);
+   agg->elems[0] = v;
+   return agg;
+}
+
+/* The stitched function's bindings, each once, before any module's own samplers take the indices after them. */
+static bool
+stitch_resources(struct air_ctx *c, const struct air_stitch_graph *g, const struct stitch_fn *fns)
+{
+   for (unsigned n = 0; n < g->num_nodes; n++) {
+      for (unsigned a = 0; a < (g->nodes[n].early_return ? 0 : g->nodes[n].num_args); a++) {
+         const struct air_stitch_arg *src = &g->nodes[n].args[a];
+         enum air_resource_kind kind;
+         bool write = false;
+         if (src->kind == AIR_STITCH_TEXTURE) {
+            write = stitch_arg_writes(&fns[n], a);
+            kind = write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
+         } else if (src->kind == AIR_STITCH_SAMPLER) {
+            kind = AIR_RESOURCE_SAMPLER;
+         } else if (src->kind == AIR_STITCH_BUFFER) {
+            const struct air_md *fields;
+            unsigned at = 0;
+            for (unsigned k = 0; k < a; k++)
+               at += stitch_arg_width(&fns[n], k, &fields);
+            const struct air_type *t = at < fns[n].f->num_args ? fns[n].f->args[at].type : NULL;
+            write = !src->load && t && t->kind == AIR_TYPE_POINTER && t->addrspace == 1;
+            kind = write ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER;
+         } else {
+            continue;
+         }
+         bool have = false;
+         for (unsigned i = 0; i < c->info->num_resources; i++)
+            have |= c->info->resources[i].kind == kind && c->info->resources[i].index == src->index;
+         if (!have)
+            add_resource(c, kind, src->index, kind == AIR_RESOURCE_CONSTANT_BUFFER && !g->kernel ? 256 : 0,
+                         kind != AIR_RESOURCE_IMAGE, write, a, arg_md(stitch_inputs_md(&fns[n]), a));
+         if (c->error[0])
+            return false;
+      }
+   }
+   return true;
+}
+
 static bool
 stitch_graph(struct air_ctx *c)
 {
    const struct air_stitch_graph *g = c->options->stitch;
    if (!g->num_nodes)
       return air_error(c, "stitch: a graph with no nodes");
-   if (g->output_node >= g->num_nodes)
+   if (g->output_node >= g->num_nodes || (!g->kernel && g->nodes[g->output_node].early_return))
       return air_error(c, "stitch: the output node is %u of %u nodes", g->output_node,
                        g->num_nodes);
 
    struct stitch_fn *fns = rzalloc_array(c->mem_ctx, struct stitch_fn, g->num_nodes);
-   nir_def **value = rzalloc_array(c->mem_ctx, nir_def *, g->num_nodes);
+   struct air_val **value = rzalloc_array(c->mem_ctx, struct air_val *, g->num_nodes);
+   /* the node that first calls this one's function: read and planned once, the second call meets the same
+    * air_function and translate_callee's cache */
+   unsigned *first = rzalloc_array(c->mem_ctx, unsigned, g->num_nodes);
+
+   unsigned num_inputs = 0;
+   for (unsigned n = 0; n < g->num_nodes; n++) {
+      const struct air_stitch_node *node = &g->nodes[n];
+      for (unsigned a = 0; a < node->num_args; a++)
+         if (node->args[a].kind == AIR_STITCH_INPUT)
+            num_inputs = MAX2(num_inputs, node->args[a].index + 1);
+      first[n] = n;
+      if (node->early_return)
+         continue;
+      for (unsigned i = 0; i < n && first[n] == n; i++)
+         if (!g->nodes[i].early_return && !strcmp(g->nodes[i].function, node->function))
+            first[n] = i;
+      if (first[n] != n)
+         fns[n] = fns[first[n]];
+      else if (!stitch_find(c, &fns[n], node->function))
+         return false;
+   }
+   if (g->kernel && num_inputs)
+      return air_error(c, "stitch: a kernel graph takes argument %u of a function", num_inputs - 1);
 
    /* The stitched function's own arguments, and the resources its nodes bind.
     * The argument slots are the library wrapper's -- argument i at byte 16*i of
@@ -5281,90 +5476,120 @@ stitch_graph(struct air_ctx *c)
     * graph then has to produce exactly the words the wrapper produces for the
     * same function, which is a comparison that already has a reference.
     */
-   unsigned num_inputs = 0;
-   for (unsigned n = 0; n < g->num_nodes; n++)
-      for (unsigned a = 0; a < g->nodes[n].num_args; a++)
-         if (g->nodes[n].args[a].kind == AIR_STITCH_INPUT)
-            num_inputs = MAX2(num_inputs, g->nodes[n].args[a].index + 1);
-
-   add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, 0, 16 * MAX2(num_inputs, 1),
-                true, false, ~0u, NULL);
+   if (!g->kernel)
+      add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, 0, 16 * MAX2(num_inputs, 1),
+                   true, false, ~0u, NULL);
+   if (!stitch_resources(c, g, fns))
+      return false;
+   for (unsigned n = 0; n < g->num_nodes; n++) {
+      if (g->nodes[n].early_return)
+         continue;
+      if (first[n] != n)
+         fns[n].plan = fns[first[n]].plan;
+      else if (!stitch_plan(c, &fns[n]))
+         return false;
+   }
+   c->info->entry_point = g->name ? g->name : "stitched";
+   c->nir->info.name = ralloc_strdup(c->nir, c->info->entry_point);
+   if (c->options->interface_only)
+      return true;
 
    for (unsigned n = 0; n < g->num_nodes; n++) {
       const struct air_stitch_node *node = &g->nodes[n];
-      if (!stitch_prepare(c, &fns[n], node->function, fns, n))
-         return false;
-      const struct air_function *f = fns[n].f;
+      if (node->early_return) {
+         const unsigned from = node->num_args ? node->args[0].index : n;
+         const struct air_val *v = from < n ? value[from] : NULL;
+         if (!v || v->kind != AIR_VAL_SSA || v->def->num_components != 1)
+            return air_error(c, "stitch: node %u returns early on a value that is not a condition", n);
+         nir_block *next = nir_block_create(c->b.impl);
+         exec_list_push_tail(&c->b.impl->body, &next->cf_node.node);
+         next->cf_node.parent = &c->b.impl->cf_node;
+         nir_goto_if(&c->b, c->b.impl->end_block,
+                     v->def->bit_size == 1 ? v->def : nir_ine_imm(&c->b, v->def, 0), next);
+         c->b.cursor = nir_after_block(next);
+         continue;
+      }
 
-      if (node->num_args != f->num_args)
+      const struct air_function *f = fns[n].f;
+      const struct air_md *fields;
+      unsigned wide = 0;
+      for (unsigned a = 0; a < node->num_args; a++)
+         wide += stitch_arg_width(&fns[n], a, &fields);
+      const bool flat = wide == f->num_args;
+      if (!flat && node->num_args != f->num_args)
          return air_error(c, "stitch: node %u gives %s %u arguments and it takes %u",
                           n, node->function, node->num_args, f->num_args);
 
       struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *,
                                             MAX2(f->num_args, 1));
-      bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
+      /* its module is current while its arguments are laid out and its body is
+       * translated: the globals the body reads are at the offsets ITS plan
+       * decided
+       */
+      const struct air_module *saved_m = c->m;
+      struct air_global_plan *saved_plan = c->global_plan;
+      c->m = fns[n].m;
+      c->global_plan = fns[n].plan;
 
-      for (unsigned a = 0; a < f->num_args; a++) {
-         const struct air_type *t = f->args[a].type;
-         struct air_stitch_arg src = node->args[a];
-         enum air_resource_kind want;
+      for (unsigned a = 0, at = 0; a < node->num_args; a++) {
+         const struct air_stitch_arg src = node->args[a];
+         const struct air_type *t = f->args[at].type;
+         unsigned width = stitch_arg_width(&fns[n], a, &fields);
+         if (!flat) {
+            width = 1;
+            fields = NULL;
+         }
 
          switch (src.kind) {
          case AIR_STITCH_TEXTURE:
          case AIR_STITCH_SAMPLER:
-         case AIR_STITCH_BUFFER: {
-            want = src.kind == AIR_STITCH_TEXTURE ? AIR_RESOURCE_TEXTURE :
-                   src.kind == AIR_STITCH_SAMPLER ? AIR_RESOURCE_SAMPLER :
-                                                    AIR_RESOURCE_CONSTANT_BUFFER;
-            enum air_resource_kind got;
-            argv[a] = bind_resource_argument(c, t, a,
-                                             arg_md(stitch_inputs_md(&fns[n]), a),
-                                             src.index, &got);
-            if (!argv[a])
-               return c->error[0] ? false :
-                  air_error(c, "stitch: node %u binds argument %u of %s as a resource "
-                               "and its type is not a texture, a sampler or a "
-                               "constant pointer", n, a, node->function);
-            /* The graph says which resource it is and the module's own type
-             * says which it can be. Both are checked against each other
-             * because a bind index that reached the wrong KIND of resource
-             * would still compile and still read bytes.
-             */
-            if (got != want)
+         case AIR_STITCH_BUFFER:
+            if (src.kind == AIR_STITCH_BUFFER && src.load) {
+               for (unsigned k = 0; k < width; k++) {
+                  uint64_t offset = 0;
+                  if (fields && !md_int(fields->ops[k], 1, &offset))
+                     return air_error(c, "stitch: node %u argument %u: field %u has no offset", n, a, k);
+                  if (!(argv[at + k] = stitch_load(c, src.index, src.offset + offset, f->args[at + k].type)))
+                     return false;
+               }
+               break;
+            }
+            argv[at] = width == 1 ? stitch_bind(c, t, stitch_arg_type(&fns[n], a), &src, stitch_arg_writes(&fns[n], a)) : NULL;
+            if (!argv[at])
                return air_error(c, "stitch: node %u binds argument %u of %s as a %s and "
-                                   "the module declares it a %s", n, a, node->function,
-                                want == AIR_RESOURCE_TEXTURE ? "texture" :
-                                want == AIR_RESOURCE_SAMPLER ? "sampler" : "buffer",
-                                got == AIR_RESOURCE_TEXTURE ? "texture" :
-                                got == AIR_RESOURCE_SAMPLER ? "sampler" : "buffer");
-            is_param[a] = false;
-            continue;
-         }
+                                   "the module declares it something else", n, a, node->function,
+                                src.kind == AIR_STITCH_TEXTURE ? "texture" :
+                                src.kind == AIR_STITCH_SAMPLER ? "sampler" : "buffer");
+            break;
 
          case AIR_STITCH_NODE: {
             if (src.index >= n)
                return air_error(c, "stitch: node %u takes the result of node %u, which "
                                    "is not an earlier node: a graph is given in "
                                    "dependency order", n, src.index);
+            struct air_val *v = value[src.index];
+            if (!v)
+               return air_error(c, "stitch: node %u takes the result of node %u, which has none", n, src.index);
+            if (fields) {
+               if (v->kind != AIR_VAL_AGG || v->num_elems != width)
+                  return air_error(c, "stitch: node %u takes a struct of %u fields and node %u gives another shape",
+                                   n, width, src.index);
+               for (unsigned k = 0; k < width; k++)
+                  argv[at + k] = v->elems[k];
+               break;
+            }
             const struct air_type *rt = stitch_result_type(&fns[src.index]);
-            if (air_nir_components(rt) != air_nir_components(t) ||
-                air_nir_bit_size(c, rt) != air_nir_bit_size(c, t))
+            if (v->kind == AIR_VAL_SSA && (!ret_member_is_number(t) || !ret_member_is_number(rt) ||
+                                           air_nir_components(rt) != air_nir_components(t) ||
+                                           air_nir_bit_size(c, rt) != air_nir_bit_size(c, t)))
                return air_error(c, "stitch: node %u takes node %u's result into an "
-                                   "argument of a different shape (%ux%u into %ux%u)",
-                                n, src.index, air_nir_components(rt),
-                                air_nir_bit_size(c, rt), air_nir_components(t),
-                                air_nir_bit_size(c, t));
-            argv[a] = air_val_ssa(c, value[src.index]);
-            is_param[a] = true;
-            continue;
+                                   "argument of a different shape", n, src.index);
+            argv[at] = v;
+            break;
          }
 
          case AIR_STITCH_INPUT: {
-            const struct air_type *e = t->kind == AIR_TYPE_VECTOR ? t->elem : t;
-            bool numeric = e && (e->kind == AIR_TYPE_FLOAT || e->kind == AIR_TYPE_HALF ||
-                                 e->kind == AIR_TYPE_INT);
-            if (!numeric || (t->kind != AIR_TYPE_VECTOR && t->kind != AIR_TYPE_FLOAT &&
-                             t->kind != AIR_TYPE_HALF && t->kind != AIR_TYPE_INT))
+            if (width != 1 || !ret_member_is_number(t))
                return air_error(c, "stitch: node %u takes the stitched function's "
                                    "argument %u into argument %u of %s, which is "
                                    "neither a scalar nor a vector", n, src.index, a,
@@ -5379,103 +5604,46 @@ stitch_graph(struct air_ctx *c)
                                       t, 16);
             if (!v)
                return false;
-            argv[a] = air_val_ssa(c, v);
-            is_param[a] = true;
-            continue;
+            argv[at] = air_val_ssa(c, v);
+            break;
          }
 
          case AIR_STITCH_GRID_POSITION:
-            /* In the API and not implemented, which is not the same as
-             * forgotten: no case here dispatches more than one thread, so a
-             * grid position would be translated and never measured, and an
-             * untested path is worse than a refusal.
-             */
-            return air_error(c, "stitch: node %u takes thread_position_in_grid, which "
-                                "is not implemented", n);
+         case AIR_STITCH_GROUP_POSITION:
+            if (width != 1 || !ret_member_is_number(t))
+               return air_error(c, "stitch: node %u takes a position into something that is not a vector", n);
+            argv[at] = air_val_ssa(c, fit(c, load_sysval(c, src.kind == AIR_STITCH_GRID_POSITION ?
+                                                               AIR_SV_THREAD_POS_GRID : AIR_SV_THREAD_POS_TG), t));
+            break;
+
+         default:
+            return air_error(c, "stitch: node %u argument %u has an unknown source", n, a);
          }
-         return air_error(c, "stitch: node %u argument %u has an unknown source", n, a);
+         at += width;
       }
 
-      /* its module is current while its body is translated: the globals the
-       * body reads are at the offsets ITS plan decided
-       */
-      const struct air_module *saved_m = c->m;
-      struct air_global_plan *saved_plan = c->global_plan;
-      c->m = fns[n].m;
-      c->global_plan = fns[n].plan;
-      nir_function *fn = translate_callee(c, f, argv, is_param);
+      const bool ok = call_with(c, f, node->function, argv, NULL, &value[n]);
       c->m = saved_m;
       c->global_plan = saved_plan;
-      if (!fn)
-         return false;   /* translate_callee has said why */
-
-      const struct air_type *rt = stitch_result_type(&fns[n]);
-      if (!rt || rt->kind == AIR_TYPE_VOID)
-         return air_error(c, "stitch: node %u calls %s, which returns nothing, so no "
-                             "other node can take its result", n, node->function);
-      const struct air_type *re = rt->kind == AIR_TYPE_VECTOR ? rt->elem : rt;
-      if (!re || (re->kind != AIR_TYPE_FLOAT && re->kind != AIR_TYPE_HALF &&
-                  re->kind != AIR_TYPE_INT))
-         return air_error(c, "stitch: node %u calls %s, whose result is neither a "
-                             "scalar nor a vector", n, node->function);
-
-      unsigned bits = air_nir_bit_size(c, rt);
-      unsigned comps = air_nir_components(rt);
-      const struct glsl_type *gt =
-         glsl_vector_type(bits == 16 ? GLSL_TYPE_FLOAT16 :
-                          bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT, comps);
-      nir_variable *tmp = nir_local_variable_create(c->b.impl, gt, "node");
-
-      nir_call_instr *call = nir_call_instr_create(c->nir, fn);
-      unsigned idx = 0;
-      call->params[idx++] = nir_src_for_ssa(&nir_build_deref_var(&c->b, tmp)->def);
-      for (unsigned a = 0; a < f->num_args; a++) {
-         if (!is_param[a]) {
-            /* as in the wrapper above: a bound pointer takes no parameter
-             * unless its byte offset is a value (ptr_offset_to_pass)
-             */
-            nir_def *off = ptr_offset_to_pass(argv[a]);
-            if (off) {
-               call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
-               continue;
-            }
-            nir_def *sv[AIR_MAX_SLOT_LEAVES];
-            unsigned ns = 0;
-            if (!slot_arg_leaves(c, argv[a], sv, &ns))
-               return air_error(c, "stitch: node %u argument %u is a local holding a "
-                                   "pointer whose contents cannot be passed", n, a);
-            for (unsigned k = 0; k < ns; k++)
-               call->params[idx++] = nir_src_for_ssa(sv[k]);
-            continue;
-         }
-         nir_def *v = argv[a] ? argv[a]->def : NULL;
-         if (!v)
-            return air_error(c, "stitch: node %u argument %u has no value to pass", n, a);
-         call->params[idx++] = nir_src_for_ssa(v);
-      }
-      /* as in the wrapper above: one parameter per argument holds here because
-       * every argument is a scalar or a vector, and is checked anyway
-       */
-      if (idx != call->num_params)
-         return air_error(c, "stitch: node %u built with %u sources for %u parameters",
-                          n, idx, call->num_params);
-      nir_builder_instr_insert(&c->b, &call->instr);
-      value[n] = nir_load_var(&c->b, tmp);
+      if (!ok)
+         return false;   /* it has said why */
    }
 
-   /* the result buffer, declared once the output node's own metadata is in
-    * hand: it carries Apple's air.arg_type_name for the result, which is how a
-    * harness knows what the bytes coming back are
-    */
-   const struct air_type *rt = stitch_result_type(&fns[g->output_node]);
-   add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, 1, 16, false, true, ~0u,
-                stitch_output_md(&fns[g->output_node]));
-   struct air_ptr out = { .class = AIR_PTR_SSBO, .binding = 1, .pointee = rt };
-   if (!air_store_ptr(c, out, value[g->output_node], 16))
-      return false;
-
-   c->info->entry_point = g->name ? g->name : "stitched";
-   c->nir->info.name = ralloc_strdup(c->nir, c->info->entry_point);
+   if (!g->kernel) {
+      /* the result buffer, declared once the output node's own metadata is in
+       * hand: it carries Apple's air.arg_type_name for the result, which is how a
+       * harness knows what the bytes coming back are
+       */
+      const struct air_type *rt = stitch_result_type(&fns[g->output_node]);
+      const struct air_val *v = value[g->output_node];
+      if (!v || v->kind != AIR_VAL_SSA)
+         return air_error(c, "stitch: the output node's result is neither a scalar nor a vector");
+      add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, 1, 16, false, true, ~0u,
+                   stitch_output_md(&fns[g->output_node]));
+      struct air_ptr out = { .class = AIR_PTR_SSBO, .binding = 1, .pointee = rt };
+      if (!air_store_ptr(c, out, v->def, 16))
+         return false;
+   }
    nir_goto(&c->b, c->b.impl->end_block);
    return true;
 }
@@ -6731,7 +6899,7 @@ run_static_initializers(struct air_ctx *c)
           * also why this could not be reached before the reader learnt to read
           * one.
           */
-         nir_function *fn = translate_callee(c, f, NULL, NULL);
+         nir_function *fn = translate_callee(c, f, NULL, NULL, NULL);
          if (!fn)
             return;   /* translate_callee has said why */
          nir_builder_instr_insert(&c->b, &nir_call_instr_create(c->nir, fn)->instr);
@@ -6910,6 +7078,43 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    memset(c.info, 0, sizeof(*c.info));
    c.info->constant_data_ubo = -1;
 
+   /* a stitched library (air_stitch_pack): the graph ENTRY_POINT names, over the first of its functions' modules */
+   struct air_to_nir_options stitched;
+   if (air_stitch_is_packed(bitcode, size)) {
+      const char *const *names, *const *texts;
+      struct air_stitch_function *fns;
+      unsigned num_graphs, num_fns, i = 0;
+      char why[256] = "";
+      if (!air_stitch_unpack(ctx, bitcode, size, &names, &texts, &num_graphs, &fns, &num_fns) || !num_fns) {
+         snprintf(why, sizeof(why), "unreadable");
+      } else {
+         while (i < num_graphs && (!entry_point || strcmp(names[i], entry_point)))
+            i++;
+         struct air_stitch_graph *g = NULL;
+         if (i == num_graphs)
+            snprintf(why, sizeof(why), "no graph %s", entry_point ? entry_point : "(null)");
+         else
+            g = (struct air_stitch_graph *)air_stitch_parse(ctx, texts[i], why, sizeof(why));
+         if (g) {
+            g->name = names[i];
+            stitched = options ? *options : (struct air_to_nir_options){ 0 };
+            stitched.stitch = g;
+            stitched.stitch_functions = fns;
+            stitched.num_stitch_functions = num_fns;
+            c.options = options = &stitched;
+            bitcode = fns[0].bitcode;
+            size = fns[0].size;
+            entry_point = NULL;
+         }
+      }
+      if (why[0]) {
+         if (error)
+            *error = ralloc_asprintf(mem_ctx, "stitch: %s", why);
+         ralloc_free(ctx);
+         return NULL;
+      }
+   }
+
    const char *read_error = NULL;
    c.m = air_module_shared(ctx, bitcode, size, &read_error);
    if (!c.m) {
@@ -7056,6 +7261,10 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
     */
    if (!c.error[0] && c.num_argbufs)
       allocate_argbuf_indices(&c);
+   if (!c.error[0] && stitch) { /* its modules' globals are planned one by one (stitch_plan) */
+      stitch_graph(&c);
+      goto interface_read;
+   }
    if (!c.error[0] && options && options->interface_only) {
       /* a shader's own samplers are module globals, which only the body's plan reads: asked for, they are added
        * here too, as plan_globals adds them (same order, same indices) */
@@ -7095,9 +7304,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       link_functions(&c, false);
 
    if (!c.error[0]) {
-      if (stitch) {
-         stitch_graph(&c);
-      } else if (wrap) {
+      if (wrap) {
          /* air.visible's second operand is the result node, whose one entry
           * carries air.visible_output and the type's name
           */

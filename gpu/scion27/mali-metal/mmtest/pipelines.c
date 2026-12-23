@@ -18,6 +18,8 @@
  * one triangle, committed on the fake GPU and its job chains through pandecode -- the draw-time half of a frame.
  *
  * A kernel an "S" line specializes (compute pipelines have no line of their own) is made, and drawn as one dispatch.
+ * So is each kernel a "T" line stitches (CoreImage's), of the visible functions of LIBRARY and of the libraries
+ * MM_PIPELINES_STITCH names, separated by commas.
  *
  * MM_PIPELINES_FRAME=1 also replays a first frame with them (frame_* below): every built pipeline in ONE command buffer
  * of the shape backboardd's frames have (docs/ios27/GPU-PASSES.md §1): offscreen passes into private targets of each
@@ -1000,6 +1002,58 @@ replay_kernel(NmbDevice *dev, NmbQueue *q, NmbLibrary *lib, char *line)
    free(fs);
 }
 
+/* "T ... ok=1 name=NAME g=GRAPH": the kernel NAME, stitched again */
+static NmbLibrary *stitch_libs[8];
+static unsigned nr_stitch_libs;
+
+static void
+replay_stitched(NmbDevice *dev, NmbQueue *q, char *line)
+{
+   char *name = strstr(line, " name=");
+   char *text = name ? strstr(name, " g=") : NULL;
+   if (!text)
+      return;
+   for (unsigned i = 0; i < krn.unique; i++)
+      if (!strcmp(krn.seen[i], name))
+         return;
+   if (krn.unique == sizeof(krn.seen) / sizeof(krn.seen[0]))
+      return;
+   krn.seen[krn.unique++] = strdup(name);
+   *text = 0;
+   name += 6;
+   text += 3;
+   NmbFunction *fns[64];
+   unsigned n = 0;
+   for (const char *p = text; *p && n < 64; p += strcspn(p, ";"), p += *p == ';') {
+      char fn_name[128];
+      snprintf(fn_name, sizeof(fn_name), "%.*s", (int)strcspn(p, "("), p);
+      for (unsigned i = 0; i < nr_stitch_libs; i++)
+         if ((fns[n] = mmd_function_new(stitch_libs[i], fn_name))) {
+            n++;
+            break;
+         }
+   }
+   krn.lines++;
+   NmbLibrary *lib = mm_library_new_stitched(dev, (const char *const *)&name, (const char *const *)&text, 1, fns, n);
+   NmbFunction *fn = lib ? mmd_function_new(lib, name) : NULL;
+   NmbComputePipeline *cp = fn ? mmd_compute_pipeline_new(dev, fn) : NULL;
+   if (cp) {
+      krn.built++;
+      if (q)
+         draw_kernel(dev, q, cp, fn, name);
+   } else {
+      krn.refused++;
+      count_reason(mmd_last_error(), name);
+   }
+   mmd_compute_pipeline_release(cp);
+   if (fn)
+      mmd_function_release(fn);
+   if (lib)
+      mmd_library_release(lib);
+   for (unsigned i = 0; i < n; i++)
+      mmd_function_release(fns[i]);
+}
+
 static int
 replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
 {
@@ -1015,6 +1069,10 @@ replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
          replay_texture(dev, q, line);
       if (!strncmp(line, "S ", 2)) {
          replay_kernel(dev, draws ? q : NULL, lib, line);
+         continue;
+      }
+      if (!strncmp(line, "T ", 2)) {
+         replay_stitched(dev, draws ? q : NULL, line);
          continue;
       }
       if (strncmp(line, "R ", 2))
@@ -1103,7 +1161,7 @@ replay_journal(NmbDevice *dev, NmbLibrary *lib, char *text)
       printf("mm-pipelines:   %4u x %s  [e.g. %s]\n", reasons[i].count, reasons[i].text, reasons[i].example);
    const bool draws_ok = drw.drawn == drw.tried && !drw.undecodable;
    if (krn.lines)
-      printf("mm-pipelines: %u distinct kernels from S lines: %u built, %u not\n", krn.lines, krn.built, krn.refused);
+      printf("mm-pipelines: %u distinct kernels from S and T lines: %u built, %u not\n", krn.lines, krn.built, krn.refused);
    for (unsigned i = 0; i < krn.unique; i++)
       free(krn.seen[i]);
    return lines == 0 && !tex.lines && !krn.lines ? 2
@@ -1237,7 +1295,22 @@ main(int argc, char **argv)
          fprintf(stderr, "mm-pipelines: cannot read %s\n", argv[2]);
          return 2;
       }
+      stitch_libs[nr_stitch_libs++] = lib;
+      char *more = getenv("MM_PIPELINES_STITCH") ? strdup(getenv("MM_PIPELINES_STITCH")) : NULL;
+      for (char *p = more; p && nr_stitch_libs < 8; ) {
+         char *path = strsep(&p, ",");
+         void *b = *path ? read_file(path, &size) : NULL;
+         NmbLibrary *l = b ? mmd_library_new(dev, b, size, false) : NULL;
+         if (l)
+            stitch_libs[nr_stitch_libs++] = l;
+         else
+            fprintf(stderr, "mm-pipelines: cannot use %s\n", path);
+         free(b);
+      }
       rc = replay_journal(dev, lib, text);
+      for (unsigned i = 1; i < nr_stitch_libs; i++)
+         mmd_library_release(stitch_libs[i]);
+      free(more);
       free(text);
    } else {
       rc = sweep_functions(dev, lib);

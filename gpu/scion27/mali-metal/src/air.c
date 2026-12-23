@@ -624,7 +624,8 @@ mm_air_function_new(const struct mm_air_library *l, const char *name)
    }
    f->stage = f->info.stage;
    /* Function constants: the module's own list, each at zero until nmb_function_new_specialized (M2) gives values. */
-   f->num_constants = air_module_function_constants(ctx, f->bitcode, f->size, &f->constants);
+   if (!air_stitch_is_packed(f->bitcode, f->size))
+      f->num_constants = air_module_function_constants(ctx, f->bitcode, f->size, &f->constants);
    return f;
 }
 
@@ -703,6 +704,62 @@ mm_air_function_link(const struct mm_air_function *f, const char *const *names,
       return NULL;
    }
    return n;
+}
+
+/* newLibraryWithStitchedDescriptor: TEXTS are the graphs as air_stitch_parse reads them. Each graph's module is itself and
+ * the functions it names, in its nodes' order: the same bytes, so the same cache key, whatever order (or surplus) of
+ * functions the library was made with. */
+struct mm_air_library *
+mm_air_library_stitch(const char *const *names, const char *const *texts, unsigned num_graphs,
+                      const struct mm_air_function *const *functions, unsigned count)
+{
+   void *ctx = ralloc_context(NULL);
+   struct mm_air_library *l = rzalloc(ctx, struct mm_air_library);
+   l->ctx = ctx;
+   l->count = num_graphs;
+   l->names = ralloc_array(ctx, const char *, num_graphs);
+   l->bitcode = ralloc_array(ctx, const void *, num_graphs);
+   l->size = ralloc_array(ctx, size_t, num_graphs);
+   for (unsigned i = 0; i < num_graphs; i++) {
+      char err[192] = "";
+      const struct air_stitch_graph *g = air_stitch_parse(ctx, texts[i], err, sizeof(err));
+      if (!g) {
+         mm_set_error("mali-metal: not supported: stitched function %s: %s", names[i], err);
+         goto fail;
+      }
+      struct air_stitch_function *fns = rzalloc_array(ctx, struct air_stitch_function, g->num_nodes);
+      unsigned used = 0;
+      for (unsigned n = 0; n < g->num_nodes; n++) {
+         const char *name = g->nodes[n].early_return ? NULL : g->nodes[n].function;
+         for (unsigned k = 0; k < used && name; k++)
+            if (!strcmp(fns[k].name, name))
+               name = NULL;
+         if (!name)
+            continue;
+         const struct mm_air_function *f = NULL;
+         for (unsigned k = 0; k < count && !f; k++)
+            if (!strcmp(functions[k]->entry, name))
+               f = functions[k];
+         /* CoreImage specializes each with no value at all: only a function that has constants is a specialized one */
+         if (!f || f->stage != MESA_SHADER_NONE || f->num_constants || air_stitch_is_packed(f->bitcode, f->size)) {
+            mm_set_error("mali-metal: not supported: stitched function %s: %s %s", names[i], name,
+                         !f ? "is not among the functions given" : f->num_constants ? "has function constants"
+                                                                                     : "is not a visible function");
+            goto fail;
+         }
+         fns[used++] = (struct air_stitch_function){f->entry, f->bitcode, f->size};
+      }
+      l->names[i] = ralloc_strdup(ctx, names[i]);
+      l->bitcode[i] = air_stitch_pack(ctx, &names[i], &texts[i], 1, fns, used, &l->size[i]);
+      if (!l->names[i] || !l->bitcode[i]) {
+         mm_set_error("mali-metal: out of memory");
+         goto fail;
+      }
+   }
+   return l;
+fail:
+   ralloc_free(ctx);
+   return NULL;
 }
 
 unsigned

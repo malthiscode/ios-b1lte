@@ -1,7 +1,7 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 23 décembre 2026, 21 h 30. Image sur le téléphone : `boot-hw31` (Fichiers corrigé ; USB revenu seul en 30 s sur les cinq derniers flashs).
-Prochaine image : `boot-hw32`, avec le nouveau pilote GPU : Photos, couleurs de la Terre, fonds « iOS 27 » ; pilote en cours d'écriture.
+Mis à jour le 23 décembre 2026, 22 h 35. Image sur le téléphone : `boot-hw32` (nouveau pilote GPU, flashée à 21 h 38).
+Prochaine image : `boot-hw33`, pour les couleurs des planètes ouvertes ; correction en cours.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -25,7 +25,7 @@ Tout le travail porte sur **le pilote GPU natif** (fond d'écran, horloge, widge
 | Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) : le noyau annonçait en 8 bits par couleur une image qui en a 10 | rien |
 | Fluidité | 🔄 | même parcours : 39 % d'images en retard sur `boot-hw16`, 17 % sur `boot-hw18` ; aucune tâche ratée du GPU dans les 90 premières secondes de `boot-hw21` ; `boot-hw21` monte le GPU à sa vitesse maximale permise quand l'interface bouge (effet pas encore mesuré) ; le noyau prenait environ 70 % d'un cœur en permanence : en partie les pilotes du tactile et du stockage qui tournent à vide, le reste inconnu | mesurer `boot-hw21` ; essayer `boot-hw22` (ces deux pilotes dorment au lieu de tourner) ; Control Center lent après une attente |
 | Capture d'écran d'iOS | ⬜ | Power + Volume haut arrivent au noyau, mais la capture ne se déclenche pas, aucune photo trouvée | voir ce qu'iOS en fait |
-| Photos | 🔄 | plante à l'ouverture depuis qu'elle contient une image : shader refusé (images choisies dans une liste) | correction en cours, pour `boot-hw32` |
+| Photos | ✅ | s'ouvre et affiche sa photo sur `boot-hw32` : le shader refusé est accepté | rien |
 | Icônes | ✅ | toutes dessinées par le GPU et correctes sur `boot-hw28`, stock refait à neuf (captures de l'accueil et de Réglages) | refaire le stock tout seul quand le pilote change |
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
@@ -61,10 +61,10 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Luminosité automatique | ⬜ | demande le capteur de lumière |
 | Interface dessinée par le GPU | 🟡 | animations plus fluides depuis `boot-hw9` ; saccades quand un shader se compile, éléments parfois absents |
 | Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
-| Fond d'écran | 🟡 | affiché ; la galerie s'ouvre sans planter depuis `boot-hw27` ; la Terre est entière sur `boot-hw28`, mais ses couleurs sont fausses, et sa vignette est une vieille image ; les fonds « iOS 27 » sont noirs ; galerie à 30 images par seconde environ, 20 avec la Terre ouverte |
+| Fond d'écran | 🟡 | sur `boot-hw32`, les fonds « iOS 27 » et les vignettes des planètes sont bien dessinés (vu par le propriétaire) ; une planète ouverte a encore de fausses couleurs et tourne à 20 images par seconde |
 | Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) |
 | Centre de contrôle | 🟡 | tous les boutons et le verre présents sur une capture de `boot-hw19` ; l'ouverture peut rester lente après une attente |
-| Shaders prêts d'avance | 🟡 | 1267 dans `boot-hw28` (807 dans `boot-hw26`) ; le service des icônes en compile encore quelques-uns |
+| Shaders prêts d'avance | 🟡 | 1562 dans `boot-hw32` (1267 dans `boot-hw28`) |
 
 ### Réseau
 

@@ -1451,6 +1451,24 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			uint64_t next = (at & ~(uint64_t)PAGE_MASK) + PAGE_SIZE;
 			uint64_t len = (next < end ? next : end) - at;
 			ppnum_t pn = pmap_find_phys(pmap, (addr64_t)at);
+			char byte;
+
+			/* Another program's page (a layer's pixels, drawn by its processor) is not in the page tables of a client that
+			 * only hands it to the GPU: read a byte of it to enter it, or what was drawn since the import stays in the
+			 * cache and the GPU shows the old picture, 64 bytes here and there. Once a page, the import wires it. */
+			if (pn == 0 && copyin((user_addr_t)at, &byte, 1) == 0) {
+				static SInt64 entered;
+				SInt64 count = OSIncrementAtomic64(&entered) + 1;
+
+				pn = pmap_find_phys(pmap, (addr64_t)at);
+				if ((count & (count - 1)) == 0) {
+					char procname[32] = "?";
+
+					proc_selfname(procname, sizeof(procname));
+					IOLog("HakiosMali: cache clean: %lld pages were not in their client's page tables (now %s, %#llx)\n",
+					    count, procname, at);
+				}
+			}
 			uint64_t pa = pn != 0 ? ((uint64_t)ptoa(pn) | (at & PAGE_MASK)) : 0;
 
 			if (pa != 0 && pmap_valid_address(pa)) {

@@ -224,7 +224,13 @@ prof_sample_cpu(void *arg __unused)
 		prof_count(get_saved_state_pc(st) | 1);                         /* (odd: a kernel PC) */
 		/* ... and its caller's return address, marked 3: a leaf's own PC (current_thread(), a lock's
 		 * spin) says only that it is called often, not by whom */
-		prof_count((get_saved_state_lr(st) & ~3ull) | 3);
+		uint64_t lr = get_saved_state_lr(st), pc = get_saved_state_pc(st), fp = get_saved_state_fp(st);
+
+		if (pc - lr + 1024 < 2048 && fp >= th->kernel_stack && fp + 16 <= th->kernel_stack + kernel_stack_size) {
+			/* (LR left by a call that function made itself: its caller is in its frame) */
+			lr = ((const uint64_t *)fp)[1] | 0xffff800000000000ull;
+		}
+		prof_count((lr & ~3ull) | 3);
 	}
 	prof_samples++;
 }

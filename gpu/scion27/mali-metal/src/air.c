@@ -44,13 +44,14 @@
 #include "util/u_dynarray.h"
 
 /* Bump when what a cache entry holds, or how a binary is made from AIR, changes (a new Mesa pin or patch too). */
-#define MM_CACHE_VERSION 11 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
+#define MM_CACHE_VERSION 12 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
                             * 4: a fragment function's key holds its targets' formats (framebuffer fetch);
                             * 5: noperspective from the linked fragment function; 6: render functions' device
                             * buffers (the trailer's table and buffer words); 7: fragment functions reserve FAU
                             * words 0-3 (the blend colour); 8: texture size queries through the driver's table
                             * (the trailer's texture word); 9: [[position]] at the pixel's centre;
-                            * 10: vertices read through a `constant` pointer, as through a `device` one */
+                            * 10: vertices read through a `constant` pointer, as through a `device` one;
+                            * 11: a kernel's `constant` buffers past 64 KiB; 12: writes at a computed level */
 static const char mm_cache_magic[8] = "mmshade1";
 
 struct mm_air_library {
@@ -1471,6 +1472,30 @@ lower_srgb_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* A write to a level the kernel computes (MercuryPoster's blur makes its own mipmaps). An image record is one level, so
+ * such a texture has a record a level past the textures' own: MM_MAX_TEXTURES + 16 x its place + the level
+ * (mm_emit_images). `levels`: the texture + 1 at each place, 8 bits each. */
+static bool
+lower_level_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   uint32_t *levels = data;
+   if (intr->intrinsic != nir_intrinsic_image_store || (nir_src_is_const(intr->src[4]) && !nir_src_as_uint(intr->src[4])))
+      return false;
+   const uint32_t texture = nir_src_as_uint(intr->src[0]) + 1;
+   unsigned at = 0;
+   while (at < 3 && (*levels >> 8 * at & 0xff) && (*levels >> 8 * at & 0xff) != texture)
+      at++;
+   if (at == 3) {
+      *levels = ~0u;
+      return false;
+   }
+   *levels |= texture << 8 * at;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[0], nir_iadd_imm(b, nir_umin_imm(b, intr->src[4].ssa, 15), MM_MAX_TEXTURES + 16 * at));
+   nir_src_rewrite(&intr->src[4], nir_imm_int(b, 0));
+   return true;
+}
+
 /* MTLPipelineOptionFailOnBinaryArchiveMiss with archives listed (objects.c): this thread's creation may use what the
  * shader cache holds and nothing else; a function it would have to compile is a miss (a failure, not a refusal),
  * which the caller answers as Metal does: nil and an error, after which CoreAnimation makes the pipeline again
@@ -2066,8 +2091,8 @@ fail:
 
 /* ---- kernels (M3) ------------------------------------------------------------------------------------------ */
 
-#define MM_KERNEL_TRAILER 6 /* words: table ubo, device buffers, static bytes, threadgroup argument (0/1), its base,
-                             * the textures whose sizes are queried */
+#define MM_KERNEL_TRAILER 7 /* words: table ubo, device buffers, static bytes, threadgroup argument (0/1), its base,
+                             * the textures whose sizes are queried, those written at a level it computes */
 
 bool
 mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, struct mm_kernel *out)
@@ -2123,7 +2148,8 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
       /* fold_through_scratch: Bifrost's postprocess turns scratch back into values anyway; doing it inside the
        * function-constant folding lets a flag that went through a stack struct fold its branches before panfrost
        * optimises the dead ones (QuartzCore's fixed_frag: about 1.9 s a pipeline to about 1.1 s on an x86 host) */
-      struct air_to_nir_options opts = {.fold_through_scratch = true, .linked = fn->linked, .num_linked = fn->num_linked};
+      struct air_to_nir_options opts = {.fold_through_scratch = true, .image_store_lod = true,
+                                         .linked = fn->linked, .num_linked = fn->num_linked};
       struct air_shader_info info;
       nir_shader *nir;
       if (fn->specialized) {
@@ -2161,8 +2187,13 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
       uint32_t tex_sizes = 0;
       if (!mm_lower_tex_queries(nir, fn->entry, &kl.table, &tex_sizes))
          goto fail_ctx;
-      uint32_t ubo_mask;
+      uint32_t ubo_mask, levels = 0;
       const char *unsupported = mm_air_unsupported(nir, &ubo_mask);
+      if (!unsupported) {
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_level_write, nir_metadata_control_flow, &levels);
+         if (levels == ~0u)
+            unsupported = "more than three textures written at a level it computes";
+      }
       if (unsupported) {
          mm_set_error("mali-metal: not supported: function %s: %s", fn->entry, unsupported);
          goto fail_ctx;
@@ -2182,7 +2213,7 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
          util_dynarray_append_array(&binary, uint8_t, info.constant_data, csize);
       const uint32_t trailer[MM_KERNEL_TRAILER] = {(uint32_t)kl.table, kl.buffers, info.threadgroup_bytes,
                                                    info.has_threadgroup_arg, info.threadgroup_arg_base,
-                                                   tex_sizes};
+                                                   tex_sizes, levels};
       util_dynarray_append_array(&binary, uint32_t, trailer, MM_KERNEL_TRAILER);
       util_dynarray_append(&binary, csize);
       util_dynarray_append(&binary, cubo);
@@ -2205,7 +2236,8 @@ compiled:;
    uint32_t trailer[MM_KERNEL_TRAILER];
    memcpy(trailer, (const uint8_t *)binary.data + binary.size - tail, sizeof(trailer));
    if (csize > binary.size - tail || (csize && (cubo < 0 || cubo >= (int32_t)out->cs.info.ubo_count)) ||
-       trailer[0] >= out->cs.info.ubo_count || trailer[3] > 1 || (trailer[5] >> MM_MAX_TEXTURES))
+       trailer[0] >= out->cs.info.ubo_count || trailer[3] > 1 || (trailer[5] >> MM_MAX_TEXTURES) ||
+       (trailer[6] >> 24))
       goto broken;
    out->table_ubo = (int)trailer[0];
    out->device_buffers = trailer[1];
@@ -2213,6 +2245,9 @@ compiled:;
    out->tg_arg = trailer[3];
    out->tg_arg_base = trailer[4];
    out->texture_sizes = trailer[5];
+   out->level_writes = trailer[6];
+   if (out->level_writes)
+      out->cs.info.attribute_count = MM_MAX_TEXTURES + 16 * DIV_ROUND_UP(util_last_bit(out->level_writes), 8);
    mm_air_constant_sizes(fn, out->cs.ubo_read);
    for (unsigned i = 0; i < MM_MAX_BUFFERS; i++) /* what could reach further is a `device` buffer by now */
       out->cs.ubo_read[i] = out->cs.ubo_read[i] ? out->cs.ubo_read[i] : 4096 * 16;

@@ -291,6 +291,7 @@ struct air_ctx {
    } *outputs;
 
    unsigned scratch_size;
+   unsigned choice_depth;     /* translate_choice's own nesting */
    uint16_t *scratch_known;   /* where the translation stands, each scratch byte's constant value | 0x100, or 0 */
    unsigned scratch_known_size;
    unsigned shared_size;

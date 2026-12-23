@@ -196,6 +196,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       return true;
    }
 
+   /* sin returned, cos through a pointer */
+   if ((!strcmp(op, "fast_sincos") || !strcmp(op, "sincos")) && argc == 2) {
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      struct air_val *p = air_get(c, in->operands[2]);
+      if (!x || !p)
+         return false;
+      if (p->kind != AIR_VAL_PTR || p->ptr.class == AIR_PTR_SLOT)
+         return air_error(c, "intrinsic: air.%s writes through something that is not plain memory", op);
+      if (!air_store_ptr(c, p->ptr, nir_fcos(&c->b, x), 0))
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, nir_fsin(&c->b, x)));
+      *handled = true;
+      return true;
+   }
+
    nir_def *a[4] = { 0 };
    for (unsigned i = 0; i < argc && i < 4; i++)
       if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))
@@ -2164,9 +2179,40 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
    return coord;
 }
 
+static bool texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n);
+
+/* The same, of a texture or a sampler chosen at run time: Jurin's posters pick one of two tables. Neither is a value to
+ * choose, so both are read and the results chosen; the condition may differ from pixel to pixel. */
+static bool
+texture_op_chosen(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, unsigned operand,
+                  struct air_val *choice)
+{
+   if (!strcmp(n->part[0], "write") || strstr(n->part[0], "write_") || choice->num_elems != 2)
+      return air_error(c, "intrinsic: air.%s of a texture chosen at run time", n->part[0]);
+   nir_def *res[2];
+   for (unsigned i = 0; i < 2; i++) {
+      air_set(c, in->operands[operand], choice->elems[i]);
+      if (!texture_op(c, in, n))
+         return false;
+      const struct air_val *v = air_get(c, &in->base);
+      res[i] = v->kind == AIR_VAL_AGG ? v->elems[0]->def : v->def; /* as set_tex_result put it */
+   }
+   air_set(c, in->operands[operand], choice);
+   set_tex_result(c, in, nir_bcsel(&c->b, choice->def, res[0], res[1]));
+   return true;
+}
+
 static bool
 texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
 {
+   for (unsigned i = 1; i <= 2 && i < in->num_operands; i++) {
+      if (in->operands[i]->type->kind != AIR_TYPE_POINTER)
+         continue;
+      struct air_val *v = air_get(c, in->operands[i]);
+      if (v && v->kind == AIR_VAL_PTR_SELECT)
+         return texture_op_chosen(c, in, n, i, v);
+   }
+
    /* THE NULL TEXTURE, named before the parser gets to shrug at it. 26 calls of
     * air.get_null_texture_2d and 8 of air.get_null_texture_3d in the system
     * corpus, all of them in QuartzCore's two YCbCr uber shaders -- and
@@ -2363,19 +2409,20 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!value)
          return false;
       nir_alu_type src_type = tex_dest_type(c, in->operands[value_arg]->type, n);
-      uint64_t lod;
-      if (!tex_flag(c, in, arg, &lod))
+      uint64_t lod = 1;
+      const bool level_0 = air_const_uint(in->operands[arg], &lod) && !lod;
+      if (!level_0 && !(c->options && c->options->image_store_lod))
+         return air_error(c, "intrinsic: air.%s to a mip level other than 0", n->part[0]);
+      nir_def *level = level_0 ? nir_imm_int(&c->b, 0) : air_get_ssa(c, in->operands[arg]);
+      if (!level)
          return false;
-      if (lod != 0)
-         return air_error(c, "intrinsic: air.%s to mip level %u (only 0 is handled)",
-                          n->part[0], (unsigned)lod);
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
       nir_image_store(&c->b, nir_imm_int(&c->b, tex.binding),
                       nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
-                      nir_imm_int(&c->b, 0),
+                      nir_u2u32(&c->b, level),
                       .image_dim = t.dim, .image_array = t.is_array,
                       .src_type = src_type);
       return true;

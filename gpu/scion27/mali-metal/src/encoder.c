@@ -3599,14 +3599,17 @@ mm_pass_dispatch_needs_flush(const struct mm_pass *pass, const struct mm_dispatc
  * address, the sizes and strides), as PanVK's prepare_attr_buf_descs and Gallium's emit_image_bufs write them, and
  * an empty record that ends the prefetch (Gallium). An unbound one is a record of no bytes: writes go nowhere. */
 static bool
-mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used, uint64_t *attributes,
-               uint64_t *buffers)
+mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used, uint32_t level_writes,
+               uint64_t *attributes, uint64_t *buffers)
 {
-   const unsigned count = util_last_bit64(used);
+   const unsigned textures = util_last_bit64(used);
+   /* past the textures, 16 levels of each that is written at a level the kernel computes (lower_level_write) */
+   const unsigned count =
+      level_writes ? MM_MAX_TEXTURES + 16 * DIV_ROUND_UP(util_last_bit(level_writes), 8) : textures;
    if (!count)
       return true;
-   if (count > d->texture_count) {
-      mm_set_error("mali-metal: the kernel writes texture %u; the dispatch binds %u", count - 1, d->texture_count);
+   if (textures > d->texture_count) {
+      mm_set_error("mali-metal: the kernel writes texture %u; the dispatch binds %u", textures - 1, d->texture_count);
       return false;
    }
    struct pan_ptr a = pan_pool_alloc_desc_array(&pass->pool.base, count, ATTRIBUTE);
@@ -3616,8 +3619,12 @@ mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used,
    struct mali_attribute_packed *attr = a.cpu;
    struct mali_attribute_buffer_packed *buf = b.cpu;
    for (unsigned i = 0; i < count; i++) {
-      const struct mm_image *img = d->textures[i];
-      const bool bound = (used >> i) & 1 && img && !((d->null_textures >> i) & 1);
+      const bool by_level = i >= MM_MAX_TEXTURES;
+      const unsigned t = by_level ? (level_writes >> 8 * ((i - MM_MAX_TEXTURES) / 16) & 0xff) - 1 : i;
+      const unsigned level = by_level ? i % 16 : 0;
+      const struct mm_image *img = t < textures ? d->textures[t] : NULL;
+      const bool bound = img && (used >> t) & 1 && !((d->null_textures >> t) & 1) &&
+                         level <= (unsigned)(img->view.last_level - img->view.first_level);
       if (!bound) {
          pan_pack(&attr[i], ATTRIBUTE, cfg) {
             cfg.buffer_index = 2 * i;
@@ -3632,14 +3639,18 @@ mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used,
       }
       const struct pan_image_view *v = &img->view;
       const struct pan_image_props *p = &img->image.props;
-      const struct pan_image_slice_layout *s = &img->plane.layout.slices[v->first_level];
+      const struct pan_image_slice_layout *s = &img->plane.layout.slices[v->first_level + level];
       const bool three_d = p->dim == MALI_TEXTURE_DIMENSION_3D;
       const uint64_t slice = three_d ? s->tiled_or_linear.surface_stride_B : img->plane.layout.array_stride_B;
       const uint64_t address = img->plane.base + s->offset_B + v->first_layer_or_z_slice * slice;
       uint32_t size[4];
       mm_texture_size_entry(img, size);
+      size[0] = u_minify(size[0], level);
+      size[1] = u_minify(size[1], level);
+      if (three_d)
+         size[2] = u_minify(size[2], level);
       if (img->memoryless || util_format_is_compressed(v->format) || (address & 63)) {
-         mm_set_error("mali-metal: not supported: a kernel writing texture %u, %s", i,
+         mm_set_error("mali-metal: not supported: a kernel writing texture %u, %s", t,
                       img->memoryless ? "which is memoryless"
                                       : (address & 63) ? "whose address is off 64 bytes"
                                                        : util_format_name(v->format));
@@ -3783,7 +3794,7 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
    }
 
    uint64_t attributes = 0, attribute_buffers = 0;
-   if (!mm_emit_images(pass, d, info->images_used, &attributes, &attribute_buffers))
+   if (!mm_emit_images(pass, d, info->images_used, k->level_writes, &attributes, &attribute_buffers))
       return false;
 
    /* Uniform buffers: the kernel's constant buffers by Metal index, its constant data, the driver's table. */

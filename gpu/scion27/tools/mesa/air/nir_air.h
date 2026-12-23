@@ -652,6 +652,9 @@ struct air_to_nir_options {
     * -- module globals, which an interface read otherwise skips. A driver that makes them with the pipeline needs
     * them when the body comes from its shader cache (mali-metal). */
    bool interface_inline_samplers;
+
+   /* The caller handles an image_store whose level (src[4]) is not the constant 0; else such a write is refused. */
+   bool image_store_lod;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

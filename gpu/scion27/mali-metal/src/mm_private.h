@@ -280,6 +280,7 @@ struct mm_kernel {
    int table_ubo;            /* the driver's table's uniform buffer */
    uint32_t device_buffers;  /* bit n: Metal buffer n is read or written as `device` memory */
    uint32_t texture_sizes;   /* bit n: texture n's size or level count is queried (MM_KT_TEXTURES) */
+   uint32_t level_writes;    /* the textures written at a level the kernel computes, + 1, 8 bits each (at most 3) */
    uint32_t static_wls;      /* bytes of the kernel's own threadgroup arrays */
    bool tg_arg;              /* a [[threadgroup(0)]] argument, at tg_arg_base */
    uint32_t tg_arg_base;

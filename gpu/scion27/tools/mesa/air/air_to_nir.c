@@ -241,6 +241,14 @@ static struct air_global_plan *foldable_global_plan(struct air_ctx *c,
 /* Does this type hold a pointer anywhere inside it? A slot exists for exactly
  * the values that memory cannot hold, and that is what makes one necessary.
  */
+/* A pointer to a function is a NUMBER here, the function's place in its module + 1, so it can be stored, loaded at an
+ * index and chosen as any other: shippou's posters call four materials out of a table. call_indirect reads it. */
+static bool
+type_is_function_ptr(const struct air_type *t)
+{
+   return t->kind == AIR_TYPE_POINTER && t->elem && t->elem->kind == AIR_TYPE_FUNCTION;
+}
+
 static bool
 type_has_pointer(const struct air_type *t, unsigned depth)
 {
@@ -248,7 +256,7 @@ type_has_pointer(const struct air_type *t, unsigned depth)
       return false;
    switch (t->kind) {
    case AIR_TYPE_POINTER:
-      return true;
+      return !type_is_function_ptr(t);
    case AIR_TYPE_ARRAY:
    case AIR_TYPE_VECTOR:
       return type_has_pointer(t->elem, depth - 1);
@@ -716,8 +724,10 @@ ret_member_is_number(const struct air_type *m)
 static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
 static bool call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f, const char *name,
                           const struct air_linked *linked);
+static bool call_indirect(struct air_ctx *c, const struct air_inst *in, const struct air_type *type, nir_def *chosen);
 static bool call_with(struct air_ctx *c, const struct air_function *f, const char *name, struct air_val **argv,
-                      const struct air_linked *linked, struct air_val **result);
+                      const struct air_linked *linked, const struct air_type *chosen_type,
+                      nir_def *chosen, struct air_val **result);
 
 struct air_val *
 air_get(struct air_ctx *c, const struct air_value *v)
@@ -771,6 +781,11 @@ air_get(struct air_ctx *c, const struct air_value *v)
          }
          return air_val_ptr(c, p);
       }
+   }
+   if (v->kind == AIR_VALUE_FUNCTION && v->type && type_is_function_ptr(v->type)) {
+      for (unsigned i = 0; i < c->m->num_functions; i++)
+         if (&c->m->functions[i]->base == v)
+            return air_val_ssa(c, nir_imm_int64(&c->b, i + 1));
    }
    air_error(c, "instruction: a %s value used before it is defined%s%s",
              v->kind == AIR_VALUE_GLOBAL ? "global" :
@@ -1042,9 +1057,10 @@ ptr_offset(struct air_ctx *c, struct air_ptr ptr)
 nir_def *
 air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
+   const bool fn_ptr = type_is_function_ptr(type);
    unsigned comps = air_nir_components(type);
-   unsigned bits = air_nir_bit_size(c, type);
-   if (type->kind == AIR_TYPE_POINTER)
+   unsigned bits = fn_ptr ? 64 : air_nir_bit_size(c, type);
+   if (type->kind == AIR_TYPE_POINTER && !fn_ptr)
       return air_error(c, "instruction: a pointer loaded from memory (argument buffers)"), NULL;
    if (!align)
       align = MAX2(bits / 8, 1);
@@ -2942,7 +2958,8 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    const struct air_type *dt = in->base.type;
    const struct air_type *st = in->operands[0]->type;
 
-   if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
+   /* which memory is the resolution's class, not the type's address space */
+   if ((in->sub == AIR_CAST_BITCAST || in->sub == AIR_CAST_ADDRSPACECAST) && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a bitcast of something that is not a pointer");
@@ -2950,6 +2967,18 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
       p.pointee = dt->elem;
       air_set(c, &in->base, air_val_ptr(c, p));
       return true;
+   }
+
+   /* LLVM may carry a texture's or a sampler's handle through a 64-bit integer, to choose between two. The resolution
+    * goes along: whatever reads that integer as a number refuses it. */
+   if ((in->sub == AIR_CAST_PTRTOINT || in->sub == AIR_CAST_INTTOPTR) &&
+       air_type_bit_size(dt->kind == AIR_TYPE_POINTER ? st : dt) == 64) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      const struct air_val *one = v && v->kind == AIR_VAL_PTR_SELECT ? v->elems[0] : v;
+      if (one && one->kind == AIR_VAL_PTR && (one->ptr.class == AIR_PTR_TEXTURE || one->ptr.class == AIR_PTR_SAMPLER)) {
+         air_set(c, &in->base, v);
+         return true;
+      }
    }
 
    nir_def *x = air_get_ssa(c, in->operands[0]);
@@ -3774,6 +3803,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (to && to->kind == AIR_VAL_PTR && to->ptr.class == AIR_PTR_FUNCTION)
             return call_function(c, in, c->linked[to->ptr.binding].f, c->options->linked[to->ptr.binding].name,
                                  &c->linked[to->ptr.binding]);
+         if (to && to->kind == AIR_VAL_SSA && callee->type && type_is_function_ptr(callee->type))
+            return call_indirect(c, in, callee->type->elem, to->def);
          const struct air_type *t = in->base.type;
          if (!to || to->kind != AIR_VAL_PTR || to->ptr.class != AIR_PTR_NONE || !t ||
              t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_POINTER)
@@ -4728,17 +4759,95 @@ call_function(struct air_ctx *c, const struct air_inst *in, const struct air_fun
          return false;
    }
    struct air_val *result = NULL;
-   if (!call_with(c, f, name, argv, linked, &result))
+   if (!call_with(c, f, name, argv, linked, NULL, NULL, &result))
       return false;
    if (result)
       air_set(c, &in->base, result);
    return true;
 }
 
-/* The call itself, with its arguments resolved: *result is NULL for a function that returns nothing. */
+/* A function that calls the one of the module's functions of this type that its last parameter numbers (from 1). They
+ * take the same parameters, because the arguments decide those. */
+static nir_function *
+translate_choice(struct air_ctx *c, const struct air_type *type, struct air_val **argv, bool *is_param)
+{
+   if (c->choice_depth >= 4) {
+      air_error(c, "instruction: a call through a pointer inside four others");
+      return NULL;
+   }
+   for (unsigned i = 0; type->elem && type->elem->kind == AIR_TYPE_STRUCT && i < type->elem->num_members; i++) {
+      if (type_has_pointer(type->elem->members[i], 8)) {
+         air_error(c, "instruction: a call through a pointer that returns a pointer");
+         return NULL;
+      }
+   }
+   c->choice_depth++;
+   nir_function *fn = NULL;
+   nir_builder b;
+   for (unsigned i = 0; i < c->m->num_functions; i++) {
+      const struct air_function *f = c->m->functions[i];
+      if (f->fn_type != type || f->is_declaration || !f->num_blocks || f == c->fn)
+         continue;
+      struct air_val **ptrs = type->elem && type->elem->kind == AIR_TYPE_STRUCT ?
+         rzalloc_array(c->mem_ctx, struct air_val *, MAX2(type->elem->num_members, 1)) : NULL;
+      scratch_known_forget(c); /* one of them runs: what another leaves in the stack is not known */
+      nir_function *one = translate_callee(c, f, argv, is_param, ptrs);
+      if (!one || (fn && one->num_params + 1 != fn->num_params)) {
+         if (one)
+            air_error(c, "instruction: a call through a pointer to functions of different parameters");
+         c->choice_depth--;
+         return NULL;
+      }
+      if (!fn) {
+         fn = nir_function_create(c->nir, "choice");
+         fn->num_params = one->num_params + 1;
+         fn->params = rzalloc_array(c->nir, nir_parameter, fn->num_params);
+         memcpy(fn->params, one->params, one->num_params * sizeof(*fn->params));
+         fn->params[one->num_params] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
+         fn->should_inline = true;
+         b = nir_builder_at(nir_before_impl(nir_function_impl_create(fn)));
+      }
+      nir_push_if(&b, nir_ieq_imm(&b, nir_load_param(&b, fn->num_params - 1), i + 1));
+      nir_call_instr *call = nir_call_instr_create(c->nir, one);
+      for (unsigned p = 0; p < one->num_params; p++)
+         call->params[p] = nir_src_for_ssa(nir_load_param(&b, p));
+      nir_builder_instr_insert(&b, &call->instr);
+      nir_pop_if(&b, NULL);
+   }
+   scratch_known_forget(c);
+   c->choice_depth--;
+   if (!fn)
+      air_error(c, "instruction: a call through a pointer that no function of the module fits");
+   return fn;
+}
+
+static bool
+call_indirect(struct air_ctx *c, const struct air_inst *in, const struct air_type *type, nir_def *chosen)
+{
+   const struct air_function *like = NULL; /* any of them: the arguments' and the result's types */
+   for (unsigned i = 0; i < c->m->num_functions && !like; i++)
+      if (c->m->functions[i]->fn_type == type && !c->m->functions[i]->is_declaration)
+         like = c->m->functions[i];
+   if (!like || in->num_operands - 1 != like->num_args)
+      return air_error(c, "instruction: a call through a pointer that no function of the module fits");
+   struct air_val **argv = rzalloc_array(c->mem_ctx, struct air_val *, MAX2(like->num_args, 1));
+   for (unsigned i = 0; i < like->num_args; i++)
+      if (!(argv[i] = air_get(c, in->operands[i + 1])))
+         return false;
+   struct air_val *result = NULL;
+   if (!call_with(c, like, "a chosen function", argv, NULL, type, chosen, &result))
+      return false;
+   if (result)
+      air_set(c, &in->base, result);
+   return true;
+}
+
+/* CHOSEN: not F but the function of CHOSEN_TYPE that this number names, F being any of them (translate_choice).
+ * The call itself, with its arguments resolved: *result is NULL for a function that returns nothing. */
 static bool
 call_with(struct air_ctx *c, const struct air_function *f, const char *name, struct air_val **argv,
-          const struct air_linked *linked, struct air_val **result)
+          const struct air_linked *linked, const struct air_type *chosen_type, nir_def *chosen,
+          struct air_val **result)
 {
    bool *is_param = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
    const struct air_module *m = c->m;
@@ -4755,7 +4864,8 @@ call_with(struct air_ctx *c, const struct air_function *f, const char *name, str
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
    bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
    struct air_val **ptrs = ret_struct ? rzalloc_array(c->mem_ctx, struct air_val *, MAX2(rt->num_members, 1)) : NULL;
-   nir_function *fn = translate_callee(c, f, argv, is_param, ptrs);
+   nir_function *fn = chosen ? translate_choice(c, chosen_type, argv, is_param) :
+                               translate_callee(c, f, argv, is_param, ptrs);
    c->m = m;
    c->global_plan = plan;
    c->fc_resolved = fc;
@@ -4829,6 +4939,8 @@ call_with(struct air_ctx *c, const struct air_function *f, const char *name, str
     * a call left one source short is a null nir_src that nir_instr_insert
     * dereferences while adding uses: a segfault, not a message.
     */
+   if (chosen)
+      call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, chosen));
    if (idx != call->num_params)
       return air_error(c, "intrinsic: a call of %s built with %u sources for %u "
                           "parameters", name, idx, call->num_params);
@@ -5622,7 +5734,7 @@ stitch_graph(struct air_ctx *c)
          at += width;
       }
 
-      const bool ok = call_with(c, f, node->function, argv, NULL, &value[n]);
+      const bool ok = call_with(c, f, node->function, argv, NULL, NULL, NULL, &value[n]);
       c->m = saved_m;
       c->global_plan = saved_plan;
       if (!ok)
@@ -6701,6 +6813,40 @@ plan_inline_sampler(struct air_ctx *c, const struct air_global *g, const char *n
    return true;
 }
 
+/* A resource bound at program scope: `texture2d<half> lut [[texture(10)]];` outside any function (Ajisai's and Jurin's
+ * posters), which the shader reads as an argument of its own. air.global_bindings has the variable and an argument's
+ * node. PL NULL: the interface alone. */
+static bool
+plan_global_binding(struct air_ctx *c, const struct air_global *g, struct air_global_plan *pl)
+{
+   const struct air_named_md *n = named_md(c->m, "air.global_bindings");
+   const struct air_md *node = NULL;
+   for (unsigned i = 0; i < (n ? n->num_ops : 0) && !node; i++) {
+      const struct air_md *e = n->ops[i];
+      if (e && e->kind == AIR_MD_NODE && e->num_ops >= 3 && e->ops[1] && e->ops[1]->kind == AIR_MD_VALUE &&
+          e->ops[1]->value == &g->base)
+         node = e->ops[2];
+   }
+   uint64_t index;
+   const bool tex = node && md_key(node, "air.texture") >= 0, samp = node && md_key(node, "air.sampler") >= 0;
+   const struct air_type *t = g->value_type;
+   if (!node)
+      return !pl || air_error(c, "interface: an externally initialized variable that is not a function constant");
+   if ((!tex && !samp) || md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0 ||
+       !md_key_int(node, "air.location_index", &index) || t->kind != AIR_TYPE_STRUCT || t->num_members != 1)
+      return air_error(c, "interface: %s, bound at program scope and neither a texture to read nor a sampler",
+                       g->base.name ? g->base.name : "a variable");
+   add_resource(c, tex ? AIR_RESOURCE_TEXTURE : AIR_RESOURCE_SAMPLER, index, 0, true, false, ~0u, node);
+   if (pl) {
+      struct air_val *v = air_val_agg(c, 1);
+      v->elems[0] = air_val_ptr(c, (struct air_ptr){ .class = tex ? AIR_PTR_TEXTURE : AIR_PTR_SAMPLER, .binding = index });
+      pl->class = AIR_PTR_SLOT;
+      pl->binding = new_slot(c, t, NULL);
+      c->slots[pl->binding].val = v;
+   }
+   return !c->error[0];
+}
+
 /* An interface read's part of plan_globals: the module's own samplers. */
 static void
 plan_inline_samplers(struct air_ctx *c)
@@ -6709,6 +6855,8 @@ plan_inline_samplers(struct air_ctx *c)
       const char *name = c->m->globals[i]->base.name ? c->m->globals[i]->base.name : "";
       if (!strncmp(name, "__air_sampler_state", 19))
          plan_inline_sampler(c, c->m->globals[i], name, NULL);
+      else if (c->m->globals[i]->externally_initialized && function_constant_index(c, c->m->globals[i]) < 0)
+         plan_global_binding(c, c->m->globals[i], NULL);
    }
 }
 
@@ -6733,9 +6881,9 @@ plan_globals(struct air_ctx *c)
       if (g->externally_initialized) {
          int idx = function_constant_index(c, g);
          if (idx < 0) {
-            air_error(c, "interface: an externally initialized variable that is not a "
-                         "function constant");
-            return;
+            if (!plan_global_binding(c, g, pl))
+               return;
+            continue;
          }
          pl->class = AIR_PTR_FUNCTION_CONSTANT;
          pl->binding = idx;

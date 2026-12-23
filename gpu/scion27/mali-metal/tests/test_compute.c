@@ -357,6 +357,58 @@ test_wide(void)
    mm_fake_gpu_destroy(f);
 }
 
+/* A kernel writing a texture at a level it computes: past the 16 textures' records, one a level, of that level's place and
+ * size, and of no bytes past the last level. And the functions called out of a table (mm_choose_cs.metal). */
+static void
+test_level_write(NmbDevice *dev, struct mm_fake_gpu *f, NmbQueue *q)
+{
+   NmbComputePipeline *choose = pipeline_of(dev, mm_choose_cs_bc, mm_choose_cs_bc_size, "mm_choose_cs");
+   CHECK(choose, "functions out of a table, program-scope textures: %s", mmd_last_error());
+   NmbComputePipeline *p = pipeline_of(dev, mm_level_cs_bc, mm_level_cs_bc_size, "mm_level_cs");
+   CHECK(p, "a write at a level the kernel reads: %s", mmd_last_error());
+   struct NmbTextureDescriptor td = {.type = 2, .format = 73 /* RGBA8Uint */, .width = 24, .height = 8, .levels = 4,
+                                     .samples = 1, .usage = 3};
+   NmbTexture *t = mmd_texture_new(dev, &td);
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   NmbEncoder *e = mmd_compute_encoder_new(cb);
+   const uint32_t level = 2;
+   const uint64_t threads[3] = {6, 2, 1}, group[3] = {2, 2, 1};
+   CHECK(p && t && e && mmd_compute_set_pipeline(e, p) && mmd_encoder_set_texture(e, 0, t, 0) &&
+            mmd_encoder_set_bytes(e, 0, &level, 4, 0) && mmd_compute_dispatch(e, threads, group, true) &&
+            mmd_encoder_end(e),
+         "a dispatch that writes level 2: %s", mmd_last_error());
+   const unsigned subs = f->nr_submits;
+   CHECK(mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 && f->nr_submits == subs + 1,
+         "one submission: %s", mmd_last_error());
+   if (f->nr_submits > subs) {
+      char *text = NULL;
+      CHECK(mm_test_decode(f, f->submits[subs].vtc_jc, &text), "pandecode of the level write:\n%s", text ? text : "");
+      free(text);
+      pan_section_unpack(cpu_of(f, f->submits[subs].vtc_jc, pan_size(COMPUTE_JOB)), COMPUTE_JOB, DRAW, draw);
+      const struct mali_attribute_packed *at = cpu_of(f, draw.attributes, 32 * pan_size(ATTRIBUTE));
+      const struct mali_attribute_buffer_packed *ab = cpu_of(f, draw.attribute_buffers, 65 * pan_size(ATTRIBUTE_BUFFER));
+      CHECK(at && ab, "32 image records");
+      uint64_t end = 0;
+      for (unsigned l = 0; at && ab && l < 16; l++) {
+         pan_unpack(&at[16 + l], ATTRIBUTE, a);
+         pan_unpack(&ab[a.buffer_index], ATTRIBUTE_BUFFER, b);
+         struct mali_attribute_buffer_continuation_3d_packed dims;
+         memcpy(&dims, &ab[a.buffer_index + 1], sizeof(dims));
+         pan_unpack(&dims, ATTRIBUTE_BUFFER_CONTINUATION_3D, d3);
+         CHECK(a.buffer_index == 2 * (16 + l) &&
+                  (l < 4 ? b.pointer >= end && b.pointer && d3.s_dimension == 24u >> l && d3.t_dimension == 8u >> l &&
+                              d3.r_dimension == 1
+                         : !b.pointer && !b.size),
+               "level %u: %ux%u at %llx", l, d3.s_dimension, d3.t_dimension, (unsigned long long)b.pointer);
+         end = b.pointer + b.size;
+      }
+   }
+   mmd_command_buffer_release(cb);
+   mmd_texture_release(t);
+   mmd_compute_pipeline_release(p);
+   mmd_compute_pipeline_release(choose);
+}
+
 static void
 test_compute_abi(void)
 {
@@ -507,6 +559,7 @@ test_compute_abi(void)
    mmd_command_buffer_release(cb);
    mmd_texture_release(wt);
    mmd_compute_pipeline_release(wp);
+   test_level_write(dev, f, q);
    test_computed_textures(dev, f, q);
    test_wide();
 

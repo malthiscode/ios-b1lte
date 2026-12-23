@@ -418,6 +418,7 @@ struct NmbEncoder {
    float blend_color[4];
    struct mmd_xr_use *xr; /* the extended-range textures over buffers the pass reads or writes (N11) */
    unsigned nr_xr;
+   struct NmbRenderPassDescriptor *then; /* the pass that resolves what this one stores, begun at its end */
    /* Larger per-slot tables at the tail; only active indices in the bitmasks are zeroed on encoder reuse. */
    uint64_t vb[MMD_MAX_VB], vb_size[MMD_MAX_VB];
    /* Metal's buffer argument tables, [0] vertex (or a compute encoder's kernel) [1] fragment: the buffer (for setBuffer offsets) and what the draw
@@ -6069,6 +6070,42 @@ mmd_command_buffer_error(const NmbCommandBuffer *cb, char *out, size_t size)
 
 /* ---- render encoders --------------------------------------------------------------------------------------- */
 
+/* The tile writeback keeps the samples or their average, not both: this pass stores them, and one begun at its end
+ * (mmd_encoder_end) loads and resolves them. That one is made here too, so that what it refuses is refused now. */
+static NmbEncoder *
+mo_store_and_resolve(NmbCommandBuffer *cb, const struct NmbRenderPassDescriptor *desc)
+{
+   struct NmbRenderPassDescriptor first = *desc;
+   struct NmbRenderPassDescriptor *then = calloc(1, sizeof(*then));
+   if (!then) {
+      MMD_REFUSE("mali-metal: out of memory");
+      return NULL;
+   }
+   then->width = desc->width;
+   then->height = desc->height;
+   for (unsigned i = 0; i < MM_MAX_COLORS; i++) {
+      if (!desc->colors[i].texture || desc->colors[i].store != 3)
+         continue;
+      then->colors[i] = desc->colors[i];
+      then->colors[i].load = 1 /* MTLLoadActionLoad */;
+      then->colors[i].store = 2 /* MTLStoreActionMultisampleResolve */;
+      then->resolves[i] = desc->resolves[i];
+      first.colors[i].store = 1 /* MTLStoreActionStore */;
+      memset(&first.resolves[i], 0, sizeof(first.resolves[i]));
+   }
+   NmbEncoder *e = mmd_render_encoder_new(cb, then);
+   if (e) {
+      mmd_encoder_discard(e);
+      e = mmd_render_encoder_new(cb, &first);
+   }
+   if (!e) {
+      free(then);
+      return NULL;
+   }
+   e->then = then;
+   return e;
+}
+
 NmbEncoder *
 mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescriptor *desc)
 {
@@ -6080,6 +6117,11 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
       MMD_REFUSE("mali-metal: not supported: a render pass of %llu layers", (unsigned long long)desc->array_length);
       return NULL;
    }
+   bool both = false;
+   for (unsigned i = 0; i < MM_MAX_COLORS; i++)
+      both |= desc->colors[i].texture && desc->colors[i].store == 3 /* MTLStoreActionStoreAndMultisampleResolve */;
+   if (both)
+      return mo_store_and_resolve(cb, desc);
    struct mm_pass_desc pd = {.width = (uint32_t)desc->width, .height = (uint32_t)desc->height};
    /* the attachments say how many samples and, without a colour, how large; with none at all the descriptor does */
    const NmbTexture *first = desc->depth.texture ? desc->depth.texture : desc->stencil.texture;
@@ -6140,10 +6182,6 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
          return NULL;
       struct mm_image *img = mo_texture_level_image(c->texture, c->level,
                                                     c->texture->desc.type == 7 ? c->depth_plane : c->slice);
-      if (c->store == 3 /* MTLStoreActionStoreAndMultisampleResolve */) {
-         MMD_REFUSE("mali-metal: not supported: colour attachment %u's samples stored and resolved in one pass", i);
-         return NULL;
-      }
       const struct NmbPassAttachment *r = &desc->resolves[i];
       struct mm_image *resolve = NULL;
       if (c->store == 2 /* MTLStoreActionMultisampleResolve */) {
@@ -6220,6 +6258,8 @@ mmd_encoder_discard(NmbEncoder *e)
       mm_pass_destroy(e->pass);
       e->pass = NULL;
    }
+   free(e->then);
+   e->then = NULL;
    NmbCommandBuffer *cb = e->cb;
    cb->open = NULL;
    mo_encoder_return(cb, e);
@@ -6297,8 +6337,14 @@ mmd_encoder_end(NmbEncoder *e)
       mmd_encoder_discard(e);
       return false;
    }
+   struct NmbRenderPassDescriptor *then = e->then;
+   e->then = NULL;
    mo_encoder_return(cb, e);
-   return mo_bgra_passes(cb, uses, nr_uses, true);
+   bool ok = mo_bgra_passes(cb, uses, nr_uses, true);
+   if (ok && then)
+      ok = (e = mmd_render_encoder_new(cb, then)) && mmd_encoder_end(e);
+   free(then);
+   return ok;
 }
 
 /* The binding table of a stage (0 compute, 1 vertex, 2 fragment) in this encoder: a render encoder's vertex and

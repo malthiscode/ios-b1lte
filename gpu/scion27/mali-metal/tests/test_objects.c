@@ -298,7 +298,29 @@ mm_test_frame(const char *loader, struct mm_fake_gpu *(*memory)(NmbDevice *))
          free(seen_fb);
          mmd_command_buffer_release(scb);
          sp->colors[0].store = 3; /* StoreAndMultisampleResolve */
-         CHECK(!mmd_render_encoder_new(cb2, sp) && strstr(mmd_last_error(), "not supported"), "stored and resolved refused by name");
+         if (!(i & 1)) {
+            CHECK(!mmd_render_encoder_new(cb2, sp) && strstr(mmd_last_error(), "memoryless"), "nothing to store in");
+         } else {
+            NmbCommandBuffer *bcb = mmd_command_buffer_new(q);
+            sp->depth.texture = NULL;
+            sp->stencil.texture = NULL;
+            NmbTexture *resolved = sp->resolves[0].texture;
+            sp->resolves[0].texture = NULL;
+            CHECK(!mmd_render_encoder_new(bcb, sp) && strstr(mmd_last_error(), "no texture"), "refused before a draw");
+            sp->resolves[0].texture = resolved;
+            const unsigned before = f->nr_submits;
+            NmbEncoder *be = mmd_render_encoder_new(bcb, sp);
+            CHECK(be && mmd_encoder_end(be) && mmd_command_buffer_commit(bcb) && mmd_command_buffer_wait(bcb, 1000) == 0,
+                  "stored and resolved: %s", mmd_last_error());
+            CHECK(f->nr_submits == before + 2, "two passes (%u)", f->nr_submits - before);
+            const char *want[2] = {"Writeback MSAA: Layered", "Writeback MSAA: Average"};
+            for (unsigned k = 0; k < 2 && f->nr_submits == before + 2; k++) {
+               char *fb = NULL;
+               CHECK(mm_test_decode(f, f->submits[before + k].frag_jc, &fb) && strstr(fb, want[k]), "pass %u:\n%s", k, fb);
+               free(fb);
+            }
+            mmd_command_buffer_release(bcb);
+         }
          const uint64_t one[6] = {0, 0, 0, 1, 1, 1};
          uint8_t b4[4] = {0};
          CHECK(!mmd_texture_get_bytes(st, b4, 4, 0, 4, one, 0, 0), "the CPU reads no samples");

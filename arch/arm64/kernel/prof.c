@@ -511,3 +511,17 @@ hakios_prof_run(const char *name)
 		os_atomic_store(&prof_once, 0, release);
 	}
 }
+
+/* When the current thread last became ready to run, its priorities and its cluster: what a late waker says of itself. */
+void hakios_thread_ready(uint64_t *since, int *pri, int *base, unsigned *cluster);
+
+void
+hakios_thread_ready(uint64_t *since, int *pri, int *base, unsigned *cluster)
+{
+	thread_t self = current_thread();
+
+	*since = self->last_made_runnable_time;
+	*pri = self->sched_pri;
+	*base = self->base_pri;
+	*cluster = getCpuDatap()->cpu_cluster_id;
+}

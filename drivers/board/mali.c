@@ -1962,6 +1962,7 @@ static struct {
 static uint32_t mali_trace;
 static unsigned mali_queue_head, mali_queue_count;
 static uint64_t mali_queued_seq, mali_done_seq;
+static struct { uint64_t seq, queued, began, ended; } mali_ran[256];     /* the last jobs' times, by seq % 256 */
 /* B1L-0385: the GPU's idle time between two jobs, in three: no job queued yet (backboardd had sent none), the worker
  * waking for one that came to an empty queue, and between a job and the next one already queued (mach time units) */
 static uint64_t idle_empty, idle_wake, idle_queued, prev_ended;
@@ -2471,6 +2472,10 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
 		mali_queue_count--;
 		mali_done_seq = seq;
+		mali_ran[seq % 256].seq = seq;
+		mali_ran[seq % 256].queued = queued;
+		mali_ran[seq % 256].began = job_began;
+		mali_ran[seq % 256].ended = ended;
 		sec_jobs++;
 		sec_busy += ended - job_began;
 		sec_queued += job_began - queued;
@@ -2568,24 +2573,69 @@ hakios_mali_enqueue(uint64_t chain, bool fragment)
 	return seq;
 }
 
+/* prof.c */
+void hakios_thread_ready(uint64_t *since, int *pri, int *base, unsigned *cluster);
+
+static long long
+ms_since(uint64_t from, uint64_t to)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(to > from ? to - from : from - to, &ns);
+	return to > from ? (long long)(ns / 1000000) : -(long long)(ns / 1000000);
+}
+
+/*
+ * A program's wait that took over a second although jobs take milliseconds: the job's times and the waiter's own, in ms
+ * after the wait began. Ready long after the job's end is a wakeup lost, running long after ready is a thread starved.
+ */
+static void
+mali_slow_wait(uint64_t seq, uint64_t start, bool done, unsigned timeouts)
+{
+	uint64_t now = mach_absolute_time(), ready, queued = 0, began = 0, ended = 0, last;
+	int pri, base;
+	unsigned cluster;
+
+	hakios_thread_ready(&ready, &pri, &base, &cluster);
+	lck_mtx_lock(&mali_queue_lock);
+	last = mali_done_seq;
+	if (mali_ran[seq % 256].seq == seq) {
+		queued = mali_ran[seq % 256].queued;
+		began = mali_ran[seq % 256].began;
+		ended = mali_ran[seq % 256].ended;
+	}
+	lck_mtx_unlock(&mali_queue_lock);
+	printf("mali: slow wait: job %llu %s, %lld ms: queued %lld, began %lld, ended %lld%s, waiter ready %lld; %u naps ran "
+	    "out; priority %d (base %d), cluster %u; last job done %llu, G3D %u kHz\n", seq, done ? "done" : "NOT done",
+	    ms_since(start, now), ms_since(start, queued), ms_since(start, began), ms_since(start, ended),
+	    ended == 0 ? " (times not kept)" : "", ms_since(start, ready), timeouts, pri, base, cluster, last, s10_g3d_khz);
+}
+
 /* Wait until job `seq` is done: true when it is; with timeout 0 only a look. */
 bool
 hakios_mali_wait(uint64_t seq, uint64_t timeout_ns)
 {
-	uint64_t deadline;
+	uint64_t deadline, start = mach_absolute_time(), nap;
+	unsigned timeouts = 0;
 	bool done;
 
 	if (timeout_ns > 10ull * NSEC_PER_SEC) {
 		timeout_ns = 10ull * NSEC_PER_SEC;     /* (an "infinite" one, INT64_MAX, would wrap) */
 	}
 	nanoseconds_to_absolutetime(timeout_ns, &deadline);
-	deadline += mach_absolute_time();
+	deadline += start;
 	lck_mtx_lock(&mali_queue_lock);
 	while (mali_done_seq < seq && timeout_ns != 0 && mach_absolute_time() < deadline) {
-		lck_mtx_sleep_deadline(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_done_seq, THREAD_UNINT, deadline);
+		/* (looked at again every 100 ms: a wakeup that never came costs that, not the whole timeout) */
+		clock_interval_to_deadline(100, NSEC_PER_MSEC, &nap);
+		timeouts += lck_mtx_sleep_deadline(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_done_seq, THREAD_UNINT,
+		    MIN(nap, deadline)) == THREAD_TIMED_OUT;
 	}
 	done = mali_done_seq >= seq;
 	lck_mtx_unlock(&mali_queue_lock);
+	if (timeout_ns != 0 && ms_since(start, mach_absolute_time()) >= 1000) {
+		mali_slow_wait(seq, start, done, timeouts);
+	}
 	return done;
 }
 

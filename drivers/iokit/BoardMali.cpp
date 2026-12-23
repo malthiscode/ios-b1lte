@@ -96,6 +96,7 @@ void hakios_mali_unmap_fixed(uint64_t gpu, uint64_t size);
 bool hakios_mali_urgent_busy(void);
 int hakios_mali_urgent(uint64_t chain, uint64_t timeout_ns, uint64_t * took_ns);
 bool hakios_mali_wait(uint64_t seq, uint64_t timeout_ns);
+void hakios_thread_ready(uint64_t * since, int * pri, int * base, unsigned * cluster);      /* prof.c */
 bool hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void * cookie, void (*release)(void * cookie));
 
 void HakiosMaliStart(void);
@@ -1413,6 +1414,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		}
 		return ret;
 	}
+	uint64_t asked = mach_absolute_time(), fair = asked;
 	if (selector == kPanfrostSubmit && gMaliFairMs != 0 && !fWindowServer && fLastSeq != 0 &&
 	    !hakios_mali_wait(fLastSeq, 0)) {
 		/* B1L-0478: fairness, before the lock (nobody else waits for this one) */
@@ -1458,7 +1460,24 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		}
 		return kIOReturnSuccess;
 	}
+	fair = mach_absolute_time();
 	IOLockLock(gMaliLock);
+	uint64_t locked = mach_absolute_time(), late, lateLock;
+
+	absolutetime_to_nanoseconds(locked - asked, &late);
+	if (late > NSEC_PER_SEC) {
+		/* (as "mali: slow wait": ready long before now is a thread starved, not a lock held) */
+		uint64_t ready;
+		int pri, base;
+		unsigned cluster;
+
+		hakios_thread_ready(&ready, &pri, &base, &cluster);
+		absolutetime_to_nanoseconds(locked - fair, &lateLock);
+		absolutetime_to_nanoseconds(locked > ready ? locked - ready : 0, &ready);
+		IOLog("HakiosMali: slow request %#x: %llu ms before it began, %llu of them for the lock; the thread ready for the "
+		    "last %llu ms; priority %d (base %d), cluster %u\n", selector, late / 1000000, lateLock / 1000000,
+		    ready / 1000000, pri, base, cluster);
+	}
 	if (fRequests++ < 4) {                  /* B2L: 4, not 32: every line also lands on the boot console */
 		IOLog("HakiosMali: request %#x, %zu bytes\n", selector, size);
 	}

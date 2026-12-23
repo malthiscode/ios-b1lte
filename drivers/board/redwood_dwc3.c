@@ -136,6 +136,7 @@
 #include <mach/mach_time.h>
 #include <kern/startup.h>
 #include <kern/thread_call.h>
+#include <kern/sched_prim.h>     /* the storage thread: assert_wait, thread_block */
 #include <kern/kalloc.h>
 #include <kern/locks.h>   /* B1L-0377: the programs' log ring's lock */
 #include <os/atomic_private.h>
@@ -543,6 +544,8 @@ static struct {
 	uint32_t crc;
 	int err;
 	uint32_t next;                  /* B1L-0446: the buffer the next chunk goes to */
+	uint32_t hold_at, hold_n;       /* a chunk received, waiting for the storage thread */
+	bool end;                       /* the host stopped sending: dropped */
 	uint64_t start, xfers;          /* B1L-0447: when it began, bulk OUT transfers it took */
 	char path[256];
 } put;
@@ -554,8 +557,37 @@ extern int b2l_usb_file_io(void *vp, bool writing, uint64_t off, void *buf, uint
 extern int b2l_usb_file_close(void *vp, const char *put_path, bool keep);
 extern uint32_t b2l_usb_crc(uint32_t crc, const void *buf, size_t n);
 extern bool b2l_usb_tools_console(const char *line, char *arg);
-static void put_finish(bool keep);
 static uint64_t n_shots;
+
+/*
+ * What can wait for the storage -- a file's bytes, the commands on files -- runs on a thread beside the poll. On the
+ * poll, one read that never came back took the whole console with it: no log, no command, not even "reboot recovery".
+ * One job at a time, in the order asked. One not back after JOB_SECONDS is given up with its thread, its file and its
+ * memory (it frees them if it ever comes back), and the next job gets a new thread.
+ */
+enum { JOB_IDLE, JOB_RUN, JOB_DONE, JOB_LOST };
+enum { JOB_COMMAND, JOB_GET_OPEN, JOB_GET_READ, JOB_GET_CLOSE, JOB_PUT_OPEN, JOB_PUT_WRITE, JOB_PUT_CLOSE };
+#define JOB_SECONDS             20
+#define JOB_CLOSE_SECONDS       60      /* a put's end writes the whole file out */
+#define JOBS_LOST_MOST          8
+#define JOB_LINES               8u      /* a power of two */
+static struct job {
+	int state;                      /* JOB_*: RUN is the thread's to end, or the poll's to give up */
+	int what, err, mode;
+	bool keep;
+	void *file;
+	uint64_t off, size, start;
+	uint32_t n, crc;
+	char path[256];
+	char line[1024];
+	uint8_t buf[GET_CHUNK];
+} *job;
+static unsigned jobs_lost;
+static char job_lines[JOB_LINES][1024];         /* commands waiting for their turn */
+static uint32_t job_line_head, job_line_tail;
+static uint64_t put_rest;                       /* bytes still to come of a put given up */
+static void *get_orphan;                        /* a get's file, to be closed */
+static void job_next(void);
 
 /* B1L-0379: a picture or a file on its way, dropped (the host closed the port, or the link went down): nobody reads it */
 static void
@@ -567,7 +599,7 @@ shot_drop(void)
 		return;
 	}
 	if (shot.file != NULL) {
-		(void)b2l_usb_file_close(shot.file, NULL, false);
+		get_orphan = shot.file;
 		shot.file = NULL;
 	}
 	os_atomic_store(&shot.phase, SHOT_OFF, release);
@@ -1183,21 +1215,23 @@ shot_fill(void)
 		return (uint32_t)snprintf((char *)(uintptr_t)out, 64, "FILE %llu\n", shot.fsize);
 	}
 	if (shot.phase == SHOT_PIXELS && shot.file != NULL) {
-		uint64_t left = shot.fsize - shot.foff;
-		uint32_t take = left > GET_CHUNK ? GET_CHUNK : (uint32_t)left;
-
 		out = dma + GET_OFF;    /* B1L-0446: 64 KB a transfer, not 16 */
 		in_off = GET_OFF;
-		if (take != 0) {
-			int e = shot.ferr ? shot.ferr : b2l_usb_file_io(shot.file, false, shot.foff, (void *)(uintptr_t)out, take);
+		if (shot.foff < shot.fsize) {
+			uint32_t take;
 
-			if (e) {
-				shot.ferr = e;
-				bzero((void *)(uintptr_t)out, take);   /* the length announced is kept; the error is said at the end */
+			if (job == NULL || job->what != JOB_GET_READ || job->file != shot.file ||
+			    os_atomic_load(&job->state, acquire) != JOB_DONE) {
+				return 0;       /* not read yet: the poll asks again */
 			}
-			shot.crc = b2l_usb_crc(shot.crc, (const void *)(uintptr_t)out, take);
+			take = job->n;
+			memcpy((void *)(uintptr_t)out, job->buf, take);
+			shot.ferr = shot.ferr ? shot.ferr : job->err;
+			shot.crc = job->crc;
 			shot.foff += take;
 			shot.sent += take;
+			job->state = JOB_IDLE;
+			job_next();             /* the next chunk, while this one goes out */
 			return take;
 		}
 		shot.phase = SHOT_END;
@@ -1255,7 +1289,7 @@ shot_fill(void)
 	if (shot.file != NULL) {
 		uint64_t ns;
 
-		(void)b2l_usb_file_close(shot.file, NULL, false);
+		get_orphan = shot.file;
 		shot.file = NULL;
 		absolutetime_to_nanoseconds(mach_absolute_time() - shot.start, &ns);
 		con("usb: get done %s %llu crc %08x error %d in %llu ms\n", shot.path, shot.fsize, shot.crc, shot.ferr,
@@ -1579,7 +1613,7 @@ out_start(void)
 	if (acm.config == 0 || (acm.halted & 1)) {
 		return;
 	}
-	if (put.file != NULL) {
+	if (put.file != NULL && put.off < put.size) {
 		uint64_t left = put.size - put.off;
 
 		/* a multiple of the packet size, never more than is left: the host sends no zero-length packet */
@@ -1630,25 +1664,27 @@ bulk_complete(int p)
 		bool started = false;
 
 		n_out += done;
-		if (put.file != NULL && done != 0) {
+		if (put.file != NULL && put.off < put.size && done != 0) {
 			/* B1L-0378: a put's bytes, then what follows goes to the console again */
-			uint64_t left = put.size - put.off, o = put.off;
+			uint64_t left = put.size - put.off;
 
 			i = done < left ? done : (uint32_t)left;
 			put.off += i;
 			put.xfers++;
-			if (put.off < put.size) {
-				out_start();    /* B1L-0446: the next chunk first, into the other buffer, while this one is written */
-				started = true;
-			}
-			if (put.err == 0) {
-				put.err = b2l_usb_file_io(put.file, true, o, (void *)(uintptr_t)(dma + at), i);
-			}
-			put.crc = b2l_usb_crc(put.crc, (const void *)(uintptr_t)(dma + at), i);
 			put.last = mach_absolute_time();
-			if (put.off == put.size) {
-				put_finish(put.err == 0);
-			}
+			put.hold_at = at;
+			put.hold_n = i;
+			job_next();
+			/* the storage thread busy: the next chunk is asked for once this one is taken (job_next) */
+			started = put.hold_n != 0 || pep[PEP_OUT].active;
+		} else if (put_rest != 0) {
+			/* what the host still sends of a put given up is no command; 3 s of silence end it */
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - put.last, &ns);
+			i = ns > 3 * NSEC_PER_SEC ? 0 : done < put_rest ? done : (uint32_t)put_rest;
+			put_rest = i == 0 ? 0 : put_rest - i;
+			put.last = mach_absolute_time();
 		}
 		for (; i < done; i++) {
 			if (usbacm_line_feed(&cline, dma[at + i])) {
@@ -2213,31 +2249,101 @@ console_procs(const char *cmd, char *arg)
 	}
 }
 
-/* B1L-0378: the put's file closed: renamed over its path when all went well, dropped otherwise */
 static void
-put_finish(bool keep)
+job_run(struct job *j)
 {
-	int e = b2l_usb_file_close(put.file, put.path, keep);
-	uint64_t ms;
+	switch (j->what) {
+	case JOB_COMMAND: {
+		char *arg = strchr(j->line, ' ');
 
-	absolutetime_to_nanoseconds(mach_absolute_time() - put.start, &ms);
-	ms /= NSEC_PER_MSEC;
-	put.file = NULL;
-	con("usb: put %s %s %llu of %llu crc %08x error %d\n", keep && e == 0 ? "done" : "failed", put.path, put.off,
-	    put.size, put.crc, put.err ? put.err : e);
-	/* B1L-0447: the rate, and the host's chunk (a short packet ends a transfer: small ones mean a wait each) */
-	con("usb: put took %llu ms, %llu KB/s, %llu transfers of %llu bytes on average\n", ms, ms ? put.off / ms : 0,
-	    put.xfers, put.xfers ? put.off / put.xfers : 0);
+		if (arg != NULL) {
+			*arg++ = 0;
+		}
+		(void)b2l_usb_tools_console(j->line, arg != NULL ? arg : j->line + strlen(j->line));
+		break;
+	}
+	case JOB_GET_OPEN:
+		j->err = b2l_usb_file_open_read(j->path, &j->file, &j->size);
+		break;
+	case JOB_GET_READ:
+		j->err = b2l_usb_file_io(j->file, false, j->off, j->buf, j->n);
+		if (j->err) {
+			bzero(j->buf, j->n);    /* the length announced is kept; the error is said at the end */
+		}
+		j->crc = b2l_usb_crc(j->crc, j->buf, j->n);
+		break;
+	case JOB_PUT_OPEN:
+		j->err = b2l_usb_file_open_write(j->path, j->mode, &j->file);
+		break;
+	case JOB_PUT_WRITE:
+		j->err = j->err ? j->err : b2l_usb_file_io(j->file, true, j->off, j->buf, j->n);
+		j->crc = b2l_usb_crc(j->crc, j->buf, j->n);
+		break;
+	case JOB_GET_CLOSE:
+	case JOB_PUT_CLOSE:
+		j->err = b2l_usb_file_close(j->file, j->what == JOB_PUT_CLOSE ? j->path : NULL, j->keep);
+		j->file = NULL;
+		break;
+	}
+}
+
+static void
+job_thread(void *arg, __unused wait_result_t wr)
+{
+	struct job *j = arg;
+
+	do {
+		while (os_atomic_load(&j->state, acquire) != JOB_RUN) {
+			assert_wait((event_t)&j->state, THREAD_UNINT);
+			if (os_atomic_load(&j->state, acquire) == JOB_RUN) {
+				(void)clear_wait(current_thread(), THREAD_AWAKENED);
+			}
+			(void)thread_block(THREAD_CONTINUE_NULL);
+		}
+		job_run(j);
+	} while (os_atomic_cmpxchg(&j->state, JOB_RUN, JOB_DONE, acq_rel));
+	say("usb: the storage came back to a job given up (%d)\n", j->what);
+	if (j->file != NULL) {
+		(void)b2l_usb_file_close(j->file, j->what == JOB_PUT_OPEN || j->what == JOB_PUT_WRITE ? j->path : NULL, false);
+	}
+	kfree_data(j, sizeof(*j));
+}
+
+/* the storage thread, when it is free (made at the first use, and again after one given up); on the poll */
+static struct job *
+job_free(void)
+{
+	if (job == NULL && jobs_lost < JOBS_LOST_MOST) {
+		thread_t thread;
+		struct job *j = kalloc_data(sizeof(*j), Z_WAITOK | Z_ZERO);
+
+		if (j == NULL) {
+			return NULL;
+		}
+		if (kernel_thread_start(job_thread, j, &thread) != KERN_SUCCESS) {
+			kfree_data(j, sizeof(*j));
+			return NULL;
+		}
+		thread_deallocate(thread);
+		job = j;
+	}
+	return job != NULL && os_atomic_load(&job->state, acquire) == JOB_IDLE ? job : NULL;
+}
+
+static void
+job_go(int what, void *file)
+{
+	job->what = what;
+	job->file = file;
+	job->start = mach_absolute_time();
+	os_atomic_store(&job->state, JOB_RUN, release);
+	(void)thread_wakeup((event_t)&job->state);
 }
 
 /* "get PATH": the file sent as "FILE SIZE\n", its bytes, "END\n", then "usb: get done PATH SIZE crc C error E" */
 static void
 get_begin(const char *path)
 {
-	void *f = NULL;
-	uint64_t size = 0;
-	int e;
-
 	if (strlen(path) >= sizeof(shot.path)) {
 		con("usb: get failed: path too long\n");
 		return;
@@ -2246,20 +2352,27 @@ get_begin(const char *path)
 		con("usb: get failed: a picture or a file is on its way already\n");
 		return;
 	}
-	e = b2l_usb_file_open_read(path, &f, &size);
-	if (e) {
+	/* the log is held (SHOT_PREP) until the file is open, or given up */
+	strlcpy(job->path, path, sizeof(job->path));
+	job_go(JOB_GET_OPEN, NULL);
+}
+
+static void
+get_opened(void)
+{
+	if (job->err) {
 		os_atomic_store(&shot.phase, SHOT_OFF, release);
-		con("usb: get failed: %s: error %d\n", path, e);
+		con("usb: get failed: %s: error %d\n", job->path, job->err);
 		return;
 	}
-	shot.file = f;
-	shot.fsize = size;
+	shot.file = job->file;
+	shot.fsize = job->size;
 	shot.foff = 0;
 	shot.crc = 0;
 	shot.ferr = 0;
 	shot.sent = 0;
-	strlcpy(shot.path, path, sizeof(shot.path));
-	con("usb: get %s: %llu bytes, after this line\n", path, size);
+	strlcpy(shot.path, job->path, sizeof(shot.path));
+	con("usb: get %s: %llu bytes, after this line\n", shot.path, shot.fsize);
 	shot.mark = os_atomic_load(&ring_head, acquire);
 	os_atomic_store(&shot.phase, SHOT_LOG, release);
 }
@@ -2295,37 +2408,202 @@ put_begin(char *arg)
 		con("usb: put failed: put PATH SIZE [MODE] (SIZE > 0, one at a time)\n");
 		return;
 	}
-	int e = b2l_usb_file_open_write(arg, (int)m, &put.file);
-	if (e) {
-		put.file = NULL;
-		con("usb: put failed: %s: error %d\n", arg, e);
-		return;
-	}
-	strlcpy(put.path, arg, sizeof(put.path));
-	put.size = size;
-	put.off = 0;
-	put.crc = 0;
-	put.err = 0;
-	put.next = 0;
-	put.start = mach_absolute_time();
-	put.xfers = 0;
-	put.last = mach_absolute_time();
-	con("usb: put ready %s %u\n", put.path, size);
+	strlcpy(job->path, arg, sizeof(job->path));
+	job->size = size;
+	job->mode = (int)m;
+	job_go(JOB_PUT_OPEN, NULL);
 }
 
-/* a put the host stopped sending: dropped after 10 s (from the poll) */
 static void
-put_watch(void)
+put_opened(void)
 {
-	uint64_t ns;
-
-	if (put.file == NULL) {
+	if (job->err) {
+		con("usb: put failed: %s: error %d\n", job->path, job->err);
 		return;
 	}
-	absolutetime_to_nanoseconds(mach_absolute_time() - put.last, &ns);
-	if (ns > 10 * NSEC_PER_SEC) {
-		put_finish(false);
+	bzero(&put, sizeof(put));
+	put.file = job->file;
+	put.size = job->size;
+	strlcpy(put.path, job->path, sizeof(put.path));
+	put.start = put.last = mach_absolute_time();
+	con("usb: put ready %s %llu\n", put.path, put.size);
+}
+
+static void
+put_closed(void)
+{
+	uint64_t ms;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - put.start, &ms);
+	ms /= NSEC_PER_MSEC;
+	put.file = NULL;
+	con("usb: put %s %s %llu of %llu crc %08x error %d\n", job->keep && job->err == 0 ? "done" : "failed", put.path, put.off,
+	    put.size, put.crc, put.err ? put.err : job->err);
+	/* B1L-0447: the rate, and the host's chunk (a short packet ends a transfer: small ones mean a wait each) */
+	con("usb: put took %llu ms, %llu KB/s, %llu transfers of %llu bytes on average\n", ms, ms ? put.off / ms : 0,
+	    put.xfers, put.xfers ? put.off / put.xfers : 0);
+}
+
+/* the storage thread free: what waits for it, the files on their way first */
+static void
+job_next(void)
+{
+	struct job *j = job_free();
+	char *line, *arg;
+
+	if (j == NULL) {
+		return;
 	}
+	if (get_orphan != NULL) {
+		void *f = get_orphan;
+
+		get_orphan = NULL;
+		j->keep = false;
+		job_go(JOB_GET_CLOSE, f);
+	} else if (put.file != NULL && put.hold_n != 0) {
+		j->n = put.hold_n;
+		j->off = put.off - put.hold_n;
+		j->crc = put.crc;
+		j->err = put.err;
+		memcpy(j->buf, (const void *)(uintptr_t)(dma + put.hold_at), j->n);
+		put.hold_n = 0;
+		put.last = mach_absolute_time();
+		strlcpy(j->path, put.path, sizeof(j->path));
+		job_go(JOB_PUT_WRITE, put.file);
+		if (!pep[PEP_OUT].active) {
+			out_start();    /* B1L-0446: the next chunk, into the other buffer, while this one is written */
+		}
+	} else if (put.file != NULL && (put.off == put.size || put.end)) {
+		j->keep = put.off == put.size && put.err == 0;
+		strlcpy(j->path, put.path, sizeof(j->path));
+		job_go(JOB_PUT_CLOSE, put.file);
+	} else if (shot.file != NULL && shot.foff < shot.fsize) {
+		uint64_t left = shot.fsize - shot.foff;
+
+		j->n = left > GET_CHUNK ? GET_CHUNK : (uint32_t)left;
+		j->off = shot.foff;
+		j->crc = shot.crc;
+		job_go(JOB_GET_READ, shot.file);
+	} else if (job_line_tail != job_line_head) {
+		line = job_lines[job_line_tail++ % JOB_LINES];
+		arg = strchr(line, ' ');
+		if (strncmp(line, "get ", 4) == 0) {
+			get_begin(arg + 1);
+		} else if (strncmp(line, "put ", 4) == 0) {
+			put_begin(arg + 1);
+		} else {
+			strlcpy(j->line, line, sizeof(j->line));
+			job_go(JOB_COMMAND, NULL);
+		}
+	}
+}
+
+/* a job the storage has not answered: left to its thread, and what it was for ended */
+static void
+job_give_up(unsigned seconds)
+{
+	struct job *j = job;
+	uint64_t now = mach_absolute_time();
+
+	job = NULL;
+	jobs_lost++;
+	con("usb: %s: the storage has not answered in %u s: given up (%u of %u), the console goes on\n",
+	    j->what == JOB_COMMAND ? j->line : j->path, seconds, jobs_lost, JOBS_LOST_MOST);
+	if (j->what == JOB_GET_OPEN) {
+		os_atomic_store(&shot.phase, SHOT_OFF, release);
+		con("usb: get failed: %s: no answer\n", j->path);
+	} else if (j->what == JOB_GET_READ) {
+		if (shot.file == j->file) {
+			shot.file = NULL;
+			os_atomic_store(&shot.phase, SHOT_OFF, release);
+			con("usb: get failed: %s: no answer at %llu of %llu\n", shot.path, shot.foff, shot.fsize);
+		} else {
+			get_orphan = NULL;      /* dropped meanwhile: its thread closes it */
+		}
+	} else if (j->what == JOB_PUT_OPEN || j->what == JOB_PUT_WRITE || j->what == JOB_PUT_CLOSE) {
+		if (put.file != NULL) {
+			put_rest = put.size - put.off;
+			put.last = now;
+		}
+		put.file = NULL;
+		put.hold_n = 0;
+		con("usb: put failed %s %llu of %llu crc %08x error %d\n", j->path, put.off, put.size, put.crc, ETIMEDOUT);
+		if (!pep[PEP_OUT].active) {
+			out_start();
+		}
+	}
+}
+
+/* from the poll: the job that ended, or takes too long; then the next */
+static void
+job_watch(void)
+{
+	uint64_t now = mach_absolute_time(), ns;
+	unsigned most;
+
+	/* a put the host stopped sending: dropped after 10 s */
+	if (put.file != NULL && put.off < put.size && put.hold_n == 0) {
+		absolutetime_to_nanoseconds(now - put.last, &ns);
+		put.end = put.end || ns > 10 * NSEC_PER_SEC;
+	}
+	if (job != NULL && os_atomic_load(&job->state, acquire) == JOB_RUN) {
+		most = job->what == JOB_PUT_CLOSE ? JOB_CLOSE_SECONDS : JOB_SECONDS;
+		absolutetime_to_nanoseconds(now - job->start, &ns);
+		if (ns < most * NSEC_PER_SEC || !os_atomic_cmpxchg(&job->state, JOB_RUN, JOB_LOST, acq_rel)) {
+			return;
+		}
+		job_give_up(most);
+	}
+	if (job != NULL && job->state == JOB_DONE) {
+		switch (job->what) {
+		case JOB_GET_OPEN:
+			get_opened();
+			break;
+		case JOB_GET_READ:
+			if (shot.file == job->file) {
+				return;         /* shot_fill() takes it */
+			}
+			break;
+		case JOB_PUT_OPEN:
+			put_opened();
+			break;
+		case JOB_PUT_WRITE:
+			put.err = job->err;
+			put.crc = job->crc;
+			break;
+		case JOB_PUT_CLOSE:
+			put_closed();
+			break;
+		}
+		job->state = JOB_IDLE;
+	}
+	job_next();
+}
+
+/* a command on files: for the storage thread, in its turn */
+static bool
+job_line(const char *line, const char *arg)
+{
+	static const char *const names[] = { "get", "put", "ls", "stat", "mkdir", "rm", "rmdir", "mv", "lsreset" };
+
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (strcmp(line, names[i]) != 0) {
+			continue;
+		}
+		if (*arg == 0 && i != 8) {
+			return false;           /* says how it is used */
+		}
+		if (jobs_lost >= JOBS_LOST_MOST || job_line_head - job_line_tail >= JOB_LINES) {
+			con("usb: %s failed: the storage does not answer (%u jobs given up, %u waiting)\n", line, jobs_lost,
+			    job_line_head - job_line_tail);
+			return true;
+		}
+		snprintf(job_lines[job_line_head % JOB_LINES], sizeof(job_lines[0]), "%s%s%s", line, *arg ? " " : "", arg);
+		job_line_head++;
+		job_next();
+		return true;
+	}
+	return false;
 }
 
 /* for b2l_usb_tools.c (lsreset): SIG to every process named NAME; how many */
@@ -2354,12 +2632,7 @@ console(char *line)
 		}
 	}
 	con("usb> %s%s%s\n", line, *arg ? " " : "", arg);
-	if (strcmp(line, "get") == 0) {
-		get_begin(arg);
-		return;
-	}
-	if (strcmp(line, "put") == 0) {
-		put_begin(arg);
+	if (job_line(line, arg)) {
 		return;
 	}
 	if (b2l_usb_tools_console(line, arg)) {     /* B1L-0378: ls stat mkdir rm rmdir mv sb lsreset reboot */
@@ -2957,7 +3230,7 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 	if (!link_stopped) {
 		events();
-		put_watch();
+		job_watch();
 		pump_in();
 		pump_ecm();
 		pump_mux();
@@ -2974,6 +3247,7 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			while (mach_absolute_time() < until && (put.file != NULL || shot.file != NULL) && !link_stopped) {
 				delay(20);
 				events();
+				job_watch();
 				pump_in();
 			}
 		}

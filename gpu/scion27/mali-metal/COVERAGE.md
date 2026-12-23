@@ -19,6 +19,7 @@ nothing. "Phone" means seen on the Galaxy S10+. Everything refused has a log lin
 | Textures | 1D, 2D, arrays (2048), cubes and their arrays, 3D (2048 a side), 16384 a side, levels, views, swizzle | test_n8, test_n71 | yes |
 | ASTC (2D), YCbCr over an IOSurface, extended range | | test_n11, test_n11_xr | yes |
 | Textures a function takes as an array, at a computed index | read only | test_compute | Photos |
+| Textures and samplers in a vertex function | 16 of each, its own tables | test_n8 | no; MapKit's snapshots ask |
 | Buffers, `setBytes`, no-copy buffers | 31 a stage; constant buffers of up to 64 KiB | test_objects, test_drm | yes |
 | Vertex descriptor | 8 attributes, 4 buffers, per vertex | test_encoder, test_objects | yes |
 | Kernels | 256 threads a group, one threadgroup buffer of 32 KiB, texture writes | test_compute | yes |
@@ -36,7 +37,6 @@ them (Core Image needs Apple2; QuartzCore splits its frames without Apple3). Wha
 | Depth or stencil loaded, stored or read by a shader | pass or binding refused | nobody seen; shadow maps in 3D apps will |
 | Argument buffers (tier 1 is Metal's least answer) | no encoder is made, logged; a function that reads one is refused | 4 functions of ClothPhysics, Vista and Metal's debug tools |
 | Indirect draws and dispatches | the call is logged as missing and skipped: **the draw is lost** | nobody seen |
-| Textures and samplers in a vertex function | refused | nobody seen |
 | Per-instance vertex attributes, more than 8 attributes or 4 vertex buffers | refused | nobody seen |
 | Passes of several layers, several viewports | refused | nobody seen |
 | Constant buffers past 64 KiB | refused | functions of the system's libraries, none seen on the phone |

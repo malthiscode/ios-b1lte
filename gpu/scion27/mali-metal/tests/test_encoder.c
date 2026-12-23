@@ -2053,8 +2053,8 @@ scratch_pass(struct fixture *x, struct mm_pipeline *a, struct mm_pipeline *b, st
    return spill;
 }
 
-/* A vertex function that samples is refused at the draw, by name: the vertex job has no texture or sampler table, and
- * the encoder refuses vertex textures, so its descriptors would be read at address 0. Its twin draws. */
+/* A vertex function that samples what the draw does not bind is refused by name: its descriptors would be read past the
+ * table. Its twin draws. (With them bound: test_n8.) */
 static void
 test_vertex_textures(void)
 {
@@ -2095,8 +2095,8 @@ test_vertex_textures(void)
       if (twin)
          CHECK(drew, "twin: a vertex function that does not sample is refused: %s", mm_last_error());
       else
-         CHECK(!drew && strstr(mm_last_error(), "the vertex function of") &&
-                  strstr(mm_last_error(), "samples (1 textures, 1 samplers)"),
+         CHECK(!drew && strstr(mm_last_error(), "the vertex function") &&
+                  strstr(mm_last_error(), "samples 1 textures with 1 samplers"),
                "a vertex function that samples: %s", drew ? "drawn" : mm_last_error());
       mm_pass_destroy(pass);
    }

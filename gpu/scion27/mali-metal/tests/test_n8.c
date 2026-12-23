@@ -787,6 +787,75 @@ test_texture_layers(void)
       free(text);
       mmd_command_buffer_release(cb);
    }
+   /* a vertex function that samples: texture 1 and sampler 0 are its own, not the fragment function's, whose texture 1
+    * is the cube */
+   NmbLibrary *tl = mmd_library_new(dev, mm_vtex_vs_bc, mm_vtex_vs_bc_size, true);
+   NmbFunction *tvs = tl ? mmd_function_new(tl, "mm_vtex_vs") : NULL;
+   rpd->vertex = tvs;
+   rpd->vertex_inputs = 0;
+   NmbRenderPipeline *trp = tvs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
+   CHECK(trp, "a vertex function that samples: %s", mmd_last_error());
+   struct NmbTextureDescriptor vtd = {.type = 2, .format = 80, .width = 20, .height = 12, .levels = 1, .samples = 1,
+                                      .usage = 1};
+   NmbTexture *vt = mmd_texture_new(dev, &vtd);
+   for (unsigned run = 0; run < 2 && trp && vt; run++) { /* 1: unbound, the null texture; the encoder kept nothing */
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      NmbEncoder *e = mmd_render_encoder_new(cb, &pass);
+      const unsigned subs = f->nr_submits;
+      const bool ok = e && mmd_render_set_pipeline(e, trp) && mmd_encoder_set_texture(e, 2, cube, 1) &&
+                      mmd_encoder_set_sampler(e, 2, smp, 0) && mmd_encoder_set_sampler(e, 1, smp, 0) &&
+                      (run || mmd_encoder_set_texture(e, 1, vt, 1)) && mmd_render_draw(e, 4, 0, 4, 1, 0) &&
+                      mmd_encoder_end(e) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0;
+      struct n8_jobs j;
+      const bool jobs = ok && n8_jobs(f, subs, &j);
+      CHECK(jobs, "a draw whose vertex function samples: %s", mmd_last_error());
+      if (jobs) {
+         pan_section_unpack(j.vertex, COMPUTE_JOB, DRAW, vd);
+         pan_section_unpack(j.tiler, TILER_JOB, DRAW, dd);
+         const struct mali_texture_packed *a = n8_cpu(f, vd.textures, 2 * pan_size(TEXTURE));
+         const struct mali_texture_packed *b = n8_cpu(f, dd.textures, 2 * pan_size(TEXTURE));
+         const struct mali_sampler_packed *s = n8_cpu(f, vd.samplers, 2 * pan_size(SAMPLER));
+         CHECK(a && b && s && vd.textures != dd.textures, "each stage has its tables");
+         if (a && b && s) {
+            pan_unpack(&a[1], TEXTURE, v1);
+            pan_unpack(&b[1], TEXTURE, f1);
+            pan_unpack(&s[0], SAMPLER, s0);
+            pan_unpack(&s[1], SAMPLER, s1);
+            CHECK(v1.dimension == MALI_TEXTURE_DIMENSION_2D && v1.width == (run ? 1 : 20) &&
+                     f1.dimension == MALI_TEXTURE_DIMENSION_CUBE,
+                  "texture 1: the vertex function's is 2D, %u wide, the fragment function's a cube", v1.width);
+            CHECK(!s0.magnify_nearest && s1.magnify_nearest, "the bound sampler is linear, the function's own nearest");
+         }
+         /* the size it asks for: texture 1's words of the driver's table */
+         const struct mali_uniform_buffer_packed *ub = n8_cpu(f, vd.uniform_buffers, pan_size(UNIFORM_BUFFER));
+         bool size = false;
+         if (ub) {
+            pan_unpack(&ub[0], UNIFORM_BUFFER, u);
+            const uint32_t *w = u.entries == MM_KT_BYTES / 16 ? n8_cpu(f, u.pointer, MM_KT_BYTES) : NULL;
+            size = w && w[(MM_KT_TEXTURES + 16) / 4] == (run ? 1 : 20);
+         }
+         CHECK(size, "the vertex function's table holds its texture's width");
+      }
+      char *text = NULL;
+      CHECK(mm_test_decode(f, f->submits[subs % MM_FAKE_MAX_SUBMITS].vtc_jc, &text), "pandecode:\n%s", text ? text : "");
+      free(text);
+      mmd_command_buffer_release(cb);
+   }
+   {
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      NmbEncoder *e = mmd_render_encoder_new(cb, &pass);
+      CHECK(e && !mmd_encoder_set_texture(e, 0, vt, 0) &&
+               strstr(mmd_last_error(), "texture 0 of a kernel function in a render encoder"),
+            "twin: a kernel's texture in a render encoder: %s", mmd_last_error());
+      CHECK(e && !mmd_encoder_set_texture(e, 1, vt, 16) && strstr(mmd_last_error(), "vertex texture 16 (0..15)"),
+            "twin: a vertex texture past the last: %s", mmd_last_error());
+      mmd_command_buffer_release(cb);
+   }
+   mmd_render_pipeline_release(trp);
+   mmd_function_release(tvs);
+   mmd_library_release(tl);
+   mmd_texture_release(vt);
+
    free(rpd);
    mmd_render_pipeline_release(rp);
    mmd_function_release(vs);

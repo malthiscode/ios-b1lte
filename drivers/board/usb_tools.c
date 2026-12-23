@@ -792,7 +792,7 @@ b2l_usb_tools_console(const char *line, char *arg)
 	}
 	if (strcmp(line, "mv") == 0) {
 		char *to = arg;
-		while (*to && *to != ' ') {
+		while (*to && !(to[0] == ' ' && to[1] == '/')) { /* a name may hold spaces: "Application Support" */
 			to++;
 		}
 		if (*to == ' ') {

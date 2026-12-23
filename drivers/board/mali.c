@@ -2963,7 +2963,7 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/mach
  * start of every gesture at 100 MHz of its 650. sysctl kern.hakios.s10_gov_move, for an A/B in one boot.
  */
 static uint32_t s10_gov_move = 0x8;
-SYSCTL_UINT(_kern_hakios, OID_AUTO, s10_gov_move, CTLFLAG_RW | CTLFLAG_LOCKED, &s10_gov_move, 0,
+SYSCTL_UINT(_kern_hakios, OID_AUTO, s10_gov_move, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &s10_gov_move, 0,
     "groups held at their fastest level while the interface moves: 1 A55, 2 A75, 4 M4, 8 G3D");
 extern bool hakios_interface_moving(void);     /* board/cpufreq.c */
 

@@ -267,13 +267,13 @@ static bool ufs_write_out, ufs_write_was_native;        /* the list is out for w
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_requests,
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_requests, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &ufs_requests,
     "requests the phone's storage has answered through the loader");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_errors,
     "requests the phone's storage has refused or not answered");
-SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_bytes,
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_bytes, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &ufs_bytes,
     "bytes read from the phone's storage");
-SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_wait_us, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_wait_us,
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_wait_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &ufs_wait_us,
     "microseconds spent waiting for core 0's answers");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, ufs_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &ufs_spin_us, 0,
     "microseconds an answer of core 0 is spun for before the thread that asked sleeps (2000 before)");

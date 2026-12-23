@@ -41,12 +41,12 @@ static uint64_t events_read, events_posted, transfers_failed;
 static uint32_t line_agrees;
 static uint64_t chip_reads, chip_read_us;
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_UINT(_kern_hakios, OID_AUTO, touch_line, CTLFLAG_RD | CTLFLAG_LOCKED, &line_agrees, 0,
+SYSCTL_UINT(_kern_hakios, OID_AUTO, touch_line, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &line_agrees, 0,
     "reads in a row that found events with the touch chip's line low (8: the line is trusted)");
-SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_reads, CTLFLAG_RD | CTLFLAG_LOCKED, &chip_reads, "reads of the touch chip");
-SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_read_us, CTLFLAG_RD | CTLFLAG_LOCKED, &chip_read_us,
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_reads, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &chip_reads, "reads of the touch chip");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_read_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &chip_read_us,
     "microseconds from the start of those reads to their events handed on");
-SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_events, CTLFLAG_RD | CTLFLAG_LOCKED, &events_posted, "touch events handed on");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, touch_events, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &events_posted, "touch events handed on");
 
 static struct {
 	bool down;

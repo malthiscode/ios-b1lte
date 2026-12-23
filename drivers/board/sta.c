@@ -72,6 +72,7 @@ static uint64_t quality_at;                     /* when it is asked next (0: not
 
 static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
+static uint64_t heard_at;                       /* when that scan came to an end (mach_continuous_time) */
 static struct hakios_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
 
@@ -271,6 +272,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			error = ops->scan(&scan);
 			lck_mtx_lock(&sta_lock);
 			heard_count = 0;
+			heard_at = mach_continuous_time();
 			lck_mtx_unlock(&sta_lock);
 			ops->heard(heard_one, NULL);
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
@@ -506,7 +508,11 @@ hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss)
 
 	lck_mtx_lock(&sta_lock);
 	if ((there = index < heard_count)) {
+		uint64_t ns;
+
 		*bss = heard[index];
+		absolutetime_to_nanoseconds(mach_continuous_time() - heard_at, &ns);
+		bss->age_ms += (uint32_t)(ns / NSEC_PER_MSEC);
 	}
 	lck_mtx_unlock(&sta_lock);
 	return there;

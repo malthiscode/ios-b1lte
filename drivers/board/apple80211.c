@@ -34,6 +34,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
@@ -144,7 +145,11 @@ struct apple80211_scan_request {
 	uint32_t short_ssid, unused_3;
 };
 
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
+/*
+ * SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes in Darwin 16.5, 2280 in iOS 27.2, whose IO80211 (24B119, at
+ * 0x28c7b4a4c) also reads when the network was heard. Without that, CoreWiFi takes a network's age for the time since the
+ * start, and drops every one from an auto-join's scan as too old.
+ */
 struct apple80211_scan_result {
 	uint32_t version;
 	struct apple80211_channel channel;
@@ -159,6 +164,9 @@ struct apple80211_scan_result {
 	uint8_t flags, unused_2;
 	uint16_t elements_length;               /* comes in as the room there is */
 	uint8_t elements[1024];
+	uint8_t unused_3[1092];
+	uint64_t heard_ns;                      /* CLOCK_MONOTONIC_RAW */
+	uint8_t unused_4[16];
 };
 
 /*
@@ -242,9 +250,12 @@ _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(stru
 _Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
     offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
     "the scan request as Darwin 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
+_Static_assert(offsetof(struct apple80211_scan_result, unused_3) == 1164 &&
+    offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
     offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
     "a scan's result as Darwin 16.5 has it");
+_Static_assert(sizeof(struct apple80211_scan_result) == 2280 && offsetof(struct apple80211_scan_result, heard_ns) == 2256,
+    "a scan's result as iOS 27.2 has it");
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
@@ -349,8 +360,8 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	if (result == NULL) {
 		return ENOMEM;
 	}
-	if (request->req_len >= sizeof(*result) && copyin(request->req_data, result, offsetof(struct apple80211_scan_result,
-	    elements)) == 0 && result->elements_length < room) {
+	if (request->req_len >= offsetof(struct apple80211_scan_result, unused_3) &&
+	    copyin(request->req_data, result, offsetof(struct apple80211_scan_result, elements)) == 0 && result->elements_length < room) {
 		room = result->elements_length;
 	}
 	bzero(result, sizeof(*result));
@@ -366,6 +377,8 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	result->ssid_length = (uint8_t)bss_ssid_length(bss);
 	memcpy(result->ssid, bss->ssid, result->ssid_length);
 	result->age_ms = bss->age_ms;
+	absolutetime_to_nanoseconds(mach_continuous_time(), &result->heard_ns);
+	result->heard_ns -= MIN(result->heard_ns, bss->age_ms * NSEC_PER_MSEC);
 	result->elements_length = (uint16_t)(elements <= room ? elements : 0);
 	memcpy(result->elements, bss->elements, result->elements_length);
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */

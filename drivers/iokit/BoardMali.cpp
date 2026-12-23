@@ -1657,7 +1657,8 @@ extern "C" void
 hakios_mali_scan(uint64_t seq, uint64_t address)
 {
 	unsigned said = 0, scanned = 0;
-	if (seq == 0) {
+	/* (no address -- a job that failed without an MMU fault: no word can match, and reading 39 buffers stopped the GPU 1.5 s) */
+	if (seq == 0 || address == 0) {
 		return;
 	}
 	for (int c = 0; c < B2L_SCAN_CLIENTS && said < 12; c++) {

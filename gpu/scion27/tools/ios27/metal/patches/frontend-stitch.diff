@@ -1,0 +1,196 @@
+--- a/tools/ios27/metal2/HotMetal2.mm
++++ b/tools/ios27/metal2/HotMetal2.mm
+@@ -11,6 +11,7 @@
+ #import <Metal/Metal.h>
+ #import <objc/message.h>
+ #import <objc/runtime.h>
++#include <atomic>
+ #include <IOKit/IOKitLib.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+@@ -157,44 +158,31 @@
+ 
+ /*
+  * QuartzCore asks for its precompiled pipeline archive (Apple GPU code): none, it builds its pipelines itself.
+- * CoreImage / IconServices on iOS 26 also probe stitched & dynamic libraries; refuse cleanly with NSError before
++ * CoreImage / IconServices on iOS 26 also probe dynamic libraries (stitched ones: the frontend); refuse cleanly with NSError before
+  * _MTLDevice's base implementation schedules MTLCompilerStitchingRequest onto a worker queue and sends private
+  * _MTLFunction selectors (-[NBFunction libraryData]) that abort iconservicesagent.
+  */
+ @interface NBDeviceMethods (HotMetal2)
+ @end
++static void refusedOnce(const char *what, std::atomic<bool> &said)
++{
++	if (!said.exchange(true))
++		sm2_log("native-metal: refused: %s", what);
++}
+ @implementation NBDeviceMethods (HotMetal2)
+ - (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error
+ {
++	static std::atomic<bool> said;
++	refusedOnce("no pipeline libraries", said);
+ 	(void)path;
+ 	if (error)
+ 		*error = [NSError errorWithDomain:@"HotMetal2" code:1 userInfo:@{ NSLocalizedDescriptionKey : @"no pipeline libraries" }];
+ 	return nil;
+ }
+-- (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error
+-{
+-	(void)descriptor;
+-	if (error)
+-		*error = [NSError errorWithDomain:@"HotMetal2" code:2 userInfo:@{ NSLocalizedDescriptionKey : @"stitched libraries are not supported" }];
+-	return nil;
+-}
+-- (void)newLibraryWithStitchedDescriptor:(id)descriptor completionHandler:(void (^)(id, NSError *))completionHandler
+-{
+-	(void)descriptor;
+-	NSError *err = [NSError errorWithDomain:@"HotMetal2" code:2 userInfo:@{ NSLocalizedDescriptionKey : @"stitched libraries are not supported" }];
+-	if (completionHandler)
+-		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ completionHandler(nil, err); });
+-}
+-- (id)newLibraryWithStitchedDescriptorSPI:(id)descriptor error:(NSError **)error
+-{
+-	return [self newLibraryWithStitchedDescriptor:descriptor error:error];
+-}
+-- (void)newLibraryWithStitchedDescriptorSPI:(id)descriptor completionHandler:(void (^)(id, NSError *))completionHandler
+-{
+-	[self newLibraryWithStitchedDescriptor:descriptor completionHandler:completionHandler];
+-}
+ - (id)newDynamicLibrary:(id)library error:(NSError **)error
+ {
++	static std::atomic<bool> said;
++	refusedOnce("dynamic libraries are not supported", said);
+ 	(void)library;
+ 	if (error)
+ 		*error = [NSError errorWithDomain:@"HotMetal2" code:3 userInfo:@{ NSLocalizedDescriptionKey : @"dynamic libraries are not supported" }];
+@@ -202,6 +190,8 @@
+ }
+ - (id)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error
+ {
++	static std::atomic<bool> said;
++	refusedOnce("dynamic libraries are not supported", said);
+ 	(void)url;
+ 	if (error)
+ 		*error = [NSError errorWithDomain:@"HotMetal2" code:3 userInfo:@{ NSLocalizedDescriptionKey : @"dynamic libraries are not supported" }];
+--- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
++++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm
+@@ -84,13 +84,13 @@
+ static std::mutex gCommitLock;
+ static std::mutex gProblemLock;
+ static char gLastProblems[2][200];
++extern "C" void sm2_logs(const char *);
+ static void noteProblem(NSString *what) {
+  gProblems++;
+  std::lock_guard<std::mutex> lock(gProblemLock);
+  memcpy(gLastProblems[1],gLastProblems[0],sizeof gLastProblems[0]);
+  strlcpy(gLastProblems[0],what.UTF8String?:"?",sizeof gLastProblems[0]);
+ }
+-extern "C" void sm2_logs(const char *);
+ static std::atomic<uint64_t> gLoggedCount;
+ // What the bridge drops without a refusal: said once a process, so a wrong picture can be traced to it.
+ #define NBLOG_IGNORED(...) do{static std::atomic<bool> nbSaid{false};if(!nbSaid.exchange(true))NBLOG(@"native-metal: ignored: " __VA_ARGS__);}while(0)
+@@ -117,6 +117,14 @@
+ #include "YCbCrProbe.h"
+ #include "DrawNote.h"
+ static NSError *nbError(NSString *why) {
++ // Every refusal goes through here: each is said once a process (a miss in a binary archive is an answer, not a refusal).
++ static std::mutex lock;static std::set<std::string> said;
++ const char *text=why.UTF8String?:"refused";
++ if(!strstr(text,"archive miss")) {
++  bool fresh=false;
++  {std::lock_guard<std::mutex> hold(lock);if(said.size()<128)fresh=said.insert(text).second;}
++  if(fresh)sm2_logs([NSString stringWithFormat:@"native-metal: refused: %s",text].UTF8String);
++ }
+  return [NSError errorWithDomain:@"org.blu-sharky.native-metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:why?:@"refused"}];
+ }
+ static NSString *lastError() {return [NSString stringWithUTF8String:nmb_last_error()];}
+@@ -2943,6 +2951,89 @@
+  NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);(void)mapped;gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+  NBLibrary *library=[NBLibrary new];library.handle=handle;[library computeLibraryHash:bytes length:size];if(error)*error=nil;return (id<MTLLibrary>)library;
++}
++// Stitched libraries (iOS 27's CoreImage makes its kernels so: icon symbols, blurs, an image's average colour). Each graph becomes a
++// line of text for mm_library_new_stitched, a node after the ones it needs: "_ci_early_out(gridpos,buf0*16);return(n0);... => void".
++// Kernels only: a graph with an output node is a function for another pipeline to link, which nothing here has asked for yet.
++- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
++ const uint64_t began=nowUs();
++ std::vector<std::string> names,texts;std::vector<NmbFunction *> functions;
++ auto refuse=[&](NSString *why)->id<MTLLibrary> {
++  NSString *all=[NSString stringWithFormat:@"stitched library %s: %@",names.empty()?"":names.back().c_str(),why];
++  if(!gJournalPath.empty())journal(std::string("T ok=0 err=")+(all.UTF8String?:"?"));
++  if(error)*error=nbError(all);else (void)nbError(all);
++  return nil;
++ };
++ if(!nmd_library_new_stitched)return refuse(@"not supported by this driver");
++ for(id<MTLFunction> f in d.functions) {
++  if(![(id)f isKindOfClass:[NBFunction class]])return refuse(@"a foreign function");
++  functions.push_back([(NBFunction *)f handle]);
++ }
++ for(MTLFunctionStitchingGraph *g in d.functionGraphs) {
++  names.push_back(g.functionName.UTF8String?:"");
++  if(g.outputNode)return refuse(@"a graph with an output node is not supported");
++  __block std::string text;__block NSString *why=nil;__block unsigned count=0;
++  NSMapTable *numbers=[NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory];
++  NSHashTable *open=[NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
++  __block bool (^__weak again)(id);bool (^visit)(id)=^bool(id node) {
++   if([numbers objectForKey:node])return true;
++   if([open containsObject:node]){why=@"a graph with a cycle";return false;}
++   [open addObject:node];
++   MTLFunctionStitchingFunctionNode *n=node;
++   NSString *kind=NSStringFromClass([node class]);
++   const bool returns=[kind isEqualToString:@"MTLFunctionStitchingEarlyReturnNode"];
++   NSArray *arguments=returns?@[[node valueForKey:@"condition"]]:n.arguments;
++   for(id c in n.controlDependencies)if(!again(c))return false;
++   std::string list;
++   for(id a in arguments) {
++    NSString *c=NSStringFromClass([a class]);char arg[64]="";
++    if([a isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) {
++     if(!again(a))return false;
++     snprintf(arg,sizeof arg,"n%u",[[numbers objectForKey:a] unsignedIntValue]);
++    } else if([c isEqualToString:@"MTLFunctionStitchingBuiltinThreadPositionInGrid"])strlcpy(arg,"gridpos",sizeof arg);
++    else if([c isEqualToString:@"MTLFunctionStitchingBuiltinThreadPositionInThreadgroup"])strlcpy(arg,"grouppos",sizeof arg);
++    else if([c isEqualToString:@"MTLFunctionStitchingInputTexture"])snprintf(arg,sizeof arg,"tex%lu",[[a valueForKey:@"bindIndex"] unsignedLongValue]);
++    else if([c isEqualToString:@"MTLFunctionStitchingInputSampler"])snprintf(arg,sizeof arg,"samp%lu",[[a valueForKey:@"bindIndex"] unsignedLongValue]);
++    else if([c isEqualToString:@"MTLFunctionStitchingInputBuffer"])snprintf(arg,sizeof arg,"buf%lu",[[a valueForKey:@"bindIndex"] unsignedLongValue]);
++    else if([c isEqualToString:@"MTLFunctionStitchingInputBufferAddress"])
++     snprintf(arg,sizeof arg,"buf%lu%c%lu",[[a valueForKey:@"bindIndex"] unsignedLongValue],[[a valueForKey:@"dereference"] boolValue]?'*':'@',
++              [[a valueForKey:@"byteOffset"] unsignedLongValue]);
++    else {why=[NSString stringWithFormat:@"%@ for an argument of %@ is not supported",c,returns?@"a return":n.name];return false;}
++    list+=list.empty()?"":",";list+=arg;
++   }
++   text+=returns?"return":(n.name.UTF8String?:"?");text+="("+list+");";
++   [numbers setObject:@(count++) forKey:node];
++   if([node respondsToSelector:NSSelectorFromString(@"isEarlyReturn")] && [[node valueForKey:@"isEarlyReturn"] boolValue]) {
++    char arg[32];snprintf(arg,sizeof arg,"return(n%u);",count-1);text+=arg;count++;
++   }
++   return true;
++  };
++  again=visit;
++  for(id node in g.nodes)if(!visit(node))return refuse(why);
++  texts.push_back(text+" => void");
++ }
++ std::vector<const char *> n,t;for(auto &x:names)n.push_back(x.c_str());for(auto &x:texts)t.push_back(x.c_str());
++ NmbLibrary *handle=nmd_library_new_stitched(gDevice,n.data(),t.data(),(uint32_t)n.size(),functions.data(),(uint32_t)functions.size());
++ if(!handle)return refuse(lastError());
++ if(!gJournalPath.empty())for(size_t i=0;i<names.size();i++) {   // T: what the host needs to make the kernel again
++  char head[64];snprintf(head,sizeof head,"T us=%llu ok=1 name=",(unsigned long long)(nowUs()-began));
++  journal(head+names[i]+" g="+texts[i]);
++ }
++ std::string all;for(size_t i=0;i<names.size();i++)all+=names[i]+"\n"+texts[i]+"\n";
++ for(id<MTLFunction> f in d.functions)all.append((const char *)((NBFunction *)f)->_bitCodeHash,CC_SHA256_DIGEST_LENGTH);
++ NBLibrary *library=[NBLibrary new];library.handle=handle;[library computeLibraryHash:all.data() length:all.size()];if(error)*error=nil;return (id<MTLLibrary>)library;
++}
++- (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d completionHandler:(void (^)(id<MTLLibrary>,NSError *))handler {
++ if(!handler)return;
++ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
++  NSError *error=nil;id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithStitchedDescriptor:d error:&error];handler(library,error);
++ });
++}
++- (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
++ return [(id<MTLDevice>)self newLibraryWithStitchedDescriptor:d error:error];
++}
++- (void)newLibraryWithStitchedDescriptorSPI:(MTLStitchedLibraryDescriptor *)d completionHandler:(void (^)(id<MTLLibrary>,NSError *))handler {
++ [(id<MTLDevice>)self newLibraryWithStitchedDescriptor:d completionHandler:handler];
+ }
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+  NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;if(!bytes)return nil;

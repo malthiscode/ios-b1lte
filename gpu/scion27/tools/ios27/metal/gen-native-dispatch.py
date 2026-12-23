@@ -287,6 +287,8 @@ nmd_clean_exit(void)
 
 int (*nmd_b2l_import_surface)(uint32_t, const void *);
 bool (*nmd_texture_set_swizzle)(NmbTexture *, const uint8_t[4]);
+NmbLibrary *(*nmd_library_new_stitched)(NmbDevice *, const char *const *, const char *const *, uint32_t, NmbFunction *const *,
+                                        uint32_t);
 
 int
 nmd_native(void)
@@ -414,6 +416,8 @@ nmd_device_open(const char *loader, const char *cache)
    /* B2L: the next no-copy import is this IOSurface (HakiosMali's request 0x7e), not the caller's cached pages */
    nmd_b2l_import_surface = (int (*)(uint32_t, const void *))dlsym(h, "mm_b2l_import_surface");
    nmd_texture_set_swizzle = (bool (*)(NmbTexture *, const uint8_t[4]))dlsym(h, "mm_texture_set_swizzle");
+   nmd_library_new_stitched = (NmbLibrary *(*)(NmbDevice *, const char *const *, const char *const *, uint32_t,
+                                               NmbFunction *const *, uint32_t))dlsym(h, "mm_library_new_stitched");
    /* N10: mali-metal's must-say lines (its hang report) to our log; a library from before N10 has no such hook */
    void (*log_hook)(void (*)(const char *)) = (void (*)(void (*)(const char *)))dlsym(h, "mm_set_log_hook");
    if (log_hook)
@@ -476,7 +480,10 @@ def main():
         h.write("/* B2L: mali-metal's mm_b2l_import_surface, when it has one (NULL otherwise). */\n"
                 "extern int (*nmd_b2l_import_surface)(uint32_t, const void *);\n"
                 "/* The same of mm_texture_set_swizzle: the bridge has no swizzles. */\n"
-                "extern bool (*nmd_texture_set_swizzle)(NmbTexture *, const uint8_t[4]);\n")
+                "extern bool (*nmd_texture_set_swizzle)(NmbTexture *, const uint8_t[4]);\n"
+                "/* The same of mm_library_new_stitched: the bridge makes no stitched library. */\n"
+                "extern NmbLibrary *(*nmd_library_new_stitched)(NmbDevice *, const char *const *, const char *const *, uint32_t,\n"
+                "                                               NmbFunction *const *, uint32_t);\n")
         h.write("#ifdef __cplusplus\n}\n#endif\n")
         h.write("#ifndef NMD_NO_MACROS\n")
         for _, name, _ in protos:

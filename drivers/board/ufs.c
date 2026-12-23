@@ -66,6 +66,7 @@
 #include "ufshc.h"
 #include "ufs_window.h"
 
+#include "time.h"
 #include "board.h"             /* storage { }: the one partition a write may reach */
 
 /* the page the loader publishes: the same layout as struct loader_block in xnuloader/loader.c */
@@ -202,6 +203,7 @@ static bool ufs_ready, ufs_dead;
  */
 static char ufs_root_name[36] = "darwin";
 static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
+static uint32_t ufs_spin_us = 100;               /* kern.hakios.ufs_spin_us: how long an answer is spun for before its thread sleeps */
 static uint64_t ufs_async, ufs_async_inline, ufs_queue_most;  /* requests that do not wait (ufs_workers) */
 static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
 static uint64_t ufs_small, ufs_medium, ufs_large; /* requests of <= 4 KB, <= 64 KB, more */
@@ -273,6 +275,8 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs
     "bytes read from the phone's storage");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_wait_us, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_wait_us,
     "microseconds spent waiting for core 0's answers");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, ufs_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &ufs_spin_us, 0,
+    "microseconds an answer of core 0 is spun for before the thread that asked sleeps (2000 before)");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_copy_us, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_copy_us,
     "microseconds spent copying out of the loader's buffer");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_writes,
@@ -397,7 +401,7 @@ ufs_page_wrong(void)
 static int
 ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *dst, const uint8_t *src)
 {
-	uint64_t bytes = count * ufs_page->part[part].block_size, started, waited_ms = 0;
+	uint64_t bytes = count * ufs_page->part[part].block_size, started;
 	uint32_t seq = ++ufs_seq;
 	int64_t status;
 
@@ -443,18 +447,18 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 
 	started = mach_absolute_time();
 	while (ufs_page->answer.answered != seq) {
-		/* spin briefly for a quick answer, then sleep a millisecond at a time */
 		uint64_t us;
 
 		absolutetime_to_nanoseconds(mach_absolute_time() - started, &us);
 		us /= 1000;
-		if (us < 2000) {
+		if (us < ufs_spin_us) {
 			/* the answer to a small request comes in tens of microseconds: look often */
 			__builtin_arm_yield();
 			continue;
 		}
-		IOSleep(1);
-		if (++waited_ms > UFS_TIMEOUT_MS) {
+		/* no interrupt says the loader has answered: asleep an eighth of the wait so far, 50 us to 1 ms, between looks */
+		sleep_us(us < 400 ? 50 : us < 8000 ? (uint32_t)(us / 8) : 1000);
+		if (us > (uint64_t)UFS_TIMEOUT_MS * 1000) {
 			/* no answer: the loader is gone or stuck; nothing more is asked of it */
 			printf("ufs: no answer from the loader to request %u in %u s: the storage is off from now on\n",
 			    seq, UFS_TIMEOUT_MS / 1000);
@@ -1613,6 +1617,28 @@ ufs_bench(__unused void *arg, __unused wait_result_t wr)
 	kfree_data(dst, ufs_buffer_size);
 	hakios_ufs_report("after the bench");
 }
+
+/* kern.hakios.ufs_bench: 1 written runs it now, for the same measure before and after a change in one boot */
+static int
+ufs_sysctl_bench(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int want = 0, error = sysctl_handle_int(oidp, &want, 0, req);
+	thread_t thread;
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL || want != 1) {
+		return error;
+	}
+	if (!ufs_ready) {
+		return ENXIO;
+	}
+	if (kernel_thread_start(ufs_bench, NULL, &thread) != KERN_SUCCESS) {
+		return ENOMEM;
+	}
+	thread_deallocate(thread);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ufs_bench, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    ufs_sysctl_bench, "I", "1: what one request to the storage costs, by size, on the console");
 
 /* ---- this kernel's own driver: which unit is which, and whether it reads what the loader reads ---- */
 

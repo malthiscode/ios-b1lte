@@ -2781,6 +2781,40 @@ mm_switch_skips(struct mm_pass *pass, const struct mm_pipeline *p, const struct 
    return true;
 }
 
+/* The lowest and the highest of a draw's indices, a strip's restarts (all ones) left out; restarts only: lo > hi. The
+ * indices are in write-combined memory, where every load goes to the DRAM: copied by memcpy's wide loads, 4 KiB at a
+ * time, and compared in the cache (an opened planet draws 552 KiB of them a frame). */
+void
+mm_index_range(const void *indices, uint32_t count, unsigned size, bool strip, uint32_t *lo, uint32_t *hi)
+{
+   union {
+      uint16_t h[2048];
+      uint32_t w[1024];
+   } chunk;
+   const uint32_t per_chunk = sizeof(chunk) / size;
+   uint32_t l = UINT32_MAX, h = 0;
+   for (uint32_t done = 0, n; done < count; done += n) {
+      n = MIN2(count - done, per_chunk);
+      memcpy(&chunk, (const char *)indices + (size_t)done * size, (size_t)n * size);
+      /* (a restart is the highest value there is: it never lowers `l` below an index) */
+      if (size == 2) {
+         for (uint32_t i = 0; i < n; i++) {
+            const uint16_t v = chunk.h[i];
+            l = MIN2(l, v);
+            h = MAX2(h, strip && v == UINT16_MAX ? 0 : v);
+         }
+      } else {
+         for (uint32_t i = 0; i < n; i++) {
+            const uint32_t v = chunk.w[i];
+            l = MIN2(l, v);
+            h = MAX2(h, strip && v == UINT32_MAX ? 0 : v);
+         }
+      }
+   }
+   *lo = l;
+   *hi = h;
+}
+
 bool
 mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
 {
@@ -2865,22 +2899,8 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
       }
       pass->stats.index_read_bytes += (uint64_t)d->vertex_count * d->index_size;
       const bool strip = d->primitive == MM_PRIM_LINE_STRIP || d->primitive == MM_PRIM_TRIANGLE_STRIP;
-      const uint32_t restart = d->index_size == 2 ? UINT16_MAX : UINT32_MAX;
-      uint32_t lo = UINT32_MAX, hi = 0;
-      for (uint32_t i = 0; i < d->vertex_count; i++) {
-         uint32_t v;
-         if (d->index_size == 2) {
-            uint16_t h;
-            memcpy(&h, (const char *)d->index_cpu + 2 * i, 2);
-            v = h;
-         } else {
-            memcpy(&v, (const char *)d->index_cpu + 4 * i, 4);
-         }
-         if (strip && v == restart)
-            continue;
-         lo = MIN2(lo, v);
-         hi = MAX2(hi, v);
-      }
+      uint32_t lo, hi;
+      mm_index_range(d->index_cpu, d->vertex_count, d->index_size, strip, &lo, &hi);
       if (lo > hi)
          return true; /* restarts only: nothing to draw */
       const int64_t f = (int64_t)lo + d->base_vertex;

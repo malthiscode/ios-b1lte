@@ -296,6 +296,7 @@ struct mm_kernel {
 bool mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, struct mm_kernel *out);
 
 /* src/frame.c: the pre-frame DRAW for the pass's colour loads (none: dcd_pointer 0) */
+void mm_index_range(const void *indices, uint32_t count, unsigned size, bool strip, uint32_t *lo, uint32_t *hi);
 bool mm_pass_frame_shaders(struct mm_pass *pass, struct pan_fb_frame_shaders *out);
 /* src/shaders.c */
 const char *mm_cache_ro_dir(void);

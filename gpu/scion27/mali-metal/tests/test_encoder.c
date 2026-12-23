@@ -2271,9 +2271,40 @@ test_cache_ownership(void)
    CHECK(twin > 0, "P3 twin: without the checks one buffer is handed to two passes (%u times)", twin);
 }
 
+/* mm_index_range against one index at a time: both sizes, lists (all ones is an index) and strips (it restarts), across
+ * the edges of its 4 KiB chunks and from an address that is not aligned; a strip of restarts only has lo > hi. */
+static void
+test_index_range(void)
+{
+   static const uint32_t counts[] = {1, 6, 1023, 1024, 1025, 2047, 2048, 2049, 5000};
+   static char bytes[5000 * 4 + 2];
+   unsigned bad = 0;
+   uint32_t seed = 1;
+   for (unsigned c = 0; c < 4 * ARRAY_SIZE(counts); c++) {
+      const uint32_t count = counts[c / 4];
+      const unsigned size = c & 1 ? 4 : 2;
+      const bool strip = c & 2;
+      const uint32_t ones = size == 2 ? UINT16_MAX : UINT32_MAX;
+      uint32_t want_lo = UINT32_MAX, want_hi = 0, lo, hi;
+      for (uint32_t i = 0; i < count; i++) {
+         seed = seed * 1103515245 + 12345;
+         const uint32_t v = i % 7 == 3 || i == count - 1 ? ones : 100 + (seed >> 8) % 60000;
+         memcpy(bytes + 2 + i * size, &v, size);
+         if (strip && v == ones)
+            continue;
+         want_lo = MIN2(want_lo, v);
+         want_hi = MAX2(want_hi, v);
+      }
+      mm_index_range(bytes + 2, count, size, strip, &lo, &hi);
+      bad += want_lo > want_hi ? lo <= hi : lo != want_lo || hi != want_hi;
+   }
+   CHECK(!bad, "the index range is each index's (%u of %zu cases wrong)", bad, 4 * ARRAY_SIZE(counts));
+}
+
 void
 mm_test_encoder(void)
 {
+   test_index_range();
    test_cache_ownership();
    test_clear();
    test_textured_draw();

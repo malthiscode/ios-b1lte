@@ -103,7 +103,7 @@
  *     ring (1 MB). When it comes back: the PHY's sequence again, the core reset and set up, the pull-up on (link_restart),
  *     and the log from where the host left it.
  *   - the link's own state: a host's reset without a SETUP after it, four in a row (or twelve resets without a
- *     configuration), means what a replug nobody saw would mean: the same restart, at most every 2 s, doubling to 30 s,
+ *     configuration), means what a replug nobody saw would mean: the same restart, at most every 2 s, doubling to 10 s,
  *     until the host configures it. A USB controller reset on the host's side comes in by this door or by a plain reset.
  *     VBUS there and neither a SOF nor a reset for 5 s, configured or not: the switch closed again and the restart, five
  *     times at most until the next change or configuration, for a host that has stopped trying (macOS gives a port up after
@@ -190,7 +190,8 @@ extern int redwood_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height
 void redwood_usb_gadget_quiesce(void);
 void redwood_usb_gadget_vbus(bool present);
 extern void redwood_max77705_usb_console(const char *arg);       /* hakios.max77705.c (or the stub) */
-extern void redwood_max77705_usb_close(void);                    /* ... the USB-C switch closed again, on its thread */
+extern void redwood_max77705_usb_reopen(void);                   /* s10_battery.c: D+/D- cut for a second (waits), and joined again */
+extern int redwood_max77705_usb_cable(void);                     /* 0: no cable, 1: one, -1: not known */
 
 SYSCTL_DECL(_kern_redwood);
 
@@ -394,7 +395,7 @@ static uint64_t return_asked_at;        /* when it was started (mach_absolute_ti
 #define STORM_NO_SETUP          4       /* resets with no SETUP after them */
 #define STORM_NO_CONFIG         12      /* resets with no SET_CONFIGURATION after them */
 #define RESTART_WAIT_FIRST      2       /* seconds between restarts, doubling ... */
-#define RESTART_WAIT_MOST       30      /* ... up to this; back to the first once the host has configured the link */
+#define RESTART_WAIT_MOST       10      /* ... up to this; back to the first once the host has configured the link */
 #define QUIET_SECONDS           5       /* VBUS there and no SOF or reset from a host for this long ... */
 #define QUIET_RESTARTS          5       /* ... restarts for that, then none until the next change (a wall charger never talks) */
 static int vbus_report = VBUS_UNKNOWN, vbus_seen = VBUS_UNKNOWN;
@@ -2795,6 +2796,7 @@ link_restart(const char *why)
 	say_link(say, why);
 	say("usb: restarting the link (%llu; %s)\n", n_restarts, why);
 	link_down();
+	redwood_max77705_usb_reopen();          /* a host takes a pull-up gone for a millisecond for no change at all */
 	if ((e = glue->phy_on(say_nothing, glue_flags)) != 0) {
 		say("usb: the PHY did not come back (%d)\n", e);
 		goto out;
@@ -2915,14 +2917,19 @@ link_watch(void)
 	/*
 	 * HakiOS port: with VBUS unknown, never give up while no host has configured the link (the phone restarted under a
 	 * cable left in: the Mac sees it again only at a link restart that lands after its own side is ready); a link a host
-	 * configured is left alone, however quiet (a host may suspend it).
+	 * configured is left alone, however quiet (a host may suspend it). Each restart cuts D+/D- for a second first
+	 * (link_restart), or a Mac that has seen nothing since TWRP sees nothing still.
 	 */
 	if (watch_storms && vbus_seen != 0 && acm.config == 0 &&
 	    (quiet_restarts < QUIET_RESTARTS || vbus_seen == VBUS_UNKNOWN) && now >= restart_after) {
 		absolutetime_to_nanoseconds(now - last_heard, &ns);
 		if (ns > (uint64_t)QUIET_SECONDS * NSEC_PER_SEC) {
+			if (redwood_max77705_usb_cable() == 0) {
+				nanoseconds_to_absolutetime(RESTART_WAIT_FIRST * NSEC_PER_SEC, &ns);
+				restart_after = now + ns;       /* no cable, no host: looked at again then */
+				return;
+			}
 			quiet_restarts++;
-			redwood_max77705_usb_close();
 			(void)link_restart("VBUS there, no host talking");
 		}
 	}

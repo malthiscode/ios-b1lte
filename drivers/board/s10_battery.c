@@ -6,8 +6,8 @@
  * Ported from the old iOS port (beyond2lte-ios-refactor, drivers/battery/B2LBattery.h, BSD-2-Clause, B1L-0354/0355), which
  * read these registers on the phone; what they mean is Samsung's max77705_fuelgauge.c and max77705_charger.c, read as data.
  * The one message sent is: START, address, a register's number, a repeated START, address, its bytes read, STOP. NO VALUE IS
- * EVER WRITTEN TO THE CHIP; the registers that are cleared by reading them are not among these. The charger goes on as S-Boot
- * set it.
+ * EVER WRITTEN TO THE GAUGE OR THE CHARGER; the registers that are cleared by reading them are not among these. The charger
+ * goes on as S-Boot set it. The one thing written is the USB-C port's D+/D- switch, below.
  *
  * The bus (gpm12-0 SCL, gpm13-0 SDA, by hand) is also the vibration motor's (s10_haptic.c): one lock, held for one message.
  *
@@ -58,6 +58,93 @@ look(uint16_t out[BAT_REGS])
 		out[i] = (uint16_t)(in[0] | in[1] << 8);
 	}
 	return S10_I2C_OK;
+}
+
+/*
+ * THE USB-C PORT'S SWITCH. D+ and D- reach the SoC through the chip's MUIC, whose firmware (0x25) opens and closes them as
+ * the boot, TWRP or its own charger detection had it last: left open, the Mac sees no device until the cable is plugged in
+ * again. Samsung's driver closes it on every attach; the USB console (redwood_dwc3.c) asks for it while no host talks.
+ * An opcode goes to 0x21 with its data and 0 to 0x41; its answer waits at 0x51, the opcode first. CONTROL1: 0x05 reads it,
+ * 0x06 writes it; 0 is open, 9 the SoC's USB (max77705-muic.h's COM_OPEN and COM_USB; the S9's port does the same).
+ */
+#define MUIC            0x25
+#define SWITCH_OPEN     0x00
+#define SWITCH_USB      0x09
+
+static int
+max_transfer(uint8_t address, const uint8_t *out, unsigned out_count, uint8_t *in, unsigned in_count)
+{
+	int e;
+
+	lck_mtx_lock(&hakios_s10_max_lock);
+	e = s10_i2c_transfer(&bus, address, out, out_count, in, in_count);
+	lck_mtx_unlock(&hakios_s10_max_lock);
+	return e;
+}
+
+static void
+switch_write(uint8_t value)
+{
+	const uint8_t op[] = { 0x21, 0x06, value }, end[] = { 0x41, 0 };
+
+	if (max_transfer(MUIC, op, sizeof(op), NULL, 0) == S10_I2C_OK) {
+		(void)max_transfer(MUIC, end, sizeof(end), NULL, 0);
+	}
+}
+
+/* CONTROL1 as the firmware says it; -1: no answer in 100 ms */
+static int
+switch_read(void)
+{
+	const uint8_t op[] = { 0x21, 0x05 }, end[] = { 0x41, 0 }, at = 0x51;
+	uint8_t answer[2] = { 0, 0 };
+
+	if (max_transfer(MUIC, op, sizeof(op), NULL, 0) != S10_I2C_OK || max_transfer(MUIC, end, sizeof(end), NULL, 0) != S10_I2C_OK) {
+		return -1;
+	}
+	for (unsigned i = 0; i < 10; i++) {
+		sleep_ms(10);
+		if (max_transfer(MUIC, &at, 1, answer, 2) == S10_I2C_OK && answer[0] == 0x05) {
+			return answer[1];
+		}
+	}
+	return -1;
+}
+
+int redwood_max77705_usb_cable(void);
+int
+redwood_max77705_usb_cable(void)
+{
+	uint8_t ok = 0;
+
+	if (bus.pins == NULL || max_transfer(CHARGER, &regs[BAT_INT_OK].reg, 1, &ok, 1) != S10_I2C_OK) {
+		return -1;
+	}
+	return (ok & 0x40) != 0;                /* the cable's input is good */
+}
+
+void redwood_max77705_usb_reopen(void);
+void
+redwood_max77705_usb_reopen(void)
+{
+	const uint8_t at = 0x08;                /* BC_STATUS: bit 7 VBUS, bits 1:0 the charger's kind (1: a computer) */
+	uint8_t bc = 0;
+	int was, now = -1;
+
+	if (bus.pins == NULL) {
+		sleep_ms(1000);
+		return;
+	}
+	was = switch_read();
+	(void)max_transfer(MUIC, &at, 1, &bc, 1);
+	switch_write(SWITCH_OPEN);
+	sleep_ms(1000);
+	for (unsigned i = 0; i < 4 && now != SWITCH_USB; i++) {
+		switch_write(SWITCH_USB);
+		sleep_ms(50);
+		now = switch_read();
+	}
+	hakios_say("usb: the port's switch was %#x (9: joined, 0: open, -1: no answer), now %#x; BC_STATUS %#x\n", was, now, bc);
 }
 
 static void

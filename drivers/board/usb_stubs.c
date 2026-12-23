@@ -32,7 +32,6 @@ void redwood_wifi_stop(void) { }
 void redwood_adsp_stop(void) { }
 void redwood_var_save_on_return(void) { }
 int redwood_panel_brightness(__unused int level) { return ENODEV; }
-void redwood_max77705_usb_close(void) { }
 void redwood_max77705_usb_console(__unused const char *a) { NOT_HERE("usb muic"); }
 /* the network and mux functions stay off (usb_ecm=0, usb_mux=0): nothing to feed */
 void redwood_usbmux_link(__unused bool up) { }

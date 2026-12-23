@@ -2571,7 +2571,10 @@ IOMobileFramebuffer::presenter(void)
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
-	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
+	if (mach_absolute_time() - fLastFrame < usToAbs(40000)) {
+		hakios_cpufreq_hint();          /* (frames on end: the interface moves -- board/cpufreq.c GOV_HINT_MS; the still lock
+						 * screen's 10 a second are not) */
+	}
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
 	uint32_t layers = 0;

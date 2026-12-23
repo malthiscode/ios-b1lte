@@ -2957,6 +2957,16 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/mach
 #define S10_GOV_DOWN    30u
 #define S10_GOV_GPU_HOLD 10u    /* the GPU: 300 ms in a row below it before a slower level, or it changes 14 times a second between frames */
 
+/*
+ * The groups (bit 0 A55, 1 A75, 2 M4, 3 G3D) kept at the fastest level the throttle allows while the interface moves
+ * (hakios_interface_moving): a frame's jobs are over long before a look of 30 ms is 70 % busy, and the G3D drew the
+ * start of every gesture at 100 MHz of its 650. sysctl kern.hakios.s10_gov_move, for an A/B in one boot.
+ */
+static uint32_t s10_gov_move = 0x8;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, s10_gov_move, CTLFLAG_RW | CTLFLAG_LOCKED, &s10_gov_move, 0,
+    "groups held at their fastest level while the interface moves: 1 A55, 2 A75, 4 M4, 8 G3D");
+extern bool hakios_interface_moving(void);     /* board/cpufreq.c */
+
 static void
 s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3028,6 +3038,7 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 		busy[3] = span == 0 ? 0 : (gpu - gpu_before >= span ? 100 : (uint32_t)(100 * (gpu - gpu_before) / span));
 		gpu_before = gpu;
 		then = now;
+		const uint32_t held = hakios_interface_moving() ? s10_gov_move : 0;
 		/* once a second, the temperatures: each group's cap */
 		if (tick % per_second == 0) {
 			int32_t hottest = INT32_MIN;
@@ -3068,7 +3079,7 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 			if (c == 3) {
 				gpu_quiet = load[c] < S10_GOV_DOWN ? gpu_quiet + 1 : 0;
 			}
-			if (!gov || !seen[c] || busy[c] >= S10_GOV_UP) {
+			if (!gov || !seen[c] || busy[c] >= S10_GOV_UP || (held & (1u << c)) != 0) {
 				want = cap[c];
 			} else if (load[c] < S10_GOV_DOWN && lv[c] + 1 < n[c] && (c != 3 || gpu_quiet >= S10_GOV_GPU_HOLD)) {
 				want = lv[c] + 1;

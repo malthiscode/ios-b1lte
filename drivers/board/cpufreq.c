@@ -584,6 +584,19 @@ hakios_cpufreq_hint(void)
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/* whether a hint came in the last GOV_HINT_MS (board/mali.c: the S10's own governor asks) */
+bool hakios_interface_moving(void);
+
+bool
+hakios_interface_moving(void)
+{
+	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+	uint64_t span;
+
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &span);
+	return hint != 0 && mach_absolute_time() - hint < span;
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)

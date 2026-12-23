@@ -215,6 +215,7 @@ struct NmbTexture {
    NmbTexture *of;                /* a texture view: the texture it views (held until the view goes) */
    uint64_t purgeable;            /* MTLPurgeableState as last set: 0 means non-volatile (never set) */
    unsigned refs;                 /* the frontend's reference and one for each view of it */
+   bool two_samples;              /* asked for 2 samples a pixel, holds 4 (mo_samples) */
    struct mo_heap_ref heap;
    struct mm_image *level_view[16]; /* a render pass attachment's level above 0, made at first use */
    struct mo_slice_view *slice_views; /* the same of a slice of an array, a cube or a 3D texture */
@@ -1762,7 +1763,7 @@ static const struct {
    {1001, "Apple1"}, {1002, "Apple2"}, {1003, "Apple3"}, {3001, "Common1"}, {3002, "Common2"},
 };
 static const char mo_waived[] =
-   "depth and stencil loaded, stored or sampled; MSAA other than 4 samples, stored and resolved at once, or resolved from float; 1D texture arrays; "
+   "depth and stencil loaded, stored or sampled; MSAA other than 2 (drawn as 4) or 4 samples, stored and resolved at once, or resolved from float; 1D texture arrays; "
    "compressed formats (PVRTC, ETC2); SIMD-group functions; YCbCr planes";
 
 const char *
@@ -1800,7 +1801,7 @@ mmd_device_answer(const NmbDevice *d, const char *selector, uint64_t arg, uint64
       }
       v = MO_LINEAR_ALIGN;
    } else if (!strcmp(selector, "supportsTextureSampleCount:")) {
-      v = arg == 1 || arg == 4;
+      v = arg == 1 || arg == 2 || arg == 4;
    } else if (!strcmp(selector, "supportsVertexAmplificationCount:")) {
       v = arg == 1;
    } else if (!strcmp(selector, "supportsRasterizationRateMapWithLayerCount:")) {
@@ -2215,10 +2216,26 @@ mo_has_stencil(uint64_t format)
    return format == 253 || format == 260;
 }
 
+/* Two samples a pixel, which every Apple GPU has and Bifrost has not (1, 4, 8 or 16): four, a finer average of the same
+ * edges. The "iOS 27" posters ask for two and draw nothing without. */
+static uint64_t
+mo_samples(uint64_t samples)
+{
+   return samples == 2 ? 4 : samples;
+}
+
 /* newTextureWithDescriptor: in the driver's own memory; a held format (mo_held_format) in the format it is held in */
 NmbTexture *
 mmd_texture_new(NmbDevice *d, const struct NmbTextureDescriptor *desc)
 {
+   if (desc && desc->type == 4 && desc->samples == 2) {
+      struct NmbTextureDescriptor four = *desc;
+      four.samples = mo_samples(2);
+      NmbTexture *t = mmd_texture_new(d, &four);
+      if (t)
+         t->two_samples = true;
+      return t;
+   }
    if (mo_ycc_elsewhere(desc, "texture_new"))
       return NULL;
    const uint64_t storage = desc ? (desc->options >> 4) & 0xf : 0;
@@ -3535,6 +3552,8 @@ void
 mmd_texture_describe(const NmbTexture *t, struct NmbTextureDescriptor *out)
 {
    *out = t->desc;
+   if (t->two_samples)
+      out->samples = 2; /* what its app asked for */
 }
 
 /* The CPU address of a texture's memory (a view's: its texture's), NULL for a memoryless one. */
@@ -4047,9 +4066,9 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
    _Static_assert(sizeof(desc->colors) / sizeof(desc->colors[0]) == MM_MAX_COLORS, "Metal's colour attachments");
    if ((desc->depth_format && !mo_has_depth(desc->depth_format)) ||
        (desc->stencil_format && !mo_has_stencil(desc->stencil_format)) ||
-       (desc->samples > 1 && desc->samples != 4)) {
+       (desc->samples > 1 && mo_samples(desc->samples) != 4)) {
       MO_REFUSE("render_pipeline_new", "mali-metal: not supported: this render pipeline (depth format %llu, stencil format %llu, "
-                 "%llu samples; one sample or 4)",
+                 "%llu samples; 1, 2 or 4)",
                  (unsigned long long)desc->depth_format, (unsigned long long)desc->stencil_format,
                  (unsigned long long)desc->samples);
       return NULL;
@@ -4062,7 +4081,8 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
       .vs_air = vs_air,
       .fs_air = fs_air,
       .solid_color = {1, 1, 1, 1},
-      .samples = (uint32_t)desc->samples,
+      .samples = (uint32_t)mo_samples(desc->samples),
+      .two_samples = desc->samples == 2,
    };
    /* Blending through mali-metal/tables, per attachment: the fixed-function unit's equation, or a blend shader where
     * v6 needs one (MIN/MAX, a constant colour, a target format the tile buffer cannot blend). */
@@ -6063,7 +6083,7 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
    const NmbTexture *first = desc->depth.texture ? desc->depth.texture : desc->stencil.texture;
    for (unsigned i = MM_MAX_COLORS; i-- > 0;)
       first = desc->colors[i].texture ? desc->colors[i].texture : first;
-   const uint64_t samples = first ? first->desc.samples : desc->samples > 1 ? desc->samples : 1;
+   const uint64_t samples = first ? first->desc.samples : desc->samples > 1 ? mo_samples(desc->samples) : 1;
    pd.samples = (uint32_t)samples;
    if (first && !first->image) { /* depth or stencil alone: a texture of one level */
       pd.width = pd.width ? pd.width : (uint32_t)first->desc.width;
@@ -7653,6 +7673,7 @@ bool
 mmd_device_heap_texture_size_and_align(const NmbDevice *d, const struct NmbTextureDescriptor *in, uint64_t out[2])
 {
    struct NmbTextureDescriptor held_desc = in ? *in : (struct NmbTextureDescriptor){0};
+   held_desc.samples = mo_samples(held_desc.samples);
    held_desc.format = mo_held_format(held_desc.format); /* a held format's size is RGBA16Float's (mmd_texture_new) */
    const struct NmbTextureDescriptor *desc = in ? &held_desc : NULL;
    if (!mo_texture_desc_ok(desc, true))

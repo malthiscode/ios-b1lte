@@ -263,24 +263,29 @@ mm_test_frame(const char *loader, struct mm_fake_gpu *(*memory)(NmbDevice *))
       CHECK(p4s, "a pipeline of 4 samples: %s", mmd_last_error());
       mmd_render_pipeline_release(p4s);
       rpd->samples = 2;
-      CHECK(!mmd_render_pipeline_new(dev, rpd) && strstr(mmd_last_error(), "2 samples"), "2 samples refused");
+      NmbRenderPipeline *p2s = mmd_render_pipeline_new(dev, rpd);
+      CHECK(p2s, "a pipeline of 2 samples: %s", mmd_last_error());
+      mmd_render_pipeline_release(p2s);
+      rpd->samples = 8;
+      CHECK(!mmd_render_pipeline_new(dev, rpd) && strstr(mmd_last_error(), "8 samples"), "8 samples refused");
       rpd->samples = 1;
       struct NmbRenderPassDescriptor *sp = calloc(1, sizeof(*sp));
-      for (unsigned i = 0; f && !strcmp(loader, "fake") && i < 2; i++) { /* test_drm counts what is submitted */
+      for (unsigned i = 0; f && !strcmp(loader, "fake") && i < 4; i++) { /* test_drm counts what is submitted */
+         const unsigned asked = i < 2 ? 4 : 2; /* two samples: drawn as four */
          struct NmbTextureDescriptor sd = {.type = 4, .format = td.format, .width = 256,
-                                           .height = 128, .levels = 1, .samples = 4, .usage = 4, .options = (i ? 2 : 3) << 4};
+                                           .height = 128, .levels = 1, .samples = asked, .usage = 4, .options = (i & 1 ? 2 : 3) << 4};
          NmbTexture *st = mmd_texture_new(dev, &sd);
          struct NmbTextureDescriptor seen;
          if (st)
             mmd_texture_describe(st, &seen);
-         CHECK(st && seen.samples == 4 && seen.type == 4, "a texture of 4 samples: %s", mmd_last_error());
+         CHECK(st && seen.samples == asked && seen.type == 4, "a texture of 4 samples, or 2: %s", mmd_last_error());
          sd.format = 260;
          NmbTexture *zt = mmd_texture_new(dev, &sd);
          CHECK(zt, "a depth/stencil texture of 4 samples: %s", mmd_last_error());
          sp->colors[0] = (struct NmbPassAttachment){.texture = st, .load = 2, .store = 2 /* MultisampleResolve */};
          CHECK(!mmd_render_encoder_new(cb2, sp) && strstr(mmd_last_error(), "no texture"), "a resolve into nothing refused");
          sp->resolves[0].texture = pass->colors[0].texture;
-         if (i)
+         if (i & 1)
             sp->depth.texture = sp->stencil.texture = zt;
          NmbCommandBuffer *scb = mmd_command_buffer_new(q);
          NmbEncoder *se = mmd_render_encoder_new(scb, sp);

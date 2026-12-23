@@ -2273,6 +2273,10 @@ mm_pipeline_new(struct mm_device *dev, const struct mm_pipeline_desc *desc)
       mm_set_error("mali-metal: a pipeline needs a vertex and a fragment function");
       goto fail;
    }
+   if (desc->two_samples && p->fs.info.fs.writes_coverage) {
+      mm_set_error("mali-metal: not supported: a sample mask written for 2 samples a pixel (4 here)");
+      goto fail;
+   }
    /* Vertex attributes: formats and offsets checked before any compile, buffers per draw. */
    p->attribute_count = desc->attribute_count;
    p->attribute_buffer_count = attribute_buffer_count;

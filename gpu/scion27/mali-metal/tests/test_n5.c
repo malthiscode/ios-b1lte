@@ -21,6 +21,7 @@
  * The GLSL type cache (the crash N5 died of) is test_compute.c's mm_test_scratch, run first.
  */
 #include <dirent.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -951,6 +952,52 @@ test_linked_functions(void)
    mm_fake_gpu_destroy(f);
 }
 
+/* a flag something may change before the branch on it: both sides kept, unless every path leaves one constant */
+static unsigned
+fcs_changed_flags(void *mem_ctx, bool say)
+{
+   static const struct {
+      const char *name;
+      const void *bc;
+      const size_t *size;
+      unsigned sines, cosines;
+   } changed[] = {
+      {"scf_edges", mm_scratchcf0_bc, &mm_scratchcf0_bc_size, 1, 1},
+      {"scf_loop", mm_scratchcf1_bc, &mm_scratchcf1_bc_size, 1, 1},
+      {"scf_index", mm_scratchcf2_bc, &mm_scratchcf2_bc_size, 1, 1},
+      {"scf_call", mm_scratchcf3_bc, &mm_scratchcf3_bc_size, 1, 1},
+      {"scf_same", mm_scratchcf4_bc, &mm_scratchcf4_bc_size, 1, 0},
+      {"scf_callset", mm_scratchcf5_bc, &mm_scratchcf5_bc_size, 0, 1},
+   };
+   unsigned wrong = 0;
+   void *ctx = ralloc_context(mem_ctx);
+   for (unsigned i = 0; i < ARRAY_SIZE(changed); i++) {
+      struct air_function_constant_value v = {.index = 0, .name = "tint", .type = 53, .bytes = {1}};
+      struct air_to_nir_options opts = {.fold_through_scratch = true};
+      struct air_shader_info info;
+      const char *err = NULL;
+      nir_shader *nir = air_to_nir_specialized(ctx, changed[i].bc, *changed[i].size, changed[i].name, &opts,
+                                               pan_get_nir_shader_compiler_options(6, MESA_SHADER_FRAGMENT, false),
+                                               &info, &v, 1, &err);
+      const struct fcs_census n = nir ? fcs_count(nir) : (struct fcs_census){0};
+      const bool ok = nir && n.sines == changed[i].sines && n.cosines == changed[i].cosines;
+      wrong += !ok;
+      if (say)
+         CHECK(ok, "%s: %u sines, %u cosines: %s", changed[i].name, n.sines, n.cosines, err ? err : "");
+   }
+   ralloc_free(ctx);
+   return wrong;
+}
+
+static void *
+fcs_thread(void *unused)
+{
+   uintptr_t wrong = 0;
+   for (unsigned i = 0; i < 40; i++)
+      wrong += fcs_changed_flags(NULL, false);
+   return (void *)wrong;
+}
+
 static void
 test_fold_through_scratch(void)
 {
@@ -996,32 +1043,19 @@ test_fold_through_scratch(void)
          "tint true through scratch: no scratch (%u), no branch (%u), the sine kept (%u)", on ? on->scratch_size : 0,
          b.ifs, b.sines);
    CHECK(a.instrs < o.instrs, "folding through scratch leaves less (%u instructions, %u without)", a.instrs, o.instrs);
-   /* a flag something may change before the branch on it: both sides kept, unless every path leaves one constant */
-   static const struct {
-      const char *name;
-      const void *bc;
-      size_t size;
-      unsigned sines, cosines;
-   } changed[] = {
-      {"scf_edges", mm_scratchcf0_bc, mm_scratchcf0_bc_size, 1, 1},
-      {"scf_loop", mm_scratchcf1_bc, mm_scratchcf1_bc_size, 1, 1},
-      {"scf_index", mm_scratchcf2_bc, mm_scratchcf2_bc_size, 1, 1},
-      {"scf_call", mm_scratchcf3_bc, mm_scratchcf3_bc_size, 1, 1},
-      {"scf_same", mm_scratchcf4_bc, mm_scratchcf4_bc_size, 1, 0},
-      {"scf_callset", mm_scratchcf5_bc, mm_scratchcf5_bc_size, 0, 1},
-   };
-   for (unsigned i = 0; i < 6; i++) {
-      struct air_function_constant_value v = {.index = 0, .name = "tint", .type = 53, .bytes = {1}};
-      struct air_to_nir_options opts = {.fold_through_scratch = true};
-      struct air_shader_info info;
-      const char *err = NULL;
-      nir_shader *nir = air_to_nir_specialized(ctx, changed[i].bc, changed[i].size, changed[i].name, &opts,
-                                               pan_get_nir_shader_compiler_options(6, MESA_SHADER_FRAGMENT, false),
-                                               &info, &v, 1, &err);
-      const struct fcs_census n = nir ? fcs_count(nir) : (struct fcs_census){0};
-      CHECK(nir && n.sines == changed[i].sines && n.cosines == changed[i].cosines, "%s: %u sines, %u cosines: %s",
-            changed[i].name, n.sines, n.cosines, err ? err : "");
+   fcs_changed_flags(ctx, true);
+   /* the modules are parsed once for the process and shared: six among four kept, from four threads at once */
+   pthread_t th[4];
+   unsigned started = 0;
+   uintptr_t wrong = 0;
+   while (started < 4 && pthread_create(&th[started], NULL, fcs_thread, NULL) == 0)
+      started++;
+   for (unsigned i = 0; i < started; i++) {
+      void *r = NULL;
+      pthread_join(th[i], &r);
+      wrong += (uintptr_t)r;
    }
+   CHECK(started == 4 && !wrong, "%u threads translate the six side by side: %u wrong", started, (unsigned)wrong);
    ralloc_free(ctx);
    glsl_type_singleton_decref();
 

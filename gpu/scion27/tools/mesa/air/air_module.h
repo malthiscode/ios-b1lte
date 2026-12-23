@@ -307,6 +307,11 @@ struct air_module {
 struct air_module *air_module_read(void *mem_ctx, const void *data, size_t size,
                                    const char **error);
 
+/* The same for a caller that only reads the module: the last few read are kept for the process, so a function and its
+ * variants (one for each set of function constants) are parsed once. The end of mem_ctx releases it. */
+struct air_module *air_module_shared(void *mem_ctx, const void *data, size_t size,
+                                     const char **error);
+
 void air_module_print(const struct air_module *m, FILE *fp);
 
 /* helpers for the translator */

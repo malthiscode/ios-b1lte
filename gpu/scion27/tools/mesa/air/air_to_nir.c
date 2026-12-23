@@ -1308,7 +1308,7 @@ air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **c
                  const char **error)
 {
    void *ctx = ralloc_context(mem_ctx);
-   struct air_module *m = air_module_read(ctx, bitcode, size, error);
+   struct air_module *m = air_module_shared(ctx, bitcode, size, error);
    if (!m) {
       ralloc_free(ctx);
       return -1;
@@ -5096,7 +5096,7 @@ link_functions(struct air_ctx *c, bool interface_only)
       struct air_linked *l = &c->linked[i];
       const char *why = NULL;
       const struct air_md *entry = NULL;
-      l->m = air_module_read(c->mem_ctx, src->bitcode, src->size, &why);
+      l->m = air_module_shared(c->mem_ctx, src->bitcode, src->size, &why);
       l->f = l->m ? visible_function_of(l->m, &entry) : NULL;
       if (!l->f)
          return air_error(c, "interface: the linked function %s: %s", src->name ? src->name : "(unnamed)",
@@ -5209,7 +5209,7 @@ stitch_prepare(struct air_ctx *c, struct stitch_fn *sf, const char *name,
                        c->options->num_stitch_functions);
 
    const char *why = NULL;
-   sf->m = air_module_read(c->mem_ctx, src->bitcode, src->size, &why);
+   sf->m = air_module_shared(c->mem_ctx, src->bitcode, src->size, &why);
    if (!sf->m)
       return air_error(c, "stitch: %s: reader: %s", name, why ? why : "?");
    sf->f = visible_function_of(sf->m, &sf->entry);
@@ -6145,7 +6145,7 @@ air_decode_sampler_state(uint64_t w)
    return s;
 }
 
-/* Does this value, or any constant built out of it, name that global?
+/* The globals that this value, or any constant built out of it, names are not folded.
  *
  * A constant expression is where a global's address escapes without any
  * instruction mentioning it: `getelementptr (%struct, ptr @g, 0, 3)` is a
@@ -6155,17 +6155,21 @@ air_decode_sampler_state(uint64_t w)
  * is reached through exactly that shape -- a global nothing but whole loads
  * touch, and folded a byte of it over the struct the shader actually reads.
  */
-static bool
-const_mentions(const struct air_value *v, const struct air_value *target,
-               unsigned depth)
+static void
+forbid_mentioned(const struct hash_table *plans, const struct air_value *v, const struct air_value *except,
+                 unsigned depth)
 {
    if (!v || depth == 0)
-      return false;
-   if (v == target)
-      return true;
+      return;
+   if (v->kind == AIR_VALUE_GLOBAL) {
+      struct hash_entry *e = v == except ? NULL : _mesa_hash_table_search((struct hash_table *)plans, v);
+      if (e)
+         ((struct air_global_plan *)e->data)->fold = false;
+      return;
+   }
    const struct air_constant *k = air_value_as_constant(v);
    if (!k)
-      return false;
+      return;
    /* ON THE KIND, and not on whichever count happens to be non-zero.
     * air_constant shares `num_elems` between an AGGREGATE, whose members are
     * in `elems`, and DATA, whose numbers are in `data` and whose `elems` is
@@ -6178,17 +6182,15 @@ const_mentions(const struct air_value *v, const struct air_value *target,
    switch (k->ckind) {
    case AIR_CONST_AGGREGATE:
       for (unsigned i = 0; i < k->num_elems; i++)
-         if (const_mentions(k->elems[i], target, depth - 1))
-            return true;
-      return false;
+         forbid_mentioned(plans, k->elems[i], except, depth - 1);
+      return;
    case AIR_CONST_EXPR:
       for (unsigned i = 0; i < k->num_operands; i++)
-         if (const_mentions(k->operands[i], target, depth - 1))
-            return true;
-      return false;
+         forbid_mentioned(plans, k->operands[i], except, depth - 1);
+      return;
    default:
       /* INT, FLOAT, NULL, UNDEF, POISON, DATA: numbers, and no value in them */
-      return false;
+      return;
    }
 }
 
@@ -6333,56 +6335,53 @@ air_null_texture_slot(struct air_ctx *c)
 static void
 plan_global_folding(struct air_ctx *c)
 {
+   /* one pass over the module, however many globals it has */
+   struct hash_table *plans = _mesa_pointer_hash_table_create(c->mem_ctx);
+   unsigned *stores = rzalloc_array(plans, unsigned, MAX2(c->m->num_globals, 1));
    for (unsigned i = 0; i < c->m->num_globals; i++) {
       struct air_global_plan *pl = &c->global_plan[i];
-      const struct air_global *g = c->m->globals[i];
-      if (pl->skip || pl->class != AIR_PTR_SCRATCH)
-         continue;
-
-      const struct air_type *t = g->value_type;
-      if (!t || t->kind != AIR_TYPE_INT ||
+      const struct air_type *t = c->m->globals[i]->value_type;
+      if (pl->skip || pl->class != AIR_PTR_SCRATCH || !t || t->kind != AIR_TYPE_INT ||
           (t->bits != 8 && t->bits != 16 && t->bits != 32 && t->bits != 64))
          continue;
+      pl->fold = true;
+      _mesa_hash_table_insert(plans, &c->m->globals[i]->base, pl);
+   }
 
-      bool ok = true;
-      unsigned stores = 0;
+   for (unsigned k = 0; k < c->m->num_globals; k++)
+      forbid_mentioned(plans, c->m->globals[k]->init, &c->m->globals[k]->base, 8);
 
-      for (unsigned k = 0; ok && k < c->m->num_globals; k++) {
-         if (k != i && const_mentions(c->m->globals[k]->init, &g->base, 8))
-            ok = false;
-      }
-
-      for (unsigned fi = 0; ok && fi < c->m->num_functions; fi++) {
-         const struct air_function *f = c->m->functions[fi];
-         bool is_init = f->section && !strcmp(f->section, "air.static_init");
-         for (unsigned bi = 0; ok && bi < f->num_blocks; bi++) {
-            const struct air_block *blk = &f->blocks[bi];
-            for (unsigned ii = 0; ok && ii < blk->num_insts; ii++) {
-               const struct air_inst *in = blk->insts[ii];
-               for (unsigned oi = 0; ok && oi < in->num_operands; oi++) {
-                  const struct air_value *v = in->operands[oi];
-                  if (v == &g->base) {
-                     if (in->op == AIR_OP_LOAD && oi == 0 &&
-                         in->base.type == t) {
-                        continue;
-                     }
-                     if (in->op == AIR_OP_STORE && oi == 1 &&
-                         in->operands[0]->type == t && is_init) {
-                        stores++;
-                        continue;
-                     }
-                     ok = false;
-                  } else if (const_mentions(v, &g->base, 8)) {
-                     ok = false;
+   for (unsigned fi = 0; plans->entries && fi < c->m->num_functions; fi++) {
+      const struct air_function *f = c->m->functions[fi];
+      bool is_init = f->section && !strcmp(f->section, "air.static_init");
+      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+         const struct air_block *blk = &f->blocks[bi];
+         for (unsigned ii = 0; ii < blk->num_insts; ii++) {
+            const struct air_inst *in = blk->insts[ii];
+            for (unsigned oi = 0; oi < in->num_operands; oi++) {
+               const struct air_value *v = in->operands[oi];
+               struct hash_entry *e = v && v->kind == AIR_VALUE_GLOBAL ? _mesa_hash_table_search(plans, v) : NULL;
+               if (e) {
+                  const struct air_type *t = ((const struct air_global *)v)->value_type;
+                  if (in->op == AIR_OP_LOAD && oi == 0 && in->base.type == t)
+                     continue;
+                  if (in->op == AIR_OP_STORE && oi == 1 && in->operands[0]->type == t && is_init) {
+                     stores[(struct air_global_plan *)e->data - c->global_plan]++;
+                     continue;
                   }
                }
+               forbid_mentioned(plans, v, NULL, 8);
             }
          }
       }
-
-      if (ok && stores == 1)
-         pl->fold = true;
    }
+
+   hash_table_foreach(plans, e) {
+      struct air_global_plan *pl = e->data;
+      if (stores[pl - c->global_plan] != 1)
+         pl->fold = false;
+   }
+   ralloc_free(plans);
 }
 
 /* The global this operand IS -- not one it points into. Only a global used
@@ -6912,7 +6911,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    c.info->constant_data_ubo = -1;
 
    const char *read_error = NULL;
-   c.m = air_module_read(ctx, bitcode, size, &read_error);
+   c.m = air_module_shared(ctx, bitcode, size, &read_error);
    if (!c.m) {
       if (error)
          *error = ralloc_asprintf(mem_ctx, "reader: %s", read_error);

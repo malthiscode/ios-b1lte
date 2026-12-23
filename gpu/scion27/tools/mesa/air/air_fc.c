@@ -531,7 +531,7 @@ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
 {
    void *ctx = ralloc_context(mem_ctx);
    const char *err = NULL;
-   struct air_module *m = air_module_read(ctx, bitcode, size, &err);
+   struct air_module *m = air_module_shared(ctx, bitcode, size, &err);
    if (out)
       *out = NULL;
    if (!m || !out) {
@@ -560,7 +560,7 @@ air_module_function_constant_info(void *mem_ctx, const void *bitcode, size_t siz
       *error = NULL;
    void *ctx = ralloc_context(mem_ctx);
    const char *err = NULL;
-   struct air_module *m = air_module_read(ctx, bitcode, size, &err);
+   struct air_module *m = air_module_shared(ctx, bitcode, size, &err);
    if (!m) {
       if (error)
          *error = ralloc_asprintf(mem_ctx, "reader: %s", err ? err : "unreadable");
@@ -661,7 +661,7 @@ air_function_constants_hash(void *mem_ctx, const void *bitcode, size_t size,
 
    void *ctx = ralloc_context(mem_ctx);
    const char *read_err = NULL;
-   struct air_module *m = air_module_read(ctx, bitcode, size, &read_err);
+   struct air_module *m = air_module_shared(ctx, bitcode, size, &read_err);
    if (!m) {
       if (error)
          *error = ralloc_asprintf(mem_ctx, "reader: %s", read_err ? read_err : "unreadable");

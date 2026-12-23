@@ -18,7 +18,9 @@
 #include <string.h>
 
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "util/ralloc.h"
+#include "util/simple_mtx.h"
 
 /* block ids */
 enum {
@@ -686,7 +688,7 @@ read_md_strings(struct reader *r, const struct air_bs_entry *e)
       if (len > avail - off)
          return fail(r, "METADATA_STRINGS string past the blob");
       struct air_md *md = new_md(r, AIR_MD_STRING);
-      md->str = chars + off;
+      md->str = ralloc_strndup(r->m, chars + off, len);
       md->len = len;
       off += len;
    }
@@ -2048,6 +2050,76 @@ out:
    return m;
 }
 
+struct shared_module {
+   struct air_module *m;
+   const void *data;    /* its own copy: the module's strings and constants may point into it */
+   size_t size;
+   unsigned refs;       /* readers, and one while it is in shared_modules */
+};
+
+/* shortcut: four modules (a pipeline's two functions, and the pair before); more if a process alternates among more */
+static struct shared_module *shared_modules[4];   /* the latest first */
+static simple_mtx_t shared_lock = SIMPLE_MTX_INITIALIZER;
+
+static void
+shared_module_unref(struct shared_module *s)
+{
+   if (p_atomic_dec_zero(&s->refs))
+      ralloc_free(s);
+}
+
+static void
+shared_module_reader_done(void *reader)
+{
+   shared_module_unref(*(struct shared_module **)reader);
+}
+
+struct air_module *
+air_module_shared(void *mem_ctx, const void *data, size_t size, const char **error)
+{
+   if (error)
+      *error = NULL;
+   struct shared_module *s = NULL, *evicted = NULL;
+   simple_mtx_lock(&shared_lock);
+   for (unsigned i = 0; data && i < ARRAY_SIZE(shared_modules) && shared_modules[i]; i++) {
+      if (shared_modules[i]->size != size || memcmp(shared_modules[i]->data, data, size))
+         continue;
+      s = shared_modules[i];
+      memmove(&shared_modules[1], &shared_modules[0], i * sizeof(s));
+      shared_modules[0] = s;
+      p_atomic_inc(&s->refs);
+      break;
+   }
+   simple_mtx_unlock(&shared_lock);
+
+   if (!s) {
+      s = rzalloc(NULL, struct shared_module);
+      s->data = data ? ralloc_memdup(s, data, size) : NULL;
+      s->size = size;
+      const char *why = NULL;
+      s->m = air_module_read(s, s->data, size, &why);
+      if (!s->m) {
+         if (error)
+            *error = ralloc_strdup(mem_ctx, why);
+         ralloc_free(s);
+         return NULL;
+      }
+      s->refs = 2;
+      simple_mtx_lock(&shared_lock);
+      evicted = shared_modules[ARRAY_SIZE(shared_modules) - 1];
+      memmove(&shared_modules[1], &shared_modules[0], sizeof(shared_modules) - sizeof(s));
+      shared_modules[0] = s;
+      simple_mtx_unlock(&shared_lock);
+      if (evicted)
+         shared_module_unref(evicted);
+   }
+
+   struct shared_module **reader = ralloc(mem_ctx, struct shared_module *);
+   *reader = s;
+   ralloc_set_destructor(reader, shared_module_reader_done);
+   return s->m;
+}
+
 const struct air_function *
 air_module_find_function(const struct air_module *m, const char *name)
 {
@@ -2062,6 +2134,5 @@ air_md_string(const struct air_md *md)
 {
    if (!md || md->kind != AIR_MD_STRING)
       return NULL;
-   /* strings from METADATA_STRINGS point into the blob and are not terminated */
-   return ralloc_strndup((void *)md, md->str, md->len);
+   return md->str;
 }

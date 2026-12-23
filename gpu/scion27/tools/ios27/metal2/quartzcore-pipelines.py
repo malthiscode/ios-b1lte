@@ -4,20 +4,34 @@ a journal for mm-pipelines.
 
 A specialized name spells its constants: TimgBvcmA3Xhf_IsrcCcl is texture function img, blend vcm, three attachments,
 image src clamped. constants() is that spelling (iOS 27.2, 24B119; the codes are the indices of QuartzCore's own tables of
-names) and must give every name of the journal exactly. NAMES holds QuartzCore's list of pipelines to prepare, one a line
+names) and must give every name of the journal exactly, or say it does not know a piece. NAMES holds QuartzCore's list of pipelines to prepare, one a line
 (P<format>_<name>, strings of the dyld cache): made for other displays, so only its texture functions, blends and images
 are taken; formats and targets are those of the journal."""
 import collections, itertools, re, sys
 
 BASE = "fixed_frag_lph_cph"
-TEXTURE = dict(img=1, ida=2, cim=3, mua=5, spl=0xb, cma=0xd, bds=0xf, c33=0x12, c3s=0x14, c4b=0x15, c4p=0x16, vcm=0x35,
-               dff=0x3c, dfg=0x3d, kfh=0x43, dkf=0x44, sdr=0x68)
-BLEND = dict(pld=0x1a, ovl=0x1d, bcm=0x2a, vcm=0x2b, dso=0x32, dfu=0x3a)
-# an image function: sampled from an image, computed from its coordinates, or read from the target
-SAMPLED = dict(src=0, xrg=1, ara=6, rrg=0xe, red=0x18, alp=0x19, srg=0x23, grn=0x26, dfr=0x2e)
-COMPUTED = dict(sqr=9, cir=0xa, sup=0xb, si0=0xc, si1=0xd, rsd=0x14, scd=0x15)
-TARGET = dict(dst=0x2a)
-COLOUR = dict(nl=0, mt=1, c0=2, c1=3, c2=4, c3=5, c4=6)
+
+
+def codes(names):
+    return {n: i for i, n in enumerate(names.split())}
+
+
+TEXTURE = codes("clr img ida cim cid mua m1a lrp lrc lra add spl s1a cma pnc bds bco bim c33 c3b c3s c4b c4p c3a "
+                "c3x c4x bia ds4 ds6 ds8 ups db2 db4 nb7 n11 n15 n19 n23 n27 vrd vrc vrb cab cam dpm sb3 rbw axl "
+                "rad rac r2e con bvc vcm vdk vlt map mpc crv dfv dff dfg dcg dfs dfp dgh dgd kfh dkf sgr gba gbb "
+                "gbc gbd gbe gbf gbg gbh gsa gsb gsc gsd gse gsf gsg gsh gfg gfs hue clm hom rim srm bri brj dgf "
+                "dgg bro rio opa met srl ega egm sdr ast alt p3c edc ced edr s2l l2s lub aup alm stl sta sai pc0 "
+                "pc1 prc ps0 pcr pbl peo bib irb")
+IMAGE_FUNCTION = codes("src xrg sar sxr bra brx ara arx blk sqr cir sup si0 si1 rrg uec ues crf scf ref rsd scd "
+                       "usd clr red alp ybr w30 fil fls stk sts inv sa1 sr1 srg ryb wht grn blu r3p y3p dst ayc "
+                       "byr ycp dfr dfa")
+BLEND = codes("clr cpy dst sov sin sot sap dov din dot dap xor add sbs sbd mul scn min max ldg exc sod adi sbi acp "
+              "aml pld pdi mpy ovl drk ltn cdg cbn slt hlt dif sbt div lbn llt pin bcm vcm vds vls vdr vlr vlc vci "
+              "dso lso dlc cli hue sat col lum dfu dfs sds adc asb non")
+COLOUR = codes("nl mt c0 c1 c2 c3 c4 lc 1d 3d 4d sd cs hd ch pd cp ls pt fs rw r1")
+# seen in journals: an image function is sampled from an image, computed from its coordinates, or read from the target
+SAMPLED = "src xrg ara red alp srg grn dfr sr1".split()
+COMPUTED = "sqr cir sup si0 si1 rrg uec ues rsd scd usd clr".split()
 NAME = re.compile(r"(?:T([a-z0-9]{3}))?(?:B([a-z]{3}))?A(\d)(S1)?(Lln)?Xh(v?)f(u?)(n?)((?:_I[a-z0-9]{3}(?:Ccl)?(?:M\d)?(?:N3O\w+?)?(?=_|$))*)$")
 APPLE = re.compile(r"P\w+?_(?:T([a-z0-9]{3}))?(?:B([a-z]{3}))?A\d(?:S1)?(Lln)?Xh[a-z]*((?:_I\w+?)*)$")
 IMAGE = re.compile(r"_I([a-z0-9]{3})(Ccl)?(?:M(\d))?(?:N3O((?:[a-z][a-z0-9]){5,6}?)(Xq)?)?(?=_|$)")
@@ -41,13 +55,12 @@ def constants(name, zero):
         k["noise_width"] = 0x20
     k["image_count"] = len(images)
     for i, (f, ccl, memoryless, ops, opaque) in enumerate(images):
-        code = {**SAMPLED, **COMPUTED, **TARGET}.get(f)
-        if code is None:
+        if f not in SAMPLED and f not in COMPUTED and f != "dst":
             return None
-        k[f"image_function{i}"], k[f"coord_function{i}"] = code, 5 if ccl else 0
-        if f in TARGET:
+        k[f"image_function{i}"], k[f"coord_function{i}"] = IMAGE_FUNCTION[f], 5 if ccl else 0
+        if f == "dst":
             k["dest_count"] = 1
-        else:
+        elif f != "clr":
             k[f"texcoord_count{i}"] = 1
         if f in SAMPLED:
             k["has_lod_bias"] = k[f"plane_count{i}"] = 1
@@ -75,24 +88,25 @@ for line in open(sys.argv[1], errors="replace"):
         vertex[k["fc_texcoord_count0"], k["fc_texcoord_count1"], k["fc_vertex_layout"], k["fc_perspective"]] = m[2]
         formats[k["fc_attachment_count"]].add(tuple(c.split(":")[0][3:] for c in m[1].split() if c[0] == "c"))
 zero = {k[3:]: (v.split(":")[0], len(v.split(":")[1])) for k, v in next(iter(seen.values())).items()}
-for name, k in seen.items():
-    got = constants(name, zero)
-    if got != k:
-        sys.exit(f"{name}: {got and {a: (got[a], v) for a, v in k.items() if got[a] != v}}: the spelling is not understood")
+wrong = {n: got and {a: (got[a], v) for a, v in k.items() if got[a] != v} for n, k in seen.items() if (got := constants(n, zero)) not in (k, None)}
+if wrong:
+    sys.exit("spellings not understood:\n" + "\n".join(f"{n}: {w}" for n, w in wrong.items()))
 
-shapes, blends = set(), collections.defaultdict(set)
-for name in seen:
-    m = NAME.match(name)
+shapes, blends, unknown = set(), collections.defaultdict(set), set()
+for m in filter(None, map(NAME.match, seen)):
     shapes.add((m[1], m[5], m[9]))
     blends[m[1]].add(m[2])
+known = set(blends)     # what else a texture function needs (dest_count, a second image) is not in its name: seen ones only
 for name in open(sys.argv[2]).read().split():
     m = APPLE.match(name)
-    if m:
+    if m and m[1] not in known:
+        unknown.add(f"T{m[1]}{m[4]}")
+    elif m:
         shapes.add((m[1], m[3], m[4]))
         blends[m[1]].add(m[2])
 blends["img"] = blends["cim"] = blends["img"] | blends["cim"]
 
-names, unknown = {}, set()
+names = {}
 for (t, l, i), a, s, n in itertools.product(sorted(shapes, key=str), "23", ("", "u", "S1u"), ("", "n")):
     for b in sorted(blends[t], key=str):
         if n and t not in ("img", "cim", "mua"):      # noise: only with these in the journal

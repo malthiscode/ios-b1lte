@@ -102,7 +102,8 @@ static int as_mobile(const char *verb, NSString *argument)
 		return 1;
 	pid_t pid = fork();
 	if (pid == 0) {
-		if (setgid(MOBILE) != 0 || setuid(MOBILE) != 0)
+		/* with mobile's groups, as launchd gives them: a container's access list names "systemusers", not mobile */
+		if (initgroups("mobile", MOBILE) != 0 || setgid(MOBILE) != 0 || setuid(MOBILE) != 0)
 			_exit(1);
 		execl(self, self, verb, argument.UTF8String, (char *)NULL);
 		_exit(1);

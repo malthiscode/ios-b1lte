@@ -224,8 +224,8 @@ void mm_set_call(const char *call);
 void mm_refuse_now(const char *call, const char *reason);
 
 /* Queues (src/objects.c). The watchdog: a wait for a command buffer to be scheduled or completed, from any thread but its
- * queue's own, that sees the queue make no progress for MM_WATCHDOG_S seconds (5; 0 never) logs the queue's threads,
- * marks the process (the refusal hook) and _exit(70)s (MTL2_NATIVE_FAILED_EXIT=0: logs and waits on). Tests set the
+ * queue's own, that sees the queue make no progress for MM_WATCHDOG_S seconds (5; 0 never) logs the queue's threads;
+ * at four times that it marks the process (the refusal hook) and _exit(70)s (MTL2_NATIVE_FAILED_EXIT=0: logs and waits on). Tests set the
  * bound here. */
 void mm_queue_watchdog_seconds(double seconds);
 /* Queues not yet freed (a queue whose last reference went in one of its handlers is freed by its threads as they leave) */

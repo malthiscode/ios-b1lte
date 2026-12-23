@@ -497,12 +497,23 @@ case_watchdog_progress(void)
    return scheduled && waited == 0 && qt_queues_gone() ? 0 : 1;
 }
 
-/* MTL2_NATIVE_FAILED_EXIT=0: the watchdog says what it saw and the wait goes on (a scheduled handler of 1.2 s, a 0.3 s
+/* MTL2_NATIVE_FAILED_EXIT=0: the watchdog says what it saw and the wait goes on (a scheduled handler of 1.2 s, a 0.2 s
  * bound) */
+static unsigned ws_low_class; /* handlers run on a queue thread not of the interface's class */
+
+static void
+ws_class(void *context)
+{
+   (void)context;
+#ifdef __APPLE__
+   ws_low_class += qos_class_self() != QOS_CLASS_USER_INTERACTIVE;
+#endif
+}
+
 static void
 ws_slow(void *context)
 {
-   (void)context;
+   ws_class(context);
    qt_sleep_ms(1200);
 }
 
@@ -513,14 +524,17 @@ case_watchdog_stays(void)
    if (!qt_open(&c))
       return 1;
    NmbCommandBuffer *cb = qt_cb(&c, c.q, 1, false);
-   if (!mmd_command_buffer_on_scheduled(cb, ws_slow, NULL) || !mmd_command_buffer_commit(cb))
+   if (!mmd_command_buffer_on_scheduled(cb, ws_slow, NULL) ||
+       !mmd_command_buffer_on_completed(cb, ws_class, NULL) || !mmd_command_buffer_commit(cb))
       return 1;
    const bool ok = mmd_command_buffer_wait_scheduled(cb) && mmd_command_buffer_wait(cb, 0) == 0;
    mmd_command_buffer_release(cb);
    qt_close_objects(&c);
    mmd_queue_release(c.q);
    mmd_device_release(c.dev);
-   return ok && qt_queues_gone() ? 0 : 1;
+   if (ws_low_class)
+      fprintf(stderr, "%u queue thread(s) not user-interactive\n", ws_low_class);
+   return ok && !ws_low_class && qt_queues_gone() ? 0 : 1;
 }
 
 static void
@@ -647,12 +661,16 @@ mm_test_queue(void)
    qt_run("watchdog-progress", 0, "0.4", 60, false, &r);
    CHECK(r.status == 0 && r.seconds > 1.5 && !strstr(r.out, "watchdog"),
          "slow GPU work that progresses: no watchdog: exit %d in %.1f s:\n%s", r.status, r.seconds, r.out);
-   /* its mutation twin: no progress for longer than the bound (a 0.1 s bound under 120 ms waits) fires it */
-   qt_run("watchdog-progress", 0, "0.1", 60, false, &r);
+   /* its mutation twin: no progress for longer than the bound (0.02 s, ended at 0.08, under 120 ms waits) fires it */
+   qt_run("watchdog-progress", 0, "0.02", 60, false, &r);
    CHECK(r.status == 70 && strstr(r.out, "waiting for the GPU"),
-         "a 0.1 s bound under 120 ms GPU waits fires: exit %d:\n%s", r.status, r.out);
+         "a 0.02 s bound under 120 ms GPU waits fires: exit %d:\n%s", r.status, r.out);
    /* MTL2_NATIVE_FAILED_EXIT=0: said once, and the wait goes on */
-   qt_run("watchdog-stays", 0, "0.3", 60, true, &r);
+   qt_run("watchdog-stays", 0, "0.2", 60, true, &r);
    CHECK(r.status == 0 && strstr(r.out, "scheduled handlers") && strstr(r.out, "stays and waits on"),
          "the watchdog with MTL2_NATIVE_FAILED_EXIT=0: exit %d:\n%s", r.status, r.out);
+   /* still past the bound, moving again before four times it (threads that had no processor): said, not ended */
+   qt_run("watchdog-stays", 0, "0.5", 60, false, &r);
+   CHECK(r.status == 0 && strstr(r.out, "threads without a processor") && !strstr(r.out, "REFUSED"),
+         "a queue late but not hung is reported, not ended: exit %d:\n%s", r.status, r.out);
 }

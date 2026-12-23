@@ -5267,6 +5267,22 @@ mo_submit_thread(void *arg)
    return NULL;
 }
 
+/* A thread the interface's main thread waits for: of its class, or it gets no processor while all are busy (boot). */
+static int
+mo_thread_create(pthread_t *t, bool detached, void *(*run)(void *), void *arg)
+{
+   pthread_attr_t a;
+   pthread_attr_init(&a);
+#ifdef __APPLE__
+   pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+   if (detached)
+      pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+   const int rc = pthread_create(t, &a, run, arg);
+   pthread_attr_destroy(&a);
+   return rc;
+}
+
 /* With the queue's lock */
 static bool
 mo_queue_start_threads(NmbQueue *q)
@@ -5276,13 +5292,13 @@ mo_queue_start_threads(NmbQueue *q)
    if (q->threads_failed)
       return false;
    q->threads_alive = 1;
-   if (pthread_create(&q->sub_thread, NULL, mo_submit_thread, q) != 0) {
+   if (mo_thread_create(&q->sub_thread, false, mo_submit_thread, q) != 0) {
       q->threads_alive = 0;
       q->threads_failed = true;
       return false;
    }
    q->threads_alive = 2;
-   if (pthread_create(&q->cmp_thread, NULL, mo_complete_thread, q) != 0) {
+   if (mo_thread_create(&q->cmp_thread, false, mo_complete_thread, q) != 0) {
       q->threads_alive = 1;
       q->stopping = true;
       pthread_cond_broadcast(&q->sub_cond);
@@ -5466,13 +5482,17 @@ mm_queue_watchdog_seconds(double seconds)
    __atomic_store_n(&mo_watchdog_bound_ns, (uint64_t)(seconds * 1e9), __ATOMIC_SEQ_CST);
 }
 
+/* The wall clock cannot tell a hang from threads no processor is free for (a busy boot): said at the bound, ended only
+ * at MO_WATCHDOG_END times it (20 s by default). */
+enum { MO_WATCHDOG_END = 4 };
+
 static void
-mo_watchdog_fire(NmbCommandBuffer *cb, int what, uint64_t quiet_ns)
+mo_watchdog_fire(NmbCommandBuffer *cb, int what, uint64_t quiet_ns, bool end)
 {
    static const char *const whats[] = {"scheduled", "completed", "finished (its completed handlers returned)"};
    static const char *const calls[] = {"command_buffer_wait_scheduled", "command_buffer_wait", "command_buffer_release"};
-   static int fired;
-   if (__atomic_exchange_n(&fired, 1, __ATOMIC_SEQ_CST))
+   static int fired[2];
+   if (__atomic_exchange_n(&fired[end], 1, __ATOMIC_SEQ_CST))
       return;
    NmbQueue *q = cb->queue;
    const uint64_t now = mo_now_ns();
@@ -5506,6 +5526,11 @@ mo_watchdog_fire(NmbCommandBuffer *cb, int what, uint64_t quiet_ns)
    mm_log("mali-metal: watchdog:   %u to submit, %u to complete, %u not yet retired; last committed %llu; blocked in a "
           "handler's wait: submit %d, completion %d", to_submit, to_complete, in_complete,
           (unsigned long long)last_ticket, blocked_sub, blocked_cmp);
+   if (!end) {
+      mm_log("mali-metal: watchdog: a hang, or threads without a processor: waiting on, to %.1f s in all",
+             MO_WATCHDOG_END * (mo_watchdog_ns() / 1e9));
+      return;
+   }
    char why[200];
    snprintf(why, sizeof(why), "mali-metal: watchdog: command buffer %llu not %s, its queue still for %.1f s (a hang)",
             (unsigned long long)cb->ticket, whats[what], quiet_ns / 1e9);
@@ -5522,12 +5547,13 @@ mo_watchdog_fire(NmbCommandBuffer *cb, int what, uint64_t quiet_ns)
 }
 
 /* A wait from any thread but the queue's own (backboardd's render thread): for as long as it takes while the queue
- * makes progress; once it has made none for MM_WATCHDOG_S (5 s; 0: never), the watchdog. */
+ * makes progress; once it has made none for MM_WATCHDOG_S (5 s; 0: never), the watchdog's report, then its end. */
 static void
 mo_wait_watched(NmbCommandBuffer *cb, int what)
 {
    NmbQueue *q = cb->queue;
    uint64_t bound = mo_watchdog_ns();
+   bool said = false;
    const uint64_t start = mo_now_ns();
    pthread_mutex_lock(&cb->lock);
    while (!mo_reached(cb, what)) {
@@ -5538,13 +5564,16 @@ mo_wait_watched(NmbCommandBuffer *cb, int what)
       const uint64_t p = __atomic_load_n(&q->progress, __ATOMIC_ACQUIRE);
       const uint64_t from = p > start ? p : start;
       const uint64_t now = mo_now_ns();
-      if (now < from + bound) {
-         mo_cond_wait_ns(&cb->done, &cb->lock, from + bound - now);
+      const uint64_t until = from + (said ? MO_WATCHDOG_END * bound : bound);
+      if (now < until) {
+         mo_cond_wait_ns(&cb->done, &cb->lock, until - now);
          continue;
       }
       pthread_mutex_unlock(&cb->lock);
-      mo_watchdog_fire(cb, what, now - from);
-      bound = 0; /* it stayed (MTL2_NATIVE_FAILED_EXIT=0), or another wait fired it: wait on */
+      mo_watchdog_fire(cb, what, now - from, said);
+      if (said)
+         bound = 0; /* it stayed (MTL2_NATIVE_FAILED_EXIT=0), or another wait fired it: wait on */
+      said = true;
       pthread_mutex_lock(&cb->lock);
    }
    pthread_mutex_unlock(&cb->lock);
@@ -5699,17 +5728,13 @@ mo_notify(void (*handler)(void *, uint64_t), void *context, uint64_t value)
 {
    struct mo_notify *n = malloc(sizeof(*n));
    pthread_t t;
-   pthread_attr_t a;
    if (!n)
       return;
    *n = (struct mo_notify){handler, context, value};
-   pthread_attr_init(&a);
-   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-   if (pthread_create(&t, &a, mo_notify_thread, n) != 0) {
+   if (mo_thread_create(&t, true, mo_notify_thread, n) != 0) {
       free(n);
       handler(context, value); /* no thread: late is better than never */
    }
-   pthread_attr_destroy(&a);
 }
 
 static void

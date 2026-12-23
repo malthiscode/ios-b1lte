@@ -91,6 +91,7 @@ void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t h
     uint32_t format, uint32_t offset);
 uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
 uint64_t hakios_mali_enqueue(uint64_t chain, bool fragment);
+void hakios_mali_room(uint32_t count);
 bool hakios_mali_map_display(uint64_t gpu, uint64_t phys, uint64_t size);
 void hakios_mali_unmap_fixed(uint64_t gpu, uint64_t size);
 bool hakios_mali_urgent_busy(void);
@@ -133,6 +134,7 @@ enum {
 	kPanfrostGetParam       = 0x44,
 	kPanfrostGetBOOffset    = 0x45,
 	kPanfrostMadvise        = 0x48,
+	kHakiosMaliSubmitMany   = 0x78,         /* ours: a whole frame's chains in one call (struct mali_submit_many) */
 	kHakiosMaliSelectGpu    = 0x79,         /* ours: the GPU driver for the next backboardd, which is restarted (char[16]) */
 	kHakiosMaliCacheClean   = 0x7a,         /* ours: clean and invalidate a range of the caller's pages (struct mali_cache_clean) */
 	kHakiosMaliImportHost   = 0x7b,         /* ours, as StarbiteMali's IMPORT_HOST: a client's own pages as a buffer */
@@ -157,6 +159,19 @@ struct mali_import_host {
 	uint32_t handle, pad;
 	uint64_t va;
 };
+
+/* kHakiosMaliSubmitMany: `count` chains queued in order, each as one kPanfrostSubmit that names the same buffers; `seq`
+ * is the last one's number. The window server's only: another program's passes go one by one (b2l_fair_ms). */
+struct mali_chain {
+	uint64_t jc;
+	uint32_t requirements, pad;
+};
+struct mali_submit_many {
+	uint64_t chains, bo_handles;
+	uint32_t count, bo_handle_count;
+	uint64_t seq;
+};
+#define MALI_CHAINS             256
 
 /* kHakiosMaliWait: job `seq` (what kPanfrostSubmit gave back in `jc`) done within timeout_ns, or kIOReturnTimeout */
 struct mali_wait {
@@ -1360,6 +1375,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		struct mali_surface_seq sseq;
 		struct mali_import_host import;
 		struct mali_cache_clean clean;
+		struct mali_submit_many many;
 		/* 0507: Mesa 26's drm_panfrost_submit is 48 bytes (jm_ctx_handle + pad after requirements); the 40-byte
 		 * union refused every SUBMIT from mali-metal and PanVK (kIOReturnBadArgument). jm_ctx_handle 0 is the
 		 * default context, the only one HakiosMali has, so the extra words are only accepted. */
@@ -1413,6 +1429,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			args->structureOutputSize = (uint32_t) size;
 		}
 		return ret;
+	}
+	if (selector == kHakiosMaliSubmitMany && (!fWindowServer || r.many.count == 0 || r.many.count > MALI_CHAINS)) {
+		return kIOReturnUnsupported;
 	}
 	uint64_t asked = mach_absolute_time(), fair = asked;
 	if (selector == kPanfrostSubmit && gMaliFairMs != 0 && !fWindowServer && fLastSeq != 0 &&
@@ -1478,6 +1497,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		}
 		return kIOReturnSuccess;
 	}
+	if (selector == kPanfrostSubmit || selector == kHakiosMaliSubmitMany) {
+		hakios_mali_room(selector == kHakiosMaliSubmitMany ? r.many.count : 1);  /* (not with the lock held) */
+	}
 	fair = mach_absolute_time();
 	IOLockLock(gMaliLock);
 	uint64_t locked = mach_absolute_time(), late, lateLock;
@@ -1517,20 +1539,34 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		ret = b != NULL ? kIOReturnSuccess : kIOReturnNotFound;
 		r.offset.offset = b != NULL ? b->address : 0;
 		break;
-	case kPanfrostSubmit: {
+	case kPanfrostSubmit:
+	case kHakiosMaliSubmitMany: {
 		/* queued, not run here: the job's number goes back in `jc`, and every buffer it names
 		 * remembers it (kPanfrostWaitBO, and no buffer is freed under a job that uses it) */
-		uint64_t seq = 0;
+		static struct mali_chain chains[MALI_CHAINS];   /* (the lock's holder's) */
+		uint64_t seq = 0, handlesAt = r.submit.bo_handles;
+		uint32_t count = 1, handleCount = r.submit.bo_handle_count;
 
-		fSubmits++;
-		gMaliSubmits++;
+		if (selector == kHakiosMaliSubmitMany) {
+			count = r.many.count;
+			handlesAt = r.many.bo_handles;
+			handleCount = r.many.bo_handle_count;
+			if (copyin((user_addr_t) r.many.chains, chains, count * sizeof(chains[0])) != 0) {
+				ret = kIOReturnVMError;
+				break;
+			}
+		} else {
+			chains[0] = (struct mali_chain) { r.submit.jc, r.submit.requirements, 0 };
+		}
+		fSubmits += count;
+		gMaliSubmits += count;
 		uint64_t b2l_t0 = mach_absolute_time();   /* B1L-0095: the submit's own processor time */
 		/* first what the processors wrote into the surfaces it names, out to memory (flushSurface) */
-		for (uint32_t i = 0; r.submit.jc != 0 && i < r.submit.bo_handle_count && i < 4096; i += 64) {
+		for (uint32_t i = 0; i < handleCount && i < 4096; i += 64) {
 			uint32_t handles[64];
-			uint32_t n = r.submit.bo_handle_count - i < 64 ? r.submit.bo_handle_count - i : 64;
+			uint32_t n = handleCount - i < 64 ? handleCount - i : 64;
 
-			if (copyin((user_addr_t) (r.submit.bo_handles + i * sizeof(uint32_t)), handles, n * sizeof(uint32_t)) != 0) {
+			if (copyin((user_addr_t) (handlesAt + i * sizeof(uint32_t)), handles, n * sizeof(uint32_t)) != 0) {
 				break;
 			}
 			for (uint32_t k = 0; k < n; k++) {
@@ -1542,15 +1578,17 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				}
 			}
 		}
-		if (r.submit.jc != 0) {
-			seq = hakios_mali_enqueue(r.submit.jc, r.submit.requirements & PANFROST_JD_REQ_FS);
+		for (uint32_t i = 0; i < count; i++) {
+			if (chains[i].jc != 0) {
+				seq = hakios_mali_enqueue(chains[i].jc, chains[i].requirements & PANFROST_JD_REQ_FS);
+			}
 		}
 		b2l_perf_note(B2L_PERF_SUBMIT, mach_absolute_time() - b2l_t0, 0);
-		for (uint32_t i = 0; seq != 0 && i < r.submit.bo_handle_count && i < 4096; i += 64) {
+		for (uint32_t i = 0; seq != 0 && i < handleCount && i < 4096; i += 64) {
 			uint32_t handles[64];
-			uint32_t n = r.submit.bo_handle_count - i < 64 ? r.submit.bo_handle_count - i : 64;
+			uint32_t n = handleCount - i < 64 ? handleCount - i : 64;
 
-			if (copyin((user_addr_t) (r.submit.bo_handles + i * sizeof(uint32_t)), handles, n * sizeof(uint32_t)) != 0) {
+			if (copyin((user_addr_t) (handlesAt + i * sizeof(uint32_t)), handles, n * sizeof(uint32_t)) != 0) {
 				break;
 			}
 			for (uint32_t k = 0; k < n; k++) {
@@ -1563,7 +1601,11 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				}
 			}
 		}
-		r.submit.jc = seq;
+		if (selector == kHakiosMaliSubmitMany) {
+			r.many.seq = seq;
+		} else {
+			r.submit.jc = seq;
+		}
 		if (seq != 0) {
 			fLastSeq = seq;   /* B1L-0478 */
 		}

@@ -1953,7 +1953,7 @@ hakios_mali_submit(uint64_t chain, bool fragment)
  * had the window server waiting for the GPU at every one of them, the processor and the GPU taking turns (24 October,
  * 11 to 17 ms a frame of the processor's).
  */
-#define MALI_QUEUE      64
+#define MALI_QUEUE      512             /* (two frames of the window server's, up to 256 chains each: kHakiosMaliSubmitMany) */
 static struct {
 	uint64_t chain, seq, queued;
 	bool fragment;
@@ -2546,6 +2546,20 @@ hakios_mali_urgent(uint64_t chain, uint64_t timeout_ns, uint64_t *took_ns)
 	}
 	lck_mtx_unlock(&mali_queue_lock);
 	return result;
+}
+
+/*
+ * Until the queue has room for `count` chains, before the caller takes the lock every client's requests need. 32 more:
+ * what other clients may put in before it has that lock (one each: b2l_fair_ms).
+ */
+void
+hakios_mali_room(uint32_t count)
+{
+	lck_mtx_lock(&mali_queue_lock);
+	while (mali_queue_count + count + 32 > MALI_QUEUE) {
+		lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_head, THREAD_UNINT);
+	}
+	lck_mtx_unlock(&mali_queue_lock);
 }
 
 /* A job chain into the queue: its number. */

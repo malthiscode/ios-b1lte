@@ -301,7 +301,6 @@ prof_report(void)
 			}
 		}
 	}
-	bzero(prof_pcs, PROF_SLOTS * sizeof(prof_pcs[0]));
 	samples = prof_samples;
 	user = prof_user;
 	prof_samples = prof_user = 0;
@@ -313,6 +312,30 @@ prof_report(void)
 		hakios_tl("dprof: %c %#llx %u\n", "ulkc"[((top[t].pc & 1) << 1) | ((top[t].pc & 2) >> 1)], top[t].pc & ~3ull,
 		    top[t].count);
 	}
+	/* (the console's "prof NAME": every PC as well, "dprof: all u1a2b3c4d*2 ..." -- a program whose time is spread over
+	 * thousands of them has a tenth of its samples in the 100 above. This thread takes the samples: none come now) */
+	if (prof_once) {
+		char line[176];
+		int at = 0;
+
+		for (uint32_t k = 0; k < PROF_SLOTS; k++) {
+			uint64_t pc = prof_pcs[k].pc;
+
+			if (prof_pcs[k].count != 0) {
+				at += scnprintf(line + at, sizeof(line) - (size_t)at, " %c%llx*%u",
+				    "ulkc"[((pc & 1) << 1) | ((pc & 2) >> 1)], pc & ~3ull, prof_pcs[k].count);
+			}
+			if (at > (int)sizeof(line) - 32 || (at != 0 && k == PROF_SLOTS - 1)) {
+				hakios_tl("dprof: all%s\n", line);
+				at = 0;
+			}
+		}
+	}
+	istate = ml_set_interrupts_enabled(FALSE);
+	lck_spin_lock(&prof_lock);
+	bzero(prof_pcs, PROF_SLOTS * sizeof(prof_pcs[0]));
+	lck_spin_unlock(&prof_lock);
+	ml_set_interrupts_enabled(istate);
 }
 
 static task_t

@@ -2096,11 +2096,6 @@ procs_one(proc_t p, void *arg)
 	}
 	return PROC_RETURNED;
 }
-static void
-console_wchan_line(const char *line)
-{
-	con("%s", line);
-}
 /*
  * B1L-0489: top -- the CPU time each process used since the last top (or since it started, the first time), the 15 that
  * used most, and the total. Times come from the task's own counters (fill_taskprocinfo, as proc_pidinfo), not sampling.
@@ -2220,20 +2215,6 @@ console_procs(const char *cmd, char *arg)
 		psignal(p, w.sig);
 		proc_rele(p);
 		con("usb: kill: signal %d to %d\n", w.sig, pid);
-		return;
-	}
-	if (strcmp(cmd, "wchan") == 0) {   /* B1L-0409 */
-		const char *q = arg;
-		int pid = (int)console_number(&q, 0, 0, 100000);
-		proc_t p = proc_find(pid);
-		if (p == PROC_NULL) {
-			con("usb: wchan: no process %d\n", pid);
-			return;
-		}
-		extern void b2l_task_wchan(task_t task, int pid, void (*out)(const char *line));
-		b2l_task_wchan(proc_task(p), pid, console_wchan_line);
-		proc_rele(p);
-		con("usb: wchan %d done\n", pid);
 		return;
 	}
 	if (strcmp(cmd, "pkill") == 0) {
@@ -2584,13 +2565,13 @@ job_watch(void)
 static bool
 job_line(const char *line, const char *arg)
 {
-	static const char *const names[] = { "get", "put", "ls", "stat", "mkdir", "rm", "rmdir", "mv", "lsreset" };
+	static const char *const names[] = { "get", "put", "ls", "stat", "mkdir", "rm", "rmdir", "mv", "wchan", "lsreset" };
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		if (strcmp(line, names[i]) != 0) {
 			continue;
 		}
-		if (*arg == 0 && i != 8) {
+		if (*arg == 0 && i != 9) {
 			return false;           /* says how it is used */
 		}
 		if (jobs_lost >= JOBS_LOST_MOST || job_line_head - job_line_tail >= JOB_LINES) {
@@ -2666,7 +2647,7 @@ console(char *line)
 		con("usb: %s, %s speed, %llu resets, %llu requests (%llu stalled), %llu bytes sent, %llu received, %u lost, %llu events, "
 		    "%llu shots, %llu restarts\n", usb_state, high_speed ? "high" : "full", n_resets, n_setups, n_stalls, n_in, n_out,
 		    ring_dropped, n_events, n_shots, n_restarts);
-	} else if (strcmp(line, "ps") == 0 || strcmp(line, "kill") == 0 || strcmp(line, "pkill") == 0 || strcmp(line, "wchan") == 0) {
+	} else if (strcmp(line, "ps") == 0 || strcmp(line, "kill") == 0 || strcmp(line, "pkill") == 0) {
 		console_procs(line, arg);   /* B1L-0377 */
 	} else if (strcmp(line, "top") == 0) {
 		console_top();   /* B1L-0489 */

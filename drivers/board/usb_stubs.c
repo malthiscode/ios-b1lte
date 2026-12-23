@@ -66,10 +66,7 @@ uint32_t b2l_fb_shown_surface(void) { return 0; }
 int b2l_surface_shot_info(uint32_t id, uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes);
 int b2l_surface_shot_info(__unused uint32_t id, __unused uintptr_t *base, __unused uint32_t *width,
     __unused uint32_t *height, __unused uint32_t *rowbytes) { return ENOTSUP; }
-/* "top" and "wchan" lean on the old kernel's profiler: not here */
-#include <mach/mach_types.h>
-void b2l_task_wchan(task_t task, int pid, void (*out)(const char *line));
-void b2l_task_wchan(__unused task_t task, __unused int pid, void (*out)(const char *line)) { out("wchan: not in this kernel\n"); }
+/* "top" leans on the old kernel's profiler: not here */
 void b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns);
 void b2l_ktop(void (*out)(const char *, ...), __unused uint64_t span_ns) { out("top: not in this kernel\n"); }
 /* the camera's shots (camshot, irshot): no camera driver in this kernel */

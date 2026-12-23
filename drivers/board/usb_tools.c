@@ -760,6 +760,14 @@ reboot_thread(void *arg, __unused wait_result_t wr)
 	reboot_kernel(RB_AUTOBOOT, NULL);
 }
 
+extern void b2l_task_wchan(task_t task, int pid, void (*out)(const char *line)); /* loader_return.c */
+
+static void
+say_line(const char *line)
+{
+	printf("%s", line);
+}
+
 /* ---- the console's commands of this file: true when LINE was one ---- */
 
 bool b2l_usb_tools_console(const char *line, char *arg);
@@ -804,6 +812,19 @@ b2l_usb_tools_console(const char *line, char *arg)
 		}
 		int e = hakios_kernel_rename(arg, to, 0, ctx);
 		SAY("mv %s %s: %s (%d)\n", arg, to, e == 0 ? "done" : "error", e);
+		return true;
+	}
+	if (strcmp(line, "wchan") == 0) {
+		int pid = (int)strtol(arg, NULL, 10);
+		proc_t p = pid > 0 ? proc_find(pid) : PROC_NULL;
+
+		if (p == PROC_NULL) {
+			SAY("wchan: no process %d\n", pid);
+			return true;
+		}
+		b2l_task_wchan(proc_task(p), pid, say_line);
+		proc_rele(p);
+		SAY("wchan %d done\n", pid);
 		return true;
 	}
 	if (strcmp(line, "sb") == 0) {

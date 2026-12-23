@@ -1184,6 +1184,102 @@ hk_trace_frames(void)
 extern char *proc_name_address(void *p);
 extern void *get_bsdtask_info(task_t);
 
+/*
+ * The threads' registers are kept in a static array (regs[] below, 3 KB: too much for the stack of
+ * a thread that goes on into page faults and the file system's reads), so one snapshot is taken at
+ * a time (hk_stacks_busy).
+ */
+enum { HK_THREADS = 96 };
+static uint32_t hk_stacks_busy;
+
+static void
+hk_task_stacks(task_t task, void (*out)(const char *line))
+{
+	char line[400];
+	static struct { uint64_t id, pc, lr, fp; } regs[HK_THREADS];
+	unsigned nregs = 0;
+	thread_t thread;
+	void *p;
+
+	p = get_bsdtask_info(task);
+	snprintf(line, sizeof(line), "hakios: stacks of %s (slide %x)\n", p ? proc_name_address(p) : "?",
+	    task->task_shared_region_slide);
+	out(line);
+	task_lock(task);
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		struct arm_saved_state *ss = find_user_regs(thread);
+
+		if (ss == NULL || !is_saved_state64(ss) || nregs == HK_THREADS) {
+			continue;
+		}
+		regs[nregs].id = thread->thread_id;
+		regs[nregs].pc = get_saved_state_pc(ss);
+		regs[nregs].lr = get_saved_state_lr(ss);
+		regs[nregs].fp = get_saved_state_fp(ss);
+		nregs++;
+	}
+	task_unlock(task);
+	/* the images outside the shared cache, where they were loaded: dyld's all_image_infos
+	 * (version, count, then a pointer to the array of { load address, path, mod date }) */
+	if (task->all_image_info_addr != 0) {
+		uint32_t head[2];
+		uint64_t array = 0;
+
+		if (vm_map_read_user(task->map, task->all_image_info_addr, head, sizeof(head)) == KERN_SUCCESS &&
+		    vm_map_read_user(task->map, task->all_image_info_addr + 8, &array, sizeof(array)) == KERN_SUCCESS) {
+			for (uint32_t i = 0; i < head[1] && i < 1024; i++) {
+				uint64_t info[3];
+				char path[96] = "";
+
+				if (vm_map_read_user(task->map, array + 24 * i, info, sizeof(info)) != KERN_SUCCESS) {
+					break;
+				}
+				if (info[0] >= 0x180000000ull && info[0] < 0x300000000ull) {
+					continue;       /* in the shared cache */
+				}
+				(void)vm_map_read_user(task->map, info[1], path, sizeof(path) - 1);
+				path[sizeof(path) - 1] = '\0';
+				snprintf(line, sizeof(line), "hakios:   image %llx %s\n", info[0], path);
+				out(line);
+			}
+		}
+	}
+	for (unsigned r = 0; r < nregs; r++) {
+		uint64_t fp = regs[r].fp, frame[2];
+		char chain[300];
+		size_t used = 0;
+
+		chain[0] = '\0';
+		for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0 && used < sizeof(chain) - 12; i++) {
+			if (vm_map_read_user(task->map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+				break;
+			}
+			used += (size_t)snprintf(chain + used, sizeof(chain) - used, " %llx", HK_USER_ADDR(frame[1]));
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		snprintf(line, sizeof(line), "hakios:   thread %llx pc %llx lr %llx:%s\n", regs[r].id,
+		    HK_USER_ADDR(regs[r].pc), HK_USER_ADDR(regs[r].lr), chain);
+		out(line);
+	}
+}
+
+/* the USB console's "wchan PID" */
+void b2l_task_wchan(task_t task, int pid, void (*out)(const char *line));
+
+void
+b2l_task_wchan(task_t task, __unused int pid, void (*out)(const char *line))
+{
+	if (!os_atomic_cmpxchg(&hk_stacks_busy, 0, 1, acquire)) {
+		out("wchan: another snapshot is being taken\n");
+		return;
+	}
+	hk_task_stacks(task, out);
+	os_atomic_store(&hk_stacks_busy, 0, release);
+}
+
 static void
 hk_stack_snapshot(void)
 {
@@ -1193,20 +1289,15 @@ hk_stack_snapshot(void)
 	 * a page of it that had to come from the phone's storage (the DSU root is read on demand)
 	 * stalled the snapshot -- most runs ended without one.
 	 */
-	enum { HK_TASKS = 4, HK_THREADS = 96 };
+	enum { HK_TASKS = 4 };
 	char wanted[128] = "backboardd SpringBoard";
-	char line[200];
 	task_t task, found[HK_TASKS];
 	unsigned nfound = 0;
 	/*
-	 * The threads' registers are kept in a static array (regs[] below, 3 KB: too much for the stack of
-	 * a thread that goes on into page faults and the file system's reads), so one snapshot is taken at
-	 * a time. One that comes while another is still being taken (the one of ten seconds before the end,
+	 * One snapshot at a time. One that comes while another is still being taken (the one of ten seconds before the end,
 	 * held up reading from storage, when the one at the end begins) is left out.
 	 */
-	static uint32_t busy;
-
-	if (!os_atomic_cmpxchg(&busy, 0, 1, acquire)) {
+	if (!os_atomic_cmpxchg(&hk_stacks_busy, 0, 1, acquire)) {
 		loader_log_line("stacks: another snapshot is still being taken: this one is left out\n");
 		return;
 	}
@@ -1236,76 +1327,8 @@ hk_stack_snapshot(void)
 	lck_mtx_unlock(&tasks_threads_lock);
 
 	for (unsigned t = 0; t < nfound; t++) {
-		static struct { uint64_t id, pc, lr, fp; } regs[HK_THREADS];
-		unsigned nregs = 0;
-		thread_t thread;
-		void *p;
-
-		task = found[t];
-		p = get_bsdtask_info(task);
-		snprintf(line, sizeof(line), "hakios: stacks of %s (slide %x)\n", p ? proc_name_address(p) : "?",
-		    task->task_shared_region_slide);
-		loader_log_line(line);
-		task_lock(task);
-		queue_iterate(&task->threads, thread, thread_t, task_threads) {
-			struct arm_saved_state *ss = find_user_regs(thread);
-
-			if (ss == NULL || !is_saved_state64(ss) || nregs == HK_THREADS) {
-				continue;
-			}
-			regs[nregs].id = thread->thread_id;
-			regs[nregs].pc = get_saved_state_pc(ss);
-			regs[nregs].lr = get_saved_state_lr(ss);
-			regs[nregs].fp = get_saved_state_fp(ss);
-			nregs++;
-		}
-		task_unlock(task);
-		/* the images outside the shared cache, where they were loaded: dyld's all_image_infos
-		 * (version, count, then a pointer to the array of { load address, path, mod date }) */
-		if (task->all_image_info_addr != 0) {
-			uint32_t head[2];
-			uint64_t array = 0;
-
-			if (vm_map_read_user(task->map, task->all_image_info_addr, head, sizeof(head)) == KERN_SUCCESS &&
-			    vm_map_read_user(task->map, task->all_image_info_addr + 8, &array, sizeof(array)) == KERN_SUCCESS) {
-				for (uint32_t i = 0; i < head[1] && i < 1024; i++) {
-					uint64_t info[3];
-					char path[96] = "";
-
-					if (vm_map_read_user(task->map, array + 24 * i, info, sizeof(info)) != KERN_SUCCESS) {
-						break;
-					}
-					if (info[0] >= 0x180000000ull && info[0] < 0x300000000ull) {
-						continue;       /* in the shared cache */
-					}
-					(void)vm_map_read_user(task->map, info[1], path, sizeof(path) - 1);
-					path[sizeof(path) - 1] = '\0';
-					snprintf(line, sizeof(line), "hakios:   image %llx %s\n", info[0], path);
-					loader_log_line(line);
-				}
-			}
-		}
-		for (unsigned r = 0; r < nregs; r++) {
-			uint64_t fp = regs[r].fp, frame[2];
-			char chain[120];
-			size_t used = 0;
-
-			chain[0] = '\0';
-			for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && used < sizeof(chain) - 12; i++) {
-				if (vm_map_read_user(task->map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
-					break;
-				}
-				used += (size_t)snprintf(chain + used, sizeof(chain) - used, " %llx", HK_USER_ADDR(frame[1]));
-				if (frame[0] <= fp) {
-					break;
-				}
-				fp = frame[0];
-			}
-			snprintf(line, sizeof(line), "hakios:   thread %llx pc %llx lr %llx:%s\n", regs[r].id,
-			    HK_USER_ADDR(regs[r].pc), HK_USER_ADDR(regs[r].lr), chain);
-			loader_log_line(line);
-		}
-		task_deallocate(task);
+		hk_task_stacks(found[t], loader_log_line);
+		task_deallocate(found[t]);
 	}
-	os_atomic_store(&busy, 0, release);
+	os_atomic_store(&hk_stacks_busy, 0, release);
 }

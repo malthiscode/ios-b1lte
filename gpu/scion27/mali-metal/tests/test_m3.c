@@ -129,8 +129,8 @@ test_device_queries(void)
             answer(dev, "supportsFamily:", 3002) == 1 && answer(dev, "supportsFamily:", 1004) == 0 &&
             answer(dev, "supportsFamily:", 5001) == 0,
          "the target families Apple1-3, Common1-2 and no other");
-   CHECK(answer(dev, "supportsTextureSampleCount:", 1) == 1 && answer(dev, "supportsTextureSampleCount:", 4) == 0,
-         "one sample");
+   CHECK(answer(dev, "supportsTextureSampleCount:", 1) == 1 && answer(dev, "supportsTextureSampleCount:", 2) == 0 &&
+            answer(dev, "supportsTextureSampleCount:", 4) == 1, "one sample or four");
    CHECK(answer(dev, "supportsPrimitiveType:", 3) == 1 && answer(dev, "supportsPrimitiveType:", 9) == 0,
          "triangles, no primitive type 9");
    CHECK(answer(dev, "minimumLinearTextureAlignmentForPixelFormat:", 80) == 64, "BGRA8's linear alignment");

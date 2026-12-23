@@ -197,9 +197,9 @@ struct mm_pass;        /* one render pass being encoded */
 
 /* Metal values the encoder understands directly (MTLLoadAction / MTLStoreAction / MTLPixelFormat subset). */
 enum { MM_LOAD_DONT_CARE = 0, MM_LOAD_LOAD = 1, MM_LOAD_CLEAR = 2 };
-enum { MM_STORE_DONT_CARE = 0, MM_STORE_STORE = 1 };
+enum { MM_STORE_DONT_CARE = 0, MM_STORE_STORE = 1, MM_STORE_RESOLVE = 2 /* the samples' mean into resolve */ };
 enum { MM_FMT_RGBA8_UNORM = 70, MM_FMT_BGRA8_UNORM = 80 };
-#define MM_MAX_COLORS 4 /* colour attachments a pass and a pipeline take (backboardd's drawable passes use three) */
+#define MM_MAX_COLORS 8 /* colour attachments a pass and a pipeline take: Metal's and the GPU's limit (PencilKit uses six) */
 enum { MM_PRIM_POINT = 0, MM_PRIM_LINE = 1, MM_PRIM_LINE_STRIP = 2, MM_PRIM_TRIANGLE = 3, MM_PRIM_TRIANGLE_STRIP = 4 };
 
 struct mm_device *mm_device_new(struct mm_gpu *gpu);
@@ -259,6 +259,10 @@ struct mm_image *mm_image_new_dim(struct mm_device *, uint64_t mtl_format, bool 
 bool mm_image_is_1d(const struct mm_image *);
 /* A 3D image (MTLTextureType3D) of `levels` in Mesa's linear layout (mm_image_size_3d says how much memory); its view
  * covers every z slice. mm_image_level_3d: a level's z slices and their stride (1 and 0 for a 1D or 2D image). */
+/* A 2D image of 4 samples a pixel (gpu_base 0: in the tile buffer only), and the bytes one takes (0: refused) */
+struct mm_image *mm_image_new_ms(struct mm_device *, uint64_t mtl_format, uint32_t width, uint32_t height, unsigned samples,
+                                 uint64_t gpu_base);
+uint64_t mm_image_size_ms(uint64_t mtl_format, uint32_t width, uint32_t height, unsigned samples);
 struct mm_image *mm_image_new_3d(struct mm_device *, uint64_t mtl_format, uint32_t width, uint32_t height,
                                  uint32_t depth, unsigned levels, uint64_t gpu_base);
 uint64_t mm_image_size_3d(uint64_t mtl_format, uint32_t width, uint32_t height, uint32_t depth, unsigned levels);
@@ -363,11 +367,12 @@ void mm_device_shader_stats(const struct mm_device *, unsigned *compiles, unsign
 struct mm_pipeline_desc {
    enum mm_builtin_shader vs, fs;
    const struct mm_air_function *vs_air, *fs_air; /* when set, instead of the built-in vs / fs */
-   uint64_t color_formats[MM_MAX_COLORS]; /* MTLPixelFormat of each colour attachment, 0: none (0 must be set) */
+   uint64_t color_formats[MM_MAX_COLORS]; /* MTLPixelFormat of each colour attachment, 0: none */
    uint32_t attribute_count;
    struct mm_vertex_attribute attributes[8];
    uint32_t buffer_stride[4];
    float solid_color[4]; /* MM_FS_SOLID only */
+   uint32_t samples; /* a pixel: 1 (or 0), or 4 */
    /* Each colour attachment's blending, as mali-metal/tables translates Metal's (fixed function only; set: false is
     * blending off with every channel written). */
    struct mm_blend_state {
@@ -398,6 +403,7 @@ struct mmt_depth_stencil_state; /* tables/include/mmt_tables.h */
  * clear or don't-care load and a don't-care store only (Metal's rule). */
 struct mm_pass_color {
    struct mm_image *image;
+   struct mm_image *resolve; /* MM_STORE_RESOLVE: a one-sample image of the same size */
    uint32_t load, store; /* MM_LOAD_*, MM_STORE_* */
    float clear[4];
 };
@@ -412,9 +418,10 @@ struct mm_pass_zs {
 };
 
 struct mm_pass_desc {
-   struct mm_pass_color colors[MM_MAX_COLORS]; /* attachment 0 must be set */
+   struct mm_pass_color colors[MM_MAX_COLORS]; /* none set: width and height must be */
    struct mm_pass_zs zs;
    uint32_t width, height;
+   uint32_t samples; /* a pixel: 1 (or 0), or 4; every colour image's */
 };
 
 /* A buffer a function reads as `constant` (Metal's buffer argument table, one per stage): a uniform buffer to Bifrost.

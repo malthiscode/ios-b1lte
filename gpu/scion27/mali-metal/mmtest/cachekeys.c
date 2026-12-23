@@ -145,7 +145,7 @@ main(int argc, char **argv)
       if (!s)
          continue;
       uint8_t key[32];
-      mm_air_cache_key(MM_G72_GPU_ID, s, fs, NULL, NULL, key);
+      mm_air_cache_key(MM_G72_GPU_ID, s, fs, NULL, NULL, 1, key);
       if (known(key)) {
          char hex[BLAKE3_HEX_LEN];
          _mesa_blake3_format(hex, key);

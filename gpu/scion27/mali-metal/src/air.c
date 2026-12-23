@@ -1088,9 +1088,13 @@ lower_viewport(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 /* Framebuffer fetch (Metal's `[[color(n)]]`): Bifrost reads the tile buffer with LD_TILE, converting from target n's
  * format by the descriptor load_rt_conversion_pan asks for. The pipeline knows its targets' formats, so the
  * descriptor is an immediate, as Gallium's RT_CONVERSION sysval holds it (pan_blend_get_internal_desc's high word).
- * A fetch of a target the pipeline does not have is refused by name rather than read as format NONE. */
+ * A fetch of a target the pipeline does not have is refused by name rather than read as format NONE.
+ *
+ * Of several samples Mesa's lowering reads the first: here each thread, which the encoder runs once a sample, reads its
+ * own (the location's low byte, pan_nir_tile_rt_sample). */
 struct mm_rt_conv {
    const enum pipe_format *rt_formats;
+   unsigned samples;
    int missing; /* the target asked for that the pipeline lacks, -1: none */
 };
 
@@ -1098,6 +1102,11 @@ static bool
 lower_rt_conversion(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct mm_rt_conv *conv = data;
+   if (intr->intrinsic == nir_intrinsic_load_tile_pan && conv->samples > 1) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[0], nir_ior(b, intr->src[0].ssa, nir_load_sample_id(b)));
+      return true;
+   }
    if (intr->intrinsic != nir_intrinsic_load_rt_conversion_pan)
       return false;
    const unsigned rt = nir_intrinsic_base(intr);
@@ -1501,7 +1510,8 @@ mm_lower_tex_queries(nir_shader *nir, const char *entry, int *table, uint32_t *t
  * fragment function's), rt_formats the targets' formats (a fragment function's, or NULL). */
 void
 mm_air_cache_key(uint64_t gpu_id, const struct mm_air_function *fn, const struct mm_air_function *linked,
-                 const struct pan_varying_layout *vs_layout, const enum pipe_format *rt_formats, uint8_t out[32])
+                 const struct pan_varying_layout *vs_layout, const enum pipe_format *rt_formats, unsigned samples,
+                 uint8_t out[32])
 {
    const mesa_shader_stage stage = fn->stage;
    const struct mm_air_function *vs_fn = linked;
@@ -1533,9 +1543,14 @@ mm_air_cache_key(uint64_t gpu_id, const struct mm_air_function *fn, const struct
    if (stage == MESA_SHADER_FRAGMENT) {
       /* the targets' formats: a framebuffer fetch converts from them in the binary */
       enum pipe_format formats[MM_MAX_COLORS] = {0};
+      static const enum pipe_format none[MM_MAX_COLORS - 4];
       if (rt_formats)
          memcpy(formats, rt_formats, sizeof(formats));
-      _mesa_blake3_update(&b, formats, sizeof(formats));
+      _mesa_blake3_update(&b, formats, 4 * sizeof(formats[0]));
+      if (memcmp(&formats[4], none, sizeof(none))) /* the entries of at most four targets keep the key they had */
+         _mesa_blake3_update(&b, formats, sizeof(formats));
+      if (samples > 1)
+         _mesa_blake3_update(&b, &samples, sizeof(samples));
       _mesa_blake3_update(&b, vs_layout, sizeof(*vs_layout));
       for (unsigned i = 0; i < vs_fn->info.num_varyings; i++) {
          const struct air_varying *v = &vs_fn->info.varyings[i];
@@ -1582,10 +1597,19 @@ b2l_thread_times(double *user, double *sys)
    }
    mach_port_deallocate(mach_task_self(), t);
 }
+
 bool
 mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,
                const struct pan_varying_layout *vs_layout, struct pan_varying_layout *vs_layout_out,
                const enum pipe_format *rt_formats, struct mm_shader *out)
+{
+   return mm_compile_air_ms(dev, fn, vs_fn, vs_layout, vs_layout_out, rt_formats, 1, out);
+}
+
+bool
+mm_compile_air_ms(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,
+                  const struct pan_varying_layout *vs_layout, struct pan_varying_layout *vs_layout_out,
+                  const enum pipe_format *rt_formats, unsigned samples, struct mm_shader *out)
 {
    const uint64_t gpu_id = dev->gpu->gpu_id;
    const mesa_shader_stage stage = fn->stage;
@@ -1603,7 +1627,7 @@ mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const st
 
    /* The key: everything the binary depends on. */
    blake3_hash key;
-   mm_air_cache_key(gpu_id, fn, vs_fn, vs_layout, rt_formats, key);
+   mm_air_cache_key(gpu_id, fn, vs_fn, vs_layout, rt_formats, samples, key);
 
    struct util_dynarray binary;
    util_dynarray_init(&binary, NULL);
@@ -1783,7 +1807,7 @@ mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const st
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport, nir_metadata_control_flow, NULL);
       }
       if (stage == MESA_SHADER_FRAGMENT) {
-         struct mm_rt_conv conv = {.rt_formats = rt_formats, .missing = -1};
+         struct mm_rt_conv conv = {.rt_formats = rt_formats, .samples = samples, .missing = -1};
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_rt_conversion, nir_metadata_control_flow, &conv);
          if (conv.missing >= 0) {
             mm_set_error("mali-metal: not supported: function %s reads colour attachment %d ([[color(%d)]]), which "

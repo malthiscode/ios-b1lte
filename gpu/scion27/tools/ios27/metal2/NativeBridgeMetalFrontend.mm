@@ -1450,6 +1450,12 @@ static void scheduled(void *context);
  if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign depth/stencil attachment"];
  pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=d.defaultRasterSampleCount;
+ for(unsigned i=0;i<8;i++) {
+  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i],*r=[MTLRenderPassColorAttachmentDescriptor new];
+  if(!c.texture || (c.storeAction!=MTLStoreActionMultisampleResolve && c.storeAction!=MTLStoreActionStoreAndMultisampleResolve))continue;
+  r.texture=c.resolveTexture;r.level=c.resolveLevel;r.slice=c.resolveSlice;r.depthPlane=c.resolveDepthPlane;
+  if(!attachment(r,pass.resolves[i]))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign resolve texture"];
+ }
  if(d.visibilityResultBuffer) {
   if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]])return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign visibility result buffer"];
   [_resourceOwners addObject:d.visibilityResultBuffer];

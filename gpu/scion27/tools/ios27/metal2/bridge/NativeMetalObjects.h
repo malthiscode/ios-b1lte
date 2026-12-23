@@ -256,6 +256,8 @@ struct NmbRenderPassDescriptor {
     struct NmbPassAttachment colors[8], depth, stencil;
     uint64_t width, height, array_length, samples;
     NmbBuffer *visibility; /* the pass's visibility result buffer, or null */
+    struct NmbPassAttachment resolves[8]; /* the colours' resolveTexture, level, slice and plane; mali-metal reads it, the
+                                           * bridge (built before it was here, and so last) does not */
 };
 NmbEncoder *nmb_render_encoder_new(NmbCommandBuffer *, const struct NmbRenderPassDescriptor *);
 bool nmb_encoder_end(NmbEncoder *);

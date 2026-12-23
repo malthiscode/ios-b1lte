@@ -1401,6 +1401,13 @@ test_kept_targets(void)
    fixture_finish(&x);
 }
 
+static struct MALI_RENDERER_STATE
+draw_state(struct mm_fake_gpu *f, uint64_t rsd)
+{
+   pan_cast_and_unpack((const uint8_t *)mm_fake_gpu_cpu(f, rsd, pan_size(RENDERER_STATE)), RENDERER_STATE, r);
+   return r;
+}
+
 static void
 test_mrt(void)
 {
@@ -1432,6 +1439,18 @@ test_mrt(void)
    pdesc.fs_air = ffs;
    fp = mm_pipeline_new(x.dev, &pdesc);
    CHECK(fp && fp->fs.info.fs.outputs_read, "fetch pipeline: %s", fp ? "reads no output" : mm_last_error());
+   /* of 4 samples it runs once a sample and reads that one: other code, the sample's number in a register */
+   struct mm_pipeline_desc four = pdesc;
+   four.samples = 4;
+   struct mm_pipeline *fp4 = mm_pipeline_new(x.dev, &four);
+   CHECK(fp4, "a fetch of 4 samples: %s", mm_last_error());
+   if (fp && fp4) {
+      const struct MALI_RENDERER_STATE s1 = draw_state(x.f, fp->fs_rsd), s4 = draw_state(x.f, fp4->fs_rsd);
+      CHECK(s4.multisample_misc.evaluate_per_sample && s4.preload.fragment.sample_mask_id, "a thread a sample, numbered");
+      CHECK(!s1.multisample_misc.evaluate_per_sample && !s1.preload.fragment.sample_mask_id && fp->fs.code != fp4->fs.code,
+            "one sample: as before");
+   }
+   mm_pipeline_destroy(fp4);
    /* a fetch of an attachment the pipeline does not have: refused by name */
    struct mm_pipeline_desc one = pdesc;
    memset(one.color_formats, 0, sizeof(one.color_formats));
@@ -1565,6 +1584,235 @@ out:
    fixture_finish(&x);
 }
 
+
+/* Four samples a pixel: SiriUICore's chip (memoryless samples, their mean into the drawable), VectorKit's snapshots
+ * (samples in memory, depth and stencil), and samples stored then loaded by the next pass. */
+static void
+test_samples(void)
+{
+   struct fixture x;
+   if (!fixture_init(&x))
+      return;
+   struct mm_gpu *g = &x.f->gpu;
+   const uint64_t size = mm_image_size_ms(MM_FMT_BGRA8_UNORM, W, H, 4);
+   CHECK(size == 4 * mm_image_size(MM_FMT_BGRA8_UNORM, W, H, 1), "four planes of samples: %llu bytes", (unsigned long long)size);
+   CHECK(!mm_image_size_ms(MM_FMT_BGRA8_UNORM, W, H, 2), "two samples taken");
+   struct mm_bo bo;
+   CHECK(g->ops->bo_new(g->impl, (size + 4095) & ~4095ull, false, "samples", &bo), "samples bo");
+   struct mm_image *tile = mm_image_new_ms(x.dev, MM_FMT_BGRA8_UNORM, W, H, 4, 0);
+   struct mm_image *kept = mm_image_new_ms(x.dev, MM_FMT_BGRA8_UNORM, W, H, 4, bo.gpu);
+   struct mm_image *half = mm_image_new_ms(x.dev, 115, W, H, 4, 0), *half1 = mm_image_new(x.dev, 115, W, H, x.target.gpu, W * 8);
+   CHECK(tile && tile->memoryless && kept && !kept->memoryless && half, "images of 4 samples: %s", mm_last_error());
+   /* MAX is no fixed-function equation: a blend shader */
+   struct mm_pipeline_desc pdesc = {
+      .vs = MM_VS_POS_UV, .fs = MM_FS_TEXTURED, .color_formats = {MM_FMT_BGRA8_UNORM}, .samples = 4,
+      .attribute_count = 2, .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16},
+   };
+   struct mm_pipeline *p = mm_pipeline_new(x.dev, &pdesc);
+   pdesc.blend[0] = (struct mm_blend_state){.set = true, .shader = true, .color_mask = 0xf, .metal = {4, 1, 1, 4, 1, 1}};
+   struct mm_pipeline *bp = mm_pipeline_new(x.dev, &pdesc);
+   pdesc.samples = 0;
+   struct mm_pipeline *one = mm_pipeline_new(x.dev, &pdesc);
+   pdesc.samples = 2;
+   CHECK(!mm_pipeline_new(x.dev, &pdesc) && strstr(mm_last_error(), "not supported: a render pipeline of 2 samples"), "2 samples");
+   CHECK(p && bp && one && bp->blend_shader[0] && bp->blend_shader[0] != one->blend_shader[0],
+         "pipelines of 4 samples, a blend shader of their own: %s", mm_last_error());
+   if (!tile || !kept || !half || !half1 || !p || !bp || !one)
+      goto out;
+   struct MALI_RENDERER_STATE r = draw_state(x.f, p->fs_rsd), b = draw_state(x.f, bp->fs_rsd), o = draw_state(x.f, one->fs_rsd);
+   CHECK(r.multisample_misc.multisample_enable && !r.multisample_misc.evaluate_per_sample, "4 samples, shaded once a pixel");
+   CHECK(b.multisample_misc.evaluate_per_sample && b.preload.fragment.sample_mask_id, "a blend shader runs once a sample");
+   CHECK(!o.multisample_misc.multisample_enable && !o.multisample_misc.evaluate_per_sample, "one sample");
+
+   struct mm_draw d = {
+      .pipeline = p, .primitive = MM_PRIM_TRIANGLE_STRIP, .vertex_count = 4, .vertex_buffers = {x.vbo.gpu},
+      .vertex_buffer_size = {64}, .textures = {x.texture}, .samplers = {x.sampler}, .texture_count = 1, .sampler_count = 1,
+   };
+   struct {
+      const char *what;
+      struct mm_pass_color c;
+      struct mm_pass_zs zs;
+      enum mali_msaa msaa;
+      uint64_t base;
+      unsigned draws;
+   } cases[] = {
+      {"resolved", {.image = tile, .resolve = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_RESOLVE}, {0}, MALI_MSAA_AVERAGE,
+       x.target.gpu, 2},
+      {"with depth and stencil", {.image = tile, .resolve = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_RESOLVE},
+       {260, 260, true, true, 1, 0}, MALI_MSAA_AVERAGE, x.target.gpu, 2},
+      {"stored", {.image = kept, .load = MM_LOAD_CLEAR, .store = MM_STORE_STORE}, {0}, MALI_MSAA_LAYERED, bo.gpu, 2},
+      {"loaded, resolved, nothing drawn on it", {.image = kept, .resolve = x.rt, .load = MM_LOAD_LOAD, .store = MM_STORE_RESOLVE},
+       {0}, MALI_MSAA_AVERAGE, x.target.gpu, 0},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct mm_pass_desc pd = {.colors = {cases[i].c}, .zs = cases[i].zs, .samples = 4};
+      struct mm_pass *pass = mm_pass_begin(x.dev, &pd);
+      CHECK(pass, "%s: %s", cases[i].what, mm_last_error());
+      if (!pass)
+         continue;
+      d.pipeline = one;
+      CHECK(!mm_pass_draw(pass, &d) && strstr(mm_last_error(), "of 1 samples in a pass of 4"), "%s", mm_last_error());
+      for (unsigned n = 0; n < cases[i].draws; n++) {
+         d.pipeline = n ? bp : p;
+         CHECK(mm_pass_draw(pass, &d), "%s: %s", cases[i].what, mm_last_error());
+      }
+      uint64_t vtc = 0, frag = 0;
+      CHECK(mm_pass_end(pass, &vtc, &frag) && frag, "%s: %s", cases[i].what, mm_last_error());
+      char *text = NULL;
+      CHECK(!vtc || mm_test_decode(x.f, vtc, &text), "%s: pandecode:\n%s", cases[i].what, text);
+      free(text);
+      CHECK(mm_test_decode(x.f, frag, &text), "%s: pandecode:\n%s", cases[i].what, text);
+      mm_test_dump(cases[i].what, text);
+      free(text);
+      const uint8_t *fbd = mm_fake_gpu_cpu(x.f, pass->fbd.gpu, pan_size(FRAMEBUFFER));
+      pan_unpack(pan_section_ptr((struct mali_framebuffer_packed *)fbd, FRAMEBUFFER, PARAMETERS), FRAMEBUFFER_PARAMETERS, fp);
+      const unsigned zs = pan_fb_has_zs(&pass->layout) ? pan_size(ZS_CRC_EXTENSION) : 0;
+      pan_cast_and_unpack(fbd + ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET)) + zs, RGB_RENDER_TARGET, rt);
+      CHECK(fp.sample_count == 4 && fp.sample_pattern == pan_sample_pattern(4), "%s: %u samples a pixel", cases[i].what,
+            fp.sample_count);
+      CHECK(rt.write_enable && rt.writeback_msaa == cases[i].msaa && rt.writeback_buffer.base == cases[i].base &&
+               (cases[i].msaa != MALI_MSAA_LAYERED || rt.writeback_buffer.surface_stride * 4 == size),
+            "%s: writes %d, mode %u, at 0x%llx, planes %llu bytes apart", cases[i].what, rt.write_enable, rt.writeback_msaa,
+            (unsigned long long)rt.writeback_buffer.base, (unsigned long long)rt.writeback_buffer.surface_stride);
+      CHECK(!!pass->frame_shader_code == (cases[i].c.load == MM_LOAD_LOAD), "%s: the samples read back", cases[i].what);
+      mm_pass_destroy(pass);
+   }
+
+   /* and what is refused, never drawn wrong */
+   const struct {
+      struct mm_pass_color c;
+      unsigned samples;
+      const char *why;
+   } bad[] = {
+      {{.image = x.rt, .store = MM_STORE_STORE}, 4, "has 1 samples, the pass 4"},
+      {{.image = tile}, 1, "has 4 samples, the pass 1"},
+      {{.image = tile, .store = MM_STORE_RESOLVE}, 4, "no image"},
+      {{.image = half, .resolve = half1, .store = MM_STORE_RESOLVE}, 4, "not supported: resolving"},
+      {{.image = tile, .resolve = x.texture, .store = MM_STORE_RESOLVE}, 4, "cannot be resolved"},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad); i++) {
+      struct mm_pass_desc pd = {.colors = {bad[i].c}, .samples = bad[i].samples};
+      struct mm_pass *pass = mm_pass_begin(x.dev, &pd);
+      CHECK(!pass && strstr(mm_last_error(), bad[i].why), "\"%s\": %s", bad[i].why, pass ? "taken" : mm_last_error());
+      mm_pass_destroy(pass);
+   }
+out:
+   mm_pipeline_destroy(p);
+   mm_pipeline_destroy(bp);
+   mm_pipeline_destroy(one);
+   mm_image_destroy(tile);
+   mm_image_destroy(kept);
+   mm_image_destroy(half);
+   mm_image_destroy(half1);
+   fixture_finish(&x);
+}
+
+/* Spilling passes share the device's scratch, one buffer a job slot: two passes in flight at once (the second's vertex
+ * jobs beside the first's fragment jobs) never have a buffer in common across the slots, a larger need leaves the
+ * buffer of the pass in flight alone, and all of it goes back. */
+static void
+test_shared_scratch(void)
+{
+   struct fixture x;
+   if (!fixture_init(&x))
+      return;
+   struct mm_pipeline *pipe = mm_pipeline_new(x.dev, &(struct mm_pipeline_desc){
+      .vs = MM_VS_POS_UV, .fs = MM_FS_TEXTURED, .color_formats = {MM_FMT_BGRA8_UNORM}, .attribute_count = 2,
+      .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16}});
+   struct mm_pass_desc pd = {.colors = {{.image = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_STORE}}};
+   struct mm_draw d = {
+      .pipeline = pipe, .primitive = MM_PRIM_TRIANGLE_STRIP, .vertex_count = 4, .vertex_buffers = {x.vbo.gpu},
+      .vertex_buffer_size = {64}, .textures = {x.texture}, .samplers = {x.sampler}, .texture_count = 1, .sampler_count = 1,
+   };
+   const uint32_t need[3][MM_SLOTS] = {{588, 64}, {300, 64}, {2000, 0}}; /* bytes a thread: fragment, vertex */
+   struct mm_pass *p[3] = {0};
+   uint64_t vtc[3], frag[3], vs[3] = {0}, fs[3] = {0};
+   for (unsigned i = 0; i < 3; i++) {
+      p[i] = mm_pass_begin(x.dev, &pd);
+      CHECK(p[i] && mm_pass_draw(p[i], &d), "a pass: %s", mm_last_error());
+      if (!p[i])
+         goto out;
+      memcpy(p[i]->max_tls, need[i], sizeof(need[i])); /* as if its shaders spilled that much */
+   }
+   for (unsigned i = 0; i < 3; i++) {
+      CHECK(mm_pass_end(p[i], &vtc[i], &frag[i]), "its end: %s", mm_last_error());
+      pan_cast_and_unpack(p[i]->tls.cpu, LOCAL_STORAGE, f);
+      pan_cast_and_unpack(p[i]->vs_tls.cpu, LOCAL_STORAGE, v);
+      fs[i] = f.tls_base_pointer;
+      vs[i] = v.tls_base_pointer;
+      CHECK(f.tls_size >= pan_get_stack_shift(need[i][0]) && fs[i], "%u bytes a fragment thread", need[i][0]);
+      /* the tiler job's fragment threads and the vertex job each point at their own descriptor */
+      char *text = NULL;
+      CHECK(mm_test_decode(x.f, vtc[i], &text), "pandecode:\n%s", text);
+      free(text);
+   }
+   CHECK(fs[0] == fs[1] && vs[0] == vs[1] && vs[0] && vs[0] != fs[0], "one buffer a slot, never both slots' (%llx %llx %llx %llx)",
+         (unsigned long long)fs[0], (unsigned long long)fs[1], (unsigned long long)vs[0], (unsigned long long)vs[1]);
+   CHECK(fs[2] != fs[0] && !vs[2], "a larger one of its own, and none for a slot that spills nothing");
+   mm_device_scratch_trim(x.dev);
+   CHECK(mm_fake_gpu_cpu(x.f, fs[0], 4096) && mm_fake_gpu_cpu(x.f, vs[0], 4096) && mm_fake_gpu_cpu(x.f, fs[2], 4096),
+         "a trim leaves the passes in flight theirs");
+   mm_pass_destroy_done(p[0], true);
+   p[0] = NULL;
+   CHECK(mm_fake_gpu_cpu(x.f, fs[1], 4096), "the first pass done: the second still has it");
+out:
+   for (unsigned i = 0; i < 3; i++)
+      mm_pass_destroy_done(p[i], true);
+   CHECK(!x.dev->scratch[0] && !x.dev->scratch[1] && !mm_fake_gpu_cpu(x.f, fs[0], 4096) &&
+            !mm_fake_gpu_cpu(x.f, vs[0], 4096) && !mm_fake_gpu_cpu(x.f, fs[2], 4096), "and then all of it is given back");
+   mm_pipeline_destroy(pipe);
+   fixture_finish(&x);
+}
+
+/* PencilKit's six targets, and a pass whose colour 0 or every colour is missing */
+static void
+test_targets(void)
+{
+   struct fixture x;
+   if (!fixture_init(&x))
+      return;
+   const uint64_t formats[2][MM_MAX_COLORS] = {{80, 10, 10, 80, 80, 80}, {0, 0, 80}};
+   for (unsigned i = 0; i < 3; i++) {
+      struct mm_pipeline_desc pdesc = {.vs = MM_VS_POS_UV, .fs = MM_FS_TEXTURED, .attribute_count = 2,
+                                       .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16}};
+      struct mm_pass_desc pd = {.width = W, .height = H};
+      struct mm_image *img[MM_MAX_COLORS] = {0};
+      unsigned last = 0;
+      for (unsigned rt = 0; i < 2 && rt < MM_MAX_COLORS; rt++) {
+         if (!(pdesc.color_formats[rt] = formats[i][rt]))
+            continue;
+         img[rt] = mm_image_new(x.dev, formats[i][rt], W, H, rt == 2 ? x.target.gpu : 0, W * 4);
+         pd.colors[rt] = (struct mm_pass_color){.image = img[rt], .load = MM_LOAD_CLEAR,
+                                               .store = rt == 2 ? MM_STORE_STORE : MM_STORE_DONT_CARE};
+         last = rt;
+      }
+      struct mm_pipeline *p = mm_pipeline_new(x.dev, &pdesc);
+      struct mm_pass *pass = mm_pass_begin(x.dev, &pd);
+      CHECK(p && pass, "targets %u: %s", i, mm_last_error());
+      struct mm_draw d = {
+         .pipeline = p, .primitive = MM_PRIM_TRIANGLE_STRIP, .vertex_count = 4, .vertex_buffers = {x.vbo.gpu},
+         .vertex_buffer_size = {64}, .textures = {x.texture}, .samplers = {x.sampler}, .texture_count = 1, .sampler_count = 1,
+      };
+      uint64_t vtc = 0, frag = 0;
+      if (p && pass) {
+         CHECK(mm_pass_draw(pass, &d) && mm_pass_end(pass, &vtc, &frag), "targets %u: %s", i, mm_last_error());
+         char *text = NULL, want[40];
+         CHECK(mm_test_decode(x.f, vtc, &text), "targets %u: pandecode:\n%s", i, text);
+         free(text);
+         CHECK(mm_test_decode(x.f, frag, &text), "targets %u: pandecode:\n%s", i, text);
+         snprintf(want, sizeof(want), "Render Target Count: %u", last + 1);
+         CHECK(text && strstr(text, want), "targets %u: not %s", i, want);
+         free(text);
+      }
+      mm_pass_destroy(pass);
+      mm_pipeline_destroy(p);
+      for (unsigned rt = 0; rt < MM_MAX_COLORS; rt++)
+         mm_image_destroy(img[rt]);
+   }
+   struct mm_pass_desc none = {0};
+   CHECK(!mm_pass_begin(x.dev, &none), "a pass of no size");
+   fixture_finish(&x);
+}
 
 /* Levels (the glass backdrop's 480x464 BGRA8 target of 5 levels): Mesa's linear layout of them, a pass rendering into
  * one level (the RENDER_TARGET writes back at that level's place and row pitch), and a view of some levels sampled (the
@@ -1840,63 +2088,6 @@ test_vertex_textures(void)
    fixture_finish(&x);
 }
 
-/* Spilling passes share the device's scratch, one buffer a job slot: two passes in flight at once (the second's vertex
- * jobs beside the first's fragment jobs) never have a buffer in common across the slots, a larger need leaves the
- * buffer of the pass in flight alone, and all of it goes back. */
-static void
-test_shared_scratch(void)
-{
-   struct fixture x;
-   if (!fixture_init(&x))
-      return;
-   struct mm_pipeline *pipe = mm_pipeline_new(x.dev, &(struct mm_pipeline_desc){
-      .vs = MM_VS_POS_UV, .fs = MM_FS_TEXTURED, .color_formats = {MM_FMT_BGRA8_UNORM}, .attribute_count = 2,
-      .attributes = {{29, 0, 0}, {29, 8, 0}}, .buffer_stride = {16}});
-   struct mm_pass_desc pd = {.colors = {{.image = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_STORE}}};
-   struct mm_draw d = {
-      .pipeline = pipe, .primitive = MM_PRIM_TRIANGLE_STRIP, .vertex_count = 4, .vertex_buffers = {x.vbo.gpu},
-      .vertex_buffer_size = {64}, .textures = {x.texture}, .samplers = {x.sampler}, .texture_count = 1, .sampler_count = 1,
-   };
-   const uint32_t need[3][MM_SLOTS] = {{588, 64}, {300, 64}, {2000, 0}}; /* bytes a thread: fragment, vertex */
-   struct mm_pass *p[3] = {0};
-   uint64_t vtc[3], frag[3], vs[3] = {0}, fs[3] = {0};
-   for (unsigned i = 0; i < 3; i++) {
-      p[i] = mm_pass_begin(x.dev, &pd);
-      CHECK(p[i] && mm_pass_draw(p[i], &d), "a pass: %s", mm_last_error());
-      if (!p[i])
-         goto out;
-      memcpy(p[i]->max_tls, need[i], sizeof(need[i])); /* as if its shaders spilled that much */
-   }
-   for (unsigned i = 0; i < 3; i++) {
-      CHECK(mm_pass_end(p[i], &vtc[i], &frag[i]), "its end: %s", mm_last_error());
-      pan_cast_and_unpack(p[i]->tls.cpu, LOCAL_STORAGE, f);
-      pan_cast_and_unpack(p[i]->vs_tls.cpu, LOCAL_STORAGE, v);
-      fs[i] = f.tls_base_pointer;
-      vs[i] = v.tls_base_pointer;
-      CHECK(f.tls_size >= pan_get_stack_shift(need[i][0]) && fs[i], "%u bytes a fragment thread", need[i][0]);
-      /* the tiler job's fragment threads and the vertex job each point at their own descriptor */
-      char *text = NULL;
-      CHECK(mm_test_decode(x.f, vtc[i], &text), "pandecode:\n%s", text);
-      free(text);
-   }
-   CHECK(fs[0] == fs[1] && vs[0] == vs[1] && vs[0] && vs[0] != fs[0], "one buffer a slot, never both slots' (%llx %llx %llx %llx)",
-         (unsigned long long)fs[0], (unsigned long long)fs[1], (unsigned long long)vs[0], (unsigned long long)vs[1]);
-   CHECK(fs[2] != fs[0] && !vs[2], "a larger one of its own, and none for a slot that spills nothing");
-   mm_device_scratch_trim(x.dev);
-   CHECK(mm_fake_gpu_cpu(x.f, fs[0], 4096) && mm_fake_gpu_cpu(x.f, vs[0], 4096) && mm_fake_gpu_cpu(x.f, fs[2], 4096),
-         "a trim leaves the passes in flight theirs");
-   mm_pass_destroy_done(p[0], true);
-   p[0] = NULL;
-   CHECK(mm_fake_gpu_cpu(x.f, fs[1], 4096), "the first pass done: the second still has it");
-out:
-   for (unsigned i = 0; i < 3; i++)
-      mm_pass_destroy_done(p[i], true);
-   CHECK(!x.dev->scratch[0] && !x.dev->scratch[1] && !mm_fake_gpu_cpu(x.f, fs[0], 4096) &&
-            !mm_fake_gpu_cpu(x.f, vs[0], 4096) && !mm_fake_gpu_cpu(x.f, fs[2], 4096), "and then all of it is given back");
-   mm_pipeline_destroy(pipe);
-   fixture_finish(&x);
-}
-
 static void
 test_scratch(void)
 {
@@ -2073,11 +2264,13 @@ mm_test_encoder(void)
    test_function_constants();
    test_load();
    test_mrt();
+   test_samples();
+   test_shared_scratch();
+   test_targets();
    test_kept_targets();
    test_renderbox_shapes();
    test_levels();
    test_scratch();
-   test_shared_scratch();
    test_vertex_textures();
    test_many_pass_ranges();
 }

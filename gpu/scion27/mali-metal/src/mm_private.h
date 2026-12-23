@@ -169,7 +169,8 @@ struct mm_pipeline {
    char label[112]; /* its functions, "vertex / fragment" (mm_pass_hang_report) */
    struct mm_shader vs, fs;
    enum pipe_format rt_formats[MM_MAX_COLORS]; /* PIPE_FORMAT_NONE: no attachment */
-   unsigned rt_count;                            /* the last attachment + 1 */
+   unsigned rt_count;                            /* the last attachment + 1, at least 1 */
+   unsigned samples;                             /* 1 or 4 */
    struct mm_blend_state blend[MM_MAX_COLORS];
    struct pan_varying_layout vs_layout;
    /* Packed once: the VS RSD, the FS RSD + BLEND, the varying ATTRIBUTE records (VS then FS). */
@@ -298,10 +299,15 @@ bool mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, con
 bool mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,
                     const struct pan_varying_layout *vs_layout, struct pan_varying_layout *vs_layout_out,
                     const enum pipe_format *rt_formats, struct mm_shader *out);
+/* the same against targets of `samples` samples: a framebuffer fetch reads the thread's own */
+bool mm_compile_air_ms(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,
+                       const struct pan_varying_layout *vs_layout, struct pan_varying_layout *vs_layout_out,
+                       const enum pipe_format *rt_formats, unsigned samples, struct mm_shader *out);
 unsigned mm_air_varyings_missing(const struct mm_air_function *vs, const struct mm_air_function *fs);
 /* its shader cache key (the file <key>.bin), and a function's AIR: the host's cache tools (mmtest/cachekeys.c) */
 void mm_air_cache_key(uint64_t gpu_id, const struct mm_air_function *fn, const struct mm_air_function *linked,
-                      const struct pan_varying_layout *vs_layout, const enum pipe_format *rt_formats, uint8_t out[32]);
+                      const struct pan_varying_layout *vs_layout, const enum pipe_format *rt_formats, unsigned samples,
+                      uint8_t out[32]);
 const void *mm_air_function_bitcode(const struct mm_air_function *f, size_t *size);
 enum pipe_format mm_pipe_format(uint64_t mtl_format);
 /* mm_pipe_format's formats and the 2D ASTC ones (LDR, sRGB, HDR): what a sampled image takes; never a target */

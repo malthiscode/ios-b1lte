@@ -245,16 +245,63 @@ mm_test_frame(const char *loader, struct mm_fake_gpu *(*memory)(NmbDevice *))
       CHECK(m1 && m2 && !mmd_render_encoder_new(cb2, pass) && strstr(mmd_last_error(), "memoryless"),
             "a memoryless attachment loaded refused: %s", mmd_last_error());
       memset(&pass->colors[1], 0, 2 * sizeof(pass->colors[1]));
-      /* a pipeline for the three formats; a fifth colour attachment refused by name */
+      /* a pipeline for the three formats; and with a fifth */
       rpd->colors[1] = (struct NmbColorAttachment){.format = 115, .write_mask = 0xf};
       rpd->colors[2] = (struct NmbColorAttachment){.format = 55, .write_mask = 0xf};
       NmbRenderPipeline *p3 = mmd_render_pipeline_new(dev, rpd);
       CHECK(p3, "a pipeline of three colour formats: %s", mmd_last_error());
       mmd_render_pipeline_release(p3);
       rpd->colors[4] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
-      CHECK(!mmd_render_pipeline_new(dev, rpd) && strstr(mmd_last_error(), "4"), "colour attachment 4 refused: %s",
-            mmd_last_error());
+      NmbRenderPipeline *p5 = mmd_render_pipeline_new(dev, rpd);
+      CHECK(p5, "colour attachment 4: %s", mmd_last_error());
+      mmd_render_pipeline_release(p5);
       memset(&rpd->colors[1], 0, 4 * sizeof(rpd->colors[1]));
+      /* Four samples a pixel as SiriUICore asks (memoryless, resolved into the drawable) and VectorKit (in memory, with
+       * a depth/stencil texture of 4 samples) */
+      rpd->samples = 4;
+      NmbRenderPipeline *p4s = mmd_render_pipeline_new(dev, rpd);
+      CHECK(p4s, "a pipeline of 4 samples: %s", mmd_last_error());
+      mmd_render_pipeline_release(p4s);
+      rpd->samples = 2;
+      CHECK(!mmd_render_pipeline_new(dev, rpd) && strstr(mmd_last_error(), "2 samples"), "2 samples refused");
+      rpd->samples = 1;
+      struct NmbRenderPassDescriptor *sp = calloc(1, sizeof(*sp));
+      for (unsigned i = 0; f && !strcmp(loader, "fake") && i < 2; i++) { /* test_drm counts what is submitted */
+         struct NmbTextureDescriptor sd = {.type = 4, .format = td.format, .width = 256,
+                                           .height = 128, .levels = 1, .samples = 4, .usage = 4, .options = (i ? 2 : 3) << 4};
+         NmbTexture *st = mmd_texture_new(dev, &sd);
+         struct NmbTextureDescriptor seen;
+         if (st)
+            mmd_texture_describe(st, &seen);
+         CHECK(st && seen.samples == 4 && seen.type == 4, "a texture of 4 samples: %s", mmd_last_error());
+         sd.format = 260;
+         NmbTexture *zt = mmd_texture_new(dev, &sd);
+         CHECK(zt, "a depth/stencil texture of 4 samples: %s", mmd_last_error());
+         sp->colors[0] = (struct NmbPassAttachment){.texture = st, .load = 2, .store = 2 /* MultisampleResolve */};
+         CHECK(!mmd_render_encoder_new(cb2, sp) && strstr(mmd_last_error(), "no texture"), "a resolve into nothing refused");
+         sp->resolves[0].texture = pass->colors[0].texture;
+         if (i)
+            sp->depth.texture = sp->stencil.texture = zt;
+         NmbCommandBuffer *scb = mmd_command_buffer_new(q);
+         NmbEncoder *se = mmd_render_encoder_new(scb, sp);
+         CHECK(se && mmd_encoder_end(se) && mmd_command_buffer_commit(scb) && mmd_command_buffer_wait(scb, 1000) == 0,
+               "a resolved pass: %s", mmd_last_error());
+         char *seen_fb = NULL;
+         CHECK(mm_test_decode(f, f->submits[f->nr_submits - 1].frag_jc, &seen_fb) &&
+                  strstr(seen_fb, "Sample Count: 4") && strstr(seen_fb, "Writeback MSAA: Average"),
+               "4 samples, averaged:\n%s", seen_fb);
+         free(seen_fb);
+         mmd_command_buffer_release(scb);
+         sp->colors[0].store = 3; /* StoreAndMultisampleResolve */
+         CHECK(!mmd_render_encoder_new(cb2, sp) && strstr(mmd_last_error(), "not supported"), "stored and resolved refused by name");
+         const uint64_t one[6] = {0, 0, 0, 1, 1, 1};
+         uint8_t b4[4] = {0};
+         CHECK(!mmd_texture_get_bytes(st, b4, 4, 0, 4, one, 0, 0), "the CPU reads no samples");
+         memset(sp, 0, sizeof(*sp));
+         mmd_texture_release(zt);
+         mmd_texture_release(st);
+      }
+      free(sp);
       mmd_texture_release(m1);
       mmd_texture_release(m2);
    }

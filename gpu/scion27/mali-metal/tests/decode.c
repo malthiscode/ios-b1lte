@@ -54,7 +54,8 @@ mm_test_decode(struct mm_fake_gpu *f, uint64_t jc, char **text)
    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
    /* A BLEND record in shader mode (a blend shader, as PanVK's emit_blend_desc packs it) leaves its equation at the
     * defaults and its words read as a fixed-function unit's mean nothing: pandecode prints both, "XXX: INVALID". Its
-    * shader fields are checked word for word by the tests; the rest of such a record is not read here. */
+    * shader fields are checked word for word by the tests; the rest of such a record is not read here. Nor is a record
+    * that is off: a target of no format (as PanVK packs one), depth or stencil never written back. */
    char *checked = strdup(*text);
    for (char *r = checked; (r = strstr(r, "Blend RT ")) != NULL;) {
       char *end = strstr(r, "\n\n");
@@ -62,12 +63,14 @@ mm_test_decode(struct mm_fake_gpu *f, uint64_t jc, char **text)
          end = r + strlen(r);
       const char saved = *end;
       *end = 0;
-      const bool shader = strstr(r, "Mode: Shader") != NULL;
+      const bool shader = strstr(r, "Mode: Shader") || strstr(r, "Mode: Off");
       *end = saved;
       if (shader)
          memset(r, ' ', end - r);
       r = end;
    }
+   for (char *r = checked; (r = strstr(r, "Write Format: XXX: INVALID\n  Block Format: No Write")) != NULL;)
+      memset(r, ' ', strlen("Write Format: XXX: INVALID"));
    for (unsigned i = 0; ok && i < ARRAY_SIZE(bad); i++)
       ok = !strstr(checked, bad[i]);
    free(checked);

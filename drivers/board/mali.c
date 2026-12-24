@@ -174,6 +174,7 @@
 #include <sys/systm.h>
 #include <vm/vm_kern_xnu.h>
 
+#include "hakios.mali_queue.h"
 #include "hakios.mali_va.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1399,6 +1400,10 @@ static LCK_MTX_DECLARE(mali_lock, &mali_lock_group);
  * buffer had to wait for the job running to finish (2.5 ms a buffer, 26 October).
  */
 static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
+/* It taken and given back: the jobs the interrupt starts by itself (mali_direct) stop before the next one meanwhile. */
+static void job_lock(void);
+static void job_unlock(void);
+static bool direct_irq(void);
 
 /*
  * Until a job is done, without keeping a core busy: a moment of polling for the short ones, then asleep 200 us at a
@@ -1497,10 +1502,13 @@ b2l_gic_spi(unsigned intid, bool on)
 void
 b2l_mali_job_irq(void)
 {
+	irqs++;
+	if (direct_irq()) {
+		return;
+	}
 	if (mali != 0) {
 		wr(mali, JOB_INT_MASK, 0);      /* the line stays up until the job's bits are cleared: masked until the next job */
 	}
-	irqs++;
 	__atomic_store_n(&irq_at, mach_absolute_time(), __ATOMIC_RELEASE);
 	wakeup((caddr_t)&mali_wait_event);
 }
@@ -1520,7 +1528,7 @@ sysctl_mali_irq SYSCTL_HANDLER_ARGS
 	if (reached < 9 || mali == 0) {
 		return ENODEV;
 	}
-	lck_mtx_lock(&mali_job_lock);           /* no job runs while the line changes */
+	job_lock();           /* no job runs while the line changes */
 	wr(mali, JOB_INT_MASK, 0);
 	if (want == 0) {
 		mali_irq = 0;
@@ -1530,7 +1538,7 @@ sysctl_mali_irq SYSCTL_HANDLER_ARGS
 	} else {
 		mali_irq = (uint32_t)want;
 	}
-	lck_mtx_unlock(&mali_job_lock);
+	job_unlock();
 	printf("mali: B1L-0385: mali_irq = %u: a job's end %s\n", mali_irq,
 	    mali_irq == 0 ? "polled" : mali_irq == 1 ? "polled 200 us, then on the interrupt" : "on the interrupt");
 	return error;
@@ -1568,7 +1576,7 @@ static struct {
 	uint32_t kind, width, height, format;
 } mali_freed[MALI_FREED];
 static uint32_t mali_freed_next;
-static uint64_t mali_diag_queued;   /* mali_queued_seq, for this file's earlier half */
+static uint64_t mali_diag_queued;   /* mq.queued_seq, for this file's earlier half */
 static uint64_t mali_diag_fault_seq;   /* the job that faulted, when known */
 
 /* What a buffer just made is, for describe_address. */
@@ -1694,12 +1702,12 @@ hakios_mali_map_display(uint64_t gpu, uint64_t phys, uint64_t size)
 void
 hakios_mali_unmap_fixed(uint64_t gpu, uint64_t size)
 {
-	lck_mtx_lock(&mali_job_lock);
+	job_lock();
 	lck_mtx_lock(&mali_lock);
 	unmap_pages(gpu, size);
 	as0_update(pt_transtab, pt_transcfg());
 	lck_mtx_unlock(&mali_lock);
-	lck_mtx_unlock(&mali_job_lock);
+	job_unlock();
 }
 
 bool
@@ -1837,13 +1845,13 @@ hakios_mali_unmap(uint64_t gpu, uint64_t size)
 	mali_note_freed(gpu, size);
 	unmap_pages(gpu, size);
 	lck_mtx_unlock(&mali_lock);
-	lck_mtx_lock(&mali_job_lock);                   /* an entry taken out: the TLB may hold it */
+	job_lock();                   /* an entry taken out: the TLB may hold it */
 	lck_mtx_lock(&mali_lock);
 	as0_update(pt_transtab, pt_transcfg());
 	/* only now, with nothing of the buffer left in the tables or the MMU, are its addresses free to be given again */
 	(void)mali_va_free(&mali_va, gpu, size);
 	lck_mtx_unlock(&mali_lock);
-	lck_mtx_unlock(&mali_job_lock);
+	job_unlock();
 }
 
 /*
@@ -1858,11 +1866,11 @@ hakios_mali_mapped(void)
 	if (mali_fastmap) {
 		return;         /* see TRANSCFG_WALK_NC */
 	}
-	lck_mtx_lock(&mali_job_lock);
+	job_lock();
 	lck_mtx_lock(&mali_lock);
 	as0_update(pt_transtab, pt_transcfg());
 	lck_mtx_unlock(&mali_lock);
-	lck_mtx_unlock(&mali_job_lock);
+	job_unlock();
 }
 
 /* The entries of each level for GPU address `gpu`, as far as there are tables (with the lock held). */
@@ -1896,14 +1904,48 @@ static uint32_t mali_pair;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_pair, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &mali_pair, 0,
     "1: no cache flush between a pass's vertex and fragment chains");
 
+/* A job that did not finish: described, and the GPU reset, so that the next one finds it working. Its status (0xff: no
+ * answer). With mali_lock held and no other job on the GPU. */
+static uint32_t
+mali_recover(uint64_t chain, uint32_t slot)
+{
+	const uint32_t js = slot == 0 ? JS0 : JS1, raw = rd(mali, JOB_INT_RAWSTAT);
+	const uint32_t status = (raw & (1u << (slot + 16))) ? rd(mali, js + JS_STATUS) : 0xff;
+	last_failure.count++;
+	last_failure.slot = slot;
+	last_failure.raw = raw;
+	last_failure.status = rd(mali, js + JS_STATUS);
+	last_failure.mmu = rd(mali, MMU_INT_RAWSTAT);
+	last_failure.fault = rd(mali, AS0 + AS_FAULTSTATUS);
+	last_failure.fault_address = rd(mali, AS0 + 0x20);
+	last_failure.chain = chain;
+	last_failure.transtab = rd(mali, AS0 + AS_TRANSTAB_LO) | ((uint64_t)rd(mali, AS0 + AS_TRANSTAB_HI) << 32);
+	walk_tables(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32), last_failure.walk);
+	printf("mali: a job on slot %u did not finish: interrupts %#x, status %#x, MMU %#x fault %#x at %#x\n", slot, raw,
+	    last_failure.status, last_failure.mmu, last_failure.fault, last_failure.fault_address);
+	describe_address(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32));
+	{   /* B1L-0128: which of the job's buffers held the address */
+		hakios_mali_scan(mali_diag_fault_seq, last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32));
+	}
+	const char *which = NULL;
+
+	(void)gpu_reset();                      /* a reset, then everything back as it was */
+	if (!gpu_cores_on(&which)) {
+		printf("mali: after the reset, %s did not power up again\n", which);
+	}
+	as0_update(pt_transtab, pt_transcfg());
+	wr(mali, MMU_INT_CLEAR, 0xffffffffu);
+	return status;
+}
+
 static uint32_t
 mali_run(uint64_t chain, bool fragment, uint32_t config)
 {
 	const uint32_t khz = s10_g3d_khz, changes = s10_g3d_changes;
-	uint32_t slot = fragment ? 0 : 1, js = fragment ? JS0 : JS1, raw, status = 0;
+	uint32_t slot = fragment ? 0 : 1, js = fragment ? JS0 : JS1, status = 0;
 	bool finished;
 
-	lck_mtx_lock(&mali_job_lock);
+	job_lock();
 	lck_mtx_lock(&mali_lock);
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
 	wr(mali, MMU_INT_CLEAR, 0xffffffffu);   /* what wait_job sees is this job's */
@@ -1928,37 +1970,12 @@ mali_run(uint64_t chain, bool fragment, uint32_t config)
 	}
 	lck_mtx_lock(&mali_lock);
 	if (!finished) {
-		raw = rd(mali, JOB_INT_RAWSTAT);
-		status = (raw & (1u << (slot + 16))) ? rd(mali, js + JS_STATUS) : 0xff;
-		last_failure.count++;
-		last_failure.slot = slot;
-		last_failure.raw = raw;
-		last_failure.status = rd(mali, js + JS_STATUS);
-		last_failure.mmu = rd(mali, MMU_INT_RAWSTAT);
-		last_failure.fault = rd(mali, AS0 + AS_FAULTSTATUS);
-		last_failure.fault_address = rd(mali, AS0 + 0x20);
-		last_failure.chain = chain;
-		last_failure.transtab = rd(mali, AS0 + AS_TRANSTAB_LO) | ((uint64_t)rd(mali, AS0 + AS_TRANSTAB_HI) << 32);
-		walk_tables(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32), last_failure.walk);
-		printf("mali: a job on slot %u did not finish: interrupts %#x, status %#x, MMU %#x fault %#x at %#x\n", slot, raw,
-		    last_failure.status, last_failure.mmu, last_failure.fault, last_failure.fault_address);
-		describe_address(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32));
-		{   /* B1L-0128: which of the job's buffers held the address */
-			hakios_mali_scan(mali_diag_fault_seq, last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32));
-		}
-		const char *which = NULL;
-
-		(void)gpu_reset();                      /* a reset, then everything back as it was */
-		if (!gpu_cores_on(&which)) {
-			printf("mali: after the reset, %s did not power up again\n", which);
-		}
-		as0_update(pt_transtab, pt_transcfg());
-		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
+		status = mali_recover(chain, slot);
 	}
 	wr(mali, JOB_INT_MASK, 0);                  /* B1L-0385 (0 already when mali_irq is) */
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
 	lck_mtx_unlock(&mali_lock);
-	lck_mtx_unlock(&mali_job_lock);
+	job_unlock();
 	return status;
 }
 
@@ -1976,21 +1993,50 @@ hakios_mali_submit(uint64_t chain, bool fragment)
  * had the window server waiting for the GPU at every one of them, the processor and the GPU taking turns (24 October,
  * 11 to 17 ms a frame of the processor's).
  */
-#define MALI_QUEUE      512             /* (two frames of the window server's, up to 256 chains each: kHakiosMaliSubmitMany) */
-static struct {
-	uint64_t chain, seq, queued;
-	bool fragment, paired;          /* paired: the vertex chain before it is its own pass's, given with it */
-} mali_queue[MALI_QUEUE];
+static struct mali_jobs mq = { .wanted = ~0ull };        /* hakios.mali_queue.h */
 /* boot-arg mali_trace=1: a line for every job, "tl: j SEQ f|v q QUEUED b BEGAN e ENDED" in us of mach_absolute_time */
 static uint32_t mali_trace;
-static unsigned mali_queue_head, mali_queue_count;
-static uint64_t mali_queued_seq, mali_done_seq;
 static struct { uint64_t seq, queued, began, ended; } mali_ran[256];     /* the last jobs' times, by seq % 256 */
 /* B1L-0385: the GPU's idle time between two jobs, in three: no job queued yet (backboardd had sent none), the worker
  * waking for one that came to an empty queue, and between a job and the next one already queued (mach time units) */
 static uint64_t idle_empty, idle_wake, idle_queued, prev_ended;
 static bool mali_worker_started;
-static LCK_MTX_DECLARE(mali_queue_lock, &mali_lock_group);
+
+/* The queue's lock: the job interrupt takes it too, so interrupts are off while it is held. Never held for long. */
+static LCK_SPIN_DECLARE(mali_queue_lock, &mali_lock_group);
+static boolean_t q_interrupts;          /* as the holder found them */
+
+static void
+q_lock(void)
+{
+	boolean_t on = ml_set_interrupts_enabled(FALSE);
+
+	lck_spin_lock(&mali_queue_lock);
+	q_interrupts = on;
+}
+
+static void
+q_unlock(void)
+{
+	boolean_t on = q_interrupts;
+
+	lck_spin_unlock(&mali_queue_lock);
+	ml_set_interrupts_enabled(on);
+}
+
+/* Asleep until `event` or `deadline` (0: none), the lock let go meanwhile; the wait stands before it is, so that a wakeup
+ * right after is not lost. */
+static wait_result_t
+q_sleep(event_t event, uint64_t deadline)
+{
+	wait_result_t result;
+
+	(void)assert_wait_deadline(event, THREAD_UNINT, deadline);
+	q_unlock();
+	result = thread_block(NULL);
+	q_lock();
+	return result;
+}
 
 /*
  * The last second, for the display's line (fps_log, MiniIOMobileFramebuffer.cpp): how long the GPU ran jobs, how many,
@@ -2095,11 +2141,11 @@ gov_set(unsigned level)
 	if (level == gov_level || level >= GOV_LEVELS) {
 		return;
 	}
-	lck_mtx_lock(&mali_job_lock);
+	job_lock();
 	pll_quiet = true;
 	switched = pll_switch(&g3d_rates[level]);
 	pll_quiet = false;
-	lck_mtx_unlock(&mali_job_lock);
+	job_unlock();
 	if (switched) {
 		gov_ups += level > gov_level;
 		gov_downs += level < gov_level;
@@ -2255,13 +2301,13 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 	if (reached < STEPS) {
 		return 0;
 	}
-	lck_mtx_lock(&mali_queue_lock);
+	q_lock();
 	busy = sec_busy;
 	queued = sec_queued;
 	*jobs = sec_jobs;
 	sec_busy = sec_queued = 0;
 	sec_jobs = 0;
-	lck_mtx_unlock(&mali_queue_lock);
+	q_unlock();
 	absolutetime_to_nanoseconds(busy, busy_ns);
 	absolutetime_to_nanoseconds(queued, queued_ns);
 	*mhz = b2l_gpu_clock(busy);
@@ -2296,25 +2342,37 @@ hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void *cookie,
 	}
 	lck_mtx_unlock(&mali_late_lock);
 	if (queued) {
-		lck_mtx_lock(&mali_queue_lock);   /* (the worker looks at mali_late_count under this one before it sleeps) */
-		lck_mtx_unlock(&mali_queue_lock);
-		wakeup((caddr_t)&mali_queue_count);
+		q_lock();   /* (the worker looks at mali_late_count under this one before it sleeps) */
+		bool running = mq.running;        /* (then the worker looks again within DIRECT_LOOK_MS) */
+		q_unlock();
+		if (!running) {
+			wakeup((caddr_t)&mq.count);
+		}
 	}
 	return queued;
 }
 
-/* By the worker, no job running: the closed buffers whose last job is done, out of the tables and given back. */
+/* By the worker: the closed buffers whose last job is done, if there are `least` of them, out of the tables (between two
+ * jobs: job_lock) and given back. */
 static void
-mali_reap(void)
+mali_reap(uint32_t least)
 {
 	struct mali_late done[64];
 	uint32_t n = 0;
 	uint64_t finished;
 
-	lck_mtx_lock(&mali_queue_lock);
-	finished = mali_done_seq;
-	lck_mtx_unlock(&mali_queue_lock);
+	q_lock();
+	finished = mq.done_seq;
+	q_unlock();
 	lck_mtx_lock(&mali_late_lock);
+	for (uint32_t i = 0; i < mali_late_count && n < least; i++) {
+		n += mali_late[i].seq <= finished;
+	}
+	if (n < least) {
+		lck_mtx_unlock(&mali_late_lock);
+		return;
+	}
+	n = 0;
 	for (uint32_t i = 0; i < mali_late_count && n < 64;) {
 		if (mali_late[i].seq <= finished) {
 			done[n++] = mali_late[i];
@@ -2328,7 +2386,7 @@ mali_reap(void)
 	if (n == 0) {
 		return;
 	}
-	lck_mtx_lock(&mali_job_lock);
+	job_lock();
 	lck_mtx_lock(&mali_lock);
 	for (uint32_t i = 0; i < n; i++) {
 		mali_note_freed(done[i].gpu, done[i].size);
@@ -2339,7 +2397,7 @@ mali_reap(void)
 		(void)mali_va_free(&mali_va, done[i].gpu, done[i].size);
 	}
 	lck_mtx_unlock(&mali_lock);
-	lck_mtx_unlock(&mali_job_lock);
+	job_unlock();
 	for (uint32_t i = 0; i < n; i++) {
 		release(done[i].cookie);
 	}
@@ -2365,13 +2423,13 @@ mali_urgent_run(void)
 	__atomic_store_n(&s10_gpu_began, began, __ATOMIC_RELAXED);
 	status = hakios_mali_submit(urgent_chain, true);
 	took = mach_absolute_time() - began;
-	lck_mtx_lock(&mali_queue_lock);
+	q_lock();
 	urgent_status = status;
 	urgent_took = took;
 	urgent_state = URGENT_DONE;
 	sec_jobs++;
 	sec_busy += took;
-	lck_mtx_unlock(&mali_queue_lock);
+	q_unlock();
 	wakeup((caddr_t)&urgent_state);
 	prev_ended = began + took;
 	__atomic_add_fetch(&s10_gpu_busy, took, __ATOMIC_RELAXED);
@@ -2379,161 +2437,403 @@ mali_urgent_run(void)
 	gov_window(began + took, took);
 }
 
+static uint64_t slot_busy[2], slot_jobs[2];     /* [fragment], since the last `mali: GPU busy` line */
+
+/* The head begins: with the queue's lock held. */
+static uint32_t
+mali_begins(const struct mali_job *j)
+{
+	if (prev_ended != 0) {
+		if (j->queued > prev_ended) {
+			idle_empty += j->queued - prev_ended;
+			idle_wake += j->began - j->queued;
+		} else {
+			idle_queued += j->began - prev_ended;
+		}
+	}
+	mali_diag_fault_seq = j->seq;           /* B1L-0126: the job running, named if it faults */
+	__atomic_store_n(&s10_gpu_began, j->began, __ATOMIC_RELAXED);
+	return JS_CONFIG & ~((j->keep_start ? JS_CONFIG_START : 0) | (j->keep_end ? JS_CONFIG_END : 0));
+}
+
+/* The head is over: with the queue's lock held; who to wake. */
+static unsigned
+mali_ends(uint64_t ended, uint32_t status)
+{
+	const struct mali_job j = mq.job[mq.head];
+	const uint64_t took = ended - j.began;
+
+	if (status != 0) {
+		uint32_t k = b2l_failures.count % 32;   /* B1L-0093 */
+
+		gMaliFailed++;
+		b2l_failures.e[k].seq = j.seq;
+		b2l_failures.e[k].chain = j.chain;
+		b2l_failures.e[k].status = status;
+		b2l_failures.e[k].fragment = j.fragment;
+		b2l_failures.count++;
+	}
+	mali_ran[j.seq % 256].seq = j.seq;
+	mali_ran[j.seq % 256].queued = j.queued;
+	mali_ran[j.seq % 256].began = j.began;
+	mali_ran[j.seq % 256].ended = ended;
+	slot_busy[j.fragment] += took;
+	slot_jobs[j.fragment]++;
+	sec_jobs++;
+	sec_busy += took;
+	sec_queued += j.began - j.queued;
+	prev_ended = ended;
+	__atomic_add_fetch(&s10_gpu_busy, took, __ATOMIC_RELAXED);      /* (s10_gov) */
+	__atomic_store_n(&s10_gpu_began, 0, __ATOMIC_RELAXED);
+	return mq_end(&mq, status != 0);
+}
+
+static void
+mali_wake(unsigned who)
+{
+	if (who & MQ_WAITERS) {
+		wakeup((caddr_t)&mq.done_seq);
+	}
+	if (who & MQ_ROOM) {
+		wakeup((caddr_t)&mq.head);
+	}
+	if (who & MQ_PAUSER) {
+		wakeup((caddr_t)&mq.running);
+	}
+	if (who & MQ_WORKER) {
+		wakeup((caddr_t)&mq.count);
+	}
+}
+
+/*
+ * kern.hakios.mali_direct (boot-arg mali_direct), 0 by default: 1, the job interrupt starts the next job itself and the
+ * worker only watches; 0, the worker is woken by every end and starts the next. A frame of glass is 219 jobs: 7.6 ms of
+ * its 34 went on waking the worker, 4.1 on its way from one job to the next (boot-hw36).
+ *
+ * The slots' second place (JS_COMMAND_NEXT while a job runs) would win nothing yet: it orders jobs of one slot, and a
+ * vertex chain (slot 1) and a fragment chain (slot 0) come by turns, each needing the end of the one before.
+ *
+ * shortcut: with mali_gov or mali_trace the worker runs the jobs, as both look at every job from a thread; when the S10
+ * needs one of them at full speed.
+ */
+#define DIRECT_LOOK_MS  10              /* a fault of the MMU (its own interrupt is not taken) or a lost interrupt is seen by then */
+#define DIRECT_HANG_MS  3000
+static uint32_t mali_direct;
+static bool direct_failed, direct_recovering;
+static bool worker_watches;             /* the worker sleeps DIRECT_LOOK_MS at most: no need to wake it for a start */
+
+static bool
+direct(void)
+{
+	return mali_direct != 0 && mali_irq != 0 && mali_trace == 0 && !gov_on;
+}
+
+/* The next job on the GPU, if the interrupt's side may: with the queue's lock held; who to wake. */
+static unsigned
+direct_start(void)
+{
+	const struct mali_job *j = mq_start(&mq, direct() && urgent_state != URGENT_QUEUED, mali_pair != 0, mach_absolute_time());
+
+	if (j == NULL) {
+		return 0;
+	}
+	const uint32_t slot = j->fragment ? 0 : 1, js = j->fragment ? JS0 : JS1, ends = (1u << slot) | (1u << (slot + 16));
+	const uint32_t config = mali_begins(j);
+
+	wr(mali, JOB_INT_CLEAR, ends);
+	wr(mali, MMU_INT_CLEAR, 0xffffffffu);   /* what direct_look sees is this job's */
+	wr(mali, JOB_INT_MASK, ends);
+	wr(mali, js + JS_HEAD_NEXT_LO, (uint32_t)j->chain);
+	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(j->chain >> 32));
+	wr(mali, js + JS_AFFINITY_NEXT_LO, shader_mask);
+	wr(mali, js + JS_AFFINITY_NEXT_HI, 0);
+	wr(mali, js + JS_CONFIG_NEXT, config);
+	wr(mali, js + JS_COMMAND_NEXT, 1);
+	return worker_watches ? 0 : MQ_WORKER;
+}
+
+/* The running job's end, if its slot says so: the next one started. With the queue's lock held; who to wake. */
+static unsigned
+direct_end(void)
+{
+	const uint32_t slot = mq.job[mq.head].fragment ? 0 : 1;
+	const uint32_t raw = rd(mali, JOB_INT_RAWSTAT) & ((1u << slot) | (1u << (slot + 16)));
+	unsigned wake;
+
+	if (raw == 0) {
+		return 0;
+	}
+	if (raw != 1u << slot) {                /* the slot's failure bit: a thread resets the GPU (direct_look) */
+		direct_failed = true;
+		wr(mali, JOB_INT_MASK, 0);
+		return MQ_WORKER | MQ_PAUSER;
+	}
+	wr(mali, JOB_INT_CLEAR, raw);
+	wake = mali_ends(mach_absolute_time(), 0);
+	wake |= direct_start();
+	if (!mq.running) {
+		wr(mali, JOB_INT_MASK, 0);
+		wake |= MQ_PAUSER;
+	}
+	return wake;
+}
+
+static bool
+direct_irq(void)
+{
+	unsigned wake = 0;
+
+	q_lock();
+	if (!mq.running) {
+		q_unlock();
+		return false;
+	}
+	if (direct_recovering || direct_failed) {
+		wr(mali, JOB_INT_MASK, 0);
+	} else {
+		wake = direct_end();
+	}
+	q_unlock();
+	mali_wake(wake);
+	return true;
+}
+
+/* By a thread, no lock but mali_job_lock held: a job of the interrupt's side that failed, faulted or hangs is over. */
+static void
+direct_look(void)
+{
+	unsigned wake;
+	uint64_t ns;
+
+	q_lock();
+	if (!mq.running || direct_recovering) {
+		q_unlock();
+		return;
+	}
+	wake = direct_failed ? 0 : direct_end();        /* (an interrupt that never came) */
+	if (mq.running) {
+		const struct mali_job j = mq.job[mq.head];
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - j.began, &ns);
+		if (direct_failed || mmu_faulted() || ns > (uint64_t)DIRECT_HANG_MS * NSEC_PER_MSEC) {
+			uint32_t status;
+
+			direct_recovering = true;
+			wr(mali, JOB_INT_MASK, 0);
+			q_unlock();
+			lck_mtx_lock(&mali_lock);
+			status = mali_recover(j.chain, j.fragment ? 0 : 1);
+			lck_mtx_unlock(&mali_lock);
+			q_lock();
+			direct_recovering = direct_failed = false;
+			wake |= mali_ends(mach_absolute_time(), status) | MQ_PAUSER;
+			wake |= direct_start();
+		}
+	}
+	q_unlock();
+	mali_wake(wake);
+}
+
+static void
+job_lock(void)
+{
+	lck_mtx_lock(&mali_job_lock);
+	q_lock();
+	mq.paused = true;
+	while (mq.running) {
+		uint64_t nap;
+
+		clock_interval_to_deadline(DIRECT_LOOK_MS, NSEC_PER_MSEC, &nap);
+		if (q_sleep((event_t)&mq.running, nap) == THREAD_TIMED_OUT || direct_failed) {
+			q_unlock();
+			direct_look();          /* (the worker itself may be the one that waits here) */
+			q_lock();
+		}
+	}
+	q_unlock();
+}
+
+static void
+job_unlock(void)
+{
+	unsigned wake;
+
+	q_lock();
+	mq.paused = false;
+	wake = direct_start();
+	if (mq.count != 0 && !mq.running) {
+		wake |= MQ_WORKER;
+	}
+	q_unlock();
+	lck_mtx_unlock(&mali_job_lock);
+	mali_wake(wake);
+}
+
+static int
+sysctl_mali_direct SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int want = (int)mali_direct, error = sysctl_handle_int(oidp, &want, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (want < 0 || want > 1) {
+		return EINVAL;
+	}
+	job_lock();             /* no job of the interrupt's side runs while it changes */
+	mali_direct = (uint32_t)want;
+	job_unlock();
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mali_direct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sysctl_mali_direct, "I", "1: the job interrupt starts the next job; 0: the worker thread does");
+
+/* How busy the GPU is: every five seconds, its share of the time and by which slot. By the worker. */
+static void
+mali_say_busy(void)
+{
+	static uint64_t since;
+	const uint64_t now = mach_absolute_time();
+	uint64_t busy[2], jobs[2], ns, ie, iw, iq, il, polled, slept, interrupts;
+
+	if (since == 0) {
+		since = now;
+	}
+	absolutetime_to_nanoseconds(now - since, &ns);
+	if (ns < 5ull * NSEC_PER_SEC) {
+		return;
+	}
+	since = now;
+	q_lock();
+	for (int i = 0; i < 2; i++) {
+		absolutetime_to_nanoseconds(slot_busy[i], &busy[i]);
+		jobs[i] = slot_jobs[i];
+		slot_busy[i] = slot_jobs[i] = 0;
+	}
+	absolutetime_to_nanoseconds(idle_empty, &ie);
+	absolutetime_to_nanoseconds(idle_wake, &iw);
+	absolutetime_to_nanoseconds(idle_queued, &iq);
+	absolutetime_to_nanoseconds(irq_late, &il);
+	polled = ends_polling;
+	slept = ends_slept;
+	interrupts = irqs;
+	idle_empty = idle_wake = idle_queued = irq_late = ends_polling = ends_slept = irqs = 0;
+	q_unlock();
+	printf("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
+	    "fragment %llu jobs %llu ms (%llu us each)\n", (busy[0] + busy[1]) * 100 / ns,
+	    ns / NSEC_PER_SEC, jobs[0], busy[0] / 1000000, jobs[0] ? busy[0] / 1000 / jobs[0] : 0,
+	    jobs[1], busy[1] / 1000000, jobs[1] ? busy[1] / 1000 / jobs[1] : 0);
+	printf("mali: GPU idle: no job queued %llu ms, the worker waking %llu ms, between queued jobs "
+	    "%llu ms, from an interrupt to the worker %llu ms (counted busy); ends seen polling %llu, after "
+	    "sleeping %llu; interrupts %llu (mali_irq %u, mali_direct %u)\n",
+	    ie / 1000000, iw / 1000000, iq / 1000000, il / 1000000, polled, slept, interrupts, mali_irq, mali_direct);
+}
+
 static void
 mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
-		static bool kept;               /* the job before left the caches as they were, for this one */
-		uint64_t chain, seq;
-		uint32_t config = JS_CONFIG;
-		bool fragment;
+		struct mali_job job;
+		uint32_t config, status;
+		uint64_t now;
+		unsigned wake;
 
-		mali_reap();    /* B1L-0478 */
-		lck_mtx_lock(&mali_queue_lock);
-		while (mali_queue_count == 0 && urgent_state != URGENT_QUEUED) {
+		mali_reap(1);   /* B1L-0478 */
+		q_lock();
+		while ((mq.count == 0 || direct()) && urgent_state != URGENT_QUEUED) {
 			uint64_t deadline;
 
+			if (mq.running) {
+				/* the interrupt starts the jobs: watched for one that stands still, closed buffers given back by the lot */
+				clock_interval_to_deadline(DIRECT_LOOK_MS, NSEC_PER_MSEC, &deadline);
+				worker_watches = true;
+				(void)q_sleep((event_t)&mq.count, deadline);
+				worker_watches = false;
+				q_unlock();
+				direct_look();
+				mali_reap(32);
+				mali_say_busy();
+				q_lock();
+				continue;
+			}
 			if (__atomic_load_n(&mali_late_count, __ATOMIC_RELAXED) != 0) {
 				/* B1L-0478: closed buffers waiting, the GPU idle: given back now */
-				lck_mtx_unlock(&mali_queue_lock);
+				q_unlock();
 				uint32_t before = mali_late_count;
-				mali_reap();
-				lck_mtx_lock(&mali_queue_lock);
+				mali_reap(1);
+				q_lock();
 				if (mali_late_count != before) {
 					continue;
 				}
 			}
-
+			if (mq.running) {
+				continue;       /* (started while the lock was away) */
+			}
 			if (!gov_on || gov_level == 0) {
-				lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_count, THREAD_UNINT);
+				(void)q_sleep((event_t)&mq.count, 0);
 				continue;
 			}
 			clock_interval_to_deadline(GOV_IDLE_MS, NSEC_PER_MSEC, &deadline);
-			if (lck_mtx_sleep_deadline(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_count, THREAD_UNINT,
-			    deadline) == THREAD_TIMED_OUT && mali_queue_count == 0) {
-				lck_mtx_unlock(&mali_queue_lock);
+			if (q_sleep((event_t)&mq.count, deadline) == THREAD_TIMED_OUT && mq.count == 0) {
+				q_unlock();
 				gov_window(mach_absolute_time(), 0);    /* (idle: the clock may come down) */
-				lck_mtx_lock(&mali_queue_lock);
+				q_lock();
 			}
 		}
 		if (urgent_state == URGENT_QUEUED) {
 			urgent_state = URGENT_RUNNING;
-			kept = false;           /* (its own flush at the start cleans them) */
-			lck_mtx_unlock(&mali_queue_lock);
+			mq.kept = false;        /* (its own flush at the start cleans them) */
+			q_unlock();
 			mali_urgent_run();
 			continue;
 		}
-		chain = mali_queue[mali_queue_head].chain;
-		seq = mali_queue[mali_queue_head].seq;
-		uint64_t queued = mali_queue[mali_queue_head].queued, job_began = mach_absolute_time();
-		fragment = mali_queue[mali_queue_head].fragment;
-		if (kept) {
-			config &= ~JS_CONFIG_START;
+		if (mq.running) {
+			/* mali_direct just turned off: its last job first */
+			q_unlock();
+			job_lock();
+			job_unlock();
+			continue;
 		}
-		kept = mali_pair != 0 && !fragment && mali_queue_count > 1 && mali_queue[(mali_queue_head + 1) % MALI_QUEUE].paired;
-		if (kept) {
-			config &= ~JS_CONFIG_END;
+		mq.worker_has = true;
+		job = *mq_take(&mq, mali_pair != 0, mach_absolute_time());
+		config = mali_begins(&job);
+		q_unlock();
+
+		status = mali_run(job.chain, job.fragment, config);
+
+		now = mach_absolute_time();
+		if (mali_trace) {
+			uint64_t q, b, e;
+
+			absolutetime_to_nanoseconds(job.queued, &q);
+			absolutetime_to_nanoseconds(job.began, &b);
+			absolutetime_to_nanoseconds(now, &e);
+			printf("tl: j %llu %c q %llu b %llu e %llu\n", job.seq, job.fragment ? 'f' : 'v', q / 1000, b / 1000, e / 1000);
 		}
-		lck_mtx_unlock(&mali_queue_lock);
-		if (prev_ended != 0) {
-			if (queued > prev_ended) {
-				idle_empty += queued - prev_ended;
-				idle_wake += job_began - queued;
-			} else {
-				idle_queued += job_began - prev_ended;
-			}
-		}
-
-		{
-			/* how busy the GPU is: every five seconds, its share of the time and by which slot */
-			static uint64_t busy[2], since, jobs[2];
-			uint64_t began = mach_absolute_time(), now, ns;
-
-			mali_diag_fault_seq = seq;   /* B1L-0126: the job running, named if it faults */
-			__atomic_store_n(&s10_gpu_began, began, __ATOMIC_RELAXED);
-			uint32_t b2l_status = mali_run(chain, fragment, config);
-			if (b2l_status != 0) {
-				kept = false;   /* (the GPU was reset: nothing is left in its caches) */
-				gMaliFailed++;
-				uint32_t k = b2l_failures.count % 32;   /* B1L-0093 */
-				b2l_failures.e[k].seq = seq;
-				b2l_failures.e[k].chain = chain;
-				b2l_failures.e[k].status = b2l_status;
-				b2l_failures.e[k].fragment = fragment;
-				b2l_failures.count++;
-			}
-			now = mach_absolute_time();
-			if (mali_trace) {
-				uint64_t q, b, e;
-
-				absolutetime_to_nanoseconds(queued, &q);
-				absolutetime_to_nanoseconds(began, &b);
-				absolutetime_to_nanoseconds(now, &e);
-				printf("tl: j %llu %c q %llu b %llu e %llu\n", seq, fragment ? 'f' : 'v', q / 1000, b / 1000, e / 1000);
-			}
-			absolutetime_to_nanoseconds(now - began, &ns);
-			busy[fragment] += ns;
-			jobs[fragment]++;
-			if (since == 0) {
-				since = now;
-			} else {
-				absolutetime_to_nanoseconds(now - since, &ns);
-				if (ns >= 5ull * NSEC_PER_SEC) {
-					uint64_t ie, iw, iq, il;
-
-					absolutetime_to_nanoseconds(idle_empty, &ie);
-					absolutetime_to_nanoseconds(idle_wake, &iw);
-					absolutetime_to_nanoseconds(idle_queued, &iq);
-					absolutetime_to_nanoseconds(irq_late, &il);
-					printf("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
-					    "fragment %llu jobs %llu ms (%llu us each)\n", (busy[0] + busy[1]) * 100 / ns,
-					    ns / NSEC_PER_SEC, jobs[0], busy[0] / 1000000, jobs[0] ? busy[0] / 1000 / jobs[0] : 0,
-					    jobs[1], busy[1] / 1000000, jobs[1] ? busy[1] / 1000 / jobs[1] : 0);
-					printf("mali: GPU idle: no job queued %llu ms, the worker waking %llu ms, between queued jobs "
-					    "%llu ms, from an interrupt to the worker %llu ms (counted busy); ends seen polling %llu, after "
-					    "sleeping %llu; interrupts %llu (mali_irq %u)\n",
-					    ie / 1000000, iw / 1000000, iq / 1000000, il / 1000000, ends_polling, ends_slept, irqs, mali_irq);
-					busy[0] = busy[1] = jobs[0] = jobs[1] = 0;
-					idle_empty = idle_wake = idle_queued = irq_late = ends_polling = ends_slept = irqs = 0;
-					since = now;
-				}
-			}
-		}
-
-		uint64_t ended = mach_absolute_time();
-
-		prev_ended = ended;
-
-		lck_mtx_lock(&mali_queue_lock);
-		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
-		mali_queue_count--;
-		mali_done_seq = seq;
-		mali_ran[seq % 256].seq = seq;
-		mali_ran[seq % 256].queued = queued;
-		mali_ran[seq % 256].began = job_began;
-		mali_ran[seq % 256].ended = ended;
-		sec_jobs++;
-		sec_busy += ended - job_began;
-		sec_queued += job_began - queued;
-		lck_mtx_unlock(&mali_queue_lock);
-		wakeup((caddr_t)&mali_done_seq);
-		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
-		__atomic_add_fetch(&s10_gpu_busy, ended - job_began, __ATOMIC_RELAXED);   /* (s10_gov) */
-		__atomic_store_n(&s10_gpu_began, 0, __ATOMIC_RELAXED);
-		gov_window(ended, ended - job_began);
+		q_lock();
+		wake = mali_ends(now, status);
+		wake |= direct_start();
+		q_unlock();
+		mali_wake(wake);
+		gov_window(now, now - job.began);
+		mali_say_busy();
 	}
 }
 
-/* with mali_queue_lock held */
 static void
 mali_worker_start(void)
 {
 	thread_t thread;
 
-	if (!mali_worker_started && kernel_thread_start(mali_worker, NULL, &thread) == KERN_SUCCESS) {
+	if (__atomic_load_n(&mali_worker_started, __ATOMIC_RELAXED) || __atomic_exchange_n(&mali_worker_started, true, __ATOMIC_RELAXED)) {
+		return;
+	}
+	if (kernel_thread_start(mali_worker, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "the Mali's jobs");
 		thread_deallocate(thread);
-		mali_worker_started = true;
+	} else {
+		mali_worker_started = false;    /* (the next job tries again) */
 	}
 }
 
@@ -2543,9 +2843,9 @@ hakios_mali_urgent_busy(void)
 {
 	bool busy;
 
-	lck_mtx_lock(&mali_queue_lock);
+	q_lock();
 	busy = urgent_state == URGENT_QUEUED || urgent_state == URGENT_RUNNING;
-	lck_mtx_unlock(&mali_queue_lock);
+	q_unlock();
 	return busy;
 }
 
@@ -2558,18 +2858,19 @@ hakios_mali_urgent(uint64_t chain, uint64_t timeout_ns, uint64_t *took_ns)
 {
 	uint64_t deadline;
 	int result;
+	unsigned wake = 0;
 
 	nanoseconds_to_absolutetime(timeout_ns, &deadline);
 	deadline += mach_absolute_time();
-	lck_mtx_lock(&mali_queue_lock);
 	mali_worker_start();
+	q_lock();
 	urgent_chain = chain;
 	urgent_state = URGENT_QUEUED;
-	lck_mtx_unlock(&mali_queue_lock);
-	wakeup((caddr_t)&mali_queue_count);
-	lck_mtx_lock(&mali_queue_lock);
+	q_unlock();
+	wakeup((caddr_t)&mq.count);
+	q_lock();
 	while (urgent_state != URGENT_DONE && mach_absolute_time() < deadline) {
-		lck_mtx_sleep_deadline(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&urgent_state, THREAD_UNINT, deadline);
+		(void)q_sleep((event_t)&urgent_state, deadline);
 	}
 	if (urgent_state == URGENT_DONE) {
 		result = urgent_status == 0 ? 0 : 2;
@@ -2578,9 +2879,11 @@ hakios_mali_urgent(uint64_t chain, uint64_t timeout_ns, uint64_t *took_ns)
 		result = 1;
 		if (urgent_state == URGENT_QUEUED) {
 			urgent_state = URGENT_NONE;
+			wake = direct_start();
 		}
 	}
-	lck_mtx_unlock(&mali_queue_lock);
+	q_unlock();
+	mali_wake(wake);
 	return result;
 }
 
@@ -2591,11 +2894,12 @@ hakios_mali_urgent(uint64_t chain, uint64_t timeout_ns, uint64_t *took_ns)
 void
 hakios_mali_room(uint32_t count)
 {
-	lck_mtx_lock(&mali_queue_lock);
-	while (mali_queue_count + count + 32 > MALI_QUEUE) {
-		lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_head, THREAD_UNINT);
+	q_lock();
+	while (mq.count + count + 32 > MALI_QUEUE) {
+		mq.room_wanted = true;
+		(void)q_sleep((event_t)&mq.head, 0);
 	}
-	lck_mtx_unlock(&mali_queue_lock);
+	q_unlock();
 }
 
 /* A job chain into the queue: its number. PAIRED: a fragment chain, the vertex chain of whose pass went in just before. */
@@ -2603,24 +2907,19 @@ uint64_t
 hakios_mali_enqueue(uint64_t chain, bool fragment, bool paired)
 {
 	uint64_t seq;
+	unsigned wake;
 
-	lck_mtx_lock(&mali_queue_lock);
 	mali_worker_start();
-	while (mali_queue_count == MALI_QUEUE) {
-		lck_mtx_sleep(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_queue_head, THREAD_UNINT);
+	q_lock();
+	while (mq.count == MALI_QUEUE) {
+		mq.room_wanted = true;
+		(void)q_sleep((event_t)&mq.head, 0);
 	}
-	seq = ++mali_queued_seq;
+	seq = mq_put(&mq, chain, fragment, paired, mach_absolute_time());
 	mali_diag_queued = seq;   /* B1L-0126 */
-	unsigned at = (mali_queue_head + mali_queue_count) % MALI_QUEUE;
-
-	mali_queue[at].chain = chain;
-	mali_queue[at].fragment = fragment;
-	mali_queue[at].paired = paired;
-	mali_queue[at].seq = seq;
-	mali_queue[at].queued = mach_absolute_time();
-	mali_queue_count++;
-	lck_mtx_unlock(&mali_queue_lock);
-	wakeup((caddr_t)&mali_queue_count);
+	wake = direct() ? direct_start() : MQ_WORKER;
+	q_unlock();
+	mali_wake(wake);
 	return seq;
 }
 
@@ -2648,14 +2947,14 @@ mali_slow_wait(uint64_t seq, uint64_t start, bool done, unsigned timeouts)
 	unsigned cluster;
 
 	hakios_thread_ready(&ready, &pri, &base, &cluster);
-	lck_mtx_lock(&mali_queue_lock);
-	last = mali_done_seq;
+	q_lock();
+	last = mq.done_seq;
 	if (mali_ran[seq % 256].seq == seq) {
 		queued = mali_ran[seq % 256].queued;
 		began = mali_ran[seq % 256].began;
 		ended = mali_ran[seq % 256].ended;
 	}
-	lck_mtx_unlock(&mali_queue_lock);
+	q_unlock();
 	printf("mali: slow wait: job %llu %s, %lld ms: queued %lld, began %lld, ended %lld%s, waiter ready %lld; %u naps ran "
 	    "out; priority %d (base %d), cluster %u; last job done %llu, G3D %u kHz\n", seq, done ? "done" : "NOT done",
 	    ms_since(start, now), ms_since(start, queued), ms_since(start, began), ms_since(start, ended),
@@ -2675,15 +2974,15 @@ hakios_mali_wait(uint64_t seq, uint64_t timeout_ns)
 	}
 	nanoseconds_to_absolutetime(timeout_ns, &deadline);
 	deadline += start;
-	lck_mtx_lock(&mali_queue_lock);
-	while (mali_done_seq < seq && timeout_ns != 0 && mach_absolute_time() < deadline) {
+	q_lock();
+	while (mq.done_seq < seq && timeout_ns != 0 && mach_absolute_time() < deadline) {
 		/* (looked at again every 100 ms: a wakeup that never came costs that, not the whole timeout) */
 		clock_interval_to_deadline(100, NSEC_PER_MSEC, &nap);
-		timeouts += lck_mtx_sleep_deadline(&mali_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_done_seq, THREAD_UNINT,
-		    MIN(nap, deadline)) == THREAD_TIMED_OUT;
+		mq.wanted = MIN(mq.wanted, seq);
+		timeouts += q_sleep((event_t)&mq.done_seq, MIN(nap, deadline)) == THREAD_TIMED_OUT;
 	}
-	done = mali_done_seq >= seq;
-	lck_mtx_unlock(&mali_queue_lock);
+	done = mq.done_seq >= seq;
+	q_unlock();
 	if (timeout_ns != 0 && ms_since(start, mach_absolute_time()) >= 1000) {
 		mali_slow_wait(seq, start, done, timeouts);
 	}
@@ -2711,14 +3010,14 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (job_page != 0) {
 		/* (after step 9 programs may be at the GPU already: under the locks, as any change of the tables) */
-		lck_mtx_lock(&mali_job_lock);
+		job_lock();
 		lck_mtx_lock(&mali_lock);
 		if (pt_top != NULL) {
 			unmap_pages(FIRST_JOB_GPU, PAGE_SIZE);  /* nothing of the GPU's to point at the page once it is freed */
 			as0_update(pt_transtab, pt_transcfg());
 		}
 		lck_mtx_unlock(&mali_lock);
-		lck_mtx_unlock(&mali_job_lock);
+		job_unlock();
 		kmem_free(kernel_map, job_page, PAGE_SIZE);
 		job_page = 0;
 	}
@@ -3339,6 +3638,7 @@ hakios_mali_init(void)
 	(void)PE_parse_boot_argn("mali_fastmap", &mali_fastmap, sizeof(mali_fastmap));
 	(void)PE_parse_boot_argn("mali_trace", &mali_trace, sizeof(mali_trace));
 	(void)PE_parse_boot_argn("mali_pair", &mali_pair, sizeof(mali_pair));
+	(void)PE_parse_boot_argn("mali_direct", &mali_direct, sizeof(mali_direct));
 	(void)PE_parse_boot_argn("mali_pll", &mali_pll, sizeof(mali_pll));
 	(void)PE_parse_boot_argn("mali_mhz", &mali_mhz, sizeof(mali_mhz));
 	(void)PE_parse_boot_argn("mali_acpm", &mali_acpm, sizeof(mali_acpm));

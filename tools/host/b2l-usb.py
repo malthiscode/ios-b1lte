@@ -39,11 +39,27 @@ been plugged in again. Everything below is a console line to the kernel; the ans
     reboot [--ready]              restart iOS (B1L-0380); --ready: then wait and unlock
     reboot recovery               restart into TWRP, then wait for it in adb (to flash; back: adb reboot system)
 """
-import glob, os, plistlib, re, select, struct, subprocess, sys, termios, time, zipfile, zlib
+import errno, fcntl, glob, os, plistlib, re, select, struct, subprocess, sys, termios, time, zipfile, zlib
 
 LIVE = os.path.expanduser('~/Developer/s10-port/beyond2lte-ios/out/logs/usb-live.txt')
 SCREEN_W, SCREEN_H = 1440, 3040
 ADB = os.environ.get('ADB', 'adb')
+
+
+def open_alone(path, seconds=60):
+    """the port, and nobody else on it: a second reader takes bytes out of an answer (a picture lost 1020)"""
+    end = time.time() + seconds
+    while True:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+            return fd
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                raise
+            if time.time() > end:
+                sys.exit(f'{path}: another program has had the port for {seconds} s')
+            time.sleep(0.2)
 
 
 class Port:
@@ -51,7 +67,7 @@ class Port:
         ports = sorted(glob.glob('/dev/cu.usbmodem*'))
         if not ports:
             sys.exit('no /dev/cu.usbmodem*: the phone is not seen (plug the cable in again once iOS is up)')
-        self.fd = os.open(ports[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        self.fd = open_alone(ports[0])
         t = termios.tcgetattr(self.fd)
         t[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
         t[1] &= ~termios.OPOST
@@ -127,6 +143,8 @@ class Port:
                     if time.time() - shown > 2:
                         shown = time.time()
                         print(f'  {len(self.buf) * 100 // (n + 4)} % ({len(self.buf)} of {n} bytes)', file=sys.stderr)
+                if self.buf[n:n + 4] != b'END\n':
+                    sys.exit(f'bytes were lost on the way: no END after the {n} announced')
                 data, self.buf = self.buf[:n], self.buf[n + 4:]
                 return line, data
             if b'\n' in self.buf:

@@ -1406,6 +1406,7 @@ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
 static int mali_wait_event;
 static uint32_t mali_irq;               /* B1L-0385: kern.hakios.mali_irq, below */
 static uint64_t ends_polling, ends_slept, irqs;   /* B1L-0385: for the `mali: GPU busy` line */
+static uint64_t irq_at, irq_late;       /* a job's interrupt, and the time from it to the worker's run: in "busy" too */
 extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
 extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
 static uint32_t mali_nap_us = 50;       /* boot-arg mali_nap_us (10 to 1000) */
@@ -1436,6 +1437,9 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 		uint32_t ends = rd(mali, at) & mask;
 
 		if (ends == want) {
+			const uint64_t at_irq = __atomic_exchange_n(&irq_at, 0, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+
+			irq_late += at_irq != 0 && now > at_irq ? now - at_irq : 0;
 			ends_slept++;
 			return true;
 		}
@@ -1495,6 +1499,7 @@ b2l_mali_job_irq(void)
 		wr(mali, JOB_INT_MASK, 0);      /* the line stays up until the job's bits are cleared: masked until the next job */
 	}
 	irqs++;
+	__atomic_store_n(&irq_at, mach_absolute_time(), __ATOMIC_RELEASE);
 	wakeup((caddr_t)&mali_wait_event);
 }
 
@@ -2446,20 +2451,22 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 			} else {
 				absolutetime_to_nanoseconds(now - since, &ns);
 				if (ns >= 5ull * NSEC_PER_SEC) {
-					uint64_t ie, iw, iq;
+					uint64_t ie, iw, iq, il;
 
 					absolutetime_to_nanoseconds(idle_empty, &ie);
 					absolutetime_to_nanoseconds(idle_wake, &iw);
 					absolutetime_to_nanoseconds(idle_queued, &iq);
+					absolutetime_to_nanoseconds(irq_late, &il);
 					printf("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
 					    "fragment %llu jobs %llu ms (%llu us each)\n", (busy[0] + busy[1]) * 100 / ns,
 					    ns / NSEC_PER_SEC, jobs[0], busy[0] / 1000000, jobs[0] ? busy[0] / 1000 / jobs[0] : 0,
 					    jobs[1], busy[1] / 1000000, jobs[1] ? busy[1] / 1000 / jobs[1] : 0);
 					printf("mali: GPU idle: no job queued %llu ms, the worker waking %llu ms, between queued jobs "
-					    "%llu ms; ends seen polling %llu, after sleeping %llu; interrupts %llu (mali_irq %u)\n",
-					    ie / 1000000, iw / 1000000, iq / 1000000, ends_polling, ends_slept, irqs, mali_irq);
+					    "%llu ms, from an interrupt to the worker %llu ms (counted busy); ends seen polling %llu, after "
+					    "sleeping %llu; interrupts %llu (mali_irq %u)\n",
+					    ie / 1000000, iw / 1000000, iq / 1000000, il / 1000000, ends_polling, ends_slept, irqs, mali_irq);
 					busy[0] = busy[1] = jobs[0] = jobs[1] = 0;
-					idle_empty = idle_wake = idle_queued = ends_polling = ends_slept = irqs = 0;
+					idle_empty = idle_wake = idle_queued = irq_late = ends_polling = ends_slept = irqs = 0;
 					since = now;
 				}
 			}

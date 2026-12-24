@@ -3020,7 +3020,36 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);    /* osfmk/arm64/mach
 #define S10_GOV_MS      30u
 #define S10_GOV_UP      70u
 #define S10_GOV_DOWN    30u
-#define S10_GOV_GPU_HOLD 10u    /* the GPU: 300 ms in a row below it before a slower level, or it changes 14 times a second between frames */
+#define S10_GOV_GPU_HOLD 300u   /* the GPU: 300 ms in a row below it before a slower level, or it changes 14 times a second between frames */
+
+/*
+ * s10_gov=2: the processors' groups at the slowest level that holds their work, as board/cpufreq.c's gov_look() does on
+ * the Snapdragons. The rule above leaves a group at its top anywhere between 30 and 70 % busy, where 45 % of 2080 MHz is
+ * the work of 936. Every S10_GOV2_MS: what the busiest core did at the speed it had, and a quarter to spare; faster at
+ * once, to the top from S10_GOV2_UP; slower only after S10_GOV2_DOWN_MS that all wanted it (Samsung's schedutil keeps
+ * the A75s and the M4s up for 80 ms, its device tree's expired_time), to the most any of them wanted. The GPU's rule is
+ * the one above.
+ */
+#define S10_GOV2_MS     10u
+#define S10_GOV2_UP     90u
+#define S10_GOV2_ROOM   125u
+#define S10_GOV2_DOWN_MS 80u
+
+/* the slowest of N levels (0 the fastest), not above CAP, for a core BUSY % of the time at level LV */
+static uint32_t
+s10_gov2_level(const uint32_t *rate, uint32_t n, uint32_t cap, uint32_t lv, uint32_t busy)
+{
+	const uint64_t need = (uint64_t)rate[lv] * busy * S10_GOV2_ROOM / 10000;
+	uint32_t want = n - 1;
+
+	if (busy >= S10_GOV2_UP) {
+		return cap;
+	}
+	while (want > cap && rate[want] < need) {
+		want--;
+	}
+	return want;
+}
 
 /*
  * The groups (bit 0 A55, 1 A75, 2 M4, 3 G3D) kept at the fastest level the throttle allows while the interface moves
@@ -3042,6 +3071,7 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 	};
 	static uint32_t rate[4][S10_ACPM_MAX_LV];
 	uint32_t n[4], base[4], floor[4], cap[4], lv[4], changes[4] = { 0 }, load[4] = { 0 }, gpu_quiet = 0, gov = 1;
+	uint32_t down_looks[4] = { 0 }, down_to[4] = { 0 };     /* s10_gov=2: looks in a row for less, the fastest wanted */
 	int32_t prev[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN }, mc[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN };
 	int hi = 83, lo = 80, crit = 95;
 	uint64_t idle_before[16] = { 0 }, then = mach_absolute_time(), gpu_before = 0;
@@ -3074,10 +3104,11 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 		    "critical %d C; s10_gov=%u)\n", name[c], n[c], n[c] ? rate[c][base[c]] : 0, n[c] ? rate[c][floor[c]] : 0,
 		    n[c] ? rate[c][n[c] - 1] : 0, hi, lo, crit, gov);
 	}
+	const uint32_t look_ms = gov == 2 ? S10_GOV2_MS : S10_GOV_MS;
 	for (unsigned tick = 0;; tick++) {
-		const unsigned per_second = 1000 / S10_GOV_MS;
+		const unsigned per_second = 1000 / look_ms;
 
-		delay(S10_GOV_MS * 1000);
+		delay(look_ms * 1000);
 		/* the load of each group's busiest core, and of the GPU */
 		uint64_t now = mach_absolute_time(), span = now - then, gpu = __atomic_load_n(&s10_gpu_busy, __ATOMIC_RELAXED);
 		const uint64_t began = __atomic_load_n(&s10_gpu_began, __ATOMIC_RELAXED);
@@ -3144,9 +3175,18 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 			if (c == 3) {
 				gpu_quiet = load[c] < S10_GOV_DOWN ? gpu_quiet + 1 : 0;
 			}
-			if (!gov || !seen[c] || busy[c] >= S10_GOV_UP || (held & (1u << c)) != 0) {
+			if (gov == 2 && c != 3 && seen[c] && (held & (1u << c)) == 0) {
+				const uint32_t level = s10_gov2_level(rate[c], n[c], cap[c], lv[c], busy[c]);
+
+				down_to[c] = down_looks[c] == 0 || level < down_to[c] ? level : down_to[c];
+				down_looks[c] = level > lv[c] ? down_looks[c] + 1 : 0;
+				if (level < lv[c] || down_looks[c] >= S10_GOV2_DOWN_MS / S10_GOV2_MS) {
+					want = level < lv[c] ? level : down_to[c];
+					down_looks[c] = 0;
+				}
+			} else if (!gov || !seen[c] || busy[c] >= S10_GOV_UP || (held & (1u << c)) != 0) {
 				want = cap[c];
-			} else if (load[c] < S10_GOV_DOWN && lv[c] + 1 < n[c] && (c != 3 || gpu_quiet >= S10_GOV_GPU_HOLD)) {
+			} else if (load[c] < S10_GOV_DOWN && lv[c] + 1 < n[c] && (c != 3 || gpu_quiet >= S10_GOV_GPU_HOLD / look_ms)) {
 				want = lv[c] + 1;
 			}
 			if (want < cap[c]) {

@@ -50,6 +50,7 @@ With `s10_dvfs` on, a thread also throttles on the TMU and follows the load (`s1
 |---|---|
 | `s10_thr_hi=` `s10_thr_lo=` `s10_thr_crit=` | degrees C: one level down from 83 (unless already cooling), back up at 80, the floor at 95 |
 | `s10_gov=0` | no load governor: each group stays at its thermal cap |
+| `s10_gov=2` | the processors' groups at the slowest level that holds their work (looked at every 10 ms, slower after 80 ms) |
 
 The governor looks every 30 ms. A group whose busiest core is 70 % busy or more goes to its cap at once; under 30 % it
 goes one level slower. The GPU follows its share of time in jobs. Log: `s10_thermal: ... at most N kHz` at each cap

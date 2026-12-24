@@ -346,8 +346,13 @@ prof_find(void)
 	lck_mtx_lock(&tasks_threads_lock);
 	queue_iterate(&tasks, task, task_t, tasks) {
 		void *p = get_bsdtask_info(task);
+		char pid[12] = "";
 
-		if (p != NULL && strncmp(proc_name_address(p), prof_name, 16) == 0) {
+		/* (by number too: several processes can have one name, and the first be asleep) */
+		if (p != NULL) {
+			snprintf(pid, sizeof(pid), "%d", proc_pid(p));
+		}
+		if (p != NULL && (strncmp(proc_name_address(p), prof_name, 16) == 0 || strcmp(pid, prof_name) == 0)) {
 			task_reference(task);
 			found = task;
 			task_lock(task);
@@ -513,7 +518,7 @@ hakios_prof_start(void)
 	}
 }
 
-/* The USB console's "prof NAME": one report of NAME (kernel_task as well), hakios_prof_secs after it is found. */
+/* The USB console's "prof NAME" or "prof PID": one report of it (kernel_task as well), hakios_prof_secs after it is found. */
 void hakios_prof_run(const char *name);
 
 void

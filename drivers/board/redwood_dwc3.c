@@ -2624,7 +2624,7 @@ console(char *line)
 		    "log (the kernel's log again from its start), shot [N] (the panel's picture, binary: tools/usb-shot.py), "
 		    "camshot [N] [tp] (the S9's front camera, cam_s9=6: tools/usb-shot.py --cam), "
 		    "irshot [N] (the S9's iris camera, iris_s9=5: tools/usb-shot.py --iris), "
-		    "ufs (the storage's ufs=3 summary), prof NAME (where a process, or kernel_task, spends its time, 10 s: \"dprof:\" lines), "
+		    "ufs (the storage's ufs=3 summary), prof NAME|PID (where a process, or kernel_task, spends its time, 10 s: \"dprof:\" lines), "
 		    "abox [tone [S] | rec [S] | r BLOCK OFF [N] | w BLOCK OFF VALUE | set NAME VALUE] (the S9's speaker path, abox=N; "
 		    "rec: S seconds of the codec's microphone, sent as a camshot's bytes), "
 		    "codec [power | r REG [N] | w REG VALUE] (the S9's audio codec, cs47l93=N), "

@@ -1115,6 +1115,8 @@ mo_texture_zero_levels(NmbTexture *o, unsigned first, unsigned count)
          mm_image_level(o->image, l, &w, &h, &offset, &pitch);
          uint32_t bw, bh;
          mo_block(mo_texture_format(o), &bw, &bh);
+         if (mm_image_is_tiled(o->image))
+            bh = 16; /* its pitch is a row of tiles */
          const uint64_t len = (uint64_t)pitch * ((h + bh - 1) / bh);
          if (offset < o->bo.size) {
             const uint64_t n = len < o->bo.size - offset ? len : o->bo.size - offset;
@@ -2155,6 +2157,28 @@ mo_texture_desc_ok(const struct NmbTextureDescriptor *t, bool own_memory)
    return true;
 }
 
+static bool mo_has_depth(uint64_t format);
+static bool mo_has_stencil(uint64_t format);
+
+/* MTLStorageModePrivate: no processor reads or writes it in place, so it takes the GPU's own layout (CoreAnimation's
+ * glass captures and blurs are such targets). One written by a kernel stays linear, as does what a side of under 16
+ * pixels would only pad, and every kind but a 2D texture of one plain colour format. */
+static bool
+mo_texture_tiled(const struct NmbTextureDescriptor *t)
+{
+   static int off = -1; /* MM_NO_TILED=1 (an mtl2-env line): all linear, to compare the two in one image */
+   int no = __atomic_load_n(&off, __ATOMIC_RELAXED);
+   if (no < 0) {
+      const char *e = getenv("MM_NO_TILED");
+      no = e && e[0] && e[0] != '0';
+      __atomic_store_n(&off, no, __ATOMIC_RELAXED);
+   }
+   uint32_t bw, bh;
+   return !no && ((t->options >> 4) & 0xf) == 2 && t->type == 2 && t->samples <= 1 && t->width >= 16 && t->height >= 16 &&
+          !(t->usage & 2 /* MTLTextureUsageShaderWrite */) && t->usage && !mo_has_depth(t->format) &&
+          !mo_has_stencil(t->format) && mo_block(t->format, &bw, &bh) && bw == 1 && bh == 1;
+}
+
 static NmbTexture *
 mo_texture_make(NmbDevice *d, const struct NmbTextureDescriptor *desc, NmbBuffer *on, uint64_t base,
                  uint64_t row_pitch, struct mm_bo *owned)
@@ -2165,6 +2189,7 @@ mo_texture_make(NmbDevice *d, const struct NmbTextureDescriptor *desc, NmbBuffer
       return NULL;
    }
    const unsigned levels = desc->levels > 1 ? (unsigned)desc->levels : 1;
+   const bool tiled = !on && base && mo_texture_tiled(desc);
    /* levels: Mesa's layout of them (row pitch 0); one level: the row pitch the frontend and the buffer were given */
    t->image = desc->type == 7 /* MTLTextureType3D */
                  ? mm_image_new_3d(d->dev, desc->format, (uint32_t)desc->width, (uint32_t)desc->height,
@@ -2175,6 +2200,7 @@ mo_texture_make(NmbDevice *d, const struct NmbTextureDescriptor *desc, NmbBuffer
               : mo_layered(desc->type)
                  ? mm_image_new_layers(d->dev, desc->format, desc->type != 3, (uint32_t)desc->width,
                                        (uint32_t)desc->height, (unsigned)mo_slices(desc), levels, base)
+              : tiled ? mm_image_new_tiled(d->dev, desc->format, (uint32_t)desc->width, (uint32_t)desc->height, levels, base)
                  : mm_image_new_dim(d->dev, desc->format, desc->type == 0 /* MTLTextureType1D */, desc->width,
                                     desc->height, levels, base, levels > 1 ? 0 : row_pitch);
    if (!t->image) {
@@ -2189,7 +2215,7 @@ mo_texture_make(NmbDevice *d, const struct NmbTextureDescriptor *desc, NmbBuffer
    t->desc = *desc;
    t->desc.samples = desc->type == 4 ? desc->samples : 1;
    t->desc.array_length = mo_layered(desc->type) && desc->array_length > 1 ? desc->array_length : 1;
-   if (mo_layered(desc->type)) { /* Mesa's rows */
+   if (mo_layered(desc->type) || tiled) { /* Mesa's rows (tiled: of tiles) */
       uint32_t pitch;
       mm_image_level(t->image, 0, NULL, NULL, NULL, &pitch);
       t->row_pitch = pitch;
@@ -2218,6 +2244,9 @@ mo_texture_bytes(NmbDevice *d, const struct NmbTextureDescriptor *desc)
    if (mo_layered(desc->type))
       return mm_image_size_layers(desc->format, (uint32_t)desc->width, (uint32_t)desc->height,
                                   (unsigned)mo_slices(desc), desc->levels > 1 ? (unsigned)desc->levels : 1);
+   if (mo_texture_tiled(desc))
+      return mm_image_size_tiled(desc->format, (uint32_t)desc->width, (uint32_t)desc->height,
+                                 desc->levels > 1 ? (unsigned)desc->levels : 1);
    if (desc->levels > 1)
       return mm_image_size(desc->format, (uint32_t)desc->width, (uint32_t)desc->height, (unsigned)desc->levels);
    return pitch * ((desc->height + bh - 1) / bh); /* rows of blocks */
@@ -3699,6 +3728,12 @@ mmd_texture_replace(NmbTexture *t, const uint64_t region[6], uint64_t level, uin
       else
          mo_texture_fresh(t, (unsigned)level, 1);
    }
+   if (mm_image_is_tiled(t->image)) {
+      mm_image_tiled_store(t->image, dst, (unsigned)level, (uint32_t)region[0], (uint32_t)region[1],
+                           (uint32_t)region[3], (uint32_t)region[4], bytes, (uint32_t)bytes_per_row);
+      mm_write_barrier();
+      return true;
+   }
    dst += offset;
    uint32_t bw, bh;
    const uint64_t bb = mo_block(t->desc.format, &bw, &bh), depth = region[5] ? region[5] : 1;
@@ -3747,6 +3782,11 @@ mmd_texture_get_bytes(const NmbTexture *t, void *bytes, uint64_t bytes_per_row, 
    if (!src) {
       MMD_REFUSE("mali-metal: getBytes: on a memoryless texture");
       return false;
+   }
+   if (mm_image_is_tiled(t->image)) {
+      mm_image_tiled_load(t->image, src, (unsigned)level, (uint32_t)region[0], (uint32_t)region[1],
+                          (uint32_t)region[3], (uint32_t)region[4], bytes, (uint32_t)bytes_per_row);
+      return true;
    }
    src += offset;
    uint32_t bw, bh;
@@ -7471,16 +7511,13 @@ mo_srgb_encode(float l)
 
 /* Level l + 1 from level l: the mean of each 2x2 block (a 1-texel edge, where a size is odd or 1, is clamped). */
 static void
-mo_mipmap_level(uint8_t *base, const NmbTexture *t, unsigned level, unsigned channels, bool srgb)
+mo_mipmap_level(const uint8_t *src, uint32_t sw, uint32_t sh, uint32_t sp, uint8_t *dst, uint32_t dw, uint32_t dh,
+                uint32_t dp, unsigned channels, bool srgb)
 {
-   uint32_t sw, sh, dw, dh, sp, dp;
-   uint64_t so, dof;
-   mo_texture_level(t, level, &sw, &sh, &so, &sp);
-   mo_texture_level(t, level + 1, &dw, &dh, &dof, &dp);
    for (uint32_t y = 0; y < dh; y++) {
       const uint32_t y0 = y * 2 < sh ? y * 2 : sh - 1, y1 = y * 2 + 1 < sh ? y * 2 + 1 : y0;
-      const uint8_t *r0 = base + so + (uint64_t)y0 * sp, *r1 = base + so + (uint64_t)y1 * sp;
-      uint8_t *d = base + dof + (uint64_t)y * dp;
+      const uint8_t *r0 = src + (uint64_t)y0 * sp, *r1 = src + (uint64_t)y1 * sp;
+      uint8_t *d = dst + (uint64_t)y * dp;
       for (uint32_t x = 0; x < dw; x++) {
          const uint32_t x0 = x * 2 < sw ? x * 2 : sw - 1, x1 = x * 2 + 1 < sw ? x * 2 + 1 : x0;
          for (unsigned c = 0; c < channels; c++) {
@@ -7519,6 +7556,50 @@ mo_texture_bo(const NmbTexture *t)
    return t->on ? &t->on->bo : &t->bo;
 }
 
+/* A copy with a tiled texture on a side, through rows of its own (2D: one slice). False: no memory for them. */
+static bool
+mo_blit_tiled_copy(const struct mmd_blit_op *op)
+{
+   uint32_t bw, bh, w, h, pitch;
+   uint64_t offset;
+   const uint64_t bpp = mo_block(mo_texture_format(op->st ? op->st : op->dt), &bw, &bh), row = op->w * bpp;
+   uint8_t *rows = malloc(row * op->h + 1);
+   if (!rows)
+      return false;
+   if (op->st && mm_image_is_tiled(op->st->image)) {
+      mm_image_tiled_load(op->st->image, mo_texture_cpu(op->st), (unsigned)op->sl, (uint32_t)op->sx, (uint32_t)op->sy,
+                          (uint32_t)op->w, (uint32_t)op->h, rows, (uint32_t)row);
+   } else {
+      const uint8_t *src = op->st ? mo_texture_cpu(op->st) : mo_buffer_cpu(op->sb) + op->so;
+      uint64_t from = op->bpr, zs = 0;
+      if (op->st) {
+         mo_texture_level(op->st, op->sl, &w, &h, &offset, &pitch);
+         mm_image_level_3d(op->st->image, (unsigned)op->sl, &h, &zs);
+         src += offset + op->sz * zs + op->sy * pitch + op->sx * bpp;
+         from = pitch;
+      }
+      for (uint64_t r = 0; r < op->h; r++)
+         memcpy(rows + r * row, src + r * from, row);
+   }
+   if (op->dt && mm_image_is_tiled(op->dt->image)) {
+      mm_image_tiled_store(op->dt->image, mo_texture_cpu(op->dt), (unsigned)op->dl, (uint32_t)op->dx, (uint32_t)op->dy,
+                           (uint32_t)op->w, (uint32_t)op->h, rows, (uint32_t)row);
+   } else {
+      uint8_t *dst = op->dt ? mo_texture_cpu(op->dt) : mo_buffer_cpu(op->db) + op->dof;
+      uint64_t to = op->bpr, zs = 0;
+      if (op->dt) {
+         mo_texture_level(op->dt, op->dl, &w, &h, &offset, &pitch);
+         mm_image_level_3d(op->dt->image, (unsigned)op->dl, &h, &zs);
+         dst += offset + op->dz * zs + op->dy * pitch + op->dx * bpp;
+         to = pitch;
+      }
+      for (uint64_t r = 0; r < op->h; r++)
+         memcpy(dst + r * to, rows + r * row, row);
+   }
+   free(rows);
+   return true;
+}
+
 static bool
 mo_blit_run(NmbDevice *d, const struct mmd_blit_op *op)
 {
@@ -7545,6 +7626,14 @@ mo_blit_run(NmbDevice *d, const struct mmd_blit_op *op)
    case MMD_BLIT_COPY_TEXTURE:
    case MMD_BLIT_BUFFER_TO_TEXTURE:
    case MMD_BLIT_TEXTURE_TO_BUFFER:
+      if ((op->st && mm_image_is_tiled(op->st->image)) || (op->dt && mm_image_is_tiled(op->dt->image))) {
+         bpp = mo_block(mo_texture_format(op->st ? op->st : op->dt), &bw, &bh);
+         if (!mo_blit_tiled_copy(op)) {
+            MO_REFUSE("blit", "mali-metal: out of memory");
+            return false;
+         }
+         break;
+      }
       if (op->st) {
          mo_texture_level(op->st, op->sl, &w, &h, &so, &sp);
          mm_image_level_3d(op->st->image, (unsigned)op->sl, &ld, &szs);
@@ -7575,25 +7664,42 @@ mo_blit_run(NmbDevice *d, const struct mmd_blit_op *op)
    case MMD_BLIT_MIPMAPS: {
       unsigned channels;
       bool srgb;
-      mm_image_level_3d(op->dt->image, 0, &ld, &dzs); /* an array's or a cube's slices, each on its own */
-      if (mo_mipmap_format(mo_texture_format(op->dt), &channels, &srgb)) {
-         /* 8-bit unorm and sRGB: integer means, sRGB through a table (exact, and the common case) */
+      const NmbTexture *t = op->dt;
+      const bool tiled = mm_image_is_tiled(t->image);
+      mm_image_level_3d(t->image, 0, &ld, &dzs); /* an array's or a cube's slices, each on its own */
+      /* 8-bit unorm and sRGB: integer means, sRGB through a table (exact, and the common case); every other filterable
+       * format (BGR5A1, RGBA16Float, RGB10A2, RG11B10Float, ...): through floats */
+      const bool bytes8 = mo_mipmap_format(mo_texture_format(t), &channels, &srgb);
+      if (bytes8)
          pthread_once(&mo_srgb_once, mo_srgb_init);
-         for (unsigned z = 0; z < ld; z++)
-            for (unsigned l = 0; l + 1 < op->dt->desc.levels; l++)
-               mo_mipmap_level(mo_texture_cpu(op->dt) + z * dzs, op->dt, l, channels, srgb);
-         break;
-      }
-      /* every other filterable format (BGR5A1, RGBA16Float, RGB10A2, RG11B10Float, ...): through floats */
-      uint8_t *base = mo_texture_cpu(op->dt);
-      for (unsigned l = 0; l + 1 < op->dt->desc.levels; l++) {
-         uint32_t sw, sh, dw, dh, sp, dp;
-         uint64_t so, dof;
-         mo_texture_level(op->dt, l, &sw, &sh, &so, &sp);
-         mo_texture_level(op->dt, l + 1, &dw, &dh, &dof, &dp);
-         for (unsigned z = 0; z < ld; z++)
-            mm_mipmap_level_cpu(mo_texture_format(op->dt), base + z * dzs + so, sw, sh, sp, base + z * dzs + dof, dw, dh,
-                                dp);
+      for (unsigned l = 0; l + 1 < t->desc.levels; l++) {
+         uint32_t sw, sh, dw, dh;
+         mo_texture_level(t, l, &sw, &sh, &so, &sp);
+         mo_texture_level(t, l + 1, &dw, &dh, &dof, &dp);
+         uint8_t *base = mo_texture_cpu(t), *rows = NULL;
+         if (tiled) { /* both levels through linear rows of their own */
+            bpp = mo_block(mo_texture_format(t), &bw, &bh);
+            sp = sw * (uint32_t)bpp;
+            dp = dw * (uint32_t)bpp;
+            so = 0;
+            dof = (uint64_t)sp * sh;
+            if (!(rows = malloc(dof + (uint64_t)dp * dh))) {
+               MO_REFUSE("blit", "mali-metal: out of memory");
+               return false;
+            }
+            mm_image_tiled_load(t->image, base, l, 0, 0, sw, sh, rows, sp);
+            base = rows;
+         }
+         for (unsigned z = 0; z < ld; z++) {
+            uint8_t *at = base + z * dzs;
+            if (bytes8)
+               mo_mipmap_level(at + so, sw, sh, sp, at + dof, dw, dh, dp, channels, srgb);
+            else
+               mm_mipmap_level_cpu(mo_texture_format(t), at + so, sw, sh, sp, at + dof, dw, dh, dp);
+         }
+         if (tiled)
+            mm_image_tiled_store(t->image, mo_texture_cpu(t), l + 1, 0, 0, dw, dh, rows + dof, dp);
+         free(rows);
       }
       break;
    }

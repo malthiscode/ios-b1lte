@@ -254,6 +254,16 @@ bool mm_image_compressed_format(uint64_t mtl_format);
 /* Levels: an image of `levels` in Mesa's linear layout (row_pitch 0; mm_image_size says how much memory), a view of
  * some levels (as a format of the same size, mtl_format 0: the image's), what a level of the view is. */
 uint64_t mm_image_size(uint64_t mtl_format, uint32_t width, uint32_t height, unsigned levels);
+/* A 2D image in the GPU's own tiled layout, for memory no processor reads in place, and the processors' copies to and
+ * from linear rows (mem: the image's base in this process) */
+uint64_t mm_image_size_tiled(uint64_t mtl_format, uint32_t width, uint32_t height, unsigned levels);
+struct mm_image *mm_image_new_tiled(struct mm_device *, uint64_t mtl_format, uint32_t width, uint32_t height,
+                                    unsigned levels, uint64_t gpu_base);
+bool mm_image_is_tiled(const struct mm_image *);
+void mm_image_tiled_load(const struct mm_image *, const uint8_t *mem, unsigned level, uint32_t x, uint32_t y, uint32_t w,
+                         uint32_t h, void *rows, uint32_t pitch);
+void mm_image_tiled_store(const struct mm_image *, uint8_t *mem, unsigned level, uint32_t x, uint32_t y, uint32_t w,
+                          uint32_t h, const void *rows, uint32_t pitch);
 struct mm_image *mm_image_new_levels(struct mm_device *, uint64_t mtl_format, uint32_t width, uint32_t height,
                                      unsigned levels, uint64_t gpu_base, uint32_t row_pitch);
 /* A 1D image (one_d: MTLTextureType1D, height 1, a 1D descriptor) or a 2D one; mm_image_is_1d says which. */

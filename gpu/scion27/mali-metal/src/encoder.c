@@ -34,6 +34,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "lib/pan_blend.h"
 #include "lib/pan_earlyzs.h"
+#include "shared/pan_tiling.h"
 #include "lib/pan_encoder.h"
 #include "lib/pan_format.h"
 #include "lib/pan_mod.h"
@@ -1163,8 +1164,9 @@ mm_image_format(uint64_t mtl_format)
 static bool
 mm_image_layout(struct pan_image *image, struct pan_image_plane *plane, enum pipe_format format,
                 enum mali_texture_dimension dim, uint32_t width, uint32_t height, uint32_t depth, unsigned layers,
-                unsigned levels, unsigned samples, uint32_t row_pitch)
+                unsigned levels, unsigned samples, uint32_t row_pitch, bool tiled)
 {
+   const uint64_t modifier = tiled ? DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED : DRM_FORMAT_MOD_LINEAR;
    /* bytes of a texel block: one pixel, or one compressed block (ASTC: 16), whose rows of blocks are a row here */
    const unsigned bpp = util_format_get_blocksize(format);
    const bool compressed = util_format_is_compressed(format);
@@ -1186,7 +1188,7 @@ mm_image_layout(struct pan_image *image, struct pan_image_plane *plane, enum pip
    *image = (struct pan_image){
       .props =
          {
-            .modifier = DRM_FORMAT_MOD_LINEAR,
+            .modifier = modifier,
             .format = format,
             .extent_px = {.width = width, .height = height, .depth = depth},
             .nr_samples = samples,
@@ -1194,13 +1196,13 @@ mm_image_layout(struct pan_image *image, struct pan_image_plane *plane, enum pip
             .nr_slices = levels,
             .array_size = layers,
          },
-      .mod_handler = GENX(pan_mod_get_handler)(DRM_FORMAT_MOD_LINEAR),
+      .mod_handler = GENX(pan_mod_get_handler)(modifier),
    };
    *plane = (struct pan_image_plane){0};
    image->planes[0] = plane;
    if (!row_pitch) {
       if (!pan_image_layout_init(PAN_ARCH, image, 0, NULL)) {
-         mm_set_error("mali-metal: no linear layout for a %ux%u image of %u levels", width, height, levels);
+         mm_set_error("mali-metal: no layout for a %ux%u image of %u levels", width, height, levels);
          return false;
       }
       return true;
@@ -1240,7 +1242,8 @@ mm_image_size_layers(uint64_t mtl_format, uint32_t width, uint32_t height, unsig
    struct pan_image image;
    struct pan_image_plane plane;
    if (format == PIPE_FORMAT_NONE ||
-       !mm_image_layout(&image, &plane, format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, layers, levels, 1, 0))
+       !mm_image_layout(&image, &plane, format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, layers, levels, 1, 0,
+                        false))
       return 0;
    return plane.layout.data_size_B;
 }
@@ -1258,7 +1261,8 @@ mm_image_size_3d(uint64_t mtl_format, uint32_t width, uint32_t height, uint32_t 
    struct pan_image image;
    struct pan_image_plane plane;
    if (format == PIPE_FORMAT_NONE ||
-       !mm_image_layout(&image, &plane, format, MALI_TEXTURE_DIMENSION_3D, width, height, depth, 1, levels, 1, 0))
+       !mm_image_layout(&image, &plane, format, MALI_TEXTURE_DIMENSION_3D, width, height, depth, 1, levels, 1, 0,
+                        false))
       return 0;
    return plane.layout.data_size_B;
 }
@@ -1270,7 +1274,21 @@ mm_image_size_ms(uint64_t mtl_format, uint32_t width, uint32_t height, unsigned 
    struct pan_image image;
    struct pan_image_plane plane;
    if (format == PIPE_FORMAT_NONE ||
-       !mm_image_layout(&image, &plane, format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, 1, 1, samples, 0))
+       !mm_image_layout(&image, &plane, format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, 1, 1, samples, 0,
+                        false))
+      return 0;
+   return plane.layout.data_size_B;
+}
+
+/* The memory of a 2D image in the GPU's own layout, tiles of 16x16 pixels (mm_image_new_tiled) */
+uint64_t
+mm_image_size_tiled(uint64_t mtl_format, uint32_t width, uint32_t height, unsigned levels)
+{
+   const enum pipe_format format = mm_image_format(mtl_format);
+   struct pan_image image;
+   struct pan_image_plane plane;
+   if (format == PIPE_FORMAT_NONE ||
+       !mm_image_layout(&image, &plane, format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, 1, levels, 1, 0, true))
       return 0;
    return plane.layout.data_size_B;
 }
@@ -1350,7 +1368,7 @@ mm_device_payload_stats(struct mm_device *dev, unsigned *free_count, uint64_t *r
 static struct mm_image *
 mm_image_create(struct mm_device *dev, uint64_t mtl_format, enum mali_texture_dimension dim, uint32_t width,
                 uint32_t height, uint32_t depth, unsigned layers, unsigned levels, unsigned samples,
-                uint64_t gpu_base, uint32_t row_pitch)
+                uint64_t gpu_base, uint32_t row_pitch, bool tiled)
 {
    const enum pipe_format format = mm_image_format(mtl_format);
    if (format == PIPE_FORMAT_NONE)
@@ -1366,7 +1384,7 @@ mm_image_create(struct mm_device *dev, uint64_t mtl_format, enum mali_texture_di
    }
    if (!mm_image_layout(&img->image, &img->plane, format,
                         dim == MALI_TEXTURE_DIMENSION_CUBE ? MALI_TEXTURE_DIMENSION_2D : dim, width, height, depth,
-                        layers, levels, samples, row_pitch)) {
+                        layers, levels, samples, row_pitch, tiled)) {
       free(img);
       return NULL;
    }
@@ -1402,7 +1420,45 @@ mm_image_new_dim(struct mm_device *dev, uint64_t mtl_format, bool one_d, uint32_
                  unsigned levels, uint64_t gpu_base, uint32_t row_pitch)
 {
    return mm_image_create(dev, mtl_format, one_d ? MALI_TEXTURE_DIMENSION_1D : MALI_TEXTURE_DIMENSION_2D, width,
-                          height, 1, 1, levels, 1, gpu_base, row_pitch);
+                          height, 1, 1, levels, 1, gpu_base, row_pitch, false);
+}
+
+/* A 2D image no processor reads in place: the GPU's own layout (16x16 tiles, their pixels interleaved), whose texels
+ * stay near each other in memory both ways, as the texture cache and a vertical blur want. PanVK's choice for an
+ * optimal-tiling image without AFBC. mm_image_tiled_load and _store are the processors' way in. */
+struct mm_image *
+mm_image_new_tiled(struct mm_device *dev, uint64_t mtl_format, uint32_t width, uint32_t height, unsigned levels,
+                   uint64_t gpu_base)
+{
+   return mm_image_create(dev, mtl_format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, 1, levels, 1, gpu_base, 0,
+                          true);
+}
+
+bool
+mm_image_is_tiled(const struct mm_image *img)
+{
+   return img->image.props.modifier != DRM_FORMAT_MOD_LINEAR;
+}
+
+/* A region of a tiled image's level to and from rows of linear pixels; MEM is the image's base in this process. */
+void
+mm_image_tiled_load(const struct mm_image *img, const uint8_t *mem, unsigned level, uint32_t x, uint32_t y, uint32_t w,
+                    uint32_t h, void *rows, uint32_t pitch)
+{
+   const struct pan_image_slice_layout *s = &img->plane.layout.slices[img->view.first_level + level];
+   if (w && h)
+      pan_load_tiled_image(rows, mem + s->offset_B, x, y, w, h, pitch, s->tiled_or_linear.row_stride_B,
+                           img->view.format, PAN_INTERLEAVE_NONE);
+}
+
+void
+mm_image_tiled_store(const struct mm_image *img, uint8_t *mem, unsigned level, uint32_t x, uint32_t y, uint32_t w,
+                     uint32_t h, const void *rows, uint32_t pitch)
+{
+   const struct pan_image_slice_layout *s = &img->plane.layout.slices[img->view.first_level + level];
+   if (w && h)
+      pan_store_tiled_image(mem + s->offset_B, rows, x, y, w, h, s->tiled_or_linear.row_stride_B, pitch,
+                            img->view.format, PAN_INTERLEAVE_NONE);
 }
 
 /* MTLTextureType2DMultisample: the samples of a pixel in planes of their own, a surface stride apart (Mesa's layout, the
@@ -1411,7 +1467,8 @@ struct mm_image *
 mm_image_new_ms(struct mm_device *dev, uint64_t mtl_format, uint32_t width, uint32_t height, unsigned samples,
                 uint64_t gpu_base)
 {
-   return mm_image_create(dev, mtl_format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, 1, 1, samples, gpu_base, 0);
+   return mm_image_create(dev, mtl_format, MALI_TEXTURE_DIMENSION_2D, width, height, 1, 1, 1, samples, gpu_base, 0,
+                          false);
 }
 
 /* MTLTextureType2DArray (cube: Cube and CubeArray, `layers` counts the faces, +X -X +Y -Y +Z -Z as v7 takes them) */
@@ -1424,7 +1481,7 @@ mm_image_new_layers(struct mm_device *dev, uint64_t mtl_format, bool cube, uint3
       return NULL;
    }
    return mm_image_create(dev, mtl_format, cube ? MALI_TEXTURE_DIMENSION_CUBE : MALI_TEXTURE_DIMENSION_2D, width,
-                          height, 1, layers, levels, 1, gpu_base, 0);
+                          height, 1, layers, levels, 1, gpu_base, 0, false);
 }
 
 struct mm_image *
@@ -1432,7 +1489,7 @@ mm_image_new_3d(struct mm_device *dev, uint64_t mtl_format, uint32_t width, uint
                 unsigned levels, uint64_t gpu_base)
 {
    return mm_image_create(dev, mtl_format, MALI_TEXTURE_DIMENSION_3D, width, height, depth, 1, levels, 1, gpu_base,
-                          0);
+                          0, false);
 }
 
 bool
@@ -3794,7 +3851,7 @@ mm_emit_images(struct mm_pass *pass, const struct mm_dispatch *d, uint64_t used,
          cfg.format = GENX(pan_format_from_pipe_format)(util_format_linear(v->format))->hw; /* MM_KT_SRGB_WRITES */
       }
       pan_pack(&buf[2 * i], ATTRIBUTE_BUFFER, cfg) {
-         cfg.type = MALI_ATTRIBUTE_TYPE_3D_LINEAR;
+         cfg.type = mm_image_is_tiled(img) ? MALI_ATTRIBUTE_TYPE_3D_INTERLEAVED : MALI_ATTRIBUTE_TYPE_3D_LINEAR;
          cfg.pointer = address;
          cfg.stride = util_format_get_blocksize(v->format);
          cfg.size = size[2] > 1 ? slice * size[2] : s->size_B;

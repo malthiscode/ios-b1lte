@@ -1617,9 +1617,141 @@ test_indirect(void)
    mmd_device_release(dev);
 }
 
+/* A private texture is in the GPU's tiled layout: every copy into, out of and inside it gives the bytes a shared (linear)
+ * one gives, and a pass that loads, samples and stores one says so to the GPU. */
+static void
+test_tiled(void)
+{
+   enum { W = 61, H = 45, LEVELS = 6, BYTES = 1 << 18 };
+   static const uint16_t formats[] = {80 /* BGRA8Unorm */, 81, 115 /* RGBA16Float */, 10 /* R8Unorm */, 40 /* B5G6R5Unorm */};
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbQueue *q = mmd_queue_new(dev);
+   uint8_t *up = malloc(BYTES);
+   for (unsigned i = 0; i < BYTES; i++)
+      up[i] = (uint8_t)(i * 31 + (i >> 7) * 5) & 0x3b; /* halves: small and finite */
+   NmbBuffer *upload = mmd_buffer_new(dev, BYTES, 0, up);
+   const uint64_t o0[3] = {0, 0, 0}, all[3] = {W, H, 1}, src[3] = {3, 5, 0}, part[3] = {37, 21, 1}, to[3] = {18, 17, 0}, inside[3] = {18, 17, 1};
+   for (unsigned k = 0; k < sizeof(formats) / sizeof(formats[0]); k++) {
+      const unsigned bpp = formats[k] == 115 ? 8 : formats[k] == 10 ? 1 : formats[k] == 40 ? 2 : 4;
+      NmbBuffer *back[2];
+      const uint8_t *mem[2] = {NULL};
+      for (unsigned tiled = 0; tiled < 2; tiled++) {
+         const struct NmbTextureDescriptor td = {.type = 2, .format = formats[k], .width = W, .height = H,
+                                                 .levels = LEVELS, .samples = 1, .usage = 5,
+                                                 .options = tiled ? 2 << 4 : 0};
+         struct NmbTextureDescriptor ld = td;
+         ld.options = 0;
+         ld.levels = 1;
+         back[tiled] = mmd_buffer_new(dev, BYTES, 0, NULL);
+         NmbTexture *t = mmd_texture_new(dev, &td), *u = mmd_texture_new(dev, &td), *l = mmd_texture_new(dev, &ld);
+         CHECK(t && u && l && mm_image_is_tiled(mm_objects_texture_image(t)) == tiled &&
+                  !mm_image_is_tiled(mm_objects_texture_image(l)), "format %u: the layouts: %s", formats[k],
+               mmd_last_error());
+         NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+         NmbEncoder *e = mmd_blit_encoder_new(cb);
+         CHECK(e && mmd_blit_buffer_to_texture(e, upload, 0, W * bpp + 12, 0, all, t, 0, 0, o0) &&
+                  mmd_blit_buffer_to_texture(e, upload, 77 * bpp, W * bpp, 0, all, u, 0, 0, o0) && mmd_encoder_end(e) &&
+                  mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0,
+               "format %u: the uploads: %s", formats[k], mmd_last_error());
+         mmd_command_buffer_release(cb);
+         /* into another, inside one, to and from a linear one, by the CPU, then the levels */
+         uint8_t row[W * 8];
+         uint64_t at = 0;
+         uint8_t *out = mmd_buffer_contents(back[tiled]);
+         const uint64_t r[6] = {7, 9, 0, 40, 33, 1};
+         cb = mmd_command_buffer_new(q);
+         e = mmd_blit_encoder_new(cb);
+         CHECK(mmd_texture_replace(t, r, 0, 0, up + 99, 64 * bpp, 0, 64 * bpp * 33) &&
+                  mmd_blit_copy_texture(e, t, 0, 0, src, part, u, 0, 0, to) &&
+                  mmd_blit_copy_texture(e, u, 0, 0, o0, inside, u, 0, 0, to) &&
+                  mmd_blit_copy_texture(e, u, 0, 0, o0, all, l, 0, 0, o0) &&
+                  mmd_blit_copy_texture(e, l, 0, 0, src, part, t, 0, 0, to) && mmd_blit_generate_mipmaps(e, t) &&
+                  mmd_blit_texture_to_buffer(e, t, 0, 0, src, part, back[tiled], 3 << 16, W * bpp, 0) &&
+                  mmd_encoder_end(e) && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0,
+               "format %u: copies and mipmaps: %s", formats[k], mmd_last_error());
+         mmd_command_buffer_release(cb);
+         for (unsigned v = 0; v < LEVELS; v++) {
+            const uint64_t w = u_minify(W, v), h = u_minify(H, v);
+            for (uint64_t y = 0; y < h; y++, at += w * bpp) {
+               const uint64_t line[6] = {0, y, 0, w, 1, 1};
+               CHECK(mmd_texture_get_bytes(t, row, w * bpp, 0, sizeof(row), line, v, 0), "level %u row %llu: %s", v,
+                     (unsigned long long)y, mmd_last_error());
+               memcpy(out + at, row, w * bpp);
+            }
+         }
+         const uint64_t whole[6] = {0, 0, 0, W, H, 1};
+         CHECK(mmd_texture_get_bytes(u, out + at, W * bpp, 0, W * H * bpp, whole, 0, 0) &&
+                  mmd_texture_get_bytes(l, out + at + W * H * bpp, W * bpp, 0, W * H * bpp, whole, 0, 0),
+               "format %u: read back: %s", formats[k], mmd_last_error());
+         mem[tiled] = out;
+         mmd_texture_release(t);
+         mmd_texture_release(u);
+         mmd_texture_release(l);
+      }
+      CHECK(!memcmp(mem[0], mem[1], BYTES), "format %u: the tiled texture's bytes are the linear one's", formats[k]);
+      CHECK(mem[0][4 * W * bpp] || mem[0][4 * W * bpp + 1], "format %u: there are bytes to compare", formats[k]);
+      mmd_buffer_release(back[0]);
+      mmd_buffer_release(back[1]);
+   }
+
+   /* a pass loading one and drawing into it, sampling another */
+   NmbLibrary *vl = mmd_library_new(dev, mm_vid_vs_bc, mm_vid_vs_bc_size, true);
+   NmbLibrary *fl = mmd_library_new(dev, mm_pos_fs_bc, mm_pos_fs_bc_size, true);
+   NmbFunction *vs = vl ? mmd_function_new(vl, "mm_vid_vs") : NULL, *fs = fl ? mmd_function_new(fl, "mm_pos_fs") : NULL;
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   rpd->vertex = vs;
+   rpd->fragment = fs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+   NmbRenderPipeline *rp = vs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
+   for (unsigned tiled = 0; tiled < 2 && rp; tiled++) {
+      const struct NmbTextureDescriptor td = {.type = 2, .format = 80, .width = W, .height = H, .levels = 1, .samples = 1,
+                                              .usage = 5, .options = tiled ? 2 << 4 : 0};
+      NmbTexture *t = mmd_texture_new(dev, &td);
+      struct NmbRenderPassDescriptor pass = {.width = W, .height = H};
+      pass.colors[0] = (struct NmbPassAttachment){.texture = t, .load = 1, .store = 1};
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      const unsigned subs = f->nr_submits;
+      NmbEncoder *e = t ? mmd_render_encoder_new(cb, &pass) : NULL;
+      CHECK(e && mmd_render_set_pipeline(e, rp) && mmd_render_draw(e, 3, 0, 3, 1, 0) && mmd_encoder_end(e) &&
+               mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0, "the pass: %s", mmd_last_error());
+      bool target = false, sampled = false;
+      for (unsigned s = subs; s < f->nr_submits; s++) {
+         const struct mm_fake_submit *sub = &f->submits[s % MM_FAKE_MAX_SUBMITS];
+         const uint64_t jcs[2] = {sub->vtc_jc, sub->frag_jc};
+         for (unsigned j = 0; j < 2; j++) {
+            char *text = NULL;
+            if (!jcs[j])
+               continue;
+            CHECK(mm_test_decode(f, jcs[j], &text), "tiled %u: pandecode:\n%s", tiled, text ? text : "");
+            target |= text && strstr(text, "Block Format: Tiled U-Interleaved");
+            sampled |= text && strstr(text, "Texel ordering: Tiled") != NULL;
+            free(text);
+         }
+      }
+      CHECK(target == tiled && sampled == tiled, "tiled %u: the target %u and its load %u are in tiles", tiled, target,
+            sampled);
+      mmd_command_buffer_release(cb);
+      mmd_texture_release(t);
+   }
+   mmd_render_pipeline_release(rp);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mmd_library_release(vl);
+   mmd_library_release(fl);
+   free(rpd);
+   free(up);
+   mmd_buffer_release(upload);
+   mmd_queue_release(q);
+   mmd_device_release(dev);
+}
+
 void
 mm_test_n8(void)
 {
+   test_tiled();
    test_scheduled_after_submit();
    test_signals_after();
    test_instanced();

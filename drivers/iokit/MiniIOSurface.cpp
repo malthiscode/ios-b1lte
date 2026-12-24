@@ -796,15 +796,24 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * Core Image asks for rows on 32 bytes. This GPU takes a linear image's rows on 64 only, which our Metal says, and
 	 * Core Image then has no texture of its own surface and says nothing (PosterBoard's end in MPSImageStatisticsMean,
 	 * at Add New Wallpaper). Rounded up where the memory is ours and no size was worked out from the rows asked for.
+	 * Its surfaces only, which carry a cache mode: CoreUI writes a picture of an asset catalogue with the rows it asked
+	 * for and never reads the surface's, so rounding those slants the picture (the Map Modes sheet of Maps). Core
+	 * Animation copies a picture whose rows it cannot use.
 	 */
 	if (wrapped == NULL && planeCount == 0 && bpr % MINISURF_ROW_ALIGN != 0 && props->getObject("IOSurfaceAllocSize") == NULL) {
-		static uint32_t said;
+		static uint32_t said[2];
+		bool coreImage = props->getObject("IOSurfaceCacheMode") != NULL;
 		uint32_t asked = bpr;
 
-		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
-		if (said < 8) {
-			said++;
-			IOLog("MiniIOSurface: %ux%u of %u bytes a pixel: rows of %u bytes asked for, %u given\n", width, height, bpe, asked, bpr);
+		if (coreImage) {
+			bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
+		}
+		if (said[coreImage] < 8) {
+			char maker[32];
+
+			said[coreImage]++;
+			proc_selfname(maker, sizeof(maker));
+			IOLog("MiniIOSurface: %s: %ux%u of %u bytes a pixel: rows of %u bytes asked for, %u given\n", maker, width, height, bpe, asked, bpr);
 		}
 	}
 	/*

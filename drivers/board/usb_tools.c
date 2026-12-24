@@ -525,9 +525,9 @@ sysctl_b2l_fb_swaps SYSCTL_HANDLER_ARGS
 
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
-SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_fb_swaps, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_fb_swaps, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_b2l_fb_swaps, "IU", "B1L-0382: frames shown since boot");
-SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_fb_late, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 1,
+SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_fb_late, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN | CTLFLAG_ANYBODY, NULL, 1,
     sysctl_b2l_fb_swaps, "IU", "frames over 20 ms after the one before, pauses left out, since boot");
 
 /* ---- lsreset ---- */

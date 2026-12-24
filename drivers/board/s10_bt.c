@@ -103,17 +103,20 @@ pin_out(volatile uint8_t *b, uint32_t bank, unsigned pin, bool high)
 static bool
 rx_byte(uint8_t *byte, uint64_t deadline_us)
 {
+	static uint64_t last;           /* when the chip last said something */
+
 	for (;;) {
 		uint32_t fs = rd(uart, U_FSTAT);
 
 		if (fs & (UFSTAT_RXFULL | 0xffu)) {
 			*byte = (uint8_t)rd(uart, U_RXH);
+			last = now_us();
 			return true;
 		}
 		if (now_us() >= deadline_us) {
 			return false;
 		}
-		sleep_ms(1);            /* 256-byte FIFO = 22 ms at 115200 */
+		sleep_ms(now_us() - last > 100000 ? 5 : 1);     /* 256-byte FIFO = 22 ms at 115200 */
 	}
 }
 

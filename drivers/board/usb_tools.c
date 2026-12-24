@@ -513,19 +513,22 @@ static uint32_t sb_seq;
 SYSCTL_STRING(_kern_redwood, OID_AUTO, usb_sb, CTLFLAG_RD | CTLFLAG_LOCKED, sb_request, sizeof(sb_request),
     "B1L-0378: the last request to b2l-springboard-v8's agent: SEQ VERB ARGS");
 
-/* B1L-0382: frames the render server has put on screen (B2LFramebuffer's swap-end calls), read by B2L Diag's UI perf at the
+/* B1L-0382: frames the panel's controller has taken (drivers/iokit/MiniIOMobileFramebuffer.cpp), and those late, read by B2L Diag's UI perf at the
  * start and end of each phase: an app's display link says when the app drew, not when the screen showed it */
 extern unsigned b2l_fb_swap_count(void);
+extern unsigned b2l_fb_late_count(void);
 static int
 sysctl_b2l_fb_swaps SYSCTL_HANDLER_ARGS
 {
-#pragma unused(oidp, arg1, arg2)
-	unsigned v = b2l_fb_swap_count();
+#pragma unused(oidp, arg1)
+	unsigned v = arg2 ? b2l_fb_late_count() : b2l_fb_swap_count();
 
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
 SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_fb_swaps, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_b2l_fb_swaps, "IU", "B1L-0382: frames shown since boot");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, b2l_fb_late, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 1,
+    sysctl_b2l_fb_swaps, "IU", "frames over 20 ms after the one before, pauses left out, since boot");
 
 /* ---- lsreset ---- */
 

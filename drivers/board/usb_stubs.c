@@ -59,8 +59,6 @@ loader_log_tap_set(void (*tap)(char c), __unused void (*history)(const char *tex
 /* the screen: HakiOS scales iOS's picture into the boot framebuffer, which "shot" reads when these say nothing */
 int b2l_fb_scanout(uint64_t *pa, uint32_t *bytes_per_row);
 int b2l_fb_scanout(__unused uint64_t *pa, __unused uint32_t *bytes_per_row) { return 0; }
-unsigned b2l_fb_swap_count(void);
-unsigned b2l_fb_swap_count(void) { return 0; }
 uint32_t b2l_fb_shown_surface(void);
 uint32_t b2l_fb_shown_surface(void) { return 0; }
 int b2l_surface_shot_info(uint32_t id, uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes);

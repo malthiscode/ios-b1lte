@@ -1260,6 +1260,27 @@ deconFlush(uint64_t address, uint32_t bytesPerRow)
 	__builtin_arm_dsb(0xf);
 }
 
+/*
+ * kern.redwood.b2l_fb_swaps and b2l_fb_late (drivers/board/usb_tools.c), since boot: the frames the panel's controller was
+ * seen to take (one given up on after 25 ms is not counted, and the newest only once something looks again), and the
+ * frames that came here over 20 ms after the one before, pauses left out (the "fps:" lines' "over 20 ms").
+ */
+static volatile SInt32 gFramesTaken, gFramesLate;
+extern "C" unsigned b2l_fb_swap_count(void);
+extern "C" unsigned b2l_fb_late_count(void);
+
+unsigned
+b2l_fb_swap_count(void)
+{
+	return (unsigned) gFramesTaken;
+}
+
+unsigned
+b2l_fb_late_count(void)
+{
+	return (unsigned) gFramesLate;
+}
+
 static inline bool
 deconTaken(void)
 {
@@ -1563,6 +1584,7 @@ IOMobileFramebuffer::pollFlipSettle(void)
 			fFrontSurface = fPendingSurface;
 			fPending = FLIP_NONE;
 			fPendingSurface = NULL;
+			OSIncrementAtomic(&gFramesTaken);
 		}
 	}
 	IOLockUnlock(fFlipLock);
@@ -1610,6 +1632,9 @@ IOMobileFramebuffer::flipSettle(void)
 			fFrontSurface = fPendingSurface;
 			fPending = FLIP_NONE;
 			fPendingSurface = NULL;
+			if (taken) {
+				OSIncrementAtomic(&gFramesTaken);
+			}
 		}
 		if (!fFlipQuiescing && fFlipLock != NULL) {
 			IOLockUnlock(fFlipLock);
@@ -2875,6 +2900,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fSecMovingFrames++;
 			fSecLongest = nanos > fSecLongest ? (uint32_t) nanos : fSecLongest;
 			fSecLate += nanos > 20;
+			if (nanos > 20) {
+				OSIncrementAtomic(&gFramesLate);
+			}
 			fSecLate2 += nanos > 34;
 		}
 	}

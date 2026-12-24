@@ -916,6 +916,7 @@ board_bt_start(const struct board_bt_controller *given)
 		nodes_remove();
 		return ENOMEM;
 	}
+	thread_set_thread_name(thread, "bluetooth-carry");
 	thread_deallocate(thread);
 	board_bt_state = 2;
 	say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "

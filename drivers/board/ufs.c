@@ -1166,6 +1166,7 @@ ufs_workers_start(void)
 		thread_t thread;
 
 		if (kernel_thread_start(ufs_worker, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "ufs-worker");
 			thread_deallocate(thread);
 			started++;
 		}
@@ -2159,6 +2160,7 @@ ufs_watch_start(void)
 		return;
 	}
 	if (kernel_thread_start(ufs_watch_loader, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "ufs-watch");
 		thread_deallocate(thread);
 		printf("ufs: the loader's loop is watched (%llu passes so far)\n", ufs_watch->beats);
 	}

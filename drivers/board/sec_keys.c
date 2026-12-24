@@ -78,6 +78,7 @@ hakios_sec_keys_init(void)
 	hakios_say("sec_keys: GPA0 %#x GPA2 %#x: power, volume up, volume down, Bixby as home\n",
 	    *(volatile uint32_t *)(gpio + 0x04), *(volatile uint32_t *)(gpio + 0x44));
 	if (kernel_thread_start(sec_keys_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "s10-keys");
 		thread_deallocate(thread);
 	}
 }

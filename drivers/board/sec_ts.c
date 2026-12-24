@@ -345,6 +345,7 @@ hakios_sec_ts_init(void)
 	hakios_say("sec_ts: HSI2C at 0x%llx, slave address 0x%x, timings 0x%x 0x%x\n", HSI2C_PHYS, r(0x70) >> 10 & 0x3ff,
 	    r(0x60), r(0x64));
 	if (kernel_thread_start(sec_ts_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "s10-touch");
 		thread_deallocate(thread);
 	} else {
 		hakios_say("sec_ts: cannot start the touch screen's thread\n");

@@ -2499,6 +2499,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 
 		rm->rm_committer_on = true;
 		if (kernel_thread_start(rw_committer, rm, &th) == KERN_SUCCESS) {
+			thread_set_thread_name(th, "apfs-commit");
 			thread_deallocate(th);
 		} else {
 			rm->rm_committer_on = false;

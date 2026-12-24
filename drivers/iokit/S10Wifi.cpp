@@ -1076,6 +1076,7 @@ B2LWifi::startFirmware(void)
 	thread_t th;
 	retain();
 	if (kernel_thread_start(&B2LWifi::firmwareThread, this, &th) == KERN_SUCCESS) {
+		thread_set_thread_name(th, "wifi-firmware");
 		thread_deallocate(th);
 	} else {
 		release();

@@ -745,6 +745,7 @@ static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, 
     s->zpos = r < B2L_AUD_RING_FRAMES ? r : 0;
     thread_t th;
     if (kernel_thread_start(b2l_aud_svc_thread, NULL, &th) != KERN_SUCCESS) return false;
+    thread_set_thread_name(th, "s10-speaker");
     thread_deallocate(th);
     __atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
     return true;

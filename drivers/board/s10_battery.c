@@ -201,6 +201,7 @@ hakios_s10_battery_init(void)
 	}
 	bus.pins = (volatile uint8_t *)ml_io_map(S10_ALIVE_PINS, 0x1000);
 	if (bus.pins != NULL && kernel_thread_start(s10_battery_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "s10-battery");
 		thread_deallocate(thread);
 	}
 }

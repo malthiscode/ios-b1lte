@@ -956,6 +956,7 @@ apfs_pool_start(void)
 		if (kernel_thread_start(apfs_pool_thread, NULL, &th) != KERN_SUCCESS) {
 			break;
 		}
+		thread_set_thread_name(th, "apfs-pool");
 		thread_deallocate(th);
 		OSIncrementAtomic((volatile SInt32 *)&apfs_pool_threads);
 	}

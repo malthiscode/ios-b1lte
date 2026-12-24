@@ -184,6 +184,7 @@ extern void redwood_adsp_stop(void);
 extern int redwood_panel_brightness(int level);  /* hakios.backlight.cpp (always built): ENODEV with no panel driver */
 extern void redwood_exynos_cpufreq_touch(void);  /* the governor's touch boost, as the touch screen's driver asks it */
 extern kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
+extern void thread_set_thread_name(thread_t thread, const char *name);
 extern void thread_deallocate(thread_t thread);
 extern struct vc_info vinfo;            /* the boot framebuffer: the panel's memory, as the display driver draws on it */
 /* the presenter's buffer scanned out now (MiniIOMobileFramebuffer.cpp): 2 fb_dpp, 1 fb_flip, 0 the boot framebuffer */
@@ -2305,6 +2306,7 @@ job_free(void)
 			kfree_data(j, sizeof(*j));
 			return NULL;
 		}
+		thread_set_thread_name(thread, "usb-job");
 		thread_deallocate(thread);
 		job = j;
 	}

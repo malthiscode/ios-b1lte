@@ -9,6 +9,7 @@
  * from _enable_preemption() or ml_set_interrupts_enabled() high in the list is that, not those functions' own cost. After Data A Live's pandora_prof.c (ShueiTsuki/data-a-live), without its call stacks.
  */
 #include <kern/processor.h>
+#include <kern/recount.h>
 #include <kern/thread.h>
 #include <kern/task.h>
 #include <kern/clock.h>
@@ -553,4 +554,100 @@ hakios_thread_ready(uint64_t *since, int *pri, int *base, unsigned *cluster)
 	*pri = self->sched_pri;
 	*base = self->base_pri;
 	*cluster = getCpuDatap()->cpu_cluster_id;
+}
+
+/*
+ * The console's "top", after the processes: what each core did since the last top -- its time not idle, in interrupts,
+ * and how often it went to sleep -- and the kernel's threads that used most. The cores' time beside the processes' says
+ * what no process alive is charged with: one that ended since, and the idle threads' own work.
+ */
+void b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns);
+extern void bsd_getthreadname(void *uth, char *buffer);
+
+#define KTOP_THREADS    512
+#define KTOP_LINES      14
+
+void
+b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns)
+{
+	/* (the USB console's thread alone calls it) */
+	static struct ktop_thread { uint64_t tid, time; uint32_t c_switch; } last[KTOP_THREADS], now[KTOP_THREADS];
+	static struct { uint64_t idle, interrupts, sleeps; } cores[PROF_CPUS];
+	static unsigned nlast;
+	static uint64_t at;
+	struct { uint64_t time, continuation; uint32_t c_switch; char name[MAXTHREADNAMESIZE]; } best[KTOP_LINES] = { 0 };
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	const uint64_t before = at;
+	unsigned n = 0;
+	thread_t thread;
+
+	at = mach_absolute_time();
+	for (unsigned i = 0; i < topology->num_cpus && i < PROF_CPUS; i++) {
+		processor_t processor = cpu_to_processor((int)topology->cpus[i].cpu_id);
+		struct recount_usage usage = { 0 };
+		uint64_t idle = 0, busy, in_interrupts;
+
+		if (processor == PROCESSOR_NULL) {
+			continue;
+		}
+		recount_processor_usage(&processor->pr_recount, &usage, &idle);
+		const uint64_t interrupts = processor->pr_recount.rpr_interrupt_duration_mach;
+		const uint64_t sleeps = os_atomic_load(&processor->pr_recount.rpr_idle_count, relaxed);
+		const uint64_t span = at - before, slept = idle - cores[i].idle;
+
+		absolutetime_to_nanoseconds(span > slept ? span - slept : 0, &busy);
+		absolutetime_to_nanoseconds(interrupts - cores[i].interrupts, &in_interrupts);
+		if (span_ns != 0 && before != 0) {
+			out("usb: core %u (%#x): busy %llu ms (%llu%%), %llu ms in interrupts, asleep %llu times a second\n", i,
+			    topology->cpus[i].phys_id, busy / NSEC_PER_MSEC, busy * 100 / span_ns, in_interrupts / NSEC_PER_MSEC,
+			    (sleeps - cores[i].sleeps) * NSEC_PER_SEC / span_ns);
+		}
+		cores[i].idle = idle;
+		cores[i].interrupts = interrupts;
+		cores[i].sleeps = sleeps;
+	}
+
+	task_lock(kernel_task);
+	queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
+		struct recount_usage usage = { 0 };
+		uint64_t time;
+		uint32_t switches;
+		unsigned k, l;
+
+		if ((thread->options & TH_OPT_IDLE_THREAD) || n >= KTOP_THREADS) {
+			continue;
+		}
+		recount_thread_usage(thread, &usage);
+		now[n].tid = thread_tid(thread);
+		now[n].time = time = recount_usage_time_mach(&usage);
+		now[n].c_switch = switches = thread->c_switch;
+		n++;
+		for (k = 0; k < nlast; k++) {
+			if (last[k].tid == now[n - 1].tid) {
+				time -= last[k].time;
+				switches -= last[k].c_switch;
+				break;
+			}
+		}
+		for (l = KTOP_LINES; l > 0 && best[l - 1].time < time; l--) {
+		}
+		if (l < KTOP_LINES) {
+			memmove(&best[l + 1], &best[l], (KTOP_LINES - 1 - l) * sizeof(best[0]));
+			bzero(&best[l], sizeof(best[l]));
+			best[l].time = time;
+			best[l].c_switch = switches;
+			best[l].continuation = (uint64_t)VM_KERNEL_STRIP_PTR(thread->continuation);
+			bsd_getthreadname(get_bsdthread_info(thread), best[l].name);
+		}
+	}
+	task_unlock(kernel_task);
+	memcpy(last, now, n * sizeof(now[0]));
+	nlast = n;
+	for (unsigned l = 0; span_ns != 0 && l < KTOP_LINES && best[l].time != 0; l++) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(best[l].time, &ns);
+		out("usb: kernel thread %-28s %#llx: %llu ms (%llu%%), on %llu times a second\n", best[l].name[0] ? best[l].name : "?",
+		    best[l].continuation, ns / NSEC_PER_MSEC, ns * 100 / span_ns, best[l].c_switch * NSEC_PER_SEC / span_ns);
+	}
 }

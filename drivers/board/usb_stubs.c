@@ -66,9 +66,6 @@ uint32_t b2l_fb_shown_surface(void) { return 0; }
 int b2l_surface_shot_info(uint32_t id, uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes);
 int b2l_surface_shot_info(__unused uint32_t id, __unused uintptr_t *base, __unused uint32_t *width,
     __unused uint32_t *height, __unused uint32_t *rowbytes) { return ENOTSUP; }
-/* "top" leans on the old kernel's profiler: not here */
-void b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns);
-void b2l_ktop(void (*out)(const char *, ...), __unused uint64_t span_ns) { out("top: not in this kernel\n"); }
 /* the camera's shots (camshot, irshot): no camera driver in this kernel */
 const char *redwood_exynos_camera_shot(uint32_t n, int p);
 const char *redwood_exynos_camera_shot(__unused uint32_t n, __unused int p) { return "no camera driver in this kernel"; }

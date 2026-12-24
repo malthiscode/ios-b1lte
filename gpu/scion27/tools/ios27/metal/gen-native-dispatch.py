@@ -12,7 +12,8 @@ nmb_* functions themselves). nmd_device_open() decides once per process, before 
   - /var/local/mtl2-native absent, or this process not listed in it (mtl2-clients' syntax: names, "*", "-name"): the
     bridge, and nothing is logged (the default);
   - listed, but /var/local/mtl2-native-refused/<process> exists (mali-metal refused something on an earlier launch): the
-    bridge, logged with the marker's reason (delete the marker to try mali-metal again);
+    bridge, logged with the marker's reason (delete the marker to try mali-metal again). A marker holds for the build of
+    libmali_metal.dylib that wrote it (its LC_UUID): another build tries again. With b2l_gpu=native no marker is heeded;
   - listed: the marker is written first ("armed": this launch on mali-metal has not ended cleanly yet; when it cannot be
     written, the bridge), then libmali_metal.dylib beside the loader (the bundle's PanVK) is opened, its mmd_abi[] table
     fills ours by name (a library that lacks any call of this frontend's ABI is not used, and the marker is removed), and
@@ -112,6 +113,42 @@ nmd_marker_path(char *out, size_t size)
 
 static int nmd_refused;
 static int nmd_is_native;
+static int nmd_forced;     /* b2l_gpu=native: the markers are written, and send no launch to the bridge */
+static char nmd_build[33]; /* the library's LC_UUID: a marker holds for the build that wrote it */
+
+/* The UUID of the library at PATH, out of its file: a marker is read before the library is loaded. "" when it has none. */
+static void
+nmd_read_build(const char *path)
+{
+   static union {
+      char bytes[16384];
+      uint32_t words[4096];
+   } head;
+   int fd = open(path, O_RDONLY);
+   ssize_t n = fd < 0 ? -1 : read(fd, head.bytes, sizeof(head));
+   uint32_t at = 0;
+   if (n >= 28 && head.words[0] == 0xbebafeca) { /* a universal library: its first slice */
+      at = __builtin_bswap32(head.words[4]);
+      n = pread(fd, head.bytes, sizeof(head), at);
+   }
+   if (fd >= 0)
+      close(fd);
+   if (n < 32 || head.words[0] != 0xfeedfacf)
+      return;
+   uint32_t o = 32;
+   for (uint32_t i = 0; i < head.words[4] && o + 24 <= (uint32_t)n; i++) {
+      uint32_t cmd[2];
+      memcpy(cmd, head.bytes + o, sizeof(cmd));
+      if (cmd[0] == 0x1b /* LC_UUID */) {
+         for (unsigned b = 0; b < 16; b++)
+            snprintf(nmd_build + 2 * b, 3, "%02X", (unsigned char)head.bytes[o + 8 + b]);
+         return;
+      }
+      if (cmd[1] < 8 || cmd[1] > (uint32_t)n - o)
+         return;
+      o += cmd[1];
+   }
+}
 /* Writes to the marker: the refusal, the armed line and its count, and the clean exit's removal. */
 static pthread_mutex_t nmd_marker_lock = PTHREAD_MUTEX_INITIALIZER;
 static char nmd_launch[64];
@@ -156,7 +193,7 @@ nmd_mark(const char *call, const char *reason)
               strerror(errno));
       return;
    }
-   dprintf(fd, "nmb_%s: %s\n", call ? call : "?", reason ? reason : "");
+   dprintf(fd, "nmb_%s: %s\nbuild %s\n", call ? call : "?", reason ? reason : "", nmd_build);
    close(fd);
    pthread_mutex_unlock(&nmd_marker_lock);
 }
@@ -175,8 +212,8 @@ nmd_arm(unsigned long completed)
    if (fd < 0)
       return false;
    int n = dprintf(fd, "nmb_device_open: the launch of %s (pid %d) on mali-metal did not end cleanly (a crash, a kill, "
-                   "a hang, a panic or a reboot); %lu command buffers had completed\n", nmd_launch, (int)getpid(),
-                   completed);
+                   "a hang, a panic or a reboot); %lu command buffers had completed\nbuild %s\n", nmd_launch,
+                   (int)getpid(), completed, nmd_build);
    return close(fd) == 0 && n > 0;
 }
 
@@ -188,8 +225,9 @@ nmd_on_refusal(const char *call, const char *reason)
       return;
    char path[512];
    nmd_marker_path(path, sizeof(path));
-   nmd_log("native-metal: refused: nmb_%s: %s; this process stays on mali-metal, metal2vulkan from its next launch (%s)",
-           call ? call : "?", reason ? reason : "", path);
+   nmd_log("native-metal: refused: nmb_%s: %s; this process stays on mali-metal, %s from its next launch (%s)",
+           call ? call : "?", reason ? reason : "", nmd_forced ? "and mali-metal again (b2l_gpu=native)" : "metal2vulkan",
+           path);
    nmd_mark(call, reason);
 }
 
@@ -346,18 +384,30 @@ nmd_device_open(const char *loader, const char *cache)
       return nmd_bridge_open(loader, cache);
    if (!(b2l_gpu == 2 && access(NMD_VAR "/mtl2-native", F_OK) != 0) && !nmd_listed(NMD_VAR "/mtl2-native"))
       return nmd_bridge_open(loader, cache);
+   const char *slash = loader ? strrchr(loader, '/') : NULL;
+   char lib[512];
+   snprintf(lib, sizeof(lib), "%.*s%s", slash ? (int)(slash - loader + 1) : 0, slash ? loader : "", NMD_LIBRARY_NAME);
+   nmd_read_build(lib);
+   nmd_forced = b2l_gpu == 2;
    nmd_marker_path(path, sizeof(path));
    /* 0512, the owner's decision: with native chosen, an earlier failure does not send this launch to the bridge */
    FILE *m = b2l_gpu == 2 ? NULL : fopen(path, "r");
    if (m) {
-      char why[256] = {0};
+      char why[512] = {0}, build[64] = {0};
       if (!fgets(why, sizeof(why), m))
          why[0] = 0;
+      if (!fgets(build, sizeof(build), m) || strncmp(build, "build ", 6))
+         build[0] = 0;
       fclose(m);
       why[strcspn(why, "\n")] = 0;
-      nmd_log("native-metal: listed in mtl2-native, but mali-metal refused on an earlier launch, or that launch did not "
-              "end cleanly (%s: %s): metal2vulkan; delete the file to try mali-metal again", path, why);
-      return nmd_bridge_open(loader, cache);
+      build[strcspn(build, "\n")] = 0;
+      if (!nmd_build[0] || !strcmp(build[0] ? build + 6 : "", nmd_build)) {
+         nmd_log("native-metal: listed in mtl2-native, but mali-metal refused on an earlier launch, or that launch did not "
+                 "end cleanly (%s: %s): metal2vulkan; delete the file to try mali-metal again", path, why);
+         return nmd_bridge_open(loader, cache);
+      }
+      nmd_log("native-metal: %s is not this build's (%s; this one is %s): mali-metal again; it said: %s", path,
+              build[0] ? build : "it names none", nmd_build, why);
    }
    /* armed before the first call into mali-metal: from here a crash anywhere, the library's load included, leaves it */
    const time_t now = time(NULL);
@@ -371,9 +421,6 @@ nmd_device_open(const char *loader, const char *cache)
               "mali-metal would come back at every launch)", path, strerror(errno));
       return nmd_bridge_open(loader, cache);
    }
-   const char *slash = loader ? strrchr(loader, '/') : NULL;
-   char lib[512];
-   snprintf(lib, sizeof(lib), "%.*s%s", slash ? (int)(slash - loader + 1) : 0, slash ? loader : "", NMD_LIBRARY_NAME);
    void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
    if (!h) {
       nmd_log("native-metal: listed in mtl2-native, but %s does not load (%s): metal2vulkan", lib, dlerror());
@@ -453,9 +500,10 @@ nmd_device_open(const char *loader, const char *cache)
    Dl_info where;
    const void *base = dladdr((const void *)abi, &where) ? where.dli_fbase : NULL;
    nmd_log("native-metal: mali-metal for this process (%s at %p; %u of %u calls implemented, the rest refuse); %s stays "
-           "until a clean exit or until this launch is proven (%lu command buffers and %lu s), so a crash, a kill or a "
-           "reboot before then makes the next launch metal2vulkan's", lib, base, implemented,
-           (unsigned)(sizeof(nmd_names) / sizeof(nmd_names[0])), path, nmd_proven_cbs, nmd_proven_s);
+           "until a clean exit or until this launch is proven (%lu command buffers and %lu s)%s", lib, base, implemented,
+           (unsigned)(sizeof(nmd_names) / sizeof(nmd_names[0])), path, nmd_proven_cbs, nmd_proven_s,
+           nmd_forced ? "; b2l_gpu=native: no launch heeds it" : ", so a crash, a kill or a reboot before then makes the "
+           "next launch metal2vulkan's");
    return d;
 }
 '''

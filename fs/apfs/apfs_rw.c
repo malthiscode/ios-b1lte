@@ -2476,6 +2476,11 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	vfs_setextendedsecurity(mp);
 	vfs_getnewfsid(mp);
 	sp = vfs_statfs(mp);
+	/*
+	 * the disk's device number, as Apple's: vfs_getnewfsid()'s is negative as a dev_t here (major 139), and iOS's
+	 * FileProvider resolver traps on st_dev < 1 (each open in Files then waits for launchd's 10 s respawn throttle)
+	 */
+	sp->f_fsid.val[0] = (int32_t)vnode_specrdev(devvp);
 	sp->f_bsize = 4096;
 	sp->f_iosize = 131072;
 	sp->f_blocks = rm->rm_w.block_count;

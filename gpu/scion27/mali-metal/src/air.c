@@ -1274,6 +1274,116 @@ mm_simd_group_intrinsic(nir_intrinsic_op op)
    }
 }
 
+/* One load for all that a function reads, at constant offsets, of the same 16 bytes of a constant buffer: where the paths
+ * to the loads part, and as wide as they are together. A load costs one message whatever its width up to 16 bytes, and the
+ * arms of an `if` without a load become a select. (Core Animation reads a matrix a column a time, one component in each arm:
+ * 33 loads of 13 places.) A constant buffer's load has no effect and reads 0 past the end, so it may run on any path. */
+struct mm_ubo_slot {
+   uint32_t ubo, slot, lo, hi, count; /* slot: offset / 16; lo..hi: the bytes read */
+   nir_block *lca;
+   nir_instr *first; /* the first of the loads that is in lca itself, or NULL */
+   bool join;
+   nir_def *def;
+};
+
+/* The words of joined loads a function may hold: they live as long as their last use, and a register file of 64 spills a
+ * large function that joins them all (Core Animation's fixed_frag_lph_cpf, unspecialized) */
+#define MM_UBO_JOIN_WORDS 24
+/* and a function that reads more places than this is one of those: left alone (its compile takes seconds as it is) */
+#define MM_UBO_JOIN_SLOTS 48
+
+static bool
+mm_ubo_slot_key(nir_instr *instr, uint32_t *ubo, uint32_t *at, uint32_t *end)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]) ||
+       intr->def.bit_size < 16)
+      return false;
+   const uint64_t offset = nir_src_as_uint(intr->src[1]);
+   const uint32_t size = intr->def.num_components * intr->def.bit_size / 8;
+   if (offset > UINT32_MAX - 32 || offset / 16 != (offset + size - 1) / 16 || offset % (intr->def.bit_size / 8))
+      return false;
+   *ubo = nir_src_as_uint(intr->src[0]);
+   *at = offset;
+   *end = offset + size;
+   return true;
+}
+
+bool
+mm_nir_join_ubo_loads(nir_shader *nir)
+{
+   bool any = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool progress = false;
+      struct util_dynarray slots;
+      util_dynarray_init(&slots, NULL);
+      nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance_lca);
+      uint32_t ubo, at, end;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (!mm_ubo_slot_key(instr, &ubo, &at, &end))
+               continue;
+            struct mm_ubo_slot *s = NULL;
+            util_dynarray_foreach(&slots, struct mm_ubo_slot, i)
+               if (i->ubo == ubo && i->slot == at / 16)
+                  s = i;
+            if (!s) {
+               const struct mm_ubo_slot n = {.ubo = ubo, .slot = at / 16, .lo = at, .hi = end, .count = 1, .lca = block, .first = instr};
+               util_dynarray_append(&slots, n);
+               continue;
+            }
+            nir_block *lca = nir_dominance_lca(s->lca, block);
+            s->first = lca == s->lca ? s->first : NULL; /* blocks come in order: none before was in the new one */
+            s->lca = lca;
+            s->lo = MIN2(s->lo, at);
+            s->hi = MAX2(s->hi, end);
+            s->count++;
+         }
+      }
+      const bool many = util_dynarray_num_elements(&slots, struct mm_ubo_slot) > MM_UBO_JOIN_SLOTS;
+      for (uint32_t words = many ? 0 : MM_UBO_JOIN_WORDS;;) { /* the ones that save the most loads first */
+         struct mm_ubo_slot *best = NULL;
+         util_dynarray_foreach(&slots, struct mm_ubo_slot, i)
+            if (!i->join && i->count > (best ? best->count : 1) && DIV_ROUND_UP(i->hi - (i->lo & ~3u), 4) <= words)
+               best = i;
+         if (!best)
+            break;
+         best->join = true;
+         words -= DIV_ROUND_UP(best->hi - (best->lo & ~3u), 4);
+      }
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (!mm_ubo_slot_key(instr, &ubo, &at, &end))
+               continue;
+            struct mm_ubo_slot *s = NULL;
+            util_dynarray_foreach(&slots, struct mm_ubo_slot, i)
+               if (i->ubo == ubo && i->slot == at / 16)
+                  s = i;
+            if (!s || !s->join)
+               continue;
+            const uint32_t lo = s->lo & ~3u;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!s->def) {
+               nir_builder b = nir_builder_at(s->first ? nir_before_instr(s->first)
+                                                       : nir_after_block_before_jump(s->lca));
+               s->def = nir_load_ubo(&b, DIV_ROUND_UP(s->hi - lo, 4), 32, nir_imm_int(&b, ubo), nir_imm_int(&b, lo),
+                                     .align_mul = 16, .align_offset = lo % 16, .range = ~0);
+               s->first = NULL;
+            }
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def_replace(&intr->def, nir_extract_bits(&b, &s->def, 1, (at - lo) * 8, intr->def.num_components,
+                                                         intr->def.bit_size));
+            progress = true;
+         }
+      }
+      util_dynarray_fini(&slots);
+      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+   return any;
+}
+
 /* What this path does not bind yet, found before the Bifrost compiler asserts on it: refused instead. Constant
  * buffers are bound (the encoder's uniform buffer table, by Metal buffer index): *ubo_mask is the ones read. */
 static const char *
@@ -1756,6 +1866,71 @@ mm_argument_buffer_ok(const struct mm_air_function *fn)
    return true;
 }
 
+/* The back end's part of a render function's compile */
+struct mm_back_end {
+   struct pan_compile_inputs *inputs;
+   uint32_t noperspective;
+   const enum pipe_format *rt_formats;
+   unsigned samples;
+   int missing;            /* out: a colour attachment it reads and the pipeline does not have (then no code), or -1 */
+   struct mm_ubo_ext *ext; /* out, unless NULL */
+};
+
+static void
+mm_compile_nir_as_is(nir_shader *nir, struct mm_back_end *be, struct util_dynarray *binary, struct pan_shader_info *info)
+{
+   pan_postprocess_nir(nir, be->inputs, info);
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      /* Bifrost asks every vertex shader that writes position.w which outputs are noperspective (it has no such
+       * interpolation: it multiplies them by w here and divides in the fragment shader); a sysval left in the
+       * shader is an intrinsic the back end cannot emit (N5's replay: "Unhandled intrinsic
+       * load_noperspective_varyings_pan"). The pipeline knows: inline it, as PanVK does. */
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_noperspective_varyings_pan, be->noperspective);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport, nir_metadata_control_flow, NULL);
+   } else {
+      struct mm_rt_conv conv = {.rt_formats = be->rt_formats, .samples = be->samples, .missing = -1};
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_rt_conversion, nir_metadata_control_flow, &conv);
+      be->missing = conv.missing;
+      if (conv.missing >= 0)
+         return;
+   }
+   if (be->ext)
+      mm_nir_ubo_extents(nir, be->ext);
+   pan_shader_compile(nir, be->inputs, binary, info);
+}
+
+/* With its constant loads joined, unless the values it then holds cost more: spills, or half the threads (more than 32
+ * registers) for less than a quarter of the cycles. */
+static void
+mm_compile_nir(nir_shader *nir, struct mm_back_end *be, struct util_dynarray *binary, struct pan_shader_info *info)
+{
+   nir_shader *plain = nir_shader_clone(ralloc_parent(nir), nir);
+   if (!mm_nir_join_ubo_loads(nir)) {
+      mm_compile_nir_as_is(nir, be, binary, info);
+      return;
+   }
+   const struct pan_shader_info before = *info;
+   mm_compile_nir_as_is(nir, be, binary, info);
+   if (be->missing >= 0 || (info->work_reg_count <= 32 && !info->tls_size))
+      return;
+   struct mm_ubo_ext ext;
+   struct mm_back_end other = *be;
+   other.ext = be->ext ? &ext : NULL;
+   struct pan_shader_info other_info = before;
+   struct util_dynarray code;
+   util_dynarray_init(&code, NULL);
+   mm_compile_nir_as_is(plain, &other, &code, &other_info);
+   const struct bifrost_stats *a = &info->stats.bifrost, *b = &other_info.stats.bifrost;
+   if (a->spills + a->fills > b->spills + b->fills || (a->threads < b->threads && a->cycles > b->cycles * 0.75f)) {
+      util_dynarray_clear(binary);
+      util_dynarray_append_dynarray(binary, &code);
+      *info = other_info;
+      if (be->ext)
+         *be->ext = ext;
+   }
+   util_dynarray_fini(&code);
+}
+
 bool
 mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,
                const struct pan_varying_layout *vs_layout, struct pan_varying_layout *vs_layout_out,
@@ -1962,30 +2137,17 @@ mm_compile_air_ms(struct mm_device *dev, const struct mm_air_function *fn, const
          inputs.varying_layout = vs_layout;
          inputs.fau.reserved = MM_FS_FAU_WORDS;
       }
-      pan_postprocess_nir(nir, &inputs, &out->info);
-      if (stage == MESA_SHADER_VERTEX) {
-         /* Bifrost asks every vertex shader that writes position.w which outputs are noperspective (it has no such
-          * interpolation: it multiplies them by w here and divides in the fragment shader); a sysval left in the
-          * shader is an intrinsic the back end cannot emit (N5's replay: "Unhandled intrinsic
-          * load_noperspective_varyings_pan"). The pipeline knows: inline it, as PanVK does. */
-         NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_noperspective_varyings_pan, noperspective);
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport, nir_metadata_control_flow, NULL);
-      }
-      if (stage == MESA_SHADER_FRAGMENT) {
-         struct mm_rt_conv conv = {.rt_formats = rt_formats, .samples = samples, .missing = -1};
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_rt_conversion, nir_metadata_control_flow, &conv);
-         if (conv.missing >= 0) {
-            mm_set_error("mali-metal: not supported: function %s reads colour attachment %d ([[color(%d)]]), which "
-                         "the pipeline does not have", fn->entry, conv.missing, conv.missing);
-            goto fail_ctx;
-         }
-      }
       /* P7: the constant buffers' extents, from the NIR as the compiler takes it (offsets folded) */
       struct mm_ubo_ext ext;
       const bool with_ext = mm_ubo_mutation != 2 && mm_ubo_ext_wanted(fn, ubo_mask);
-      if (with_ext)
-         mm_nir_ubo_extents(nir, &ext);
-      pan_shader_compile(nir, &inputs, &binary, &out->info);
+      struct mm_back_end be = {.inputs = &inputs, .noperspective = noperspective, .rt_formats = rt_formats,
+                               .samples = samples, .missing = -1, .ext = with_ext ? &ext : NULL};
+      mm_compile_nir(nir, &be, &binary, &out->info);
+      if (be.missing >= 0) {
+         mm_set_error("mali-metal: not supported: function %s reads colour attachment %d ([[color(%d)]]), which "
+                      "the pipeline does not have", fn->entry, be.missing, be.missing);
+         goto fail_ctx;
+      }
       out->info.ubo_mask = ubo_mask; /* the compiler's is every UBO when it pushes none: the encoder binds these */
       if (binary.size == 0) {
          mm_set_error("mali-metal: the Bifrost compiler gave no code for %s", fn->entry);

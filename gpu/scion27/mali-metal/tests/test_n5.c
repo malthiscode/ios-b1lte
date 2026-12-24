@@ -40,6 +40,7 @@
 
 #include "nir_air.h"
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
 #include "lib/pan_blend.h"
 #include "lib/pan_format.h"
@@ -1465,9 +1466,120 @@ test_cache_portable(void)
    cache_rm(c);
 }
 
+/* ---- constant loads joined (mm_nir_join_ubo_loads) ---------------------------------------------------------------- */
+
+static uint32_t
+join_byte(unsigned ubo, unsigned at)
+{
+   return ((at + 37 * ubo) * 2654435761u) >> 24;
+}
+
+static bool
+join_fold_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+   nir_const_value v[NIR_MAX_VEC_COMPONENTS] = {0};
+   const unsigned ubo = nir_src_as_uint(intr->src[0]), at = nir_src_as_uint(intr->src[1]), n = intr->def.bit_size / 8;
+   for (unsigned c = 0; c < intr->def.num_components; c++)
+      for (unsigned i = 0; i < n; i++)
+         v[c].u64 |= (uint64_t)join_byte(ubo, at + c * n + i) << (8 * i);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_build_imm(b, intr->def.num_components, intr->def.bit_size, v));
+   return true;
+}
+
+/* The value a shader of join_random stores, with join_byte's constant buffers; loads: how many it has */
+static bool
+join_run(nir_shader *nir, uint32_t *value, unsigned *loads)
+{
+   *loads = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir))
+      nir_foreach_instr(instr, block)
+         *loads += instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo;
+   nir_validate_shader(nir, "joined");
+   nir_shader_intrinsics_pass(nir, join_fold_load, nir_metadata_control_flow, NULL);
+   for (bool progress = true; progress;) {
+      progress = false;
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   }
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir))
+      nir_foreach_instr(instr, block)
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_output) {
+            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+            if (!nir_src_is_const(store->src[0]))
+               return false;
+            *value = nir_src_as_uint(store->src[0]);
+            return true;
+         }
+   return false;
+}
+
+static uint32_t
+join_next(uint32_t *seed)
+{
+   *seed = *seed * 1664525u + 1013904223u;
+   return *seed >> 12;
+}
+
+/* A sum over loads of every width at any place of three small buffers, in branches that other loads choose */
+static nir_def *
+join_random(nir_builder *b, uint32_t *seed, unsigned depth, nir_def *sum)
+{
+   for (unsigned i = 0; i < 2 + join_next(seed) % 4; i++) {
+      const unsigned bits = 16u << (join_next(seed) % 3), n = 1 + join_next(seed) % 4;
+      const unsigned at = join_next(seed) % (128 / (bits / 8)) * (bits / 8);
+      nir_def *load = nir_load_ubo(b, n, bits, nir_imm_int(b, join_next(seed) % 3), nir_imm_int(b, at),
+                                   .align_mul = bits / 8, .range = ~0);
+      for (unsigned c = 0; c < n; c++)
+         sum = nir_iadd(b, nir_imul_imm(b, sum, 31), nir_u2u32(b, nir_channel(b, load, c)));
+      if (depth && join_next(seed) % 2) {
+         nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, nir_u2u32(b, nir_channel(b, load, 0)), 1), 0));
+         nir_def *yes = join_random(b, seed, depth - 1, sum);
+         nir_push_else(b, NULL);
+         nir_def *no = join_random(b, seed, depth - 1, nir_ixor(b, sum, nir_imm_int(b, 0x55)));
+         nir_pop_if(b, NULL);
+         sum = nir_if_phi(b, yes, no);
+      }
+   }
+   return sum;
+}
+
+static void
+test_join_ubo_loads(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   unsigned wrong = 0, joined = 0, before = 0, after = 0;
+   for (uint32_t s = 1; s <= 200; s++) {
+      uint32_t seed = s * 7919, plain_value = 0, value = 1;
+      unsigned plain_loads = 0, loads = 0;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "join");
+      nir_def *sum = join_random(&b, &seed, 3, nir_imm_int(&b, s));
+      nir_store_output(&b, sum, nir_imm_int(&b, 0), .src_type = nir_type_uint32, .write_mask = 1,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      nir_shader *copy = nir_shader_clone(NULL, b.shader);
+      joined += mm_nir_join_ubo_loads(b.shader);
+      wrong += !join_run(copy, &plain_value, &plain_loads) || !join_run(b.shader, &value, &loads) || value != plain_value ||
+               loads > plain_loads;
+      before += plain_loads;
+      after += loads;
+      ralloc_free(copy);
+      ralloc_free(b.shader);
+   }
+   CHECK(!wrong && joined > 150 && after < before, "200 shaders of constant loads in branches read the same with their loads "
+         "joined: %u wrong, %u changed, %u loads before, %u after", wrong, joined, before, after);
+}
+
 void
 mm_test_n5(void)
 {
+   test_join_ubo_loads();
    test_noperspective();
    test_vertex_id();
    test_vertex_formats();

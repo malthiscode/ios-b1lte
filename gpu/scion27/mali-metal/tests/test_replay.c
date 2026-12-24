@@ -1166,6 +1166,7 @@ mm_test_replay(void)
          (unsigned long long)(bc[4].reuses - bc[2].reuses));
    struct mm_guard_stats gs;
    uint64_t ch_before0, ch_queued0, ch_before1, ch_queued1;
+   mm_sw.check_jobs = 1;
    mm_objects_pass_changes(&ch_before0, &ch_queued0);
    test_replay_inflight(&ctx, 256u << 10, 0, 0, "caches 256 KiB", &gs);
    mm_objects_pass_changes(&ch_before1, &ch_queued1);
@@ -1177,6 +1178,7 @@ mm_test_replay(void)
    inflight_scribble = 7;
    test_replay_inflight(&ctx, 256u << 10, 30, 0, "twin: a job header changed while queued", &gs);
    inflight_scribble = 0;
+   mm_sw.check_jobs = 0;
    mm_objects_pass_changes(&ch_before0, &ch_queued0);
    CHECK(gs.scribbled > 0 && ch_queued0 - ch_queued1 == gs.scribbled && ch_before0 == ch_before1,
          "P3 twin: the %llu headers changed while queued are the %llu passes seen changed after the wait",
@@ -1221,10 +1223,7 @@ mm_test_replay(void)
       const float quad[] = {-1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0};
       const double vp[6] = {0, 0, 64, 64, 0, 1};
       for (int twin = 0; twin < 2; twin++) {
-         if (twin)
-            setenv("MM_NO_LOAD_HYGIENE", "1", 1);
-         else
-            unsetenv("MM_NO_LOAD_HYGIENE");
+         mm_sw.no_load_hygiene = twin;
          NmbCommandBuffer *cb = mmd_command_buffer_new(q);
          const unsigned s0 = f->nr_submits;
          struct NmbRenderPassDescriptor rp = {.width = 64, .height = 64};
@@ -1248,7 +1247,7 @@ mm_test_replay(void)
          free(text);
          mmd_command_buffer_release(cb);
       }
-      unsetenv("MM_NO_LOAD_HYGIENE");
+      mm_sw.no_load_hygiene = 0;
       /* What must never be elided: a pre-frame load whose target a draw blends with (it reads the destination), and one
        * whose target is stored after a draw that may cover only part of a tile (the rest is the loaded contents). */
       for (int k = 0; k < 2; k++) {

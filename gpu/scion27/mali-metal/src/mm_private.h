@@ -212,6 +212,10 @@ struct mm_switches {
    unsigned skip_instanced, skip_indexed, skip_blend_shaders, skip_textured, no_tiler;
    uint64_t tiler_heap_bytes, log_max_bytes;
    unsigned hang_reports; /* MM_HANG_REPORTS: how many unfinished passes a process reports (1) */
+   /* MM_CHECK_JOBS=1: P3's check of every pass's job headers. Off: it reads each one back three times, two of
+    * them on the encoding and submitting threads, from memory the phone maps write-combined. */
+   unsigned check_jobs;
+   unsigned no_load_hygiene; /* MM_NO_LOAD_HYGIENE=1: the pre-frame loads no draw needs are kept */
    bool any;
 };
 extern struct mm_switches mm_sw;

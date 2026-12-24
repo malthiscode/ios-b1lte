@@ -1342,11 +1342,11 @@ mo_perf_tick(NmbDevice *d, bool force, bool count_frame)
    mm_objects_trim_stats(d, &t_idle, &t_pressure, &t_bytes);
    mm_log("mali-metal: memory: %llu buffers (%.1f MiB): %s; pass cache %u (%.1f MiB), resource cache %u (%.1f MiB); "
           "trims: idle %llu, pressure %llu (%.1f MiB); refused: owned twice %llu, put twice %llu; pass memory changed: "
-          "before the submit %llu, while queued %llu",
+          "before the submit %llu, while queued %llu%s",
           (unsigned long long)nb, (double)bytes / 1048576.0, kinds, pc.count, (double)pc.bytes / 1048576.0, rc.count,
           (double)rc.bytes / 1048576.0, (unsigned long long)t_idle, (unsigned long long)t_pressure,
           (double)t_bytes / 1048576.0, (unsigned long long)owned, (unsigned long long)put, (unsigned long long)before,
-          (unsigned long long)queued);
+          (unsigned long long)queued, mm_switch_check_jobs() ? "" : " (not checked)");
    /* P4: why the imported memory synced this interval was synced */
    uint64_t why[MM_SYNC_WHYS], last[MM_SYNC_WHYS], max;
    unsigned max_k;

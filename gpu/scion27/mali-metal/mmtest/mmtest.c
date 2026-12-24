@@ -1182,6 +1182,7 @@ main(int argc, char **argv)
       return ok ? 0 : 1;
    }
 
+   setenv("MM_CHECK_JOBS", "1", 0); /* the stress run says whether pass memory changed */
    NmbDevice *dev = mmd_device_open(backend, cache);
    if (!dev) {
       fprintf(stderr, "mali-metal: no device: %s\n", mmd_last_error());

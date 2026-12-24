@@ -976,6 +976,12 @@ mm_switch_hang_reports(void)
    return mm_sw.hang_reports ? mm_sw.hang_reports : 1;
 }
 
+bool
+mm_switch_check_jobs(void)
+{
+   return mm_sw.check_jobs;
+}
+
 /* After a pass's verbose lines: past the cap the file stops growing and MM_VERBOSE turns off. */
 void
 mm_verbose_check(void)
@@ -4218,6 +4224,8 @@ mm_pass_record_jobs(struct mm_pass *pass, uint64_t vtc_jc, uint64_t frag_jc)
    free(pass->expect);
    pass->expect = NULL;
    pass->nr_expect = 0;
+   if (!mm_sw.check_jobs)
+      return true;
    const unsigned max = pass->jobs + 8;
    struct mm_job_report *r = malloc(max * sizeof(*r));
    struct mm_job_expect *e = malloc(max * sizeof(*e));
@@ -4692,7 +4700,7 @@ mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_j
       if (changed)
          mm_log("mali-metal: hang:   %u of %u job headers are not what the encoder wrote (another writer, or the GPU "
                 "read memory the processor did not write): first %s", changed, pass->nr_expect, first);
-      else
+      else if (pass->nr_expect)
          mm_log("mali-metal: hang:   all %u job headers read as the encoder wrote them", pass->nr_expect);
    }
    const uint64_t chains[2] = {vtc_jc, frag_jc};

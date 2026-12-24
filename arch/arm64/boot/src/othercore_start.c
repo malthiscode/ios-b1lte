@@ -80,6 +80,23 @@ core_psci(const struct platform *p, uint64_t mpidr)
 	return core >= 0 ? p->core_psci[core] : mpidr;
 }
 
+/* This core's timer control register, whichever level UEFI runs at. */
+static uint64_t
+timer_control(void)
+{
+	return (READ_SYSREG(CurrentEL) >> 2 & 3) == 2 ? READ_SYSREG(CNTHCTL_EL2) : READ_SYSREG(CNTKCTL_EL1);
+}
+
+static void
+timer_control_set(uint64_t value)
+{
+	if ((READ_SYSREG(CurrentEL) >> 2 & 3) == 2) {
+		__asm__ volatile ("msr CNTHCTL_EL2, %0\nisb" : : "r" (value));
+	} else {
+		__asm__ volatile ("msr CNTKCTL_EL1, %0\nisb" : : "r" (value));
+	}
+}
+
 /*
  * Run the kernel on the core with that MPIDR and wait until it is back. Returns 0 when it has
  * been and gone (the caller goes on as after loader_return_stub), a negative number if the
@@ -94,6 +111,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
+	uint64_t events;
 	int arrived = 0, watching_only = 0;
 
 	running_live = live;
@@ -136,6 +154,13 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	if (PLAT->log_other_cpu) {
 		flush_log();
 	}
+	/*
+	 * This core goes round for as long as Darwin runs. Spinning between two passes kept a whole processor busy that no
+	 * list of Darwin's processes shows; a pass every 4096 counts (158 us at 26 MHz, 213 at 19.2) is enough for the
+	 * rest of what it does here. (EVNTI, bits 7:4: the counter's bit 11 going up; EVNTDIR and EVNTIS off; EVNTEN, bit 2)
+	 */
+	events = timer_control();
+	timer_control_set((events & ~(1ull << 17 | 0xf8)) | 11 << 4 | 1 << 2);
 	while (status == 0) {
 		block_area.watch.beats++;
 		watch_stage(WATCH_PASS, 0);
@@ -226,22 +251,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		watch_stage(WATCH_USB, 0);
 		usb_poll_command();
 		watch_stage(WATCH_PAUSE, 0);
-		if (block_enabled) {
-			/*
-			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
-			 * request waited 60-75 us on average before this core noticed it, more than a
-			 * 4 KB ReadBlocks takes (27 us). Same length of pause as below.
-			 */
-			for (int k = 0; k < 64; k++) {
-				block_poll();
-				for (volatile int i = 0; i < 300; i++) {
-				}
-			}
-		} else {
-			for (volatile int i = 0; i < 20000; i++) {
-			}
-		}
+		/* asleep until the kernel asks for something (its sev: ufs_request, board/ufs.c) or the event stream comes round */
+		__asm__ volatile ("wfe" ::: "memory");
 	}
+	timer_control_set(events);
 	running_live = NULL;
 
 	if (watching_only) {

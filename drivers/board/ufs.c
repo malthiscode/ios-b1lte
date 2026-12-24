@@ -364,6 +364,15 @@ ufs_barrier(void)
 #endif
 }
 
+/* The loader sleeps (wfe) between two looks at the page: the request is in memory, then the event that wakes it */
+static inline void
+ufs_wake_loader(void)
+{
+#if defined(__arm64__) || defined(__aarch64__)
+	__asm__ volatile ("dsb sy\n\tsev" ::: "memory");
+#endif
+}
+
 /*
  * What the page says of its buffer and its partitions is divided by and counted with in every request.
  * Why a page is not one to use, or NULL: a buffer that is not whole blocks, a partition whose block
@@ -444,6 +453,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	}
 	ufs_page->ask.request = seq;
 	ufs_barrier();
+	ufs_wake_loader();
 
 	started = mach_absolute_time();
 	while (ufs_page->answer.answered != seq) {

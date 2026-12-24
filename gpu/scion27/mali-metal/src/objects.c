@@ -350,8 +350,29 @@ struct mmd_xr_use {
    bool discard; /* a colour attachment not stored: the GPU leaves the shadow other than the buffer */
 };
 
+/* Metal's MTLDrawPrimitivesIndirectArguments, MTLDrawIndexedPrimitivesIndirectArguments and
+ * MTLDispatchThreadgroupsIndirectArguments */
+struct mo_draw_args { uint32_t count, instances, start, base_instance; };
+struct mo_indexed_args { uint32_t count, instances, start; int32_t base_vertex; uint32_t base_instance; };
+struct mo_dispatch_args { uint32_t groups[3]; };
+
+/* A draw or a dispatch encoded when its pass goes to the GPU: the first one of an encoder whose arguments are in a buffer
+ * (an earlier pass may write them), and every one after it, for the order. */
+struct mo_deferred {
+   union {
+      struct mm_draw draw;
+      struct mm_dispatch dispatch;
+   };
+   struct mmt_depth_stencil_state ds; /* what draw.ds points to */
+   const void *args;                  /* NULL: the draw's own are known */
+   uint32_t index_room;               /* an indexed draw's indices from its offset to the buffer's end */
+   void *bytes;                       /* the setBytes: copies its bindings point into */
+   struct mo_deferred *next;
+};
+
 struct mmd_pass {
    struct mm_pass *pass;
+   struct mo_deferred *deferred; /* not encoded yet: the pass has not ended (mo_pass_encode) */
    uint64_t vtc_jc, frag_jc;
    struct mmd_xr_use *xr;
    unsigned nr_xr;
@@ -418,6 +439,7 @@ struct NmbEncoder {
    uint64_t query;          /* setVisibilityResultMode:offset:, mm_pass_query's */
    bool query_counts;
    float blend_color[4];
+   struct mo_deferred *deferred, **deferred_end; /* mo_defer's, in order */
    struct mmd_xr_use *xr; /* the extended-range textures over buffers the pass reads or writes (N11) */
    unsigned nr_xr;
    struct NmbRenderPassDescriptor *then; /* the pass that resolves what this one stores, begun at its end */
@@ -436,10 +458,22 @@ struct NmbEncoder {
 static void mo_xr_uses_release(struct mmd_xr_use *xr, unsigned n);
 
 static void
+mo_deferred_free(struct mo_deferred *d)
+{
+   while (d) {
+      struct mo_deferred *next = d->next;
+      free(d->bytes);
+      free(d);
+      d = next;
+   }
+}
+
+static void
 mo_encoder_destroy(NmbEncoder *e)
 {
    if (!e)
       return;
+   mo_deferred_free(e->deferred);
    for (unsigned s = 0; s < 2; s++) {
       uint32_t m = e->bytes_mask[s];
       while (m) {
@@ -504,6 +538,8 @@ mo_encoder_return(NmbCommandBuffer *cb, NmbEncoder *e)
    mo_xr_uses_release(e->xr, e->nr_xr);
    e->xr = NULL;
    e->nr_xr = 0;
+   mo_deferred_free(e->deferred);
+   e->deferred = NULL;
    e->pass = NULL;
    e->compute = false;
    e->pipeline = NULL;
@@ -4568,6 +4604,7 @@ mo_cb_destroy(NmbCommandBuffer *cb)
    for (unsigned i = 0; i < cb->nr_passes; i++) {
       mm_pass_destroy_done(cb->passes[i].pass, gpu_done);
       mo_xr_uses_release(cb->passes[i].xr, cb->passes[i].nr_xr);
+      mo_deferred_free(cb->passes[i].deferred);
    }
    free(cb->passes);
    free(cb->blits);
@@ -4987,7 +5024,7 @@ mo_cb_needs_sync_steps(const NmbCommandBuffer *cb)
    if (cb->nr_event_ops || cb->nr_blits)
       return true;
    for (unsigned i = 0; i < cb->nr_passes; i++)
-      if (mo_pass_has_xr_write(&cb->passes[i]))
+      if (cb->passes[i].deferred || mo_pass_has_xr_write(&cb->passes[i]))
          return true;
    return false;
 }
@@ -5006,9 +5043,65 @@ mo_cb_signals_only(const NmbCommandBuffer *cb)
       if (!cb->event_ops[i].signal)
          return false;
    for (unsigned i = 0; i < cb->nr_passes; i++)
-      if (mo_pass_has_xr_write(&cb->passes[i]))
+      if (cb->passes[i].deferred || mo_pass_has_xr_write(&cb->passes[i]))
          return false;
    return true;
+}
+
+/* Encodes the draws or the dispatch a pass kept for now: every pass before it is done, so the arguments are in memory.
+ * What cannot be drawn is the command buffer's error. */
+static bool
+mo_pass_encode(NmbCommandBuffer *cb, struct mmd_pass *rec)
+{
+   if (!rec->deferred)
+      return true;
+   bool ok = true;
+   for (struct mo_deferred *r = rec->deferred; ok && r; r = r->next) {
+      if (mm_pass_is_compute(rec->pass)) {
+         struct mo_dispatch_args a;
+         memcpy(&a, r->args, sizeof(a));
+         memcpy(r->dispatch.groups, a.groups, sizeof(a.groups));
+         ok = mm_pass_dispatch(rec->pass, &r->dispatch);
+         continue;
+      }
+      struct mm_draw *d = &r->draw;
+      if (r->args && d->index_size) {
+         struct mo_indexed_args a;
+         memcpy(&a, r->args, sizeof(a));
+         if (!a.count || !a.instances)
+            continue;
+         if (a.start > r->index_room || a.count > r->index_room - a.start) {
+            mm_set_error("mali-metal: an indirect draw of %u indices from %u, of %u in the buffer", a.count, a.start,
+                         r->index_room);
+            ok = false;
+            break;
+         }
+         d->index_gpu += (uint64_t)a.start * d->index_size;
+         d->index_cpu = d->index_cpu ? (const char *)d->index_cpu + (uint64_t)a.start * d->index_size : NULL;
+         d->vertex_count = a.count;
+         d->instance_count = a.instances;
+         d->base_vertex = a.base_vertex;
+         d->base_instance = a.base_instance;
+      } else if (r->args) {
+         struct mo_draw_args a;
+         memcpy(&a, r->args, sizeof(a));
+         if (!a.count || !a.instances)
+            continue;
+         d->vertex_start = a.start;
+         d->vertex_count = a.count;
+         d->instance_count = a.instances;
+         d->base_instance = a.base_instance;
+      }
+      ok = mm_pass_draw(rec->pass, d);
+   }
+   ok = ok && mm_pass_end(rec->pass, &rec->vtc_jc, &rec->frag_jc);
+   if (ok)
+      (void)mm_pass_record_jobs(rec->pass, rec->vtc_jc, rec->frag_jc);
+   else
+      snprintf(cb->error, sizeof(cb->error), "%s", mm_last_error());
+   mo_deferred_free(rec->deferred);
+   rec->deferred = NULL;
+   return ok;
 }
 
 /* Submits pass `i` into the kernel's queue after any XR shadow load. */
@@ -5408,11 +5501,16 @@ mo_run_synced_cb(NmbCommandBuffer *cb)
          i++;
          continue;
       }
+      if (!mo_pass_encode(cb, &cb->passes[i])) {
+         status = 5;
+         break;
+      }
       const unsigned first = i;
       unsigned seg_end = i;
       while (seg_end < cb->nr_passes && seg_end < limit) {
          seg_end++;
-         if (seg_end == cb->nr_passes || mo_has_ops_at(cb, seg_end) || mo_pass_has_xr_write(&cb->passes[seg_end - 1]))
+         if (seg_end == cb->nr_passes || cb->passes[seg_end].deferred || mo_has_ops_at(cb, seg_end) ||
+             mo_pass_has_xr_write(&cb->passes[seg_end - 1]))
             break;
       }
       mo_sync_segment(cb, gpu, first, seg_end, false);
@@ -6350,10 +6448,12 @@ static bool
 mo_pass_close(NmbEncoder *e)
 {
    NmbCommandBuffer *cb = e->cb;
-   struct mmd_pass rec = {.pass = e->pass, .xr = e->xr, .nr_xr = e->nr_xr};
-   if (!mm_pass_end(e->pass, &rec.vtc_jc, &rec.frag_jc))
-      return false;
-   (void)mm_pass_record_jobs(e->pass, rec.vtc_jc, rec.frag_jc); /* P3: checked at the submit and after the wait */
+   struct mmd_pass rec = {.pass = e->pass, .deferred = e->deferred, .xr = e->xr, .nr_xr = e->nr_xr};
+   if (!rec.deferred) {
+      if (!mm_pass_end(e->pass, &rec.vtc_jc, &rec.frag_jc))
+         return false;
+      (void)mm_pass_record_jobs(e->pass, rec.vtc_jc, rec.frag_jc); /* P3: checked at the submit and after the wait */
+   }
    if (cb->nr_passes == cb->cap_passes) {
       unsigned cap = cb->cap_passes ? cb->cap_passes * 2 : 4;
       struct mmd_pass *n = realloc(cb->passes, cap * sizeof(*n));
@@ -6367,6 +6467,7 @@ mo_pass_close(NmbEncoder *e)
    cb->passes[cb->nr_passes++] = rec;
    e->xr = NULL; /* the pass's now */
    e->nr_xr = 0;
+   e->deferred = NULL;
    e->pass = NULL;
    return true;
 }
@@ -6775,8 +6876,65 @@ mo_null_for(NmbDevice *d, unsigned slot, uint32_t three_d, uint32_t cube)
    return mo_null_image(d, (three_d >> slot) & 1 ? MO_NULL_3D : (cube >> slot) & 1 ? MO_NULL_CUBE : MO_NULL_2D);
 }
 
+/* Where `size` bytes of indirect arguments are for the CPU, which reads them once the passes before are done; NULL: refused */
+static const void *
+mo_args(const NmbBuffer *b, uint64_t offset, size_t size)
+{
+   if (b && b->bo.cpu && offset % 4 == 0 && offset <= b->length && b->length - offset >= size)
+      return (const char *)b->bo.cpu + offset;
+   MMD_REFUSE("mali-metal: indirect arguments at offset %llu of %s (%llu bytes)", (unsigned long long)offset,
+              !b ? "no buffer" : b->bo.cpu ? "a buffer" : "a buffer the CPU does not see",
+              (unsigned long long)(b ? b->length : 0));
+   return NULL;
+}
+
+/* The setBytes: copies of a stage's bindings, which the encoder reuses, into the record's own memory */
+static char *
+mo_keep_bytes(struct mm_buffer_binding *b, uint32_t mask, char *to)
+{
+   for (; mask; mask &= mask - 1) {
+      struct mm_buffer_binding *x = &b[__builtin_ctz(mask)];
+      if (x->gpu || !x->cpu)
+         continue;
+      if (to) {
+         memcpy(to, x->cpu, x->size);
+         x->cpu = to;
+         to += (x->size + 15u) & ~15u;
+      }
+   }
+   return to;
+}
+
+static struct mo_deferred *
+mo_defer(NmbEncoder *e, const void *args)
+{
+   size_t size = 0;
+   for (unsigned s = 0; s < 2; s++)
+      for (uint32_t m = e->bind_mask[s]; m; m &= m - 1) {
+         const struct mm_buffer_binding *b = &e->bind[s][__builtin_ctz(m)];
+         size += b->gpu ? 0 : ((size_t)b->size + 15) & ~(size_t)15;
+      }
+   struct mo_deferred *r = calloc(1, sizeof(*r));
+   if (r && size && !(r->bytes = malloc(size))) {
+      free(r);
+      r = NULL;
+   }
+   if (!r) {
+      MMD_REFUSE("mali-metal: out of memory");
+      return NULL;
+   }
+   r->args = args;
+   if (!e->deferred)
+      e->deferred_end = &e->deferred;
+   *e->deferred_end = r;
+   e->deferred_end = &r->next;
+   return r;
+}
+
+/* args: the draw's arguments, to be read when the pass goes to the GPU (index_room: mo_deferred's); NULL: D has them */
 static bool
-mo_draw(NmbEncoder *e, struct mm_draw *d, uint32_t instances, uint32_t base_instance)
+mo_draw(NmbEncoder *e, struct mm_draw *d, uint32_t instances, uint32_t base_instance, const void *args,
+        uint32_t index_room)
 {
    if (!e->pass || e->compute) {
       MMD_REFUSE("mali-metal: a draw in a %s encoder", e->compute ? "compute" : "blit");
@@ -6842,7 +7000,22 @@ mo_draw(NmbEncoder *e, struct mm_draw *d, uint32_t instances, uint32_t base_inst
    }
    memcpy(d->viewport, e->viewport, sizeof(d->viewport));
    memcpy(d->scissor, e->scissor, sizeof(d->scissor));
-   return mm_pass_draw(e->pass, d);
+   if (!args && !e->deferred)
+      return mm_pass_draw(e->pass, d);
+   struct mo_deferred *r = mo_defer(e, args);
+   if (!r)
+      return false;
+   r->draw = *d;
+   r->index_room = index_room;
+   if (d->ds) {
+      r->ds = *d->ds;
+      r->draw.ds = &r->ds;
+   }
+   mo_keep_bytes(r->draw.buffers[1], d->buffer_mask[1], mo_keep_bytes(r->draw.buffers[0], d->buffer_mask[0], r->bytes));
+   for (unsigned s = 0; s < rp->slots; s++)
+      if (d->vertex_bytes[s])
+         r->draw.vertex_bytes[s] = r->draw.buffers[0][rp->slot_buffer[s]].cpu;
+   return true;
 }
 
 bool
@@ -6857,7 +7030,7 @@ mmd_render_draw(NmbEncoder *e, uint64_t primitive, uint32_t start, uint32_t coun
    d.index_gpu = 0;
    d.index_cpu = NULL;
    d.base_vertex = 0;
-   return mo_draw(e, &d, instances, base_instance);
+   return mo_draw(e, &d, instances, base_instance, NULL, 0);
 }
 
 /* index_type: MTLIndexTypeUInt16 (0) or UInt32 (1). The indices' range is read on the CPU (mm_pass_draw): the buffer
@@ -6885,7 +7058,36 @@ mmd_render_draw_indexed(NmbEncoder *e, uint64_t primitive, uint32_t count, uint6
    d.index_gpu = indices->bo.gpu + offset;
    d.index_cpu = indices->bo.cpu ? (const char *)indices->bo.cpu + offset : NULL;
    d.base_vertex = base_vertex;
-   return mo_draw(e, &d, instances, base_instance);
+   return mo_draw(e, &d, instances, base_instance, NULL, 0);
+}
+
+/* drawPrimitives:indirectBuffer:indirectBufferOffset: and the indexed one (INDICES not NULL), looked up by name: the bridge's
+ * ABI has no indirect draws. */
+__attribute__((visibility("default"))) bool
+mm_render_draw_indirect(NmbEncoder *e, uint64_t primitive, NmbBuffer *indices, uint64_t index_type, uint64_t index_offset,
+                        NmbBuffer *buffer, uint64_t offset)
+{
+   mm_set_call("render_draw_indirect");
+   struct mm_draw d = {.primitive = (uint32_t)primitive};
+   uint32_t room = 0;
+   if (indices) {
+      const uint32_t size = index_type == 0 ? 2 : index_type == 1 ? 4 : 0;
+      if (!size || index_offset % size || index_offset > indices->length) {
+         MMD_REFUSE("mali-metal: indices of type %llu at offset %llu of %llu bytes", (unsigned long long)index_type,
+                    (unsigned long long)index_offset, (unsigned long long)indices->length);
+         return false;
+      }
+      d.index_size = size;
+      d.index_gpu = indices->bo.gpu + index_offset;
+      d.index_cpu = indices->bo.cpu ? (const char *)indices->bo.cpu + index_offset : NULL;
+      const uint64_t n = (indices->length - index_offset) / size;
+      room = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+   }
+   const void *args = mo_args(buffer, offset, indices ? sizeof(struct mo_indexed_args) : sizeof(struct mo_draw_args));
+   if (!args || !mo_draw(e, &d, 1, 0, args, room))
+      return false;
+   mm_set_call(NULL);
+   return true;
 }
 
 /* ---- purgeable state, fences ------------------------------------------------------------------------------------- */
@@ -8253,8 +8455,27 @@ mmd_compute_set_threadgroup_memory(NmbEncoder *e, uint32_t length, uint32_t inde
 /* dispatchThreadgroups: (threads false: size is the grid in threadgroups) and dispatchThreads: (true: in threads).
  * A grid of threads that is not whole threadgroups needs non-uniform threadgroups, which Metal has from Apple4; this
  * device claims Apple2, so that is refused by name rather than rounded up into threads the kernel would not expect. */
-bool
-mmd_compute_dispatch(NmbEncoder *e, const uint64_t size[3], const uint64_t per_group[3], bool threads)
+/* The encoder's pass is closed and another begun: what comes next reads what this one wrote */
+static bool
+mo_compute_next_pass(NmbEncoder *e)
+{
+   if (e->nr_xr) { /* their copies in and out belong to one pass */
+      MMD_REFUSE("mali-metal: not supported: an encoder that samples what it wrote, or dispatches indirectly, with a "
+                 "texture kept in a shadow");
+      return false;
+   }
+   struct mm_pass *next = mm_compute_begin(e->cb->queue->device->dev);
+   if (!next || !mo_pass_close(e)) {
+      mm_pass_destroy(next);
+      return false;
+   }
+   e->pass = next;
+   return true;
+}
+
+/* args: the threadgroups of the grid, to be read when the pass goes to the GPU (size: any); NULL: size */
+static bool
+mo_dispatch(NmbEncoder *e, const uint64_t size[3], const uint64_t per_group[3], bool threads, const void *args)
 {
    if (!e || !e->compute) {
       MMD_REFUSE("mali-metal: a dispatch outside a compute encoder");
@@ -8305,21 +8526,37 @@ mmd_compute_dispatch(NmbEncoder *e, const uint64_t size[3], const uint64_t per_g
          return false;
       d.null_textures |= e->textures[0][i] ? 0 : 1u << i;
    }
-   if (mm_pass_dispatch_needs_flush(e->pass, &d)) {
-      if (e->nr_xr) { /* their copies in and out belong to one pass */
-         MMD_REFUSE("mali-metal: not supported: an encoder that samples what it wrote, with a texture kept in a shadow");
-         return false;
-      }
-      struct mm_pass *next = mm_compute_begin(e->cb->queue->device->dev);
-      if (!next || !mo_pass_close(e)) {
-         mm_pass_destroy(next);
-         return false;
-      }
-      e->pass = next;
-   }
+   if ((args || mm_pass_dispatch_needs_flush(e->pass, &d)) && !mo_compute_next_pass(e))
+      return false;
    mo_samplers_bind(&e->kernel->samplers, e->samplers[0], d.samplers, d.sampler_count);
+   if (args) { /* a pass of its own, encoded once the passes before it are done */
+      struct mo_deferred *r = mo_defer(e, args);
+      if (!r)
+         return false;
+      r->dispatch = d;
+      mo_keep_bytes(r->dispatch.buffers, e->bind_mask[0], r->bytes);
+      return mo_compute_next_pass(e);
+   }
    mm_set_call("compute_dispatch");
    if (!mm_pass_dispatch(e->pass, &d))
+      return false;
+   mm_set_call(NULL);
+   return true;
+}
+
+bool
+mmd_compute_dispatch(NmbEncoder *e, const uint64_t size[3], const uint64_t per_group[3], bool threads)
+{
+   return mo_dispatch(e, size, per_group, threads, NULL);
+}
+
+/* dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:, looked up by name as the draws */
+__attribute__((visibility("default"))) bool
+mm_compute_dispatch_indirect(NmbEncoder *e, NmbBuffer *buffer, uint64_t offset, const uint64_t per_group[3])
+{
+   mm_set_call("compute_dispatch_indirect");
+   const void *args = mo_args(buffer, offset, sizeof(struct mo_dispatch_args));
+   if (!args || !mo_dispatch(e, (const uint64_t[3]){1, 1, 1}, per_group, false, args))
       return false;
    mm_set_call(NULL);
    return true;

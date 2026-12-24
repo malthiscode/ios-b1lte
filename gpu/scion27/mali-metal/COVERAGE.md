@@ -24,6 +24,7 @@ nothing. "Phone" means seen on the Galaxy S10+. Everything refused has a log lin
 | Buffers, `setBytes`, no-copy buffers | 31 a stage; constant buffers of up to 64 KiB | test_objects, test_drm | yes |
 | Vertex descriptor | 8 attributes, 4 buffers, per vertex | test_encoder, test_objects | yes |
 | Kernels | 256 threads a group, one threadgroup buffer of 32 KiB, texture writes | test_compute | yes |
+| Indirect draws and dispatches | the arguments are read once the passes before are done: such a pass waits for them | test_n8 | no; nobody seen asking |
 | Heaps, events, fences, purgeable state, mipmaps, blits | | test_m3, test_n8, test_objects | yes |
 | Stitched functions, linked functions (render) | | test_n5 | yes |
 | Function constants, binary archives | archives hold nothing: every look-up misses | test_n5, test_m3 | yes |
@@ -37,7 +38,6 @@ them (Core Image needs Apple2; QuartzCore splits its frames without Apple3). Wha
 |---|---|---|
 | Depth or stencil resolved; Depth32Float_Stencil8 to or from a buffer | pass or copy refused | nobody seen |
 | Argument buffers (tier 1 is Metal's least answer) | no encoder is made, logged; a function that reads one is refused | 4 functions of ClothPhysics, Vista and Metal's debug tools |
-| Indirect draws and dispatches | the call is logged as missing and skipped: **the draw is lost** | nobody seen |
 | Per-instance vertex attributes, more than 8 attributes or 4 vertex buffers | refused | nobody seen |
 | Passes of several layers, several viewports | refused | nobody seen |
 | Constant buffers past 64 KiB | refused | functions of the system's libraries, none seen on the phone |

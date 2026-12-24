@@ -500,6 +500,7 @@ uint64_t mm_pass_query(struct mm_pass *, uint64_t *to, bool counting);
 bool mm_pass_has_queries(const struct mm_pass *);
 void mm_pass_resolve_queries(const struct mm_pass *);
 bool mm_pass_draw(struct mm_pass *, const struct mm_draw *);
+bool mm_pass_is_compute(const struct mm_pass *);
 /* Ends the pass: the vertex/tiler chain (0 when the pass drew nothing) and the fragment chain. The pass's
  * descriptors stay alive (and readable for the tests) until mm_pass_destroy. */
 bool mm_pass_end(struct mm_pass *, uint64_t *vtc_jc, uint64_t *frag_jc);
@@ -574,6 +575,14 @@ struct mm_image *mm_objects_texture_image(const struct NmbTexture *);
 /* MTLTextureDescriptor.swizzle or a view's, for the frontend, which looks it up by name (the bridge's ABI has none): on a
  * texture just made. A view starts with its texture's. */
 bool mm_texture_set_swizzle(struct NmbTexture *, const uint8_t mtl[4]);
+
+/* The indirect draws and dispatch, looked up by name too: their arguments (Metal's structures) are read from BUFFER when the
+ * pass goes to the GPU, once every pass before it is done. INDICES NULL: not indexed. */
+struct NmbEncoder;
+struct NmbBuffer;
+bool mm_render_draw_indirect(struct NmbEncoder *, uint64_t primitive, struct NmbBuffer *indices, uint64_t index_type,
+                             uint64_t index_offset, struct NmbBuffer *buffer, uint64_t offset);
+bool mm_compute_dispatch_indirect(struct NmbEncoder *, struct NmbBuffer *buffer, uint64_t offset, const uint64_t per_group[3]);
 
 /* newLibraryWithStitchedDescriptor:, looked up by name as the one above: kernels made of a library's visible functions.
  * TEXTS: the graphs, one node after another ("_ci_early_out(gridpos, buf0*16); return(n0); ... => void", the grammar of

@@ -3498,6 +3498,12 @@ mm_pass_query(struct mm_pass *pass, uint64_t *to, bool counting)
 }
 
 bool
+mm_pass_is_compute(const struct mm_pass *pass)
+{
+   return pass->compute;
+}
+
+bool
 mm_pass_has_queries(const struct mm_pass *pass)
 {
    return pass->nr_queries;

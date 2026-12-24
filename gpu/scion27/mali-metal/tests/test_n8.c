@@ -1483,6 +1483,140 @@ test_clip_distances(void)
    mmd_device_release(dev);
 }
 
+/* Indirect draws and dispatches: their arguments are read once the passes before are done, whatever was in the buffer when
+ * they were encoded; they give the jobs the same draw gives with its arguments known. */
+static void
+test_indirect(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbQueue *q = mmd_queue_new(dev);
+   NmbLibrary *vl = mmd_library_new(dev, mm_vid_vs_bc, mm_vid_vs_bc_size, true);
+   NmbLibrary *fl = mmd_library_new(dev, mm_pos_fs_bc, mm_pos_fs_bc_size, true);
+   NmbLibrary *kl = mmd_library_new(dev, mm_tg_cs_bc, mm_tg_cs_bc_size, true);
+   NmbFunction *vs = vl ? mmd_function_new(vl, "mm_vid_vs") : NULL, *fs = fl ? mmd_function_new(fl, "mm_pos_fs") : NULL;
+   NmbFunction *ks = kl ? mmd_function_new(kl, "mm_tg_cs") : NULL;
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   rpd->vertex = vs;
+   rpd->fragment = fs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+   NmbRenderPipeline *rp = vs && fs ? mmd_render_pipeline_new(dev, rpd) : NULL;
+   NmbComputePipeline *cp = ks ? mmd_compute_pipeline_new(dev, ks) : NULL;
+   CHECK(rp && cp, "the pipelines: %s", mmd_last_error());
+   struct NmbTextureDescriptor td = {.type = 2, .format = 80, .width = 64, .height = 64, .levels = 1, .samples = 1};
+   NmbTexture *target = mmd_texture_new(dev, &td);
+   struct NmbRenderPassDescriptor pass = {.width = 64, .height = 64};
+   pass.colors[0] = (struct NmbPassAttachment){.texture = target, .load = 2, .store = 1};
+   const uint16_t idx[5] = {0, 0, 7, 9, 8};
+   NmbBuffer *ib = mmd_buffer_new(dev, sizeof(idx), 0, idx), *args = mmd_buffer_new(dev, 64, 0, NULL);
+   NmbBuffer *final = mmd_buffer_new(dev, 64, 0, NULL), *out = mmd_buffer_new(dev, 4096, 0, NULL);
+   uint32_t *a = mmd_buffer_contents(args), *w = mmd_buffer_contents(final);
+   memset(a, 0xff, 64); /* what the draws are encoded over */
+   const uint32_t plain[4] = {3, 4, 5, 2}, indexed[5] = {3, 2, 2, 1, 1}, groups[3] = {4, 3, 2};
+   memcpy(w, plain, sizeof(plain));
+   memcpy(w + 4, indexed, sizeof(indexed));
+   memcpy(w + 9, groups, sizeof(groups));
+
+   /* the arguments are copied in by the command buffer itself; then each kind, and the draw after an indirect one */
+   for (unsigned r = 0; r < 4 && rp && cp && target; r++) {
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      memset(a, 0xff, 64);
+      NmbEncoder *e = mmd_blit_encoder_new(cb);
+      bool ok = e && mmd_blit_copy_buffer(e, final, 0, args, 0, 48) && mmd_encoder_end(e);
+      const unsigned subs = f->nr_submits;
+      const uint64_t l16[3] = {16, 1, 1};
+      const uint32_t c = 7;
+      if (r < 3) {
+         e = mmd_render_encoder_new(cb, &pass);
+         ok = ok && e && mmd_render_set_pipeline(e, rp);
+         if (r == 2) /* a count of 0: only the plain draw after it is there */
+            ok = ok && mm_render_draw_indirect(e, 3, NULL, 0, 0, args, 48) && mmd_render_draw(e, 3, 5, 3, 4, 2);
+         else
+            ok = ok && mm_render_draw_indirect(e, 3, r ? ib : NULL, 0, 0, args, r ? 16 : 0);
+      } else {
+         e = mmd_compute_encoder_new(cb);
+         ok = ok && e && mmd_compute_set_pipeline(e, cp) && mmd_encoder_set_buffer(e, 0, out, 0, 0) &&
+              mmd_encoder_set_bytes(e, 0, &c, 4, 1) && mmd_encoder_set_buffer(e, 0, out, 2048, 2) &&
+              mmd_compute_set_threadgroup_memory(e, 2048, 0) && mm_compute_dispatch_indirect(e, args, 36, l16);
+         const uint32_t other = 9; /* the encoder's copy is used again: the dispatch keeps its own */
+         ok = ok && mmd_encoder_set_bytes(e, 0, &other, 4, 1);
+      }
+      CHECK(ok && mmd_encoder_end(e), "%u: encoded: %s", r, mmd_last_error());
+      memset(a + 12, 0, 16); /* 48..63, after the encoding */
+      CHECK(f->nr_submits == subs, "%u: nothing went before the commit", r);
+      CHECK(mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0 && mmd_command_buffer_status(cb) == 4,
+            "%u: done", r);
+      struct mali_invocation_packed want;
+      if (r < 3) {
+         struct n8_jobs j;
+         const bool jobs = n8_jobs(f, subs, &j);
+         CHECK(jobs, "%u: the draw's jobs", r);
+         if (jobs) {
+            pan_pack_work_groups_compute(&want, 1, 3, r == 1 ? 2 : 4, 1, 1, 1, true, false);
+            pan_section_unpack(j.vertex, COMPUTE_JOB, DRAW, vd);
+            CHECK(!memcmp(pan_section_ptr(j.vertex, COMPUTE_JOB, INVOCATION), &want, pan_size(INVOCATION)) &&
+                     vd.offset_start == (r == 1 ? 7 + 1 : 5),
+                  "%u: the arguments' vertices and instances, from %lld", r, (long long)vd.offset_start);
+         }
+      } else {
+         bool found = false;
+         for (unsigned s = subs; s < f->nr_submits; s++) {
+            const void *job = n8_cpu(f, f->submits[s % MM_FAKE_MAX_SUBMITS].vtc_jc, pan_size(COMPUTE_JOB));
+            if (!job)
+               continue;
+            pan_pack_work_groups_compute(&want, 4, 3, 2, 16, 1, 1, false, false);
+            found |= !memcmp(pan_section_ptr(job, COMPUTE_JOB, INVOCATION), &want, pan_size(INVOCATION));
+            pan_section_unpack(job, COMPUTE_JOB, DRAW, dd);
+            const struct mali_uniform_buffer_packed *ub = n8_cpu(f, dd.uniform_buffers, 2 * pan_size(UNIFORM_BUFFER));
+            if (ub) {
+               pan_unpack(&ub[1], UNIFORM_BUFFER, u);
+               const uint32_t *v = n8_cpu(f, u.pointer, 4);
+               CHECK(v && *v == 7, "the dispatch has the bytes set before it (%u)", v ? *v : 0);
+            }
+         }
+         CHECK(found, "a grid of 4x3x2 groups of 16 threads");
+      }
+      mmd_command_buffer_release(cb);
+   }
+   /* twins: arguments past the buffer are refused at once; indices past theirs, an error of the command buffer */
+   NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+   NmbEncoder *e = mmd_render_encoder_new(cb, &pass);
+   CHECK(e && mmd_render_set_pipeline(e, rp) && !mm_render_draw_indirect(e, 3, NULL, 0, 0, args, 52) &&
+            !mm_render_draw_indirect(e, 3, NULL, 0, 0, args, 2),
+         "arguments past the buffer, or not aligned");
+   a[0] = 6;
+   a[1] = 1;
+   a[2] = a[3] = a[4] = 0;
+   CHECK(mm_render_draw_indirect(e, 3, ib, 0, 0, args, 0) && mmd_encoder_end(e) && mmd_command_buffer_commit(cb) &&
+            mmd_command_buffer_wait(cb, 1000) >= 0 && mmd_command_buffer_status(cb) == 5,
+         "six indices of five: the command buffer fails (%llu)", (unsigned long long)mmd_command_buffer_status(cb));
+   mmd_command_buffer_release(cb);
+   cb = mmd_command_buffer_new(q); /* never committed */
+   e = mmd_render_encoder_new(cb, &pass);
+   CHECK(e && mmd_render_set_pipeline(e, rp) && mm_render_draw_indirect(e, 3, NULL, 0, 0, args, 0) && mmd_encoder_end(e),
+         "one never committed");
+   mmd_command_buffer_release(cb);
+
+   mmd_buffer_release(ib);
+   mmd_buffer_release(args);
+   mmd_buffer_release(final);
+   mmd_buffer_release(out);
+   mmd_texture_release(target);
+   mmd_render_pipeline_release(rp);
+   mmd_compute_pipeline_release(cp);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mmd_function_release(ks);
+   mmd_library_release(vl);
+   mmd_library_release(fl);
+   mmd_library_release(kl);
+   free(rpd);
+   mmd_queue_release(q);
+   mmd_device_release(dev);
+}
+
 void
 mm_test_n8(void)
 {
@@ -1493,6 +1627,7 @@ mm_test_n8(void)
    test_texture_layers();
    test_depth_textures();
    test_clip_distances();
+   test_indirect();
    test_held_xr();
    test_private_formats();
    test_pipeline_formats();

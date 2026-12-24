@@ -1,0 +1,45 @@
+--- a/tools/ios27/metal2/NativeBridgeMetalFrontend.mm	2026-12-24 10:02:56
++++ b/tools/ios27/metal2/NativeBridgeMetalFrontend.mm	2026-12-24 10:03:38
+@@ -1324,6 +1324,15 @@
+ }
+ - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
+ - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
++- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)a indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)group {
++ passLogEnter(self.passLog);
++ if(self.refused)return;
++ if(!nmd_compute_dispatch_indirect || ![(id)a isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"an indirect dispatch: not supported by this driver, or a foreign buffer"];return;}
++ [self.commandBuffer.resourceOwners addObject:a];
++ gDispatches++;self.commandBuffer->encodedWork.dispatches++;
++ const uint64_t g[3]={group.width,group.height,group.depth};
++ [self check:nmd_compute_dispatch_indirect(self.handle,[(NBBuffer *)a handle],o,g) what:"indirect dispatch"];
++}
+ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self retainUsedResource:r usage:u];}
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c usage:(MTLResourceUsage)u {
+  for(NSUInteger i=0;i<c && r;i++)[self retainUsedResource:r[i] usage:u];
+@@ -1495,7 +1504,26 @@
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o {
+  [self drawIndexedPrimitives:t indexCount:n indexType:k indexBuffer:b indexBufferOffset:o instanceCount:1 baseVertex:0 baseInstance:0];
++}
++// The arguments are read when the pass goes to the GPU: an earlier pass may write them.
++- (void)draw:(MTLPrimitiveType)t indices:(id<MTLBuffer>)b type:(MTLIndexType)k offset:(NSUInteger)bo arguments:(id<MTLBuffer>)a offset:(NSUInteger)o {
++ passLogEnter(self.passLog);
++ if(self.refused)return;
++ if(!nmd_render_draw_indirect || ![(id)a isKindOfClass:[NBBuffer class]] || (b && ![(id)b isKindOfClass:[NBBuffer class]])) {
++  [self.commandBuffer refuse:@"an indirect draw: not supported by this driver, or a foreign buffer"];return;
++ }
++ [self.commandBuffer.resourceOwners addObject:a];
++ if(b)[self.commandBuffer.resourceOwners addObject:b];
++ gDraws++;self.commandBuffer->encodedWork.draws++;
++ [self check:nmd_render_draw_indirect(self.handle,t,b?[(NBBuffer *)b handle]:nullptr,k,bo,[(NBBuffer *)a handle],o) what:"indirect draw"];
+ }
++- (void)drawPrimitives:(MTLPrimitiveType)t indirectBuffer:(id<MTLBuffer>)a indirectBufferOffset:(NSUInteger)o {
++ [self draw:t indices:nil type:MTLIndexTypeUInt16 offset:0 arguments:a offset:o];
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)bo indirectBuffer:(id<MTLBuffer>)a indirectBufferOffset:(NSUInteger)o {
++ if(!b && !self.refused){[self.commandBuffer refuse:@"an indexed draw without an index buffer"];return;}
++ [self draw:t indices:b type:k offset:bo arguments:a offset:o];
++}
+ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self retainUsedResource:r usage:u];}
+ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)s;[self retainUsedResource:r usage:u];}
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c usage:(MTLResourceUsage)u {

@@ -64,6 +64,7 @@
 #include <vm/memory_types.h>
 #include "kernel.h"
 #include "ufshc.h"
+#include "ufs_wait.h"
 #include "ufs_window.h"
 
 #include "time.h"
@@ -455,6 +456,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	ufs_barrier();
 	ufs_wake_loader();
 
+	uint32_t *usual = ufs_wait_kind(op, count);
 	started = mach_absolute_time();
 	while (ufs_page->answer.answered != seq) {
 		uint64_t us;
@@ -466,8 +468,8 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 			__builtin_arm_yield();
 			continue;
 		}
-		/* no interrupt says the loader has answered: asleep an eighth of the wait so far, 50 us to 1 ms, between looks */
-		sleep_us(us < 400 ? 50 : us < 8000 ? (uint32_t)(us / 8) : 1000);
+		/* no interrupt says the loader has answered */
+		sleep_us(ufs_wait_nap(*usual, us));
 		if (us > (uint64_t)UFS_TIMEOUT_MS * 1000) {
 			/* no answer: the loader is gone or stuck; nothing more is asked of it */
 			printf("ufs: no answer from the loader to request %u in %u s: the storage is off from now on\n",
@@ -485,6 +487,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 
 		absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
 		ufs_wait_us += ns / 1000;
+		ufs_wait_took(usual, ns / 1000);
 	}
 	status = ufs_page->answer.status;
 	if (status != 0) {

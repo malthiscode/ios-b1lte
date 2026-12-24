@@ -128,6 +128,7 @@ run s10_power_calc_test "$HERE/s10_power_calc_test.c"
 run panel_refresh_test "$HERE/panel_refresh_test.c"
 # the blocks of the storage a write may reach, and the GPT's word on where they are (drivers/board/ufs_window.h)
 run ufs_window_test "$HERE/ufs_window_test.c"
+run ufs_wait_test "$HERE/ufs_wait_test.c"
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for
 # aarch64 and run under qemu-aarch64 when both are there (apt: gcc-aarch64-linux-gnu qemu-user)

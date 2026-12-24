@@ -1,7 +1,7 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 23 décembre 2026, 23 h 00. Image sur le téléphone : `boot-hw33` (nouveau pilote GPU, flashée à 22 h 55).
-Prochaine image : fluidité des fonds d'écran, aperçus de cartes, Quick Look.
+Mis à jour le 24 décembre 2026, 10 h 00. Image sur le téléphone : `boot-hw34` (noyau et pilote GPU, flashée à 9 h 54).
+Prochaine image : ce qui tient un gros cœur occupé au repos, suite de la fluidité.
 Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
 Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
 
@@ -30,7 +30,7 @@ Tout le travail porte sur **le pilote GPU natif** (fond d'écran, horloge, widge
 | Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
 | Shaders | 🔄 | paquet frais de 1037 entrées dans `boot-hw21`, lu par le pilote ; dégradés refusés corrigés : compilation vérifiée sur le Mac, image pas encore confirmée sur le téléphone ; nombre encore préparés sur le téléphone pas remesuré | confirmer l'image des dégradés ; remesurer les compilations |
-| Fichiers et téléchargements | 🟡 | « Parcourir » s'ouvre depuis `boot-hw31`, et une musique téléchargée dans Safari apparaît dans Fichiers sur `boot-hw32` (vu par le propriétaire) | trouver ce que Quick Look attend ; vérifier que le fichier reste après un redémarrage |
+| Fichiers et téléchargements | ✅ | « Parcourir », « Sur mon iPhone » et les téléchargements Safari marchent, et le fichier reste après un redémarrage ; l'aperçu s'ouvre en quelques secondes sur `boot-hw34` | rien |
 
 **Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
 corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
@@ -120,7 +120,7 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Fonction | État | Détail |
 |---|---|---|
 | Réglages | 🟡 | icônes correctes depuis `boot-hw28` ; la page Wi-Fi se figeait, pas revérifiée |
-| Fichiers | 🟡 | s'ouvre et montre les téléchargements ; l'aperçu (Quick Look) d'une musique met des dizaines de secondes |
+| Fichiers | ✅ | s'ouvre et montre les téléchargements ; Quick Look s'ouvre en quelques secondes depuis `boot-hw34` |
 | Installer une app (`.ipa`) | ✅ | depuis le Mac, par USB, avec l'installateur d'iOS ; app d'essai installée et ouverte sur `boot-hw27` ; pas les apps de l'App Store, chiffrées |
 | Traits sur les emojis et le chronomètre | ✅ | disparus depuis `boot-hw23` (vu par le propriétaire) |
 | Photos | 🔄 | se ferme dès l'ouverture |

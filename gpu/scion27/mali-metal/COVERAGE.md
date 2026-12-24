@@ -20,6 +20,7 @@ nothing. "Phone" means seen on the Galaxy S10+. Everything refused has a log lin
 | ASTC (2D), YCbCr over an IOSurface, extended range | | test_n11, test_n11_xr | yes |
 | Textures a function takes as an array, at a computed index | read only | test_compute | Photos |
 | Textures and samplers in a vertex function | 16 of each, its own tables | test_n8 | no; MapKit's snapshots ask |
+| Clip distances | up to 8, dropped pixel by pixel in the fragment function: no smoothed edge with several samples | test_n8 | no; 19 vertex functions of VectorKit |
 | Buffers, `setBytes`, no-copy buffers | 31 a stage; constant buffers of up to 64 KiB | test_objects, test_drm | yes |
 | Vertex descriptor | 8 attributes, 4 buffers, per vertex | test_encoder, test_objects | yes |
 | Kernels | 256 threads a group, one threadgroup buffer of 32 KiB, texture writes | test_compute | yes |
@@ -48,7 +49,7 @@ them (Core Image needs Apple2; QuartzCore splits its frames without Apple3). Wha
 
 | Metal | Answer we give |
 |---|---|
-| Tile shaders, imageblocks | `supportsTileShaders`, `supportsImageBlocks` no |
+| Tile shaders, imageblocks | `supportsTileShaders`, `supportsImageBlocks` no; a function that only touches tile memory behind a false function constant is made (test_n8) |
 | SIMD-group functions | `supportsSIMDGroup`, `supportsSIMDReduction`, `supportsSIMDShuffleAndFill` no |
 | Tessellation, ray tracing, mesh shaders, amplification | families above, or a count of 0 or 1 |
 | Raster order groups, programmable sample positions | no |

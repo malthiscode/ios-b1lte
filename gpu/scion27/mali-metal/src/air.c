@@ -1950,6 +1950,8 @@ mm_compile_air_ms(struct mm_device *dev, const struct mm_air_function *fn, const
          .gpu_id = gpu_id,
          .no_idvs = true, /* as the built-in shaders: a VERTEX job and a TILER job */
       };
+      if (stage == MESA_SHADER_FRAGMENT)
+         mm_clip_fragment(nir, vs_layout);
       pan_preprocess_nir(nir, gpu_id);
       if (stage == MESA_SHADER_VERTEX) {
          pan_varying_collect_formats(&layout, nir, gpu_id, false, false);

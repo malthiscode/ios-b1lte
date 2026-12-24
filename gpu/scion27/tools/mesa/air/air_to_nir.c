@@ -1364,6 +1364,17 @@ md_absent(const struct air_ctx *c, const struct air_md *node)
           fc->ops[0]->kind == AIR_MD_VALUE && air_fc_eval(c, fc->ops[0]->value, 0, 0, &p) && !p;
 }
 
+/* `[[imageblock_data]]` behind a function constant (VectorKit's *_fragment functions, for its single-pass route line):
+ * false in this pipeline, or not known yet and decided when the function is translated. */
+static bool
+md_no_tile_memory(const struct air_ctx *c, const struct air_md *node)
+{
+   if (md_key(node, "air.imageblock_data") < 0)
+      return false;
+   return md_absent(c, node) || (c->options && c->options->interface_only && !c->options->num_fc_values &&
+                                 md_key(node, "air.function_constant") >= 0);
+}
+
 static const char *
 md_key_str(const struct air_md *node, const char *key)
 {
@@ -2759,6 +2770,11 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
+   if (md_no_tile_memory(c, node)) {
+      const struct air_constant zero = {.base = {.kind = AIR_VALUE_CONSTANT, .type = t}, .ckind = AIR_CONST_NULL};
+      return (c->params[param] = air_constant_val(c, &zero)) != NULL;
+   }
+
    /* the one thing left that is not an error: an argument nothing reads */
    if (md_key(node, "air.arg_unused") >= 0) {
       c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t),
@@ -2769,6 +2785,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    for (unsigned i = 0; i < node->num_ops; i++) {
       const char *s = md_str(node, i);
       if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
+          strcmp(s, "air.function_constant") &&
           strcmp(s, "air.arg_type_name"))
          return air_error(c, "interface: input %s", s);
    }
@@ -2811,11 +2828,31 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    } else if (md_key(node, "air.point_size") >= 0) {
       location = VARYING_SLOT_PSIZ;
    } else if (md_key(node, "air.clip_distance") >= 0) {
-      location = VARYING_SLOT_CLIP_DIST0;
+      /* `float clipDistance [[clip_distance]] [n]`: an array of n distances, held as one or two vectors of four at
+       * CLIP_DIST0/1, which store_clip_distances fills. The driver clips with them. */
+      const unsigned count = t->kind == AIR_TYPE_ARRAY ? t->count : 1;
+      const struct air_type *scalar = t->kind == AIR_TYPE_ARRAY ? t->elem : t;
+      if (md_absent(c, node)) {
+         c->outputs[field].absent = true;
+         return true;
+      }
+      if (!count || count > 8 || scalar->kind != AIR_TYPE_FLOAT || air_type_bit_size(scalar) != 32)
+         return air_error(c, "interface: %u clip distances (1 to 8 floats)", count);
+      for (unsigned i = 0; i < DIV_ROUND_UP(count, 4); i++) {
+         nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out, glsl_vec_type(MIN2(count - 4 * i, 4)),
+                                                 "clip_distance");
+         var->data.location = VARYING_SLOT_CLIP_DIST0 + i;
+         var->data.driver_location = c->nir->num_outputs++;
+         c->outputs[field].clip[i] = var;
+      }
+      return true;
    } else if (md_key(node, "air.render_target_array_index") >= 0) {
       location = VARYING_SLOT_LAYER;
    } else if (md_key(node, "air.viewport_array_index") >= 0) {
       location = VARYING_SLOT_VIEWPORT;
+   } else if (md_no_tile_memory(c, node)) {
+      c->outputs[field].absent = true;
+      return true;
    } else if (md_key(node, "air.vertex_output") >= 0) {
       location = VARYING_SLOT_VAR0 + (*next_varying)++;
       add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location, t, node);
@@ -2823,35 +2860,14 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       for (unsigned i = 0; i < node->num_ops; i++) {
          const char *s = md_str(node, i);
          if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
+             strcmp(s, "air.function_constant") &&
              strcmp(s, "air.arg_type_name"))
             return air_error(c, "interface: output %s", s);
       }
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
-   /* An output whose type is not a number has no varying here, and until this
-    * was checked it got one anyway: an `air.clip_distance` output arrives as
-    * an ARRAY of float, and air_type_scalar has no answer for an array, so the
-    * varying was declared with whatever air_nir_bit_size made of that. NIR's
-    * own form is an output of several slots, which this frontend does not
-    * build, so it is refused by name instead.
-    *
-    * The length is in the message because it decides how much work closing
-    * this is, and the measured length is not the one the general case
-    * suggests: over all 86 of Resident Evil 4's modules that stop here --
-    * every one a vertex shader -- the member is `[1 x float]`, an array of
-    * exactly ONE, and Metal's own `air.arg_type_name` on the node says
-    * `float`. So there is no module in reach that declares two clip planes,
-    * and the shape that is actually in the way is an array of one, which is a
-    * scalar wearing a bracket. Closing that is two things and not one: this
-    * declaration would take the element type, and emit_return would have to
-    * store elems[0] of a one-element aggregate instead of skipping a field
-    * that is not an AIR_VAL_SSA -- which is what silently drops the plane
-    * today. It is left refused rather than half built, because a clip distance
-    * that is written to nothing is a shader that draws without the clipping it
-    * asked for, and nothing in this tree can check a vertex clip distance
-    * numerically.
-    */
+   /* An output whose type is not a number has no varying here: refused by name, with its length. */
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -3971,6 +3987,25 @@ store_output(struct air_ctx *c, unsigned i, nir_def *d)
    nir_store_var(&c->b, c->outputs[i].var, d, BITFIELD_MASK(d->num_components));
 }
 
+/* The distances of `[[clip_distance]]`, each stored; one the function never set is 0, which clips nothing. */
+static bool
+store_clip_distances(struct air_ctx *c, unsigned field, const struct air_val *v)
+{
+   nir_variable *const *vars = c->outputs[field].clip;
+   for (unsigned i = 0; i < 2 && vars[i]; i++) {
+      nir_def *d[4];
+      const unsigned n = glsl_get_vector_elements(vars[i]->type);
+      for (unsigned j = 0; j < n; j++) {
+         const struct air_val *e = v && v->kind == AIR_VAL_AGG ? (4 * i + j < v->num_elems ? v->elems[4 * i + j] : NULL) : v;
+         if (e && e->kind != AIR_VAL_SSA)
+            return air_error(c, "interface: a clip distance that is not a number");
+         d[j] = e ? e->def : nir_imm_float(&c->b, 0);
+      }
+      nir_store_var(&c->b, vars[i], nir_vec(&c->b, d, n), BITFIELD_MASK(n));
+   }
+   return true;
+}
+
 /* Does this value hold a pointer anywhere inside it? */
 static bool
 val_holds_ptr(const struct air_val *v)
@@ -4053,6 +4088,11 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (c->outputs[i].absent)
             continue;
+         if (c->outputs[i].clip[0]) {
+            if (!store_clip_distances(c, i, v->elems[i]))
+               return false;
+            continue;
+         }
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)

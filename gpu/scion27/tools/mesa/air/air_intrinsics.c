@@ -1774,6 +1774,14 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
       return true;
    }
+   if (!strncmp(name, "llvm.maxnum.", 12) || !strncmp(name, "llvm.minnum.", 12)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      if (!a || !b)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, name[6] == 'a' ? nir_fmax(&c->b, a, b) : nir_fmin(&c->b, a, b)));
+      return true;
+   }
    /* llvm.{u,s}{max,min}.<type>: the integer min/max LLVM 12+ makes of a compare and a select (CoreAnimation's
     * stroke_arc_instanced_vert_* clamp an index with one). Same bit size in and out, any vector width. */
    if (!strncmp(name, "llvm.umax.", 10) || !strncmp(name, "llvm.umin.", 10) ||

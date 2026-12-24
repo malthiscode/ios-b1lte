@@ -292,6 +292,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      nir_variable *clip[2];  /* clip distances: CLIP_DIST0 and 1 in place of var */
       bool is_signed;         /* an integer output declared signed: a narrow one is widened with its sign */
       bool absent;            /* behind a false function constant: stored nowhere */
    } *outputs;

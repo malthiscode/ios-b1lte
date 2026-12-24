@@ -1395,6 +1395,94 @@ test_pipeline_formats(void)
    mmd_device_release(dev);
 }
 
+/* [[clip_distance]]: six distances leave the vertex function as two varyings, and the fragment function (the driver's own
+ * when the pipeline has none) drops the pixels where one is negative. */
+static void
+test_clip_distances(void)
+{
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbQueue *q = mmd_queue_new(dev);
+   NmbLibrary *vl = mmd_library_new(dev, mm_clip_vs_bc, mm_clip_vs_bc_size, true);
+   NmbLibrary *fl = mmd_library_new(dev, mm_pos_fs_bc, mm_pos_fs_bc_size, true);
+   NmbLibrary *pl = mmd_library_new(dev, mm_vid_vs_bc, mm_vid_vs_bc_size, true);
+   NmbFunction *vs = vl ? mmd_function_new(vl, "mm_clip_vs") : NULL, *fs = fl ? mmd_function_new(fl, "mm_pos_fs") : NULL;
+   NmbFunction *plain = pl ? mmd_function_new(pl, "mm_vid_vs") : NULL;
+   CHECK(vs && fs && plain, "the functions: %s", mmd_last_error());
+   struct NmbTextureDescriptor td = {.type = 2, .format = 80, .width = 64, .height = 64, .levels = 1, .samples = 1};
+   NmbTexture *target = mmd_texture_new(dev, &td);
+   for (unsigned i = 0; i < 3 && vs && fs && plain && target; i++) { /* 2: a twin without clip distances */
+      struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+      rpd->vertex = i == 2 ? plain : vs;
+      rpd->fragment = i == 1 ? NULL : fs;
+      rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+      NmbRenderPipeline *rp = mmd_render_pipeline_new(dev, rpd);
+      CHECK(rp, "pipeline %u: %s", i, mmd_last_error());
+      unsigned subs = 0;
+      NmbCommandBuffer *cb = NULL;
+      struct n8_jobs j;
+      const bool jobs = rp && n8_draw(dev, q, target, rp, false, NULL, NULL, 1, 0, &subs, &cb) && n8_jobs(f, subs, &j);
+      CHECK(jobs, "draw %u: %s", i, mmd_last_error());
+      if (jobs) {
+         pan_section_unpack(j.vertex, COMPUTE_JOB, DRAW, vd);
+         pan_section_unpack(j.tiler, TILER_JOB, DRAW, dd);
+         const struct mali_renderer_state_packed *rsd = n8_cpu(f, dd.state, pan_size(RENDERER_STATE));
+         CHECK(rsd, "its renderer state");
+         if (rsd) {
+            pan_unpack(rsd, RENDERER_STATE, r);
+            CHECK(r.properties.shader_modifies_coverage == (i < 2) && r.shader.varying_count == (i < 2 ? 2 : 0),
+                  "%u: drops pixels %d, reads %u varyings", i, r.properties.shader_modifies_coverage,
+                  r.shader.varying_count);
+         }
+         if (i < 2) { /* each distance vector read where the vertex function writes it */
+            const struct mali_attribute_packed *w = n8_cpu(f, vd.varyings, 3 * pan_size(ATTRIBUTE));
+            const struct mali_attribute_packed *rd = n8_cpu(f, dd.varyings, 2 * pan_size(ATTRIBUTE));
+            unsigned same = 0;
+            for (unsigned a = 0; w && rd && a < 2; a++) {
+               pan_unpack(&rd[a], ATTRIBUTE, ra);
+               for (unsigned b = 0; b < 3; b++) {
+                  pan_unpack(&w[b], ATTRIBUTE, wa);
+                  same += ra.offset == wa.offset && ra.buffer_index == wa.buffer_index && ra.format == wa.format;
+               }
+            }
+            CHECK(same == 2, "%u: the two vectors are linked (%u)", i, same);
+         }
+      }
+      mmd_command_buffer_release(cb);
+      mmd_render_pipeline_release(rp);
+      free(rpd);
+   }
+   /* tile memory behind a false function constant is not there; behind a true one it is refused by name */
+   NmbLibrary *tl = mmd_library_new(dev, mm_tile_fs_bc, mm_tile_fs_bc_size, true);
+   for (unsigned on = 0; on < 2; on++) {
+      const uint8_t value = (uint8_t)on;
+      const struct NmbConstant k = {.type = 53 /* bool */, .index = 0, .bytes = &value, .length = 1};
+      NmbFunction *tile = tl ? mmd_function_new_specialized(tl, "mm_tile_fs", &k, 1) : NULL;
+      struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+      rpd->vertex = plain;
+      rpd->fragment = tile;
+      rpd->colors[0] = (struct NmbColorAttachment){.format = 80, .write_mask = 0xf};
+      NmbRenderPipeline *rp = plain && tile ? mmd_render_pipeline_new(dev, rpd) : NULL;
+      CHECK(on ? !rp && strstr(mmd_last_error(), "imageblock_data") : rp != NULL, "tile memory %u: %s", on,
+            mmd_last_error());
+      mmd_render_pipeline_release(rp);
+      mmd_function_release(tile);
+      free(rpd);
+   }
+   mmd_library_release(tl);
+   mmd_texture_release(target);
+   mmd_function_release(vs);
+   mmd_function_release(fs);
+   mmd_function_release(plain);
+   mmd_library_release(vl);
+   mmd_library_release(fl);
+   mmd_library_release(pl);
+   mmd_queue_release(q);
+   mmd_device_release(dev);
+}
+
 void
 mm_test_n8(void)
 {
@@ -1404,6 +1492,7 @@ mm_test_n8(void)
    test_texture_3d();
    test_texture_layers();
    test_depth_textures();
+   test_clip_distances();
    test_held_xr();
    test_private_formats();
    test_pipeline_formats();

@@ -202,6 +202,46 @@ build_fs_solid(const nir_shader_compiler_options *options, const float c[4])
    return b.shader;
 }
 
+/* Bifrost has no clip distances: the vertex function's go to the fragment function as inputs, which drops the pixels
+ * where one is negative (nir_lower_clip_fs's way; it wants every plane, this one what the vertex function wrote). The
+ * edge falls on pixel centres: with several samples a pixel it is not smoothed. NIR with its I/O lowered. */
+void
+mm_clip_fragment(nir_shader *nir, const struct pan_varying_layout *vs_layout)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned base = nir->num_inputs;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_intrinsic_instr *intr = instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
+         if (intr && (intr->intrinsic == nir_intrinsic_load_input || intr->intrinsic == nir_intrinsic_load_interpolated_input))
+            base = MAX2(base, nir_intrinsic_base(intr) + nir_intrinsic_io_semantics(intr).num_slots);
+      }
+   }
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *outside = NULL;
+   for (unsigned i = 0; i < 2; i++) {
+      const struct pan_varying_slot *slot = pan_varying_layout_find_slot(vs_layout, VARYING_SLOT_CLIP_DIST0 + i);
+      if (!slot)
+         continue;
+      nir_def *bary = nir_load_barycentric(&b, nir_intrinsic_load_barycentric_pixel, INTERP_MODE_SMOOTH);
+      nir_def *d = nir_load_interpolated_input(&b, slot->ncomps, 32, bary, nir_imm_int(&b, 0), .base = base++,
+                                               .dest_type = nir_type_float32,
+                                               .io_semantics.location = VARYING_SLOT_CLIP_DIST0 + i,
+                                               .io_semantics.num_slots = 1);
+      for (unsigned k = 0; k < slot->ncomps; k++) {
+         nir_def *out = nir_flt_imm(&b, nir_channel(&b, d, k), 0);
+         outside = outside ? nir_ior(&b, outside, out) : out;
+      }
+      nir->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + i);
+   }
+   if (!outside)
+      return;
+   nir->num_inputs = base;
+   nir_demote_if(&b, outside);
+   nir->info.fs.uses_discard = true;
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 bool
 mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const struct pan_varying_layout *vs_layout,
                    struct pan_varying_layout *vs_layout_out, const float solid[4], struct mm_shader *out)
@@ -237,6 +277,8 @@ mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const st
       .no_idvs = true, /* M0 draws are a VERTEX job + a TILER job, as Gallium's non-IDVS path */
    };
 
+   if (stage == MESA_SHADER_FRAGMENT)
+      mm_clip_fragment(nir, vs_layout);
    pan_preprocess_nir(nir, gpu_id);
 
    struct pan_varying_layout layout;

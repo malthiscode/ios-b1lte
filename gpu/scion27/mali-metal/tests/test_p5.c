@@ -284,6 +284,7 @@ p5_now_us(void)
 }
 
 static unsigned p5_ndraws = P5_DRAWS; /* a flick pass's draws */
+static unsigned p5_instances = 1;     /* of each */
 
 struct p5_ctx {
    NmbDevice *dev;
@@ -327,7 +328,7 @@ p5_flick_pass(const struct p5_ctx *c, bool watch, struct p5_frame *out)
            mmd_encoder_set_buffer(e, 1, c->uniforms, block, 1) &&
            mmd_encoder_set_buffer(e, 2, c->uniforms, block + 8, 0) && mmd_encoder_set_texture(e, 2, c->tex, 0) &&
            mmd_encoder_set_sampler(e, 2, c->sampler, 0) &&
-           mmd_render_draw_indexed(e, 3 /* triangle */, 6, 0 /* uint16 */, c->index, 0, 1, 0, 0);
+           mmd_render_draw_indexed(e, 3 /* triangle */, 6, 0 /* uint16 */, c->index, 0, p5_instances, 0, 0);
       out->draw_us += p5_now_us() - t0;
       if (watch) {
          p5_protect_all(PROT_READ | PROT_WRITE);
@@ -1245,6 +1246,27 @@ mm_test_p5(void)
             (unsigned long long)small.st.pass_zeroed, (unsigned long long)small.st.pass_bytes);
       CHECK(small_twin.st.pass_zeroed >= 64 * 1024, "P6 twin: the whole buffer zeroed (%llu bytes)",
             (unsigned long long)small_twin.st.pass_zeroed);
+      /* Varyings the GPU alone writes are not zeroed: two draws of 30,000 instances (12 MiB) from recycled buffers full of
+       * 0xff, whose records, the second draw's after the first's varyings, still decode clean. */
+      struct p5_frame many, many_twin;
+      struct mm_fake_gpu *fg = mm_objects_fake_gpu(c.dev);
+      p5_ndraws = 2;
+      p5_instances = 30000;
+      p5_flick_pass(&c, false, &many);
+      for (unsigned i = 0; fg && i < fg->nr_bos; i++)
+         if (fg->live[i] && fg->bos[i].name && !strcmp(fg->bos[i].name, "mm-pass"))
+            memset(fg->bos[i].cpu, 0xff, fg->bos[i].size);
+      p5_flick_pass(&c, false, &many);
+      mm_zero_mutation = 1;
+      p5_flick_pass(&c, false, &many_twin);
+      mm_zero_mutation = 0;
+      p5_ndraws = P5_DRAWS;
+      p5_instances = 1;
+      CHECK(many.draws == 2 && many.decoded && many.st.pass_bytes > 4u << 20 && many.st.pass_zeroed < 16 * 1024,
+            "varyings are not zeroed (%llu bytes zeroed, %llu handed out)", (unsigned long long)many.st.pass_zeroed,
+            (unsigned long long)many.st.pass_bytes);
+      CHECK(many_twin.st.pass_zeroed > 4u << 20, "twin: they are when whole buffers are (%llu bytes)",
+            (unsigned long long)many_twin.st.pass_zeroed);
    }
 
 #if !P5_TSAN

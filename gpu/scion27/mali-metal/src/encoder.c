@@ -454,7 +454,9 @@ mm_pool_init_locked(struct mm_pool *pool, struct mm_gpu *gpu, size_t slab, bool 
 
 /* ---- the device's cache of pass buffers (N11) ------------------------------------------------------------------- */
 
-#define MM_BO_CACHE_LIMIT (32ull << 20) /* bytes kept: a frame's passes on the phone use well under 4 MiB */
+/* bytes kept: a frame's passes on the phone use well under 4 MiB, but one instanced draw of 1.8 million vertices has 56 MiB
+ * of varyings (S10 Monitor's "geometrie"); an idle device gives them back (mo_trim_thread) */
+#define MM_BO_CACHE_LIMIT (64ull << 20)
 
 static void
 mm_bo_cache_init(struct mm_bo_cache *c, struct mm_gpu *gpu)
@@ -825,8 +827,18 @@ mm_pool_zero_to(struct mm_pool *pool, const struct mm_bo *bo, uint64_t end)
    pool->zeroed_to = end;
 }
 
+/* [at, end) keeps what it holds; what is before it reads zero, and what is after it is zeroed when it is handed out. */
+static void
+mm_pool_skip_to(struct mm_pool *pool, const struct mm_bo *bo, uint64_t at, uint64_t end)
+{
+   if (at)
+      mm_pool_zero_to(pool, bo, at);
+   pool->zeroed_to = MAX2(pool->zeroed_to, end);
+}
+
+/* RAW: memory the GPU writes before anything reads it, so it is handed out as it is. */
 static struct pan_ptr
-mm_pool_alloc_unlocked(struct mm_pool *pool, size_t sz, unsigned alignment)
+mm_pool_alloc_unlocked(struct mm_pool *pool, size_t sz, unsigned alignment, bool raw)
 {
    struct pan_ptr none = {0};
 
@@ -838,7 +850,10 @@ mm_pool_alloc_unlocked(struct mm_pool *pool, size_t sz, unsigned alignment)
       if (at + sz <= bo->size) {
          pool->used = at + sz;
          pool->total += sz;
-         mm_pool_zero_to(pool, bo, pool->used);
+         if (raw)
+            mm_pool_skip_to(pool, bo, at, pool->used);
+         else
+            mm_pool_zero_to(pool, bo, pool->used);
          return (struct pan_ptr){.cpu = (char *)bo->cpu + at, .gpu = bo->gpu + at};
       }
    }
@@ -880,7 +895,10 @@ mm_pool_alloc_unlocked(struct mm_pool *pool, size_t sz, unsigned alignment)
    /* GPU buffers are at least 64 KB aligned: the alignment holds at offset 0. */
    pool->used = sz;
    pool->total += sz;
-   mm_pool_zero_to(pool, bo, pool->used);
+   if (raw)
+      mm_pool_skip_to(pool, bo, 0, pool->used);
+   else
+      mm_pool_zero_to(pool, bo, pool->used);
    return (struct pan_ptr){.cpu = bo->cpu, .gpu = bo->gpu};
 }
 
@@ -888,9 +906,9 @@ static struct pan_ptr
 mm_pool_alloc(struct mm_pool *pool, size_t sz, unsigned alignment)
 {
    if (!pool->locked)
-      return mm_pool_alloc_unlocked(pool, sz, alignment);
+      return mm_pool_alloc_unlocked(pool, sz, alignment, false);
    pthread_mutex_lock(&pool->lock);
-   const struct pan_ptr p = mm_pool_alloc_unlocked(pool, sz, alignment);
+   const struct pan_ptr p = mm_pool_alloc_unlocked(pool, sz, alignment, false);
    pthread_mutex_unlock(&pool->lock);
    return p;
 }
@@ -1012,6 +1030,8 @@ mm_switches_init(void)
    if (!mm_sw.tiler_heap_bytes)
       mm_sw.tiler_heap_bytes = MM_TILER_HEAP_BYTES;
    mm_sw.hang_reports = mm_env_uint("MM_HANG_REPORTS", 1, 1000);
+   mm_sw.check_jobs = mm_env_uint("MM_CHECK_JOBS", 0, 1);
+   mm_sw.no_load_hygiene = mm_env_uint("MM_NO_LOAD_HYGIENE", 0, 1);
    mm_sw.any = mm_sw.skip_pipelines[0] || mm_sw.draw_limit != UINT32_MAX || mm_sw.pass_limit != UINT32_MAX ||
                mm_sw.skip_instanced || mm_sw.skip_indexed || mm_sw.skip_blend_shaders || mm_sw.skip_textured ||
                mm_sw.no_tiler;
@@ -2768,7 +2788,8 @@ static uint64_t
 mm_varying_buffer(struct mm_pass *pass, struct mali_attribute_buffer_packed *slot, unsigned stride, unsigned count)
 {
    const unsigned size = stride * count;
-   struct pan_ptr t = pan_pool_alloc_aligned(&pass->pool.base, size, 64);
+   /* the vertex job writes it and the tiler and fragment jobs read it: never zeroed */
+   struct pan_ptr t = mm_pool_alloc_unlocked(&pass->pool, size, 64, true);
    if (!t.cpu)
       return 0;
    if (mm_verbose)
@@ -3628,8 +3649,7 @@ mm_pass_end(struct mm_pass *pass, uint64_t *vtc_jc, uint64_t *frag_jc)
    /* Render-pass load/store hygiene: on passes with draws, elide provably redundant pre-frame loads (and matching
     * stores) when no draw reads or writes the attachment, or when an unread attachment is not stored. Never elides
     * MTLLoadActionClear (clean tile write must still clear) or 0-draw passes. */
-   const char *no_hygiene = getenv("MM_NO_LOAD_HYGIENE");
-   if (pass->draws > 0 && (!no_hygiene || !no_hygiene[0] || no_hygiene[0] == '0')) {
+   if (pass->draws > 0 && !mm_sw.no_load_hygiene) {
       for (unsigned rt = 0; rt < pass->layout.rt_count; rt++) {
          if (pass->load.rts[rt].in_bounds_load != PAN_FB_LOAD_IMAGE)
             continue;

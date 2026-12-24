@@ -161,7 +161,7 @@ struct mali_import_host {
 };
 
 /* kHakiosMaliSubmitMany: `count` chains queued in order, each as one kPanfrostSubmit that names the same buffers; `seq`
- * is the last one's number. The window server's only: another program's passes go one by one (b2l_fair_ms). */
+ * is the last one's number. Every program's (b2l_many=0: the window server's only, as until 497fb5f2). */
 struct mali_chain {
 	uint64_t jc;
 	uint32_t requirements, pad;
@@ -356,6 +356,7 @@ b2l_mali_purge(uint64_t want)
 static uint32_t gMaliFlush = 1;
 static uint32_t gMaliFlushLazy = 1; /* HakiOS port: MiniIOSurface counts locks and unlocks (lockCommon) */     /* B1L-0351: boot-arg b2l_flush_lazy=0: before every job, as until 0350 */
 static uint32_t gMaliSnap = 0; /* HakiOS port: off */          /* B1L-0477: boot-arg b2l_snap=0: the window server reads the surfaces themselves */
+static uint32_t gMaliMany = 1;          /* boot-arg b2l_many: who may use kHakiosMaliSubmitMany */
 static uint32_t gMaliFairMs = 30;       /* B1L-0478: boot-args b2l_fair_ms, b2l_late_free, b2l_keep (see below) */
 static uint32_t gMaliLate = 1;
 static uint32_t gMaliKeep = 1;
@@ -679,6 +680,7 @@ HakiosMaliStart(void)
 	(void)PE_parse_boot_argn("b2l_snap", &gMaliSnap, sizeof(gMaliSnap));
 	(void)PE_parse_boot_argn("b2l_late_free", &gMaliLate, sizeof(gMaliLate));
 	(void)PE_parse_boot_argn("b2l_fair_ms", &gMaliFairMs, sizeof(gMaliFairMs));
+	(void)PE_parse_boot_argn("b2l_many", &gMaliMany, sizeof(gMaliMany));
 	(void)PE_parse_boot_argn("b2l_keep", &gMaliKeep, sizeof(gMaliKeep));
 	IOLog("B2L MALI: B1L-0351 surfaces cleaned %s\n", gMaliFlushLazy ? "after the processor's use" : "before every job");
 	gpu = OSTypeAlloc(HakiosMali);
@@ -781,6 +783,8 @@ struct mali_late_free {
  * B1L-0478, after HakiOS's gpu_fair_ms (BoardGPU.cpp): jobs run one at a time from one queue, so a program that queues
  * frame after frame (widgets, the wallpaper, icon rendering) has the window server's frames wait behind all of them.
  * Every client but backboardd submits only once its last job is done, or after this many ms. Boot-arg b2l_fair_ms (0: off).
+ * Once a frame, with kHakiosMaliSubmitMany: chain by chain, each of a frame's chains waited behind all that backboardd
+ * had queued meanwhile (an opened planet's submits: 3 ms each, 30 at worst, five a frame).
  */
 static uint64_t gMaliFairWaits, gMaliFairWaitedUs;
           /* boot-arg b2l_late_free=0: closing waits for the buffer's job, as until 0477 */
@@ -1430,11 +1434,11 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		}
 		return ret;
 	}
-	if (selector == kHakiosMaliSubmitMany && (!fWindowServer || r.many.count == 0 || r.many.count > MALI_CHAINS)) {
+	if (selector == kHakiosMaliSubmitMany && ((!fWindowServer && gMaliMany == 0) || r.many.count == 0 || r.many.count > MALI_CHAINS)) {
 		return kIOReturnUnsupported;
 	}
 	uint64_t asked = mach_absolute_time(), fair = asked;
-	if (selector == kPanfrostSubmit && gMaliFairMs != 0 && !fWindowServer && fLastSeq != 0 &&
+	if ((selector == kPanfrostSubmit || selector == kHakiosMaliSubmitMany) && gMaliFairMs != 0 && !fWindowServer && fLastSeq != 0 &&
 	    !hakios_mali_wait(fLastSeq, 0)) {
 		/* B1L-0478: fairness, before the lock (nobody else waits for this one) */
 		uint64_t t0 = mach_absolute_time(), us;

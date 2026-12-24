@@ -574,7 +574,9 @@ pause_us(uint32_t us)
 #define JS_AFFINITY_NEXT_HI 0x54
 #define JS_CONFIG_NEXT      0x58
 #define JS_COMMAND_NEXT     0x60
-#define JS_CONFIG           ((3u << 8) | (3u << 12) | (8u << 16))  /* AS 0, caches flushed both ends */
+#define JS_CONFIG_START     (3u << 8)
+#define JS_CONFIG_END       (3u << 12)
+#define JS_CONFIG           (JS_CONFIG_START | JS_CONFIG_END | (8u << 16))  /* AS 0, caches flushed both ends */
 
 #define AS0                 0x2400
 #define AS_TRANSTAB_LO      0x00
@@ -1885,8 +1887,17 @@ walk_tables(uint64_t gpu, uint64_t walk[3])
  */
 static uint32_t s10_g3d_khz, s10_g3d_changes;   /* what s10_thermal last asked for the G3D, and how often it changed */
 
-uint32_t
-hakios_mali_submit(uint64_t chain, bool fragment)
+/*
+ * kern.hakios.mali_pair (boot-arg mali_pair), 0 by default: 1, a vertex and tiler chain whose pass's fragment chain comes
+ * next in the queue leaves the GPU's caches as they are at its end, and that fragment chain at its start: both are the
+ * GPU's own, nothing else reads between them (Arm's kbase: BASE_JD_REQ_SKIP_CACHE_END, _START).
+ */
+static uint32_t mali_pair;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_pair, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &mali_pair, 0,
+    "1: no cache flush between a pass's vertex and fragment chains");
+
+static uint32_t
+mali_run(uint64_t chain, bool fragment, uint32_t config)
 {
 	const uint32_t khz = s10_g3d_khz, changes = s10_g3d_changes;
 	uint32_t slot = fragment ? 0 : 1, js = fragment ? JS0 : JS1, raw, status = 0;
@@ -1903,7 +1914,7 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
 	wr(mali, js + JS_AFFINITY_NEXT_LO, shader_mask);
 	wr(mali, js + JS_AFFINITY_NEXT_HI, 0);
-	wr(mali, js + JS_CONFIG_NEXT, JS_CONFIG);
+	wr(mali, js + JS_CONFIG_NEXT, config);
 	wr(mali, js + JS_COMMAND_NEXT, 1);
 	lck_mtx_unlock(&mali_lock);
 	finished = wait_job(JOB_INT_RAWSTAT, (1u << slot) | (1u << (slot + 16)), 1u << slot, 1000);
@@ -1951,6 +1962,12 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 	return status;
 }
 
+uint32_t
+hakios_mali_submit(uint64_t chain, bool fragment)
+{
+	return mali_run(chain, fragment, JS_CONFIG);
+}
+
 /*
  * The jobs in a queue, run by a thread of their own: a submission returns at once with the job's number, and whoever
  * needs a job done waits for that number (hakios_mali_wait). Run one by one in the order given, which is the order
@@ -1962,7 +1979,7 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 #define MALI_QUEUE      512             /* (two frames of the window server's, up to 256 chains each: kHakiosMaliSubmitMany) */
 static struct {
 	uint64_t chain, seq, queued;
-	bool fragment;
+	bool fragment, paired;          /* paired: the vertex chain before it is its own pass's, given with it */
 } mali_queue[MALI_QUEUE];
 /* boot-arg mali_trace=1: a line for every job, "tl: j SEQ f|v q QUEUED b BEGAN e ENDED" in us of mach_absolute_time */
 static uint32_t mali_trace;
@@ -2366,7 +2383,9 @@ static void
 mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
+		static bool kept;               /* the job before left the caches as they were, for this one */
 		uint64_t chain, seq;
+		uint32_t config = JS_CONFIG;
 		bool fragment;
 
 		mali_reap();    /* B1L-0478 */
@@ -2399,6 +2418,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (urgent_state == URGENT_QUEUED) {
 			urgent_state = URGENT_RUNNING;
+			kept = false;           /* (its own flush at the start cleans them) */
 			lck_mtx_unlock(&mali_queue_lock);
 			mali_urgent_run();
 			continue;
@@ -2407,6 +2427,13 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		seq = mali_queue[mali_queue_head].seq;
 		uint64_t queued = mali_queue[mali_queue_head].queued, job_began = mach_absolute_time();
 		fragment = mali_queue[mali_queue_head].fragment;
+		if (kept) {
+			config &= ~JS_CONFIG_START;
+		}
+		kept = mali_pair != 0 && !fragment && mali_queue_count > 1 && mali_queue[(mali_queue_head + 1) % MALI_QUEUE].paired;
+		if (kept) {
+			config &= ~JS_CONFIG_END;
+		}
 		lck_mtx_unlock(&mali_queue_lock);
 		if (prev_ended != 0) {
 			if (queued > prev_ended) {
@@ -2424,8 +2451,9 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 
 			mali_diag_fault_seq = seq;   /* B1L-0126: the job running, named if it faults */
 			__atomic_store_n(&s10_gpu_began, began, __ATOMIC_RELAXED);
-			uint32_t b2l_status = hakios_mali_submit(chain, fragment);
+			uint32_t b2l_status = mali_run(chain, fragment, config);
 			if (b2l_status != 0) {
+				kept = false;   /* (the GPU was reset: nothing is left in its caches) */
 				gMaliFailed++;
 				uint32_t k = b2l_failures.count % 32;   /* B1L-0093 */
 				b2l_failures.e[k].seq = seq;
@@ -2570,9 +2598,9 @@ hakios_mali_room(uint32_t count)
 	lck_mtx_unlock(&mali_queue_lock);
 }
 
-/* A job chain into the queue: its number. */
+/* A job chain into the queue: its number. PAIRED: a fragment chain, the vertex chain of whose pass went in just before. */
 uint64_t
-hakios_mali_enqueue(uint64_t chain, bool fragment)
+hakios_mali_enqueue(uint64_t chain, bool fragment, bool paired)
 {
 	uint64_t seq;
 
@@ -2587,6 +2615,7 @@ hakios_mali_enqueue(uint64_t chain, bool fragment)
 
 	mali_queue[at].chain = chain;
 	mali_queue[at].fragment = fragment;
+	mali_queue[at].paired = paired;
 	mali_queue[at].seq = seq;
 	mali_queue[at].queued = mach_absolute_time();
 	mali_queue_count++;
@@ -3309,6 +3338,7 @@ hakios_mali_init(void)
 
 	(void)PE_parse_boot_argn("mali_fastmap", &mali_fastmap, sizeof(mali_fastmap));
 	(void)PE_parse_boot_argn("mali_trace", &mali_trace, sizeof(mali_trace));
+	(void)PE_parse_boot_argn("mali_pair", &mali_pair, sizeof(mali_pair));
 	(void)PE_parse_boot_argn("mali_pll", &mali_pll, sizeof(mali_pll));
 	(void)PE_parse_boot_argn("mali_mhz", &mali_mhz, sizeof(mali_mhz));
 	(void)PE_parse_boot_argn("mali_acpm", &mali_acpm, sizeof(mali_acpm));

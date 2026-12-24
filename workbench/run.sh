@@ -124,6 +124,8 @@ run s10_mic_calc_test "$HERE/s10_mic_calc_test.c"
 run s10_camera_calc_test "$HERE/s10_camera_calc_test.c"
 # ... its battery's and its clock's (drivers/board/s10_power_calc.h)
 run s10_power_calc_test "$HERE/s10_power_calc_test.c"
+# ... its panel's refresh (drivers/iokit/PanelRefresh.h)
+run panel_refresh_test "$HERE/panel_refresh_test.c"
 # the blocks of the storage a write may reach, and the GPT's word on where they are (drivers/board/ufs_window.h)
 run ufs_window_test "$HERE/ufs_window_test.c"
 

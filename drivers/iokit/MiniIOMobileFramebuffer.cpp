@@ -41,6 +41,8 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOKernelReporters.h>
 
 #include "MiniIOSurface.h"
+#include "PanelRefresh.h"
+#include <sys/sysctl.h>
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -335,6 +337,9 @@ recStep(void)
  *     next readout, the frame's target: that readout shows all of the new frame, none of it torn.
  * The model: a readout began at `start` (the counter said `frame`), they come every `period`, and a
  * line takes `line_ticks` to read out. It is kept up to date from the counters (scanObserve()).
+ * The S10's DECON counts its frames and says no line: only the first of the two follows there, `line_ticks` is 0, and the
+ * model is kept by looking for the counter's next change now and then (scanAlign()). Its frames are flipped, not written
+ * into the buffer it reads, so there are no bands to time.
  */
 extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
@@ -352,6 +357,10 @@ struct panel_scan {
 	uint32_t        frame;          /* ... and the frame counter during it */
 	uint64_t        ref_start;      /* the first readout seen, for the period */
 	uint32_t        ref_frame;
+	/* DECON (line_ticks 0) */
+	uint32_t        every, left;    /* the counter's change looked for one refresh in so many, and in so many from now */
+	uint32_t        missed;         /* ... not where it was expected (then looked for over a whole refresh) */
+	uint32_t        off;            /* how far off the last one was, us */
 };
 static struct panel_scan gPanel;
 #define SCAN_MARGIN_US  250             /* kept between a band's writing and the readout of it */
@@ -372,6 +381,9 @@ scanObserve(void)
 	uint32_t frame, line;
 	uint64_t now;
 
+	if (gPanel.ok && gPanel.line_ticks == 0) {
+		return;                         /* (DECON: scanAlign()) */
+	}
 	if (!gPanel.ok || !hakios_display_scan(&frame, &line)) {
 		gPanel.ok = false;
 		return;
@@ -1073,6 +1085,136 @@ static TUNABLE(uint32_t, gDeconFlip, "fb_decon", 1);
 #define DECON_UPDATE_BITS       ((1u << 31) | 0x3fu)
 static volatile uint32_t * gDecon, * gDeconBase;
 static uint32_t gDeconSrcSize;
+/* What goes up once a refresh (Samsung's regs-decon.h, cal_9820): the panel's TE pulses, which start a frame and are Samsung's own
+ * vsync; the frames if those stand still (whether they count at a frame's start or its end is not said) */
+static const struct {
+	uint32_t        offset, shift, mask;
+	const char *    name;
+} gDeconCounters[] = {
+	{ 0x0078, 0, 0xffff, "the panel's TE pulses (HW_TE_CNT, A)" },
+	{ 0x0078, 16, 0xffff, "the panel's TE pulses (HW_TE_CNT, B)" },
+	{ 0x02a0, 0, 0xffffffffu, "DECON's frames (FRAME_COUNT)" },
+};
+#define DECON_COUNTERS          (sizeof(gDeconCounters) / sizeof(gDeconCounters[0]))
+static unsigned gDeconCounter;                  /* the one the refresh is read from */
+static uint32_t gVSyncLate, gVSyncMissed;       /* refreshes told over a millisecond late, and not told at all */
+
+static inline uint32_t
+deconCount(unsigned which)
+{
+	return gDecon[gDeconCounters[which].offset / 4] >> gDeconCounters[which].shift & gDeconCounters[which].mask;
+}
+
+/*
+ * The panel's refresh from DECON: each counter looked at every 20 us for an eighth of a second (this driver's start, once),
+ * registers read only, in the block whose update request every flip writes: its clock runs. The first counter that goes up
+ * evenly at a panel's rate is used; with none, the refresh stays a timer.
+ */
+static void
+deconCalibrate(void)
+{
+	struct refresh_edges edges[DECON_COUNTERS] = {};
+	uint64_t now, began = mach_absolute_time(), deadline = began + usToAbs(125000);
+
+	for (unsigned i = 0; i < DECON_COUNTERS; i++) {
+		edges[i].last = deconCount(i);
+	}
+	while ((now = mach_absolute_time()) < deadline) {
+		for (unsigned i = 0; i < DECON_COUNTERS; i++) {
+			refresh_edge(&edges[i], deconCount(i), now);
+		}
+		IODelay(20);
+	}
+	for (unsigned i = 0; i < DECON_COUNTERS; i++) {
+		uint64_t period = refresh_edges_period(&edges[i], usToAbs(1000000 / 130), usToAbs(1000000 / 45)), ns;
+
+		if (period == 0) {
+			continue;
+		}
+		gDeconCounter = i;
+		gPanel.period = period;
+		gPanel.start = gPanel.ref_start = edges[i].latest;
+		gPanel.every = gPanel.left = 4;
+		gPanel.ok = true;
+		absolutetime_to_nanoseconds(period, &ns);
+		printf("MiniIOMobileFramebuffer: panel scan: the window server's refresh is the panel's, from %s: one every %llu us "
+		    "(%u seen, %llu to %llu us apart; TE A, TE B, frames: %u, %u, %u, the last %llu, %llu, %llu us into the watch)\n",
+		    gDeconCounters[i].name, ns / 1000, edges[i].count, micros(edges[i].shortest), micros(edges[i].longest),
+		    edges[0].count, edges[1].count, edges[2].count, edges[0].count ? micros(edges[0].latest - began) : 0,
+		    edges[1].count ? micros(edges[1].latest - began) : 0, edges[2].count ? micros(edges[2].latest - began) : 0);
+		return;
+	}
+	printf("MiniIOMobileFramebuffer: panel scan: no counter of DECON goes up with the panel (in 125 ms: %u, %u, %u): the window "
+	    "server's refresh is a %u Hz timer\n", edges[0].count, edges[1].count, edges[2].count, refreshHz());
+}
+
+/*
+ * The model set by the counter's next change, waited for around WHEN (SCAN_ALIGN_US before it is when this is called): some
+ * 0.5 ms of one processor, one refresh in 64 once the period is known. A change that is not there is looked for over a whole
+ * refresh, once; a counter that stands still leaves the refresh to the timer for good. Called too late, or kept from looking as
+ * the counter changed, it says nothing and is called again at the next refresh.
+ */
+#define SCAN_ALIGN_US   500
+static void
+scanAlign(uint64_t when)
+{
+	const uint32_t before = deconCount(gDeconCounter);
+	uint64_t now, looked = mach_absolute_time(), limit = when + usToAbs(SCAN_ALIGN_US);
+	bool whole = false;
+
+	if (looked + usToAbs(SCAN_ALIGN_US / 5) > when) {
+		gPanel.left = 1;
+		return;
+	}
+	for (;;) {
+		now = mach_absolute_time();
+		if (deconCount(gDeconCounter) != before) {
+			if (now - looked > usToAbs(100)) {
+				gPanel.left = 1;
+				return;
+			}
+			break;
+		}
+		looked = now;
+		if (now >= limit) {
+			if (whole) {
+				gPanel.ok = false;
+				printf("MiniIOMobileFramebuffer: panel scan: %s stand still: the window server's refresh is a %u Hz timer "
+				    "from now on\n", gDeconCounters[gDeconCounter].name, refreshHz());
+				return;
+			}
+			whole = true;
+			gPanel.missed++;
+			limit = now + gPanel.period + usToAbs(SCAN_ALIGN_US);
+		}
+		IODelay(20);
+	}
+	gPanel.off = (uint32_t) micros(now > when ? now - when : when - now);
+	gPanel.start = now;
+	if (whole) {
+		gPanel.ref_start = now;         /* (the period is measured anew from here, the old one kept until then) */
+		gPanel.every = 4;
+	} else {
+		gPanel.period = refresh_period(gPanel.ref_start, now, gPanel.period);
+		gPanel.every = gPanel.every < 64 ? gPanel.every * 2 : 64;
+	}
+	gPanel.left = gPanel.every;
+}
+
+/* sysctl kern.hakios.refresh, read over USB too */
+static int
+refreshSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	char text[256];
+
+	snprintf(text, sizeof(text), "%s, %llu us; told over 1 ms late %u, left out %u; not where expected %u, the last %u us off",
+	    !gPanel.ok ? "a timer" : gPanel.line_ticks != 0 ? "the panel's lines" : gDeconCounters[gDeconCounter].name,
+	    gPanel.ok ? micros(gPanel.period) : 1000000ull / refreshHz(), gVSyncLate, gVSyncMissed, gPanel.missed, gPanel.off);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, refresh, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, refreshSysctl,
+    "A", "where the window server's refresh comes from, and how well it is kept");
 
 static bool
 deconStart(uint64_t panel)
@@ -2048,6 +2190,10 @@ IOMobileFramebuffer::scanCalibrate(void)
 	uint32_t frame, line, frames[2] = { 0, 0 }, lines[2] = { 0, 0 }, firstFrame = 0;
 	bool counting = false;
 
+	if (fDecon) {
+		deconCalibrate();
+		return;
+	}
 	if (!hakios_display_scan_start()) {
 		printf("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
 		return;
@@ -2683,7 +2829,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	uint64_t unusedAddress;
 	const bool intoShown = fFlipCount == 1 && fFrontSurface == NULL && fPendingSurface == NULL &&
 	    (fPending == FLIP_NONE || fPending == 0) && scanoutOf(swap, surfaces, &unusedAddress) == NULL;
-	if (gPanel.ok && fGraphics && (fFlipCount == 0 || intoShown)) {
+	if (gPanel.ok && gPanel.line_ticks != 0 && fGraphics && (fFlipCount == 0 || intoShown)) {
 		scanObserve();
 		if (gPanel.ok) {
 			uint64_t target = scanNextStart(began + fScanLead);
@@ -3106,6 +3252,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	uint64_t                fVSyncCount;
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
 	bool                    fVSyncRunning;
+	bool                    fVSyncAlign;            /* fired early, to see the panel's refresh begin (scanAlign()) */
 	bool                    fClosed;
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
@@ -3235,6 +3382,7 @@ void
 IOMobileFramebufferUserClient::armVSync(void)
 {
 	uint64_t period, now = mach_absolute_time();
+	uint32_t missed = 0;
 
 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
 	if (gPanel.ok) {
@@ -3250,16 +3398,22 @@ IOMobileFramebufferUserClient::armVSync(void)
 			if (fVSyncTime != 0 && next < fVSyncTime + period / 2) {
 				next += period;
 			}
+			if (gPanel.line_ticks == 0) {
+				/* (also after a pause: the panel's clock and ours have drifted apart meanwhile) */
+				fVSyncAlign = gPanel.left <= 1 || now - gPanel.start > 128 * period;
+				gPanel.left -= gPanel.left > 1;
+			}
+			if (fVSyncTime != 0 && next > fVSyncTime + period * 3 / 2 && next < fVSyncTime + 8 * period) {
+				gVSyncMissed += (uint32_t) ((next - fVSyncTime + period / 2) / period) - 1;
+			}
 			fVSyncTime = next;
-			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+			thread_call_enter_delayed(fVSyncCall, fVSyncTime - (fVSyncAlign ? usToAbs(SCAN_ALIGN_US) : 0));
 			return;
 		}
 	}
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
-	fVSyncTime += period;
-	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
-		fVSyncTime = now + period;
-	}
+	fVSyncTime = refresh_tick(fVSyncTime, now, period, &missed);
+	gVSyncMissed += missed < 8 ? missed : 0;        /* (more: it was not asked for meanwhile) */
 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 }
 
@@ -3277,6 +3431,10 @@ IOMobileFramebufferUserClient::vsync(void)
 
 	IOLockLock(fLock);
 	now = fVSyncTime;
+	if (fVSyncAlign) {
+		fVSyncAlign = false;
+		scanAlign(now);
+	}
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
 	} else {
@@ -3302,7 +3460,8 @@ IOMobileFramebufferUserClient::vsync(void)
 		uint64_t late;
 
 		absolutetime_to_nanoseconds(mach_absolute_time() - now, &late);
-		if (gTouchLat && late > NSEC_PER_MSEC) {
+		gVSyncLate += (int64_t) late > (int64_t) NSEC_PER_MSEC;
+		if (gTouchLat && (int64_t) late > (int64_t) NSEC_PER_MSEC) {
 			/* tl: y COUNT due DUE late US: a refresh told to the window server over a millisecond late */
 			hakios_tl("tl: y %llu due %llu late %llu\n", fVSyncCount, micros(now), late / NSEC_PER_USEC);
 		}

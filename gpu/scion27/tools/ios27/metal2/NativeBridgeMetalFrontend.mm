@@ -1444,6 +1444,7 @@ static void scheduled(void *context);
  };
  for(unsigned i=0;i<8;i++) {
   MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
+  if(!c.texture)continue;
   if(!attachment(c,pass.colors[i]))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign color attachment"];
   pass.colors[i].clear[0]=c.clearColor.red;pass.colors[i].clear[1]=c.clearColor.green;pass.colors[i].clear[2]=c.clearColor.blue;pass.colors[i].clear[3]=c.clearColor.alpha;
  }
@@ -1451,8 +1452,10 @@ static void scheduled(void *context);
  pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=d.defaultRasterSampleCount;
  for(unsigned i=0;i<8;i++) {
-  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i],*r=[MTLRenderPassColorAttachmentDescriptor new];
-  if(!c.texture || (c.storeAction!=MTLStoreActionMultisampleResolve && c.storeAction!=MTLStoreActionStoreAndMultisampleResolve))continue;
+  if(!pass.colors[i].texture)continue;
+  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
+  if((c.storeAction!=MTLStoreActionMultisampleResolve && c.storeAction!=MTLStoreActionStoreAndMultisampleResolve))continue;
+  MTLRenderPassColorAttachmentDescriptor *r=[MTLRenderPassColorAttachmentDescriptor new];
   r.texture=c.resolveTexture;r.level=c.resolveLevel;r.slice=c.resolveSlice;r.depthPlane=c.resolveDepthPlane;
   if(!attachment(r,pass.resolves[i]))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign resolve texture"];
  }

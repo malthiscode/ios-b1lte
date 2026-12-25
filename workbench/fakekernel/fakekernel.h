@@ -195,6 +195,7 @@ int fake_sysctl_in(struct sysctl_req *req, void *data, size_t size);
 #define CTLFLAG_RW 3
 #define CTLFLAG_ANYBODY 0x10000000
 #define CTLFLAG_LOCKED 0
+#define CTLFLAG_KERN 0
 #define CTLTYPE_INT 0
 #define CTLTYPE_STRING 0
 #define CTLTYPE_QUAD 0

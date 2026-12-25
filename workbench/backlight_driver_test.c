@@ -912,6 +912,38 @@ automatic_from_boot_arg(void)
 	CHECK(get("auto") == 1 && logged(", automatic"), "auto %u: %s", get("auto"), log_text);
 }
 
+/* a driver of the panel outside backlight.c (the Galaxy S10's): the slider's level until a light sensor speaks, then the light */
+static void
+followed_from_outside(void)
+{
+	board = "qemu-virt";
+	boot_args = "bl_level=500 bl_auto=1 bl_backend=none";
+	hakios_backlight_init();
+	hakios_backlight_set_external("s10-dcs");
+	usleep(300000);
+	CHECK(get("shown") == 500 && get("offset") == 0, "no sensor: the slider's level, not a guess's: %u", get("shown"));
+	set("level", 700);
+	WAIT_FOR(get("shown") == 700, 2000);
+	CHECK(get("shown") == 700 && get("offset") == 0, "still by hand: %u, offset %d", get("shown"), (int)get("offset"));
+	hakios_als_report(300000, "test");      /* an office */
+	WAIT_FOR(get("shown") == 530, 10000);
+	CHECK(get("shown") == 530, "the sensor spoke: %u", get("shown"));
+	set("level", 540);                      /* (less than the curve's own hysteresis: still where the user put it) */
+	WAIT_FOR(get("shown") == 540, 1000);
+	CHECK(get("shown") == 540, "a small move of the slider: %u", get("shown"));
+	set("level", 100);
+	WAIT_FOR(get("shown") == 100, 3000);
+	CHECK(get("shown") == 100, "and a large one: %u", get("shown"));
+	set("power", 0);
+	WAIT_FOR(get("shown") == 0, 1000);
+	set("power", 1);
+	WAIT_FOR(get("shown") == 100, 2000);
+	CHECK(get("shown") == 100, "off and on again: %u", get("shown"));
+	set("auto", 0);
+	WAIT_FOR(get("shown") == 100, 3000);
+	CHECK(get("shown") == 100 && get("offset") == 0, "by hand: %u", get("shown"));
+}
+
 /* the soft backend on a board whose DCS profile has a level to restore: nothing is sent at the run's end */
 static void
 soft_quiesce(void)
@@ -940,7 +972,7 @@ main(int argc, char **argv)
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
-		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
+		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "followed_from_outside", followed_from_outside }, { "soft_quiesce", soft_quiesce },
 	};
 
 	if (argc < 2) {

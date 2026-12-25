@@ -190,6 +190,11 @@ static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel ma
 static volatile int32_t auto_offset;            /* the user's move of the curve */
 static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths of a lux (an office until told) */
 static const char *ambient_source = "virtual";
+static volatile bool ambient_told;              /* somebody has said what it is: a sensor, or a write of hw.backlight.lux */
+static volatile uint32_t slider_moves;          /* how many times hw.backlight.level was set */
+
+/* a board driver outside this file that drives the panel from hw.backlight.* (s10_backlight.c): its name */
+static const char *external;
 static volatile uint32_t shown_level;           /* on the panel now, 0 to 1000 */
 static volatile uint32_t shown_raw;
 static volatile uint32_t soft_dim = 256;        /* backend soft: what the display driver keeps of a pixel */
@@ -207,6 +212,13 @@ bl_poke(void)
 {
 	pokes++;
 	thread_wakeup(&poke);
+}
+
+/* the light around followed? With an outside driver only once it is known: until then the slider's level, not a guess's */
+static bool
+follows_light(void)
+{
+	return automatic != 0 && (external == NULL || ambient_told);
 }
 
 /* ---- backend dcs: a Qualcomm DSI controller (dsi_ctrl_reg.h, dsi_ctrl_hw_cmn.c of Linux's SDE driver) --- */
@@ -534,7 +546,9 @@ static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
-	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
+	uint32_t reference_mlx = ambient_mlx, target = follows_light() ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
+	uint32_t moves = slider_moves;
+	bool sliding = false;                   /* the slider moved under automatic brightness, and the light is not there yet */
 	bool dark = false;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
 
@@ -545,7 +559,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		 * and the next turn sees it).
 		 */
 		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
-		bool by_hand = automatic == 0;
+		bool by_hand = !follows_light();
 
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
 		if (on == 0) {
@@ -568,7 +582,12 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		dark = false;
 
-		if (by_hand) {
+		if (moves != slider_moves) {
+			moves = slider_moves;
+			sliding = true;
+		}
+		if (by_hand || sliding) {
+			reference_mlx = lux;
 			target = want;
 		} else if (bl_lux_moved(lux, reference_mlx) || (want > target ? want - target : target - want) > 20) {
 			/* a real change of the light (not a flicker), or the user's own move of the curve */
@@ -579,15 +598,16 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		goal = goal > cap ? cap : goal;
 		if (now != goal << 10) {
 			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
-			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
+			now = by_hand || sliding ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
 			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);
 			behind = true;
 		}
 		if (behind) {
 			behind = !apply((now + 512) >> 10);
 		}
-		/* asleep until poked only with nothing more to do: a send that failed is tried again at the next tick */
-		if (now == goal << 10 && by_hand && (!behind || broken)) {
+		sliding = sliding && now != goal << 10;
+		/* asleep until poked (a new reading pokes too) only with nothing more to do: a send that failed is tried again */
+		if (now == goal << 10 && (!behind || broken)) {
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
 			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
@@ -645,6 +665,7 @@ hakios_als_report(uint32_t millilux, const char *source)
 {
 	ambient_mlx = millilux;
 	ambient_source = source;
+	ambient_told = true;
 	if (automatic) {
 		bl_poke();
 	}
@@ -653,8 +674,6 @@ hakios_als_report(uint32_t millilux, const char *source)
 /* ---- sysctl hw.backlight ------------------------------------------------------------------------ */
 
 SYSCTL_NODE(_hw, OID_AUTO, backlight, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the panel's light");
-
-extern const char *hakios_backlight_external;
 
 static int
 sysctl_level SYSCTL_HANDLER_ARGS
@@ -670,7 +689,8 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	if (arg1 == &user_level) {
 		value = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
 		user_level = value;
-		if (automatic) {
+		slider_moves++;
+		if (follows_light()) {
 			/* by hand while automatic: the curve moves by the difference */
 			auto_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
 		}
@@ -685,9 +705,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
-	}
-	if (hakios_backlight_external != NULL) {
-		shown_level = user_level;       /* no thread here moves it: what the slider set is on the panel */
+		ambient_told = true;
 	}
 	bl_poke();
 	return 0;
@@ -710,17 +728,14 @@ SYSCTL_UINT(_hw_backlight, OID_AUTO, cap, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLAT
 SYSCTL_INT(_hw_backlight, OID_AUTO, offset, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &auto_offset), 0,
     "the user's move of the automatic curve");
 
-/* a board driver outside this file that drives the panel from hw.backlight.* (s10_backlight.c): its name */
-const char *hakios_backlight_external;
-
 static int
 sysctl_names SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	const char *name = arg2 == 0 ? bl_backend_names[profile.backend] : ambient_source;
 
-	if (arg2 == 0 && profile.backend == BL_NONE && hakios_backlight_external != NULL) {
-		name = hakios_backlight_external;
+	if (arg2 == 0 && profile.backend == BL_NONE && external != NULL) {
+		name = external;
 	}
 
 	return SYSCTL_OUT(req, name, strlen(name) + 1);
@@ -733,10 +748,20 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_
 
 /* ---- start and end ------------------------------------------------------------------------------- */
 
+static void
+bl_start(void)
+{
+	thread_t thread;
+
+	if (kernel_thread_start(bl_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "backlight");
+		thread_deallocate(thread);
+	}
+}
+
 void
 hakios_backlight_init(void)
 {
-	thread_t thread;
 	uint32_t value;
 
 	bl_choose();
@@ -760,12 +785,19 @@ hakios_backlight_init(void)
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
 	}
-	if (profile.backend == BL_NONE) {
-		return;
+	if (profile.backend != BL_NONE) {
+		bl_start();
 	}
-	if (kernel_thread_start(bl_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "backlight");
-		thread_deallocate(thread);
+}
+
+/* a driver of the panel outside this file: from here on hw.backlight.shown is the level it is to follow */
+void hakios_backlight_set_external(const char *name);
+void
+hakios_backlight_set_external(const char *name)
+{
+	if (profile.backend == BL_NONE && external == NULL) {
+		external = name;
+		bl_start();
 	}
 }
 

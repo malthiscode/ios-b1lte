@@ -13,8 +13,9 @@
  * instead of adding one there: level 0..1000 (perceptual, level ^ 2.2, backlight_core.h) -> 1..1060 nits -> AOR
  * (the old port's table, B1L-0373); power 0 -> the darkest AOR (2 nits: the closed list has no 0), power 2 -> at
  * most level 150 (as backlight.c's dimmed).
- * shortcut: automatic brightness and the thermal cap are not followed (they live in backlight.c's backend thread);
- * give backlight.c a hook for an external backend if they are wanted.
+ * With automatic brightness on, the level is backlight.c's hw.backlight.shown, which follows the light around the phone
+ * (and is the slider's as long as no sensor has said anything).
+ * shortcut: by hand, the thermal cap is not followed; read hw.backlight.shown there too if a thermal driver sets it.
  *
  * Boot-args: s10_backlight=1 on (default off: DSIM not even mapped); s10_backlight_delay=S seconds before the
  * first DSIM access (default 2, as b2l_panel_delay).
@@ -33,7 +34,7 @@
 #include "log.h"
 #include "time.h"
 
-extern const char *hakios_backlight_external; /* bsd/dev/board/backlight.c */
+extern void hakios_backlight_set_external(const char *name); /* bsd/dev/board/backlight.c */
 extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen); /* bsd/kern/kern_newsysctl.c */
 
 #define DSIM_PA         0x19080000ULL
@@ -52,6 +53,7 @@ extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, vo
 
 static volatile uint8_t *dsi;
 static bool dsi_dead;
+volatile uint32_t hakios_s10_aor;       /* the panel's now, for the light sensor behind it (s10_ssp.c); 0: not known */
 
 static uint32_t
 dsi_rd(uint32_t off)
@@ -265,10 +267,12 @@ aor_for(uint32_t nits16)
 static uint32_t
 wanted_aor(void)
 {
-	uint32_t level = 600, power = 1;
-	size_t size = sizeof(level);
+	uint32_t level = 600, power = 1, automatic = 0;
+	size_t size = sizeof(automatic);
 
-	(void)kernel_sysctlbyname("hw.backlight.level", &level, &size, NULL, 0);
+	(void)kernel_sysctlbyname("hw.backlight.auto", &automatic, &size, NULL, 0);
+	size = sizeof(level);
+	(void)kernel_sysctlbyname(automatic != 0 ? "hw.backlight.shown" : "hw.backlight.level", &level, &size, NULL, 0);
 	size = sizeof(power);
 	(void)kernel_sysctlbyname("hw.backlight.power", &power, &size, NULL, 0);
 	if (power == 0) {
@@ -299,6 +303,7 @@ panel_link(uint32_t cur)
 			if (!panel_set_aor(cur)) {
 				break;
 			}
+			hakios_s10_aor = cur;
 			steps++;
 			sleep_ms(16);
 			tgt = wanted_aor();     /* newer wish: re-aim */
@@ -351,7 +356,8 @@ s10_backlight_thread(__unused void *arg, __unused wait_result_t wr)
 		return;
 	}
 	hakios_say("s10_backlight: slider linked, start AOR %04x, range %04x..%04x\n", start, AOR_MIN, AOR_MAX);
-	hakios_backlight_external = "s10-dcs";	/* hw.backlight.backend: the brightness slider is offered */
+	hakios_s10_aor = start;
+	hakios_backlight_set_external("s10-dcs");	/* hw.backlight.backend: the brightness slider is offered */
 	panel_link(start);
 }
 

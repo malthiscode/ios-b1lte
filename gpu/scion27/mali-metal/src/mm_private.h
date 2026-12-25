@@ -218,6 +218,9 @@ struct mm_switches {
    unsigned check_jobs;
    unsigned no_load_hygiene; /* MM_NO_LOAD_HYGIENE=1: the pre-frame loads no draw needs are kept */
    unsigned early; /* MM_EARLY=1: a second tiler heap, vertex chains told apart that may pass the last fragment chain */
+   /* MM_EAGER=1: backboardd's passes go to the GPU while the frame is still encoded (mo_eager_publish); 2: every
+    * process's. What a pass reads must then be written before the pass ends, not only before the commit as Metal asks. */
+   unsigned eager;
    bool any;
 };
 extern struct mm_switches mm_sw;

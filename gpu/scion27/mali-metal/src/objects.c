@@ -290,6 +290,9 @@ struct NmbQueue {
    pthread_cond_t sub_cond, cmp_cond, idle_cond;
    NmbCommandBuffer *sub_head, *sub_tail;
    NmbCommandBuffer *cmp_head, *cmp_tail;
+   NmbCommandBuffer *eager; /* the open command buffer whose passes go ahead (mo_eager_publish) */
+   bool eager_busy;         /* the submit thread is in it */
+   bool eager_never;        /* another one was committed before it: this queue's order is not the order of encoding */
    uint64_t next_ticket;
    unsigned in_complete; /* handed to the completion thread and not yet retired (their GPU work not waited for) */
    bool threads_started, threads_failed, stopping;
@@ -402,6 +405,8 @@ struct NmbCommandBuffer {
    uint64_t ticket;
    uint64_t last_seqno;
    unsigned submitted_passes;
+   unsigned eager_end; /* passes [0, eager_end) were the submit thread's before the commit */
+   bool eager_off;     /* no more of them */
    bool sent; /* every pass is with the GPU (mm_b2l_command_buffer_sent) */
    bool scheduled, sched_started, has_gpu_wait, submit_failed, finished;
    double gpu_start, gpu_end; /* seconds, CLOCK_MONOTONIC: the first submit and the last wait */
@@ -4640,14 +4645,30 @@ mmd_command_buffer_new(NmbQueue *q)
    return cb;
 }
 
+/* Begun, then dropped without a commit: off the submit thread and off the GPU. False: a pass failed. */
+static bool
+mo_eager_drop(NmbCommandBuffer *cb)
+{
+   NmbQueue *q = cb->queue;
+   pthread_mutex_lock(&q->lock);
+   if (q->eager == cb)
+      q->eager = NULL;
+   while (q->eager_busy)
+      pthread_cond_wait(&q->idle_cond, &q->lock);
+   pthread_mutex_unlock(&q->lock);
+   return !cb->submit_failed &&
+          (!cb->has_gpu_wait || q->device->gpu->ops->wait(q->device->gpu->impl, cb->last_seqno, UINT64_MAX) == 0);
+}
+
 static void
 mo_cb_destroy(NmbCommandBuffer *cb)
 {
    if (cb->open)
       mmd_encoder_discard(cb->open);
+   const bool dropped_ok = cb->committed || !cb->eager_end || mo_eager_drop(cb);
    /* a command buffer that completed (status 4: every job done, none faulted or timed out) or was never committed gives
     * its passes' buffers to the device's cache; one that errored gives them back to the kernel */
-   const bool gpu_done = cb->status == 4 || cb->status < 2;
+   const bool gpu_done = (cb->status == 4 || cb->status < 2) && dropped_ok;
    for (unsigned i = 0; i < cb->nr_passes; i++) {
       mm_pass_destroy_done(cb->passes[i].pass, gpu_done);
       mo_xr_uses_release(cb->passes[i].xr, cb->passes[i].nr_xr);
@@ -4812,7 +4833,8 @@ mo_sync_segment_run(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned first, un
       if (b->shadow && (!after || mm_shadow_mutation == 2))
          continue;
       if (after ? iosurface_only && b->gpu_writes >= MO_GPU_ONLY_AFTER
-                : (iosurface_only && b->length >= (1u << 20) && !b->cpu_dirty))
+                : (iosurface_only && b->length >= (1u << 20) && !b->cpu_dirty && cb->committed))
+         /* (before the commit the frontend has not cleaned such a surface yet) */
          continue;
       const uint64_t blo = b->bo.gpu, bhi = b->bo.gpu + b->bo.size;
       const unsigned why = !b->is_iosurface ? (after ? MM_SYNC_AFTER_PLAIN : MM_SYNC_BEFORE_PLAIN)
@@ -5541,8 +5563,13 @@ mo_run_synced_cb(NmbCommandBuffer *cb)
    uint64_t status = 4;
    bool hang_logged = false;
 
-   cb->gpu_start = mo_now();
+   cb->gpu_start = cb->gpu_start ? cb->gpu_start : mo_now();
    unsigned i = 0;
+   if (cb->eager_end) { /* an event or a store came after the passes that went ahead */
+      i = cb->submitted_passes;
+      status = mo_retire_passes(cb, gpu, fake, 0, i, cb->last_seqno, cb->has_gpu_wait, cb->submit_failed ? 5 : 4,
+                                &hang_logged);
+   }
    while (i < cb->nr_passes && status == 4) {
       if (mo_waits_at(cb, i))
          mo_scheduled(cb);
@@ -5597,6 +5624,81 @@ mo_run_synced_cb(NmbCommandBuffer *cb)
    cb->ran_synced = true;
 }
 
+/* Passes up to END, those before it that the GPU has not yet: cb->submitted_passes, or submit_failed. */
+static void
+mo_submit_to(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned end)
+{
+   if (cb->submitted_passes < end && !cb->submit_failed)
+      mo_sync_segment(cb, gpu, cb->submitted_passes, end, false);
+   while (cb->submitted_passes < end && !cb->submit_failed) {
+      uint64_t seqno = 0;
+      const unsigned n = mo_submit_passes(cb, gpu, cb->submitted_passes, end, &seqno);
+      if (!n) {
+         cb->submit_failed = true;
+         break;
+      }
+      cb->last_seqno = seqno;
+      cb->has_gpu_wait = true;
+      cb->submitted_passes += n;
+      mo_state(cb->queue, MO_ROLE_SUBMIT, MO_SUBMITTING, cb->ticket);
+   }
+}
+
+/* Eager submission, from the S9+ port's mali-metal (danstronics/ios27-s9plus-exynos): the GPU begins a frame of many
+ * passes while the rest is encoded. The encoding thread hands on the ended passes, a few at a time; the submit thread
+ * sends them when nothing committed waits for it. Passes that need the processor between them (deferred, conversions,
+ * queries, blits, events) end it for their command buffer: from there on the commit sends the rest, as without it. */
+enum { MO_EAGER_FIRST = 4, MO_EAGER_RUN = 6 };
+static bool mo_queue_start_threads(NmbQueue *q);
+
+/* The encoding thread, a pass just closed */
+static void
+mo_eager_publish(NmbCommandBuffer *cb)
+{
+   if (cb->eager_off || !mm_switch_eager())
+      return;
+   const struct mmd_pass *last = &cb->passes[cb->nr_passes - 1];
+   if (last->deferred || last->nr_xr || mm_pass_has_queries(last->pass)) {
+      cb->eager_off = true;
+      return;
+   }
+   /* (an event, and a blit left to the processor, come before the passes that follow; blits being made passes go) */
+   if (cb->nr_event_ops || cb->nr_blits || cb->nr_passes < cb->eager_end + (cb->eager_end ? MO_EAGER_RUN : MO_EAGER_FIRST))
+      return;
+   NmbQueue *q = cb->queue;
+   mm_pass_barrier(); /* (as at the commit) */
+   pthread_mutex_lock(&q->lock);
+   if (q->eager_never || (q->eager && q->eager != cb) || !mo_queue_start_threads(q)) {
+      cb->eager_off = true;
+   } else {
+      q->eager = cb;
+      cb->eager_end = cb->nr_passes;
+      pthread_cond_signal(&q->sub_cond);
+   }
+   pthread_mutex_unlock(&q->lock);
+}
+
+/* With the queue's lock, let go meanwhile: the submit thread, nothing committed waiting. Whether there was any. */
+static bool
+mo_eager_run(NmbQueue *q)
+{
+   NmbCommandBuffer *cb = q->eager;
+   if (!cb || cb->submit_failed || cb->eager_end <= cb->submitted_passes || q->in_complete >= MO_MAX_INFLIGHT_CBS)
+      return false;
+   const unsigned end = cb->eager_end;
+   q->eager_busy = true;
+   pthread_mutex_unlock(&q->lock);
+   mo_state(q, MO_ROLE_SUBMIT, MO_SUBMITTING, 0);
+   if (!cb->gpu_start)
+      cb->gpu_start = mo_now();
+   mo_submit_to(cb, q->device->gpu, end);
+   mo_state(q, MO_ROLE_SUBMIT, MO_IDLE, 0);
+   pthread_mutex_lock(&q->lock);
+   q->eager_busy = false;
+   pthread_cond_broadcast(&q->idle_cond);
+   return true;
+}
+
 static void *
 mo_submit_thread(void *arg)
 {
@@ -5607,7 +5709,8 @@ mo_submit_thread(void *arg)
    for (;;) {
       pthread_mutex_lock(&q->lock);
       while (!q->sub_head && !q->stopping)
-         pthread_cond_wait(&q->sub_cond, &q->lock);
+         if (!mo_eager_run(q))
+            pthread_cond_wait(&q->sub_cond, &q->lock);
       NmbCommandBuffer *cb = q->sub_head;
       if (!cb && q->stopping) {
          pthread_mutex_unlock(&q->lock);
@@ -5617,6 +5720,8 @@ mo_submit_thread(void *arg)
       if (!q->sub_head)
          q->sub_tail = NULL;
       cb->qnext = NULL;
+      if (q->eager == cb)
+         q->eager = NULL; /* (the rest of it below) */
       cb->signals_after = mo_cb_signals_only(cb);
       const bool synced = !cb->signals_after && mo_cb_needs_sync_steps(cb);
       const double flow_t0 = mo_now();
@@ -5647,24 +5752,10 @@ mo_submit_thread(void *arg)
          mo_cpu.synced_run_us += (uint64_t)((mo_now() - run_t0) * 1e6);
          pthread_mutex_unlock(&mo_cpu.lock);
       } else {
-         cb->gpu_start = mo_now();
+         cb->gpu_start = cb->gpu_start ? cb->gpu_start : mo_now();
          const uint32_t limit = mm_switch_pass_limit();
          const unsigned sync_end = cb->nr_passes < limit ? cb->nr_passes : limit;
-         mo_sync_segment(cb, gpu, 0, sync_end, false);
-         while (cb->submitted_passes < sync_end) {
-            uint64_t seqno = 0;
-            const unsigned n = mo_submit_passes(cb, gpu, cb->submitted_passes, sync_end, &seqno);
-            if (n) {
-               cb->last_seqno = seqno;
-               cb->has_gpu_wait = true;
-               cb->submitted_passes += n;
-               mo_state(q, MO_ROLE_SUBMIT, MO_SUBMITTING, cb->ticket);
-            }
-            if (!n) {
-               cb->submit_failed = true;
-               break;
-            }
-         }
+         mo_submit_to(cb, gpu, sync_end);
          cb->sent = true;
          mo_scheduled(cb);
       }
@@ -5772,6 +5863,12 @@ mmd_command_buffer_commit(NmbCommandBuffer *cb)
       pthread_mutex_unlock(&cb->lock);
       MMD_REFUSE("mali-metal: no completion thread");
       return false;
+   }
+   if (q->eager && q->eager != cb) {
+      mm_log("mali-metal: a command buffer was committed before the one whose passes went ahead: MM_EAGER off for this "
+             "queue");
+      q->eager_never = true;
+      q->eager = NULL;
    }
    cb->ticket = ++q->next_ticket; /* from 1: a queue thread between command buffers works on ticket 0 */
    cb->qnext = NULL;
@@ -6522,16 +6619,26 @@ mo_pass_close(NmbEncoder *e)
       (void)mm_pass_record_jobs(e->pass, rec.vtc_jc, rec.frag_jc); /* P3: checked at the submit and after the wait */
    }
    if (cb->nr_passes == cb->cap_passes) {
-      unsigned cap = cb->cap_passes ? cb->cap_passes * 2 : 4;
+      unsigned cap = cb->cap_passes ? cb->cap_passes * 2 : 16;
+      if (cb->eager_end) { /* the submit thread may be reading them */
+         NmbQueue *q = cb->queue;
+         pthread_mutex_lock(&q->lock);
+         while (q->eager_busy)
+            pthread_cond_wait(&q->idle_cond, &q->lock);
+      }
       struct mmd_pass *n = realloc(cb->passes, cap * sizeof(*n));
+      if (n)
+         cb->passes = n;
+      if (cb->eager_end)
+         pthread_mutex_unlock(&cb->queue->lock);
       if (!n) {
          MMD_REFUSE("mali-metal: out of memory");
          return false;
       }
-      cb->passes = n;
       cb->cap_passes = cap;
    }
    cb->passes[cb->nr_passes++] = rec;
+   mo_eager_publish(cb);
    e->xr = NULL; /* the pass's now */
    e->nr_xr = 0;
    e->deferred = NULL;
@@ -7998,6 +8105,12 @@ mo_blits_to_gpu(NmbCommandBuffer *cb, unsigned first)
       MO_REFUSE("blit_copy_texture", "mali-metal: not supported: a copy with an extended-range texture over a surface "
                 "that the GPU cannot make");
    return ok;
+}
+
+uint64_t
+mm_objects_pass_frag(const NmbCommandBuffer *cb, unsigned i)
+{
+   return i < cb->nr_passes ? cb->passes[i].frag_jc : 0;
 }
 
 struct mm_image *

@@ -177,6 +177,7 @@ extern int mm_verbose;
 FILE *mm_verbose_out(void);
 /* N10's experiment switches the command buffers read (src/encoder.c): MM_PASS_LIMIT, MM_HANG_REPORTS */
 uint32_t mm_switch_pass_limit(void);
+bool mm_switch_eager(void);
 unsigned mm_switch_hang_reports(void);
 bool mm_switch_check_jobs(void);
 /* After a pass's verbose lines: past MM_LOG_MAX_MB the file stops growing. */
@@ -720,7 +721,10 @@ bool mm_pass_rt_report(const struct mm_pass *, unsigned rt, struct mm_rt_report 
 
 /* The fake GPU under a device opened with nmb_device_open("fake", ...): for the host tests' decoding. NULL otherwise. */
 struct NmbDevice;
+struct NmbCommandBuffer;
 struct mm_fake_gpu *mm_objects_fake_gpu(struct NmbDevice *);
+/* (tests) the fragment chain of a command buffer's pass I */
+uint64_t mm_objects_pass_frag(const struct NmbCommandBuffer *cb, unsigned i);
 /* The encoder's pipeline under a render pipeline, for the host tests. */
 struct NmbRenderPipeline;
 struct mm_pipeline *mm_objects_pipeline(struct NmbRenderPipeline *);

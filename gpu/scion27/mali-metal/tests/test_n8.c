@@ -1751,9 +1751,95 @@ test_tiled(void)
    mmd_device_release(dev);
 }
 
+/* MM_EAGER: passes sent before the commit, once each and in order; the rest at the commit; an event wait, a command buffer
+ * dropped and one committed before it. */
+static bool
+eager_sent(const struct mm_fake_gpu *f, unsigned n)
+{
+   for (int i = 0; i < 400 && __atomic_load_n(&f->nr_submits, __ATOMIC_ACQUIRE) < n; i++)
+      nanosleep(&(struct timespec){0, 5000000}, NULL);
+   return __atomic_load_n(&f->nr_submits, __ATOMIC_ACQUIRE) == n;
+}
+
+static void
+test_eager(void)
+{
+   const unsigned was = mm_sw.eager;
+   NmbDevice *dev = mmd_device_open("fake", NULL);
+   if (!dev)
+      return;
+   struct mm_fake_gpu *f = mm_objects_fake_gpu(dev);
+   NmbQueue *q = mmd_queue_new(dev);
+   struct NmbTextureDescriptor td = {.type = 2, .format = 80, .width = 64, .height = 64, .levels = 1, .samples = 1};
+   NmbTexture *t = mmd_texture_new(dev, &td);
+   NmbEvent *ev = mmd_event_new(dev, true);
+   CHECK(q && t && ev, "a queue, a target, an event");
+   /* 0: off; 1: a frame; 2: a wait for an event after pass 6; 3: dropped */
+   for (unsigned run = 0; run < 4; run++) {
+      mm_sw.eager = run ? 2 : 0;
+      const unsigned before = f->nr_submits;
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      bool ok = cb;
+      for (unsigned i = 0; ok && i < 5; i++)
+         ok = clear_pass(cb, t);
+      CHECK(ok, "five passes: %s", mmd_last_error());
+      if (run)
+         CHECK(eager_sent(f, before + 4), "run %u: four of them sent before the commit (%u)", run, f->nr_submits - before);
+      ok = ok && clear_pass(cb, t);
+      if (run == 2)
+         ok = ok && mmd_command_buffer_wait_event(cb, ev, 1);
+      for (unsigned i = 0; ok && i < 34; i++) /* (more than the pass list holds at first) */
+         ok = clear_pass(cb, t);
+      if (run == 3) {
+         mmd_command_buffer_release(cb);
+         CHECK(ok && f->nr_submits >= before + 4, "dropped after %u passes went", f->nr_submits - before);
+         continue;
+      }
+      if (run != 1) {
+         nanosleep(&(struct timespec){0, 30000000}, NULL);
+         CHECK(f->nr_submits == before + (run ? 4 : 0), "run %u: %u sent before the commit", run, f->nr_submits - before);
+      }
+      ok = ok && mmd_command_buffer_commit(cb) && mmd_command_buffer_wait_scheduled(cb);
+      if (run == 2) {
+         CHECK(eager_sent(f, before + 6), "the six before the event's wait, no more (%u)", f->nr_submits - before);
+         CHECK(mmd_shared_event_set_value(ev, 1), "the CPU sets the event");
+      }
+      CHECK(ok && mmd_command_buffer_wait(cb, 2000) == 0 && mmd_command_buffer_status(cb) == 4 &&
+               f->nr_submits == before + 40,
+            "run %u: every pass once (%u of 40): %s", run, f->nr_submits - before, mmd_last_error());
+      bool order = true;
+      for (unsigned i = 0; i < 40; i++)
+         order &= f->submits[(before + i) % MM_FAKE_MAX_SUBMITS].frag_jc == mm_objects_pass_frag(cb, i);
+      CHECK(order, "run %u: in the order they were encoded", run);
+      mmd_command_buffer_release(cb);
+   }
+   /* b committed before a, whose passes went: said, and no pass of this queue goes ahead again */
+   NmbCommandBuffer *a = mmd_command_buffer_new(q), *b = mmd_command_buffer_new(q);
+   unsigned before = f->nr_submits;
+   bool ok = a && b;
+   for (unsigned i = 0; ok && i < 4; i++)
+      ok = clear_pass(a, t);
+   ok = ok && eager_sent(f, before + 4) && clear_pass(b, t) && mmd_command_buffer_commit(b);
+   for (unsigned i = 0; ok && i < 8; i++)
+      ok = clear_pass(a, t);
+   ok = ok && mmd_command_buffer_wait(b, 2000) == 0;
+   nanosleep(&(struct timespec){0, 30000000}, NULL);
+   CHECK(ok && f->nr_submits == before + 5, "overtaken: %u sent before a's commit", f->nr_submits - before);
+   CHECK(ok && mmd_command_buffer_commit(a) && mmd_command_buffer_wait(a, 2000) == 0 && f->nr_submits == before + 13,
+         "overtaken: a's other passes at its commit (%u)", f->nr_submits - before);
+   mmd_command_buffer_release(a);
+   mmd_command_buffer_release(b);
+   mm_sw.eager = was;
+   mmd_event_release(ev);
+   mmd_texture_release(t);
+   mmd_queue_release(q);
+   mmd_device_release(dev);
+}
+
 void
 mm_test_n8(void)
 {
+   test_eager();
    test_tiled();
    test_scheduled_after_submit();
    test_signals_after();

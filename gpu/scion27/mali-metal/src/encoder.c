@@ -964,6 +964,17 @@ mm_verbose_out(void)
    return mm_vfile ? mm_vfile : stderr;
 }
 
+bool
+mm_switch_eager(void)
+{
+#ifdef __APPLE__
+   const char *prog = getprogname();
+   if (mm_sw.eager == 1 && !(prog && !strcmp(prog, "backboardd")))
+      return false;
+#endif
+   return mm_sw.eager && mm_sw.pass_limit == UINT32_MAX;
+}
+
 uint32_t
 mm_switch_pass_limit(void)
 {
@@ -1039,6 +1050,7 @@ mm_switches_init(void)
    mm_sw.check_jobs = mm_env_uint("MM_CHECK_JOBS", 0, 1);
    mm_sw.no_load_hygiene = mm_env_uint("MM_NO_LOAD_HYGIENE", 0, 1);
    mm_sw.early = mm_env_uint("MM_EARLY", 0, 1);
+   mm_sw.eager = mm_env_uint("MM_EAGER", 0, 2);
    mm_sw.any = mm_sw.skip_pipelines[0] || mm_sw.draw_limit != UINT32_MAX || mm_sw.pass_limit != UINT32_MAX ||
                mm_sw.skip_instanced || mm_sw.skip_indexed || mm_sw.skip_blend_shaders || mm_sw.skip_textured ||
                mm_sw.no_tiler;

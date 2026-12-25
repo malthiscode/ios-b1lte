@@ -8,6 +8,13 @@ your own machine from files you have.
 
 Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
 
+## This fork: Samsung Galaxy S10
+
+Branch `main` is the kernel, the loader and the drivers for the Samsung Galaxy S10 (`beyond1lte`, Exynos 9820,
+Mali-G76), on top of [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel). Darwin 27.2 (24B119) reaches the home
+screen on that phone. It is work in progress. The Metal driver for the Mali and the tools for the computer are on the
+branch `ios-27`. The status below is HakiOS' own, for its phones.
+
 ## Status
 
 | What | State |

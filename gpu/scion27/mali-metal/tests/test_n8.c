@@ -43,11 +43,13 @@
 
 static struct mm_fake_gpu *sched_gpu;
 static unsigned sched_submits[4], nr_sched;
+static bool sched_sent;
+bool mm_b2l_command_buffer_sent(const NmbCommandBuffer *); /* the frontend's, by dlsym */
 
 static void
 on_sched(void *ctx)
 {
-   (void)ctx;
+   sched_sent = mm_b2l_command_buffer_sent(ctx);
    if (nr_sched < 4)
       sched_submits[nr_sched] = sched_gpu->nr_submits, __atomic_store_n(&nr_sched, nr_sched + 1, __ATOMIC_RELEASE);
 }
@@ -80,20 +82,21 @@ test_scheduled_after_submit(void)
       nr_sched = 0;
       const unsigned before = sched_gpu->nr_submits;
       bool ok = clear_pass(cb, t) && (!run || mmd_command_buffer_wait_event(cb, ev, 1)) && clear_pass(cb, t) &&
-                clear_pass(cb, t) && mmd_command_buffer_on_scheduled(cb, on_sched, NULL) &&
+                clear_pass(cb, t) && mmd_command_buffer_on_scheduled(cb, on_sched, cb) &&
                 mmd_command_buffer_commit(cb) && mmd_command_buffer_wait_scheduled(cb);
       CHECK(ok, "%s: committed and scheduled: %s", run ? "twin" : "frame", mmd_last_error());
       /* the handler runs on the completion thread just after the waiter is woken */
       for (int i = 0; i < 200 && ok && !__atomic_load_n(&nr_sched, __ATOMIC_ACQUIRE); i++)
          nanosleep(&(struct timespec){0, 5000000}, NULL);
       if (!run)
-         CHECK(nr_sched == 1 && sched_submits[0] == before + 3,
-               "scheduled once all 3 passes were in the kernel's queue (%u of them; before M4: 0)",
+         CHECK(nr_sched == 1 && sched_submits[0] == before + 3 && sched_sent,
+               "scheduled, and said so, once all 3 passes were in the kernel's queue (%u of them; before M4: 0)",
                nr_sched ? sched_submits[0] - before : 0);
       else {
          CHECK(nr_sched == 1 && sched_submits[0] == before + 1,
                "twin: scheduled before the event wait, after pass 0 (%u submitted), so the CPU can set the event",
                nr_sched ? sched_submits[0] - before : 0);
+         CHECK(!sched_sent, "twin: and it says that not all are sent");
          CHECK(mmd_shared_event_set_value(ev, 1), "the CPU sets the event");
       }
       CHECK(mmd_command_buffer_wait(cb, 1000) == 0 && mmd_command_buffer_status(cb) == 4 &&

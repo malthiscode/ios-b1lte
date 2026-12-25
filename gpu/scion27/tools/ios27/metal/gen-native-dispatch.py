@@ -324,6 +324,7 @@ nmd_clean_exit(void)
 }
 
 int (*nmd_b2l_import_surface)(uint32_t, const void *);
+bool (*nmd_b2l_command_buffer_sent)(const NmbCommandBuffer *);
 bool (*nmd_texture_set_swizzle)(NmbTexture *, const uint8_t[4]);
 NmbLibrary *(*nmd_library_new_stitched)(NmbDevice *, const char *const *, const char *const *, uint32_t, NmbFunction *const *,
                                         uint32_t);
@@ -464,6 +465,7 @@ nmd_device_open(const char *loader, const char *cache)
    hook(nmd_on_refusal);
    /* B2L: the next no-copy import is this IOSurface (HakiosMali's request 0x7e), not the caller's cached pages */
    nmd_b2l_import_surface = (int (*)(uint32_t, const void *))dlsym(h, "mm_b2l_import_surface");
+   nmd_b2l_command_buffer_sent = (bool (*)(const NmbCommandBuffer *))dlsym(h, "mm_b2l_command_buffer_sent");
    nmd_texture_set_swizzle = (bool (*)(NmbTexture *, const uint8_t[4]))dlsym(h, "mm_texture_set_swizzle");
    nmd_library_new_stitched = (NmbLibrary *(*)(NmbDevice *, const char *const *, const char *const *, uint32_t,
                                                NmbFunction *const *, uint32_t))dlsym(h, "mm_library_new_stitched");
@@ -533,6 +535,7 @@ def main():
         h.write("/* 1 when this process runs on mali-metal. */\nint nmd_native(void);\n")
         h.write("/* B2L: mali-metal's mm_b2l_import_surface, when it has one (NULL otherwise). */\n"
                 "extern int (*nmd_b2l_import_surface)(uint32_t, const void *);\n"
+                "extern bool (*nmd_b2l_command_buffer_sent)(const NmbCommandBuffer *);\n"
                 "/* The same of mm_texture_set_swizzle: the bridge has no swizzles. */\n"
                 "extern bool (*nmd_texture_set_swizzle)(NmbTexture *, const uint8_t[4]);\n"
                 "/* The same of mm_library_new_stitched: the bridge makes no stitched library. */\n"

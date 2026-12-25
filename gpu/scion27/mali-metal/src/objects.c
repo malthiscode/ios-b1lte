@@ -274,12 +274,12 @@ struct NmbRenderPipeline {
    uint32_t tex_count[2], samp_count[2];
 };
 
-/* A queue runs its command buffers in commit order (Metal's guarantee): a persistent submit thread hands each pure-GPU
 /* Textures and heaps are let go of on any thread (a completed command buffer's, the program's); taken from the S9+ port's
  * mali-metal (danstronics/ios27-s9plus-exynos). */
 #define MO_REF(x) ((void)__atomic_add_fetch(&(x)->refs, 1, __ATOMIC_RELAXED))
 #define MO_UNREF(x) __atomic_sub_fetch(&(x)->refs, 1, __ATOMIC_ACQ_REL) /* what is left */
 
+/* A queue runs its command buffers in commit order (Metal's guarantee): a persistent submit thread hands each pure-GPU
  * command buffer's passes to the kernel back-to-back without waits between them and fires its scheduled handlers as soon
  * as the last pass is queued, while a persistent complete thread waits once per GPU run off the render/submit path. */
 #define MO_MAX_INFLIGHT_CBS 8
@@ -402,6 +402,7 @@ struct NmbCommandBuffer {
    uint64_t ticket;
    uint64_t last_seqno;
    unsigned submitted_passes;
+   bool sent; /* every pass is with the GPU (mm_b2l_command_buffer_sent) */
    bool scheduled, sched_started, has_gpu_wait, submit_failed, finished;
    double gpu_start, gpu_end; /* seconds, CLOCK_MONOTONIC: the first submit and the last wait */
    /* P10b: made, committed, scheduled (before its scheduled handlers); the gap since the device's last commit with
@@ -4995,6 +4996,14 @@ mo_event_ops(NmbCommandBuffer *cb, unsigned at)
    return true;
 }
 
+/* From a scheduled handler, whether every pass was handed to the GPU: a command buffer that waits for an event is
+ * scheduled before its last ones are. */
+__attribute__((visibility("default"))) bool
+mm_b2l_command_buffer_sent(const NmbCommandBuffer *cb)
+{
+   return cb->sent;
+}
+
 /* Scheduled, once: Metal's "handed to the GPU". The frontend's commitAndWaitUntilSubmitted -- Core Animation's server
  * commits a frame with it and only then names the surface in its swap -- is a commit and a wait for this, and the
  * kernel's present waits for the chains queued when the swap came (PRESENT.md: the GPU queue's last chain number). So it
@@ -5572,8 +5581,10 @@ mo_run_synced_cb(NmbCommandBuffer *cb)
          has_seqno = true;
          i++;
       }
-      if (status == 4 && i == cb->nr_passes)
+      if (status == 4 && i == cb->nr_passes) {
+         cb->sent = true;
          mo_scheduled(cb);
+      }
       status = mo_retire_passes(cb, gpu, fake, first, i, last_seqno, has_seqno, status, &hang_logged);
    }
    if (status == 4 && mo_waits_at(cb, cb->nr_passes))
@@ -5654,6 +5665,7 @@ mo_submit_thread(void *arg)
                break;
             }
          }
+         cb->sent = true;
          mo_scheduled(cb);
       }
       /* from here the completion thread owns it (it may destroy it, released, after its handlers) */

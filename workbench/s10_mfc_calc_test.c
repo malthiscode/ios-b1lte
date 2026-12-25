@@ -27,6 +27,21 @@ main(void)
 	assert(mfc_mv_bytes(false, 176, 144) == 11 * 10 * 64 + 1024);           /* 9 rows of macroblocks: 10 */
 	assert(mfc_mv_bytes(true, 1920, 1080) == 30 * 17 * 256 + 512);
 
+	/* 1080p, and a width that is not a multiple of 64: both planes fit the rows, the second starts on 256 bytes */
+	for (uint32_t hevc = 0; hevc < 2; hevc++) {
+		static const uint32_t size[][2] = { { 1920, 1080 }, { 854, 480 }, { 176, 144 }, { 1080, 1920 }, { 3840, 2160 } };
+
+		for (unsigned i = 0; i < 5; i++) {
+			struct mfc_picture p = mfc_picture_layout(hevc, size[i][0], size[i][1], 0, 0);
+
+			assert(p.stride % 64 == 0 && p.stride >= size[i][0] && p.rows % 16 == 0 && p.stride * p.rows % 256 == 0);
+			assert(p.plane0 >= p.stride * MFC_ROUND(size[i][1], 16) + 256 && p.plane0 <= p.stride * p.rows);
+			assert(p.plane1 >= p.stride * MFC_ROUND(size[i][1], 16) / 2 + 256 && p.plane1 <= p.stride * (p.rows / 2));
+			assert(p.stride * p.rows + p.plane1 <= 16u << 20);              /* a slot of the SysMMU's */
+		}
+	}
+	assert(mfc_picture_layout(false, 176, 144, 1u << 20, 0).plane0 == (1u << 20) + 256);    /* the firmware wants more */
+
 	assert(mfc_pte_section(0xC7200000ull) == 0x0C720002);
 	assert(mfc_pte_page(0x9FFFFF000ull) == 0x9FFFFF02);                     /* above 4 GB */
 	assert(mfc_pte_table(0xC7300400ull) == 0x0C730041);

@@ -7,7 +7,8 @@
  * work: the commands, the instance and the slots are that file's. Every register it uses is in the 9820's mfc_regs.h with
  * the same meaning. What is the S10's here is from LineageOS android_kernel_samsung_exynos9820 @ a412cfa (GPL-2.0, read as
  * data, nothing copied): exynos9820-mfc.dtsi, exynos9820-sysmmu.dtsi, cal-if/exynos9820 (flexpmu_cal_local, cmucal-sfr),
- * exynos-iommu.h and -reg.h. Documentation/s10-video-decoder.md has the plan and what is proven.
+ * exynos-iommu.h and -reg.h. The planes' spare bytes were found by danstronics/ios27-s9plus-exynos on the Galaxy S9+.
+ * Documentation/OPEN_QUESTIONS-video.md has what is not proven.
  *
  * Nothing is read or written at boot. The block is first touched when a program opens the device or the sysctl is set:
  *
@@ -20,8 +21,8 @@
  *   +10 (13, 14)         into scattered memory through the SysMMU, instead of one piece below 4 GB
  *   read                 0 nothing asked yet, 1 the last one went well, 2 it runs, -1 it failed: the log says why
  *
- * The firmware, mfc_fw.bin, is Samsung's, from the phone's own VENDOR partition; never in the repository. It is read from
- * the first of firmware_at[] that is there, when it is first wanted.
+ * The firmware, mfc_fw.bin, is Samsung's, from the phone's own VENDOR partition; never in the repository. It is read when
+ * it is first wanted: /private/var/mfc/mfc_fw.bin, put there over USB for a try, or else the RAM disk's fw/mfc_fw.bin.
  *
  * Memory: +98 to +128 MB of the loader's window below 4 GB (lowdma=; Wi-Fi ends before +98 MB), mapped cached: the
  * firmware, its contexts, the stream, what it keeps of each picture. The pictures are IOSurfaces of any memory, seen by the
@@ -31,7 +32,7 @@
  * its software decoder. The power domain is used as the bootloader leaves it, on; it is not switched.
  *
  * Boot-arg:
- *   s10_mfc=N    0 (default) none of this; 1 only kern.hakios.mfc=1; 2 all, and /dev/hakios-mfc
+ *   s10_mfc=N    0 (default) none of this; 1 only kern.hakios.mfc=1; 2 all, and /dev/hakios-mfc for H.264; 3 for HEVC too
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -116,6 +117,7 @@ static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
 #define ERROR_CODE              0xF074
 #define D_CRC_CTRL              0xF0B0
 #define D_DEC_OPTIONS           0xF0B4
+#define D_DISPLAY_DELAY         0xF0B8
 #define D_SEI_ENABLE            0xF0C4
 #define D_MIN_NUM_DPB           0xF0F0
 #define D_MIN_FIRST_PLANE       0xF0F4
@@ -191,10 +193,9 @@ static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
 #define PAGE_4K                 4096u
 #define TEST_FILE_MAX           (64ull << 20)
 
-static const char *const firmware_at[] = {
-	"/private/var/mfc/mfc_fw.bin",          /* put there over USB, for a try */
-	"/usr/share/firmware/mfc_fw.bin",       /* in the system image */
-};
+#define FIRMWARE_TRIED          "/private/var/mfc/mfc_fw.bin"
+
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
 /* drivers/iokit/S10MfcSurface.cpp: an NV12 surface held, its planes in the kernel; and let go, its pixels new or not */
 struct mfc_planes {
@@ -417,8 +418,9 @@ window_take(uint32_t bytes)
 static bool
 firmware_start(void)
 {
-	uint64_t base = 0, megabytes = 0;
-	uint8_t *data = NULL, *code;
+	uint64_t base = 0, megabytes = 0, image_bytes = 0;
+	const uint8_t *image = NULL;                    /* (the RAM disk's: not ours to free) */
+	uint8_t *data, *code;
 	uint32_t bytes = 0, tables = MAX_SLOTS * (SLOT_BYTES / PAGE_4K) * 4, date;
 
 	if (running) {
@@ -430,12 +432,14 @@ firmware_start(void)
 		hakios_say("s10_mfc: no room in the loader's window (lowdma=%#llx lowdma_mb=%llu)\n", base, megabytes);
 		return false;
 	}
-	for (unsigned i = 0; data == NULL && i < sizeof(firmware_at) / sizeof(firmware_at[0]); i++) {
-		data = file_read(firmware_at[i], FW_CODE, &bytes);
-	}
+	data = file_read(FIRMWARE_TRIED, FW_CODE, &bytes);
 	if (data == NULL) {
-		hakios_say("s10_mfc: no mfc_fw.bin of 1 MB at most at %s or %s\n", firmware_at[0], firmware_at[1]);
-		return false;
+		image = hakios_image_file("fw", "mfc_fw.bin", &image_bytes, NULL);
+		if (image == NULL || image_bytes == 0 || image_bytes > FW_CODE) {
+			hakios_say("s10_mfc: no mfc_fw.bin of 1 MB at most at %s or in the RAM disk's fw/\n", FIRMWARE_TRIED);
+			return false;
+		}
+		bytes = (uint32_t)image_bytes;
 	}
 	if (window == NULL) {
 		window_pa = (uint32_t)(base + WINDOW_OFFSET);
@@ -443,7 +447,9 @@ firmware_start(void)
 	}
 	if (window == NULL) {
 		hakios_say("s10_mfc: the window cannot be mapped\n");
-		kfree_data(data, bytes);
+		if (data != NULL) {
+			kfree_data(data, bytes);
+		}
 		return false;
 	}
 	window_used = 0;
@@ -451,8 +457,10 @@ firmware_start(void)
 	section_table = (uint32_t *)(void *)window_take(4096 * 4);
 	page_table = (uint32_t *)(void *)window_take(tables);
 	bzero(window, window_used);
-	memcpy(code, data, bytes);
-	kfree_data(data, bytes);
+	memcpy(code, data != NULL ? data : image, bytes);
+	if (data != NULL) {
+		kfree_data(data, bytes);
+	}
 	FLUSH(window, window_used);
 	for (unsigned i = 0; i < 2; i++) {
 		s10_wr(mmu[i], MMU_CTRL, 0);            /* (as a bootloader may have left it: addresses pass) */
@@ -504,6 +512,7 @@ static struct {
 	unsigned where;
 	uint32_t codec, number, width, height, crop_x, crop_y, crop_w, crop_h, stride, rows;
 	uint32_t plane0, plane1, slots, mv_count, mv_bytes, scratch, mark;
+	uint32_t warnings;
 	uint32_t used, pending;                         /* slots still referenced; decoded and not yet shown (D_USED says nothing of those) */
 	uint8_t *cpb;
 	struct slot slot[MAX_SLOTS];
@@ -587,14 +596,21 @@ give_stream(uint32_t offset, uint32_t bytes)
 	W(INSTANCE_ID, I.number);
 }
 
-/* the parameter sets, at I.cpb: the picture's size and the memory wanted. *consumed: how much of them it took */
+/*
+ * The parameter sets, at I.cpb: the picture's size and the memory wanted. *consumed: how much of them it took.
+ * `at_once`: each picture is shown by the call that decoded it, in the stream's order, as VideoToolbox's clients expect of
+ * a decoder: they put them in order themselves, and AVPlayer drains one that holds pictures back after its first.
+ */
 static int
-instance_header(uint32_t bytes, uint32_t *consumed)
+instance_header(uint32_t bytes, bool at_once, uint32_t *consumed)
 {
-	uint32_t c1, c2, rows, wanted;
+	struct mfc_picture p;
+	uint32_t c1, c2, wanted;
 	int error;
 
-	W(D_DEC_OPTIONS, 4u << 8 | 1u << 13 | 1u << 15);        /* concealment, reallocation, parse the PPS too */
+	/* concealment, reallocation, parse the PPS too; bit 3: the display delay counts */
+	W(D_DEC_OPTIONS, 4u << 8 | 1u << 13 | 1u << 15 | (at_once ? 1u << 3 : 0));
+	W(D_DISPLAY_DELAY, 0);
 	W(PIXEL_FORMAT, 0);                                     /* NV12 */
 	W(D_SEI_ENABLE, 1u << 2);
 	give_stream(0, bytes);
@@ -616,11 +632,17 @@ instance_header(uint32_t bytes, uint32_t *consumed)
 	I.crop_y = c2 & 0xFFFF;
 	I.crop_w = I.width - I.crop_x - (c1 >> 16);
 	I.crop_h = I.height - I.crop_y - (c2 >> 16);
-	I.stride = MFC_ROUND(I.width, 16);
-	rows = MFC_ROUND(I.height, 16);
-	I.plane0 = MFC_ROUND(MAX(I.stride * (I.codec == CODEC_H264 ? MFC_ROUND(rows, 32) : rows), R(D_MIN_FIRST_PLANE)), 256);
-	I.plane1 = MFC_ROUND(MAX(I.stride * (rows / 2 + 16), R(D_MIN_SECOND_PLANE)), 256);
-	I.rows = MAX((I.plane0 + I.stride - 1) / I.stride, 2 * ((I.plane1 + I.stride - 1) / I.stride));
+	c1 = R(D_MIN_FIRST_PLANE);
+	c2 = R(D_MIN_SECOND_PLANE);
+	if (c1 > SLOT_BYTES || c2 > SLOT_BYTES) {
+		hakios_say("s10_mfc: planes of %u and %u bytes wanted: not taken\n", c1, c2);
+		return ENOTSUP;
+	}
+	p = mfc_picture_layout(I.codec == CODEC_HEVC, I.width, I.height, c1, c2);
+	I.stride = p.stride;
+	I.plane0 = p.plane0;
+	I.plane1 = p.plane1;
+	I.rows = p.rows;
 	I.mv_count = MIN(R(D_MIN_NUM_MV), MAX_SLOTS);
 	I.mv_bytes = mfc_mv_bytes(I.codec == CODEC_HEVC, I.width, I.height);
 	I.scratch = MFC_ROUND(R(D_MIN_SCRATCH), 256);
@@ -786,7 +808,14 @@ instance_decode(uint32_t offset, uint32_t bytes, uint32_t tag, bool last, uint32
 	}
 	if (answer != R2H_FRAME_DONE && answer != R2H_FIELD_DONE) {
 		hakios_say("s10_mfc: a unit of %u bytes: answer %u, error %#x\n", bytes, answer, last_error);
-		return answer == R2H_ERR ? EBADMSG : EIO;
+		if (answer == R2H_ERR) {
+			return EBADMSG;
+		}
+		dead = true;                                    /* (not what the protocol has: nothing after it is to be trusted) */
+		return EIO;
+	}
+	if (last_error != 0 && I.warnings++ < 4) {
+		hakios_say("s10_mfc: a unit of %u bytes decoded with a warning, %#x\n", bytes, last_error);
 	}
 	I.used = R(D_USED_LOWER);
 	r->slot = (int)i;
@@ -885,7 +914,7 @@ test_decode(bool hevc, unsigned where)
 		goto out;
 	}
 	memcpy(I.cpb, stream, end);
-	if ((error = instance_header((uint32_t)end, &consumed)) != 0 || (error = instance_buffers()) != 0) {
+	if ((error = instance_header((uint32_t)end, false, &consumed)) != 0 || (error = instance_buffers()) != 0) {
 		goto out;
 	}
 	at = consumed;                                          /* (the rest of the first unit is its picture) */
@@ -1049,14 +1078,14 @@ request_open(struct hakios_mfc_open *o)
 	int error;
 
 	instance_close();
-	if (o->codec > HAKIOS_MFC_HEVC) {
+	if (o->codec > HAKIOS_MFC_HEVC || (o->codec == HAKIOS_MFC_HEVC && level < 3)) {
 		return ENOTSUP;
 	}
 	if (o->header_bytes == 0 || o->header_bytes > CPB_SIZE - 1024) {
 		return EINVAL;
 	}
 	if ((error = instance_open(o->codec == HAKIOS_MFC_H264 ? CODEC_H264 : CODEC_HEVC, surfaces ? SURFACES : SCATTERED)) == 0 &&
-	    (error = copyin((user_addr_t)o->header, I.cpb, o->header_bytes)) == 0 && (error = instance_header(o->header_bytes, &consumed)) == 0) {
+	    (error = copyin((user_addr_t)o->header, I.cpb, o->header_bytes)) == 0 && (error = instance_header(o->header_bytes, true, &consumed)) == 0) {
 		if (surfaces && (I.crop_x != 0 || I.crop_y != 0)) {
 			I.where = SCATTERED;                    /* (a surface's picture starts at its first byte) */
 		}

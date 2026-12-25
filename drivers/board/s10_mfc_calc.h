@@ -22,6 +22,33 @@ mfc_mv_bytes(bool hevc, uint32_t width, uint32_t height)
 	return MFC_ROUND(bytes, 16);
 }
 
+/*
+ * A picture's rows of memory: 64 bytes, as the GPU wants a linear image's (the firmware: 16), and its two planes with
+ * Samsung's 256 spare bytes each, without which the Galaxy S9+'s firmware refuses them (INIT_BUFFERS, error 0x39). `rows`:
+ * the luma rows a surface must have for both planes to fit, a multiple of 16 so that the second starts on 256 bytes.
+ */
+struct mfc_picture {
+	uint32_t stride, plane0, plane1, rows;
+};
+
+static inline struct mfc_picture
+mfc_picture_layout(bool hevc, uint32_t width, uint32_t height, uint32_t least0, uint32_t least1)
+{
+	uint32_t rows = MFC_ROUND(height, 16);
+	struct mfc_picture p = { .stride = MFC_ROUND(width, 64) };
+
+	p.plane0 = p.stride * (hevc ? rows : MFC_ROUND(rows, 32));
+	p.plane1 = p.stride * (rows / 2 + 16);
+	p.plane0 = MFC_ROUND((p.plane0 > least0 ? p.plane0 : least0) + 256, 256);
+	p.plane1 = MFC_ROUND((p.plane1 > least1 ? p.plane1 : least1) + 256, 256);
+	rows = (p.plane0 + p.stride - 1) / p.stride;
+	if (rows < 2 * ((p.plane1 + p.stride - 1) / p.stride)) {
+		rows = 2 * ((p.plane1 + p.stride - 1) / p.stride);
+	}
+	p.rows = MFC_ROUND(rows, 16);
+	return p;
+}
+
 /* SysMMU v7: 36-bit addresses, 4 bits to the right; the low bits say what the entry is */
 static inline uint32_t mfc_pte_section(uint64_t pa) { return (uint32_t)(pa >> 4) | 2; }        /* 1 MB, first level */
 static inline uint32_t mfc_pte_table(uint64_t pa) { return (uint32_t)(pa >> 4) | 1; }          /* a second-level table */

@@ -4,7 +4,9 @@
  * one access unit at a time (Annex B) and either an IOSurface for the picture to be decoded into (HAKIOS_MFC_ZERO_COPY)
  * or the planes a shown picture is copied to; bytes = 0 drains. HAKIOS_MFC_OPEN again starts over (needed after a drain).
  *
- * EBUSY, EIO: use software. ESTALE: the stream changed size, open again. EBADMSG: this unit is broken, the next may not be.
+ * A picture is shown by the call that decoded it, in the stream's order; the client puts them in order.
+ *
+ * ENOTSUP (HEVC without s10_mfc=3), EBUSY, EIO: use software. ESTALE: the stream changed size, open again. EBADMSG: this unit is broken, the next may not be.
  *
  * From Scion-Project/hackios-xnu-kernel, xnu/files/bsd/sys/hakios.mfc.h (the Galaxy S9's), APSL-2.0. The same structures.
  */

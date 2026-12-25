@@ -1894,6 +1894,43 @@ sb_clip_hold_install(void)
 	method_setImplementation(m, (IMP)sb_add_modifier);
 }
 
+/*
+ * With the file /private/var/local/sb-blur4: a whole screen's blurred background (the App Library's, Spotlight's) is taken at
+ * a quarter of the screen's size each way, not at the size asked for, before it is blurred. For less GPU work a frame; a
+ * little softer. Looked at when SpringBoard starts. (The S9+ port's: danstronics/ios27-s9plus-exynos, s9sb.m, part 9.)
+ */
+static void (*material_set_scale)(id, SEL, double);
+
+static void
+quarter_material_scale(id self, SEL cmd, double scale)
+{
+	CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+
+	material_set_scale(self, cmd, scale > 0.5 && b.size.width >= 380 && b.size.height >= 700 ? 0.25 : scale);
+}
+
+static void
+quarter_blurs(void)
+{
+	Class cls = objc_getClass("MTMaterialLayer");
+	SEL set = sel_registerName("setScale:");
+	Method m = cls != Nil ? class_getInstanceMethod(cls, set) : NULL;
+
+	if (access("/private/var/local/sb-blur4", F_OK) != 0) {
+		return;
+	}
+	if (m == NULL) {
+		say("hakios: sb-blur4: no -[MTMaterialLayer setScale:]\n");
+		return;
+	}
+	material_set_scale = (void (*)(id, SEL, double))method_getImplementation(m);
+	/* (its superclass's, most likely: then this class gets one of its own, the other layers' stays) */
+	if (!class_addMethod(cls, set, (IMP)quarter_material_scale, method_getTypeEncoding(m))) {
+		method_setImplementation(m, (IMP)quarter_material_scale);
+	}
+	say("hakios: sb-blur4: whole-screen blurs at a quarter\n");
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1935,6 +1972,7 @@ hakios_springboard_init(void)
 	display_link_rates();
 	focus_updates_off();
 	home_screen_pages();
+	quarter_blurs();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
 	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.

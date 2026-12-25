@@ -27,7 +27,7 @@ Tout le travail porte sur **le pilote GPU natif** (fond d'écran, horloge, widge
 | Capture d'écran d'iOS | ⬜ | Power + Volume haut arrivent au noyau, mais la capture ne se déclenche pas, aucune photo trouvée | voir ce qu'iOS en fait |
 | Photos | ✅ | s'ouvre et affiche sa photo sur `boot-hw32` : le shader refusé est accepté | rien |
 | Icônes | ✅ | toutes dessinées par le GPU et correctes sur `boot-hw28`, stock refait à neuf (captures de l'accueil et de Réglages) | refaire le stock tout seul quand le pilote change |
-| Décodage vidéo matériel | ⏸️ | pilote de Scion adapté, il compile | le brancher, l'essayer, le relier à iOS |
+| Décodage vidéo matériel | 🔄 | pilote branché dans le noyau (`s10_mfc=2`, éteint par défaut) et relié à VideoToolbox (H.264, HEVC avec `s10_mfc=3`) ; essais réussis sur le Mac, jamais lancé sur le téléphone | l'essayer sur le téléphone : `kern.hakios.mfc` 1, 2, 3 puis 13, ensuite une vidéo dans Photos |
 | Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
 | Shaders | 🔄 | paquet frais de 1037 entrées dans `boot-hw21`, lu par le pilote ; dégradés refusés corrigés : compilation vérifiée sur le Mac, image pas encore confirmée sur le téléphone ; nombre encore préparés sur le téléphone pas remesuré | confirmer l'image des dégradés ; remesurer les compilations |
 | Fichiers et téléchargements | ✅ | « Parcourir », « Sur mon iPhone » et les téléchargements Safari marchent, et le fichier reste après un redémarrage ; l'aperçu s'ouvre en quelques secondes sur `boot-hw34` | rien |

@@ -868,6 +868,24 @@ static void notified(void *context,uint64_t value) {
 @property(atomic) uint64_t statOptions;
 @property(atomic) uint64_t statLocations;
 @end
+// What a command buffer keeps alive. Every bind adds one, mostly one added a moment ago: a set's hashing and equality for
+// each was much of a draw's cost (the S9+ port, danstronics/ios27-s9plus-exynos, puts the same small table before it).
+@interface NBOwners : NSObject
+- (void)addObject:(id)object;
+- (void)removeAllObjects;
+@end
+@implementation NBOwners {
+ std::vector<id> _kept;
+ const void *_recent[256];   // by address: held in _kept, so an address here is still that object
+}
+- (void)addObject:(id)object {
+ const void *p=(__bridge const void *)object;
+ const void *&slot=_recent[(((uintptr_t)p>>4)^((uintptr_t)p>>12))&255];
+ if(!p || slot==p)return;
+ slot=p;_kept.push_back(object);
+}
+- (void)removeAllObjects {std::vector<id> gone;gone.swap(_kept);memset(_recent,0,sizeof _recent);}
+@end
 @interface NBCommandBuffer : NBObject {
 @public
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
@@ -883,7 +901,7 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic,strong) NSMutableSet *surfaces,*writtenSurfaces;
 // Runtime handles retain GPU storage, but only the Objective-C owner retains
 // a no-copy deallocator, its memory owner and texture/heap ancestry.
-@property(nonatomic,strong) NSMutableSet *resourceOwners,*lazyTextures;   // lazyTextures: LazySurface.h
+@property(nonatomic,strong) NBOwners *resourceOwners;@property(nonatomic,strong) NSMutableSet *lazyTextures;   // lazyTextures: LazySurface.h
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
 @property(nonatomic) BOOL schedulingDelivered;
@@ -1345,7 +1363,7 @@ static void completed(void *context);
 static void scheduled(void *context);
 @implementation NBCommandBuffer
 - (instancetype)init {
- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_lazyTextures=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+ if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NBOwners new];_lazyTextures=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
  if(self)createdUs=nowUs();
  return self;
 }

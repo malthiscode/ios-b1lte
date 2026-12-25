@@ -17,6 +17,7 @@
 #endif
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5680,7 +5681,16 @@ mo_thread_create(pthread_t *t, bool detached, void *(*run)(void *), void *arg)
    pthread_attr_t a;
    pthread_attr_init(&a);
 #ifdef __APPLE__
-   pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);
+   const char *prog = getprogname();
+   if (prog && !strcmp(prog, "backboardd")) {
+      /* The compositor waits for these two, above the programs it draws (47): as the S9+ port has it. */
+      const struct sched_param sp = {.sched_priority = 54};
+      pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED);
+      pthread_attr_setschedpolicy(&a, SCHED_RR);
+      pthread_attr_setschedparam(&a, &sp);
+   } else {
+      pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);
+   }
 #endif
    if (detached)
       pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);

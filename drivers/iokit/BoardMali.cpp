@@ -374,6 +374,29 @@ static uint32_t gMaliSnapsMade, gMaliSnapsRefreshed, gMaliSnapsKept;
 static void flushSurface(MiniIOSurface * s);
 static bool gScaleOn;                   /* boot-arg fb_gpu=1: HakiosMaliScale() below stretches the frames */
 
+/* The frames the stretch takes: of the display's size alone, the identity's or fb_size='s (MiniIOMobileFramebuffer.cpp).
+ * mm-scalejob's job for each is the one for 828x1792 but for these two words of its texture: the bytes of the picture, and
+ * its height and width less one (its output for the four sizes compared). */
+#define SCALE_SLICE_WORD        155
+#define SCALE_SIZE_WORD         161
+static uint32_t gScaleWidth;            /* boot-arg fb_size */
+static bool
+scales(MiniIOSurface * s)
+{
+	const uint32_t w = s->info.width, h = s->info.height;
+
+	switch (gScaleWidth) {
+	case 1170:
+		return w == 1170 && h == 2532;
+	case 1242:
+		return w == 1242 && h == 2688;
+	case 1440:
+		return w == 1440 && h == 3040;
+	default:
+		return w == MALI_SCALE_SRC_W && h == MALI_SCALE_SRC_H;
+	}
+}
+
 void
 HakiosMaliScaleOn(void)
 {
@@ -520,8 +543,11 @@ HakiosMaliDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	if (!hakios_mali_wait(seq, left)) {
 		return false;
 	}
-	if (gScaleOn && surface->info.width == MALI_SCALE_SRC_W && surface->info.height == MALI_SCALE_SRC_H) {
-		/* (the GPU reads it next, HakiosMaliScale(): a processor that does calls HakiosMaliCpuReads() first) */
+	if (gScaleOn && (MiniIOSurfaceScanoutAddress(surface) != 0 || scales(surface))) {
+		if (MiniIOSurfaceScanoutAddress(surface) != 0) {
+			flushBeforeJob(surface);        /* (DECON reads memory next: what a processor drew since the last job) */
+		}
+		/* (else the GPU does, HakiosMaliScale(); a processor that does calls HakiosMaliCpuReads() first) */
 		__atomic_store_n(&surface->cleanSkipped, true, __ATOMIC_RELEASE);
 		return true;
 	}
@@ -539,7 +565,7 @@ HakiosMaliDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 #define SCALE_DST_GPU   0x100000000ull          /* above mali_va's 4 GB */
 #define SCALE_DST_STEP  0x2000000ull
 #define SCALE_SRC_GPU   0x110000000ull
-#define SCALE_SRC_STEP  0x1000000ull
+#define SCALE_SRC_STEP  0x2000000ull           /* (1440x3040 is 17 MB) */
 #define SCALE_SLOTS     4
 
 int
@@ -556,7 +582,7 @@ HakiosMaliScale(MiniIOSurface * s, uint64_t dst, uint32_t width, uint32_t height
 	unsigned in = SCALE_SLOTS, out = 0;
 
 	if (!hakios_mali_ready() || surfMemory(s) == NULL || s->info.pixelFormat != 'BGRA' || s->info.planeCount != 0 ||
-	    s->info.width != MALI_SCALE_SRC_W || s->info.height != MALI_SCALE_SRC_H || width != MALI_SCALE_DST_W ||
+	    !scales(s) || width != MALI_SCALE_DST_W ||
 	    height != MALI_SCALE_DST_H || rowBytes != MALI_SCALE_DST_W * 4 || ((surfOffset(s) | s->info.bytesPerRow) & 63) != 0 ||
 	    bytes > SCALE_SRC_STEP || bytes > surfMemory(s)->getLength()) {
 		return kScaleCannot;
@@ -635,6 +661,8 @@ HakiosMaliScale(MiniIOSurface * s, uint64_t dst, uint32_t width, uint32_t height
 	job[MALI_SCALE_SRC_WORD] = (uint32_t) source;
 	job[MALI_SCALE_SRC_WORD + 1] = (uint32_t) (source >> 32);
 	job[MALI_SCALE_SRC_WORD + 2] = s->info.bytesPerRow;
+	job[SCALE_SLICE_WORD] = s->info.bytesPerRow * s->info.height;
+	job[SCALE_SIZE_WORD] = (s->info.height - 1) << 16 | (s->info.width - 1);
 	job[MALI_SCALE_DST_WORD] = (uint32_t) target;
 	job[MALI_SCALE_DST_WORD + 1] = (uint32_t) (target >> 32);
 	FlushPoC_DcacheRegion((vm_offset_t) job, sizeof(mali_scale_job));
@@ -684,6 +712,7 @@ HakiosMaliStart(void)
 	HakiosMali * gpu;
 
 	gMaliLock = IOLockAlloc();
+	(void)PE_parse_boot_argn("fb_size", &gScaleWidth, sizeof(gScaleWidth));
 	(void)PE_parse_boot_argn("mali_flush", &gMaliFlush, sizeof(gMaliFlush));
 	(void)PE_parse_boot_argn("b2l_flush_lazy", &gMaliFlushLazy, sizeof(gMaliFlushLazy));
 	(void)PE_parse_boot_argn("b2l_snap", &gMaliSnap, sizeof(gMaliSnap));

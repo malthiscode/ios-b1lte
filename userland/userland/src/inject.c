@@ -955,14 +955,21 @@ service_notification(__unused void *target, __unused void *refcon, __unused IOHI
 {
 }
 
+/* `last' of any service: the event server copies it on another queue than the one that replaces it */
+static pthread_mutex_t last_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* The last event of a service of ours that keeps one (the orientation's: a client that starts asks for it). */
 static IOHIDEventRef
 service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, __unused uint32_t type,
     __unused IOHIDEventRef matching, __unused uint32_t options)
 {
-	IOHIDEventRef last = ((struct service *)refcon)->last;
+	IOHIDEventRef last;
 
-	return last != NULL ? (IOHIDEventRef)CFRetain(last) : NULL;
+	pthread_mutex_lock(&last_lock);
+	last = ((struct service *)refcon)->last;
+	last = last != NULL ? (IOHIDEventRef)CFRetain(last) : NULL;
+	pthread_mutex_unlock(&last_lock);
+	return last;
 }
 
 static const struct virtual_service_callbacks service_callbacks = {
@@ -1158,8 +1165,9 @@ static struct {
 	int forced;                     /* boot-arg motion_force=N (1..6): that orientation, whatever the sensors say (a test) */
 	int intervals[4];               /* the services' ReportInterval when last said (orientation, then the sensors) */
 	uint32_t changes, sent[3], ticks;
+	uint32_t second;                /* ticks in a second */
 	int wanted;                     /* what kern.hakios.sensors_wanted was last set to (-1: not yet) */
-} motion = { .wanted = -1, .near = -1 };
+} motion = { .wanted = -1, .near = -1, .second = 50 };
 
 static float
 float_of(uint32_t bits)
@@ -1191,6 +1199,21 @@ orientation_of(double x, double y, double z, int was)
 	return was;
 }
 
+/* A service's last event, kept for copyEvent (and given back by the one before it). */
+static void
+keep_last(struct service *ours, IOHIDEventRef event)
+{
+	IOHIDEventRef before;
+
+	pthread_mutex_lock(&last_lock);
+	before = ours->last;
+	ours->last = event;
+	pthread_mutex_unlock(&last_lock);
+	if (before != NULL) {
+		CFRelease(before);
+	}
+}
+
 static void
 send_orientation(int orientation)
 {
@@ -1206,20 +1229,7 @@ send_orientation(int orientation)
 		CFRelease(stamp);
 	}
 	IOHIDVirtualServiceClientDispatchEvent(motion.orientation, event);
-	if (motion.orientation_ours->last != NULL) {
-		CFRelease(motion.orientation_ours->last);
-	}
-	motion.orientation_ours->last = event;
-}
-
-/* A service's last event, kept for copyEvent (and given back by the one before it). */
-static void
-keep_last(struct service *ours, IOHIDEventRef event)
-{
-	if (ours->last != NULL) {
-		CFRelease(ours->last);
-	}
-	ours->last = event;
+	keep_last(motion.orientation_ours, event);
 }
 
 /* The light: each new reading, and again once a second while a client asks for reports. */
@@ -1229,7 +1239,7 @@ motion_light(const struct hakios_motion_ring *r)
 	uint32_t count = r->count[3];
 	IOHIDEventRef event;
 
-	if (motion.light == NULL || (count == motion.light_seen && (motion.ticks % 50 != 0 || motion.light_ours->report_interval <= 0))) {
+	if (motion.light == NULL || (count == motion.light_seen && (motion.ticks % motion.second != 0 || motion.light_ours->report_interval <= 0))) {
 		return;
 	}
 	if (count != motion.light_seen) {
@@ -1465,6 +1475,46 @@ motion_tick_f(__unused void *context)
 	motion_tick();
 }
 
+/*
+ * The light sensor, {0xff00, 4}: CoreBrightness's ALS manager and locationd read it (the panel's automatic
+ * brightness itself is the kernel's, which has every reading: hakios_backlight.c); a sensor of no colour
+ * channels (ALSSensorType 0).
+ */
+static void
+make_light(IOHIDEventSystemClientRef client)
+{
+	const void *keys[] = { CFSTR("ALSSensorType") }, *values[] = { number(0) };
+	CFDictionaryRef extra = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+
+	motion.light = make_service_ours(client, "HakiOS ambient light sensor", HID_PAGE_APPLE_MOTION, HID_USAGE_ALS, false, extra,
+	    &motion.light_ours);
+}
+
+/* A phone whose light sensor alone is there (the Galaxy S10's: drivers/board/s10_ssp.c): four times a second */
+static void
+light_tick_f(__unused void *context)
+{
+	static struct hakios_motion_ring r;
+	size_t size = sizeof(r);
+
+	if (sysctlbyname("kern.hakios.motion_ring", &r, &size, NULL, 0) == 0 && size == sizeof(r) && r.version == 3) {
+		motion.ticks++;
+		motion_light(&r);
+	}
+}
+
+static void
+motion_timer(uint32_t a_second, void (*tick)(void *))
+{
+	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("hakios.motion", NULL));
+
+	motion.second = a_second;
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / a_second, NSEC_PER_MSEC);
+	dispatch_source_set_event_handler_f(timer, tick);
+	dispatch_resume(timer);
+}
+
 static void
 ssc_motion_start(IOHIDEventSystemClientRef client)
 {
@@ -1472,9 +1522,18 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 	static const int usages[] = { HID_USAGE_ACCELEROMETER, HID_USAGE_GYROSCOPE, HID_USAGE_COMPASS };
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
-	dispatch_source_t timer;
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "sensors=1") == NULL) {
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	if (strstr(arguments, "sensors=1") == NULL) {
+		if (strstr(arguments, "s10_ssp=3") != NULL) {
+			make_light(client);
+			say("hakios: motion: light sensor service %p, alone\n", (void *)motion.light);
+			if (motion.light != NULL) {
+				motion_timer(4, light_tick_f);
+			}
+		}
 		return;
 	}
 	if (strstr(arguments, "motion_force=") != NULL) {
@@ -1497,20 +1556,15 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 	    NULL, &motion.orientation_ours);
 	{
 		/*
-		 * The light sensor, {0xff00, 4}: CoreBrightness's ALS manager and locationd read it (the panel's automatic
-		 * brightness itself is the kernel's, which has every reading: hakios_backlight.c); a sensor of no colour
-		 * channels (ALSSensorType 0). The proximity sensor, {0xff00, 8}: backboardd takes the one at the top of the
+		 * The proximity sensor, {0xff00, 8}: backboardd takes the one at the top of the
 		 * display (Placement 1) and switches it with "DetectionMode", 0 off.
 		 */
-		const void *als_keys[] = { CFSTR("ALSSensorType") }, *prox_keys[] = { CFSTR("Placement") };
-		const void *als_values[] = { number(0) }, *prox_values[] = { number(1) };
-		CFDictionaryRef als_extra = CFDictionaryCreate(NULL, als_keys, als_values, 1, &kCFTypeDictionaryKeyCallBacks,
-		    &kCFTypeDictionaryValueCallBacks);
+		const void *prox_keys[] = { CFSTR("Placement") };
+		const void *prox_values[] = { number(1) };
 		CFDictionaryRef prox_extra = CFDictionaryCreate(NULL, prox_keys, prox_values, 1, &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);
 
-		motion.light = make_service_ours(client, "HakiOS ambient light sensor", HID_PAGE_APPLE_MOTION, HID_USAGE_ALS, false,
-		    als_extra, &motion.light_ours);
+		make_light(client);
 		motion.proximity = make_service_ours(client, "HakiOS proximity sensor", HID_PAGE_APPLE_MOTION, HID_USAGE_PROXIMITY, false,
 		    prox_extra, &motion.proximity_ours);
 		say("hakios: motion: light sensor service %p, proximity %p\n", (void *)motion.light, (void *)motion.proximity);
@@ -1533,10 +1587,7 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 	if (motion.orientation == NULL) {
 		return;
 	}
-	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("hakios.motion", NULL));
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 50, NSEC_PER_MSEC);
-	dispatch_source_set_event_handler_f(timer, motion_tick_f);
-	dispatch_resume(timer);
+	motion_timer(50, motion_tick_f);
 }
 
 /* (ssc_motion_start on a queue of its own: the touches wait for nothing) */

@@ -274,6 +274,11 @@ struct NmbRenderPipeline {
 };
 
 /* A queue runs its command buffers in commit order (Metal's guarantee): a persistent submit thread hands each pure-GPU
+/* Textures and heaps are let go of on any thread (a completed command buffer's, the program's); taken from the S9+ port's
+ * mali-metal (danstronics/ios27-s9plus-exynos). */
+#define MO_REF(x) ((void)__atomic_add_fetch(&(x)->refs, 1, __ATOMIC_RELAXED))
+#define MO_UNREF(x) __atomic_sub_fetch(&(x)->refs, 1, __ATOMIC_ACQ_REL) /* what is left */
+
  * command buffer's passes to the kernel back-to-back without waits between them and fires its scheduled handlers as soon
  * as the last pass is queued, while a persistent complete thread waits once per GPU run off the render/submit path. */
 #define MO_MAX_INFLIGHT_CBS 8
@@ -2843,7 +2848,7 @@ mo_xr_note(NmbEncoder *e, NmbTexture *t, bool load, bool store, bool discard)
       return false;
    }
    e->xr = n;
-   root->refs++;
+   MO_REF(root);
    e->xr[e->nr_xr++] = (struct mmd_xr_use){root, load, store, discard};
    return true;
 }
@@ -3519,7 +3524,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
          return NULL;
       }
       v->keep = t;
-      t->refs++;
+      MO_REF(t);
       return v;
    }
    uint32_t vbw, vbh, tbw, tbh;
@@ -3555,7 +3560,7 @@ mmd_texture_new_view(NmbTexture *t, uint64_t format, uint64_t kind, const uint64
    v->of = t;
    v->first_level = t->first_level + (unsigned)first;
    v->refs = 1;
-   t->refs++;
+   MO_REF(t);
    v->desc = t->desc;
    v->desc.format = format;
    v->desc.levels = count;
@@ -3614,7 +3619,7 @@ mo_texture_level_image(NmbTexture *t, uint64_t level, uint64_t slice)
 void
 mmd_texture_release(NmbTexture *t)
 {
-   if (!t || --t->refs)
+   if (!t || MO_UNREF(t))
       return;
    for (unsigned l = 0; l < sizeof(t->level_view) / sizeof(t->level_view[0]); l++)
       mm_image_destroy(t->level_view[l]);
@@ -8090,7 +8095,7 @@ mo_heap_round(uint64_t bytes)
 static void
 mo_heap_unref(struct NmbHeap *h)
 {
-   if (h && !--h->refs)
+   if (h && !MO_UNREF(h))
       free(h);
 }
 
@@ -8100,7 +8105,7 @@ mo_heap_drop(struct mo_heap_ref *r)
    if (!r->heap)
       return;
    if (!r->aliasable)
-      r->heap->used -= r->bytes;
+      __atomic_sub_fetch(&r->heap->used, r->bytes, __ATOMIC_RELAXED);
    mo_heap_unref(r->heap);
    r->heap = NULL;
 }
@@ -8224,8 +8229,8 @@ mo_heap_take(NmbHeap *h, const char *call, uint64_t bytes, uint64_t offset, stru
                 (unsigned long long)at, (unsigned long long)h->size, (unsigned long long)h->used);
       return false;
    }
-   h->used += need;
-   h->refs++;
+   __atomic_add_fetch(&h->used, need, __ATOMIC_RELAXED);
+   MO_REF(h);
    *r = (struct mo_heap_ref){.heap = h, .offset = at, .bytes = need};
    return true;
 }
@@ -8272,7 +8277,7 @@ mmd_buffer_make_aliasable(const NmbBuffer *b)
    struct mo_heap_ref *r = (struct mo_heap_ref *)&b->heap;
    if (r->heap && !r->aliasable) {
       r->aliasable = true;
-      r->heap->used -= r->bytes;
+      __atomic_sub_fetch(&r->heap->used, r->bytes, __ATOMIC_RELAXED);
    }
    return true;
 }
@@ -8295,7 +8300,7 @@ mmd_texture_make_aliasable(const NmbTexture *t)
    struct mo_heap_ref *r = (struct mo_heap_ref *)&t->heap;
    if (r->heap && !r->aliasable) {
       r->aliasable = true;
-      r->heap->used -= r->bytes;
+      __atomic_sub_fetch(&r->heap->used, r->bytes, __ATOMIC_RELAXED);
    }
    return true;
 }

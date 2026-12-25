@@ -174,6 +174,8 @@ CFRetain(CFTypeRef p)
 	return p;
 }
 
+static CFIndex CFGetRetainCount(CFTypeRef p) { return __atomic_load_n(&((const struct cf *)p)->refs, __ATOMIC_RELAXED); }
+
 static void
 CFRelease(CFTypeRef p)
 {
@@ -846,6 +848,9 @@ test_dlsym(void *handle, const char *name)
 /* a block as clang lays one out, made by hand: ^(CVPixelBufferRef, CMTime), counting the pictures it is given */
 static unsigned pictures;
 static long live_at[2];                 /* CF objects there are at the 10th picture and at the 40th */
+static bool slow_graph;                 /* a graph that keeps every picture, in kept[] */
+static CVPixelBufferRef kept[64];
+static unsigned kept_n;
 
 static void
 picture_given(void *block, CVPixelBufferRef pb, CMTime t)
@@ -854,6 +859,9 @@ picture_given(void *block, CVPixelBufferRef pb, CMTime t)
 	(void)t;
 	CHECK(pb != NULL && pb->width == WIDTH / 2 && pb->height == HEIGHT / 2, "a picture of the pool's size");
 	pictures++;
+	if (slow_graph && kept_n < sizeof(kept) / sizeof(kept[0])) {
+		kept[kept_n++] = (CVPixelBufferRef)CFRetain(pb);
+	}
 	if (pictures == 10 || pictures == 40) {
 		live_at[pictures == 40] = __atomic_load_n(&live, __ATOMIC_RELAXED);
 	}
@@ -950,6 +958,42 @@ scenario_frames(void)
 	CHECK(kernel.opens == 1 && kernel.closes == 1, "the camera opened once and closed: %u, %u", kernel.opens, kernel.closes);
 	device_end();
 	CHECK(outstanding == 0, "nothing the files allocated is left: %ld", outstanding);
+}
+
+/*
+ * iOS 27's change of the output's configuration before a photograph, the number of buffers alone: the pool stays, the
+ * pictures go on. Then a graph that lets go of nothing: past the pictures it may keep, one in four is still made for it.
+ */
+static unsigned frames_wanted;
+static bool enough_frames(void) { return stream_of(stream_back)->out[0].left_out >= frames_wanted; }
+
+static void
+scenario_behind(void)
+{
+	int64_t five = 5;
+	CFNumberRef count = CFNumberCreate(NULL, kCFNumberSInt64Type, &five);
+	CFDictionaryRef change = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("RetainedBufferCount") }, (const void *[]){ count }, 1,
+	    NULL, NULL);
+
+	device_make();
+	preview_configure(stream_back);
+	CHECK(stream_start(stream_back) == 0, "the stream starts");
+	want_pictures = 5;
+	CHECK(wait_for(enough_pictures, 20000), "pictures given: %u", pictures);
+	set_one(stream_back, "VideoOutputConfigurations", "PrimaryScaler", change);
+	want_pictures = pictures + 5;
+	CHECK(wait_for(enough_pictures, 20000), "the pool stayed: %u", pictures);
+	slow_graph = true;
+	frames_wanted = 30;
+	CHECK(wait_for(enough_frames, 20000), "pictures left out: %u", stream_of(stream_back)->out[0].left_out);
+	CHECK(stream_stop(stream_back) == 0, "the stream stops");
+	CHECK(kept_n >= 30 / 3 && kept_n <= 30 / 3 + HELD + 4, "one in four made: %u", kept_n);
+	for (unsigned i = 0; i < kept_n; i++) {
+		CFRelease(kept[i]);
+	}
+	CFRelease(change);
+	CFRelease(count);
+	device_end();
 }
 
 /* writes a camera tuning of the smallest kind (one light, one colour temperature: components/camera/tools/camtuning.py) */
@@ -1099,6 +1143,7 @@ static const struct {
 	void (*run)(void);
 } scenarios[] = {
 	{ "frames", scenario_frames },
+	{ "behind", scenario_behind },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },

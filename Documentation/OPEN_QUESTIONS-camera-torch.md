@@ -19,6 +19,14 @@ under this kernel; what the old iOS port showed on the phone is said as such.
 
 ## Rear camera (S5K2L4)
 
+- On the phone under this kernel the sensor is powered, says its ID (20c4) and is powered down (`s10_cam=1`). The stream
+  (`s10_cam=2` with the loader's `cam=5`) has not run.
+- Taken from the Galaxy S9+'s port (danstronics, iOS 27), where each was seen on the phone, and not seen here: a graph slower
+  than the camera has pictures left out, the configuration iOS sets before a second photograph, the empty sensor
+  calibrations, the silence at the start of a film. A photograph there also came as a burst of five for the fusion node;
+  here the fusion scheme is held at 2, which should not ask for one.
+- Video recording: iOS asks for HEVC of the whole picture, from a software encoder that will not keep up. The S9+ makes it
+  H.264 at 1280x720. To do once the preview runs, with the hardware encoder when there is one.
 - The ring is mapped cached and flushed before each read; the old port's was ordinary kernel memory. A picture with stale
   stripes of 64 bytes would mean that this does not hold in the loader's window.
 - Which way up: `upside_down` is 0, as nothing tells. A picture on its head needs 1.

@@ -360,6 +360,16 @@ static start_fn original_audio_start;
 static BOOL
 audio_source_start(id self, SEL selector, id *error)
 {
+	/*
+	 * The samples' clock can jump at the start by as much as the phone has been on, and the node fills the jump with
+	 * silence: one block of 382 MB on danstronics' Galaxy S9+, the daemon killed for it in the middle of a film. iOS has a
+	 * switch for the filling.
+	 */
+	Ivar fill = class_getInstanceVariable(object_getClass(self), "_silenceFramesFillingDisabled");
+
+	if (fill != NULL) {
+		*((bool *)(void *)self + ivar_getOffset(fill)) = true;
+	}
 	BOOL started = original_audio_start(self, selector, error);
 	id made = error != NULL ? *error : NULL;
 	static bool said;
@@ -458,6 +468,21 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	if (output != nil) {
 		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
 	}
+}
+
+/*
+ * The still processors' sensor calibrations by port type: none here, which iOS 27 gives as an empty dictionary, and that
+ * refuses every port type (-12780, "Unsupported port type"), the photograph's encoder's too. nil is not asked.
+ */
+typedef id (*id_getter)(id, SEL);
+static id_getter original_configurations;
+
+static id
+sensor_configurations(id self, SEL selector)
+{
+	id all = original_configurations(self, selector);
+
+	return all != nil && CFDictionaryGetCount((CFDictionaryRef)all) == 0 ? nil : all;
 }
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
@@ -560,6 +585,10 @@ camera_init(void)
 	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
 	 */
 	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	if (replace("BWStillImageProcessorControllerConfiguration", "sensorConfigurationsByPortType", "@@:",
+	    (IMP)sensor_configurations, &was)) {
+		original_configurations = (id_getter)was;
+	}
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}

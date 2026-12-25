@@ -439,6 +439,7 @@ struct output {
 	uint64_t        delivered, refused;
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
+	unsigned        left_out, left_out_row; /* the pictures not made because the graph was behind: all, and since the last made */
 	bool            said_pool;
 	bool            said_lock;
 };
@@ -827,6 +828,19 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				continue;
 			}
 			out = &s->out[k];
+			/*
+			 * (RetainedBufferCount alone, which iOS 27 sets before a photograph: a change of the configuration there
+			 * is, whose pool stays. Taken as the whole of it, the second photograph had no pool and never came.)
+			 */
+			if (configs && out->config != NULL && CFGetTypeID(values[i]) == CFDictionaryGetTypeID() &&
+			    CFDictionaryGetCount(values[i]) == 1 && CFDictionaryContainsKey(values[i], CFSTR("RetainedBufferCount"))) {
+				CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, out->config);
+
+				CFDictionarySetValue(m, CFSTR("RetainedBufferCount"), CFDictionaryGetValue(values[i], CFSTR("RetainedBufferCount")));
+				CFRelease(out->config);
+				out->config = m;
+				continue;
+			}
 			if (configs) {
 				if (out->config != NULL) {
 					CFRelease(out->config);
@@ -1119,6 +1133,21 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	CVPixelBufferRef pb = NULL;
 	uint32_t pf, width, height;
 
+	/*
+	 * The graph puts the moving pictures into queues with no end: slower than the camera, it has them pile up there, each
+	 * later on the screen than the one before, until the memory is gone (seen by danstronics on the Galaxy S9+ under
+	 * iOS 27: 1.1 GB in two minutes). While it still has the one given HELD pictures ago, this one is left out, but
+	 * never more than three in a row.
+	 */
+	if (strcmp(out->name, "StillImage") != 0 && out->held[out->held_next] != NULL &&
+	    CFGetRetainCount(out->held[out->held_next]) > 1 && out->left_out_row < 3) {
+		out->left_out_row++;
+		if (++out->left_out % 100 == 1) {
+			say("%s: the graph is behind: a picture left out (%u so far)", out->name, out->left_out);
+		}
+		return false;
+	}
+	out->left_out_row = 0;
 	/*
 	 * (LOCK: the stream's, taken here for the graph's pool and for its handler and nothing else, the picture made
 	 * without it -- a photograph made on its own queue, the frames going on meanwhile; NULL: the caller holds it)

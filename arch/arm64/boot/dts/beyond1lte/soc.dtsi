@@ -13,15 +13,17 @@
 		psci = "smc";                   // psci node: arm,psci, method smc (cpu_on 0xc4000003)
 		gic-dist = <0x10101000>;        // interrupt-controller@10100000 (arm,gic-400): reg's first entry
 		gic-cpu = <0x10102000>;         // ... its second: GICv2 CPU interface (no redistributors on this SoC)
-		cores = <7>;                    // of 4 Cortex-A55, 2 Cortex-A75, 2 Mongoose M4: all but the second A55 (below)
+		cores = <8>;                    // 4 Cortex-A55, 2 Cortex-A75, 2 Mongoose M4
 		core-shift = <8>;               // (not used: the table below says where each core is)
 		// Each core's MPIDR (Aff1..Aff0, as it reads its own) and the number the firmware's PSCI knows it by (the
 		// cpu@ nodes' reg in Samsung's device tree: cpu_on 0xc4000003 takes that). The A55s and A75s number
 		// themselves in Aff1 (0x000 .. 0x500), the M4s 0x100 and 0x101: the second A55 and the first M4 both read
-		// 0x100 (only MIDR tells them apart), and the kernel matches a starting core by MPIDR alone, so the
-		// second A55 is left out (OPEN_QUESTIONS). Order: A55 0, 2, 3; A75 4, 5; M4 0, 1.
-		core-mpidr = <0x000 0x200 0x300 0x400 0x500 0x100 0x101>;
-		core-psci = <0x0 0x2 0x3 0x4 0x5 0x100 0x101>;
-		small-cores = <0x07>;           // the three A55s (by place in the table)
+		// 0x100, and only MIDR tells them apart (core-twin). The second A55 goes by 0x600, which no core reads, and is
+		// the kernel's only with the boot argument core_twin=1. Order: A55 0, 2, 3; A75 4, 5; M4 0, 1; A55 1 last,
+		// so that bootcpu= means what it did without it.
+		core-mpidr = <0x000 0x200 0x300 0x400 0x500 0x100 0x101 0x600>;
+		core-psci = <0x0 0x2 0x3 0x4 0x5 0x100 0x101 0x1>;
+		core-twin = <7 0x100 0x4100d050>;       // its place above, the MPIDR it reads, its MIDR's maker and part (Cortex-A55)
+		small-cores = <0x87>;           // the four A55s (by place in the table)
 	};
 };

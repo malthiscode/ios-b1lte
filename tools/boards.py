@@ -90,7 +90,7 @@ SOC_SCHEMA = {
                  'gic_cpu': (U64, False), 'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
                  'ufs': (U64, False),
                  'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
-                 'core_mpidr': ([int], False), 'core_psci': ([int], False),
+                 'core_mpidr': ([int], False), 'core_psci': ([int], False), 'core_twin': ([int], False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False)},
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
@@ -912,6 +912,12 @@ def load(problems=None):
         if ('core_mpidr' in table or 'core_psci' in table) and not (
                 len(table.get('core_mpidr', [])) == len(table.get('core_psci', [])) == table.get('cores')):
             problems.add(rel, 'soc.dtsi [platform]: core-mpidr and core-psci go together, one entry for each of the cores')
+        twin = table.get('core_twin')
+        if twin is not None and not (len(twin) == 3 and 0 < twin[0] < len(table.get('core_mpidr', []))
+                                     and twin[1] in table['core_mpidr'] and twin[1] != table['core_mpidr'][twin[0]]
+                                     and twin[2] and not twin[2] & ~0xff00fff0):
+            problems.add(rel, "soc.dtsi [platform]: core-twin is a core's place in core-mpidr (not the first), the MPIDR it "
+                              "reads (another core's) and its MIDR's maker and part (& 0xff00fff0)")
         groups = soc.get('cpufreq', {}).get('domain_cores', [])
         if groups and (not 1 <= len(groups) <= 4 or any(not 1 <= n <= 255 for n in groups)):
             problems.add(rel, 'soc.dtsi [cpufreq]: domain_cores is one to four groups of at least one core')
@@ -1311,6 +1317,7 @@ def platforms_text(socs, boards):
                    f'.core_table = {len(platform.get("core_mpidr", []))}',
                    '.core_mpidr = { ' + ', '.join(f'{v:#x}' for v in platform.get('core_mpidr', [0])) + ' }',
                    '.core_psci = { ' + ', '.join(f'{v:#x}' for v in platform.get('core_psci', [0])) + ' }',
+                   '.twin_core = {}, .twin_mpidr = {:#x}, .twin_midr = {:#x}'.format(*platform.get('core_twin', [0, 0, 0])),
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
         own = board.get('storage')
         if own and 'partition' in own:

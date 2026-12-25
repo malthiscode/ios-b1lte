@@ -22,6 +22,8 @@ struct platform {
 	int core_table;                  /* when not 0: the cores are the board's table below, not numbers in core_shift's field */
 	uint32_t core_mpidr[8];          /* ... each core's MPIDR (Aff2..Aff0), as it reads its own: the device tree's "reg" */
 	uint32_t core_psci[8];           /* ... and the number the firmware's PSCI knows it by (CPU_ON, AFFINITY_INFO) */
+	int twin_core;                   /* a core that reads another one's MPIDR, by its place in the table (0: none): core_mpidr[] ... */
+	uint32_t twin_mpidr, twin_midr;  /* ... is a number made up for it, this what it reads; its MIDR (maker and part) tells it apart */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
 	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its

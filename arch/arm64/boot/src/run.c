@@ -198,7 +198,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* "bootcpu=N" among the kernel's arguments: run it on core N (see run_on_other_cpu) */
 	uint64_t this_mpidr = READ_SYSREG(MPIDR_EL1) & 0xFFFFFF, kernel_mpidr = this_mpidr;
 	/* "cpus=N" or "cpumask=M" there too: the kernel may have more cores than the one it starts on */
-	int more_cores = 0, battery_requested = 0, ufs_requested = 0;
+	int more_cores = 0, twin_requested = 0, battery_requested = 0, ufs_requested = 0;
 	/* "torch=N" (not 0) there too: the phone's flashlight is the kernel's (bsd/dev/board/torch.c) */
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
@@ -212,10 +212,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
-		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
+		/* (not on the twin: the kernel tells it by /cpus, which it has not read when it starts) */
+		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7' &&
+		    (PLAT->twin_core == 0 || c[8] - '0' != PLAT->twin_core)) {
 			kernel_mpidr = core_mpidr(PLAT, c[8] - '0');
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
+		twin_requested |= starts_with(c, "core_twin=1") && (c == pi.cmdline || c[-1] == ' ') && (c[11] == 0 || c[11] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
@@ -654,18 +657,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * (on the phone, where the kernel boots on the biggest core, 7: the other big ones
 	 * 6, 5, 4, then the small ones 3, 2, 1). Only cores that are off are listed: the one
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
+	 * The twin (struct platform) comes last, and with core_twin=1 only.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
 	int cpu_count = 1, boot_core = core_of(plat, kernel_mpidr);
 
 	if (more_cores) {
-		for (int distance = 1; distance < plat->cores; distance++) {
+		for (int distance = 1; distance <= plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
-				int core = side == 0 ? boot_core + distance : boot_core - distance;
+				int last = distance == plat->cores;
+				int core = last ? (side == 0 && twin_requested && plat->twin_core ? plat->twin_core : -1) :
+				    side == 0 ? boot_core + distance : boot_core - distance;
 				uint64_t mpidr = core >= 0 && core < plat->cores ? core_mpidr(plat, core) : 0;
 				int64_t state;
 
-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
+				if (core < 0 || core >= plat->cores || mpidr == this_mpidr || (!last && plat->twin_core && core == plat->twin_core)) {
 					continue;
 				}
 				state = psci_call(PSCI_AFFINITY_INFO, core_psci(plat, mpidr), 0, 0);
@@ -693,6 +699,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "reg", (uint32_t)cpu_mpidr[i]);
 		if (plat->core_table) {
 			dt_prop_u32(&w, "psci-id", (uint32_t)core_psci(plat, cpu_mpidr[i]));   /* (psci_smp.c: the CPU_ON target) */
+		}
+		if (plat->twin_core && cpu_mpidr[i] == plat->core_mpidr[plat->twin_core]) {
+			dt_prop_u32(&w, "twin-mpidr", plat->twin_mpidr);        /* (psci_smp.h) */
+			dt_prop_u32(&w, "twin-midr", plat->twin_midr);
 		}
 		dt_prop_u32(&w, "cpu-id", (uint32_t)i);
 		dt_prop_u64(&w, "timebase-frequency", cntfrq);

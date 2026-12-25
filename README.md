@@ -36,7 +36,7 @@ Glass at about 30. The goal is 60 everywhere. Known fault: the screen can flash 
 | `drivers/board/s10_*.c`, `mali.c`, `ufs.c`, `sec_ts.c`, `sec_keys.c` | the S10's drivers |
 | `drivers/iokit/` | what iOS talks to: display, surfaces, GPU, Wi-Fi |
 | `arch/arm64/boot/` | the loader; the S10's board is in `dts/beyond1lte/` |
-| `device/samsung/beyond1lte/` | how its boot image is put together |
+| `device/samsung/beyond1lte/` | the S10's product files; `image/` makes and flashes its image |
 | `fs/apfs/`, `tools/apfs/` | the APFS file system, and the tool that makes a RAM disk |
 | `kernel/` | the patches to Apple's release and the build |
 | `Documentation/` | HakiOS' documents, and the S10's (`s10-*.md`, `OPEN_QUESTIONS-*.md`) |
@@ -44,23 +44,44 @@ Glass at about 30. The goal is 60 everywhere. Known fault: the screen can flash 
 
 ## Building
 
-The kernel and the loader build from this branch, on macOS or Linux:
+Everything we wrote is here or on the branch `ios-27`. What is Apple's or Samsung's you take from your own files: iOS
+27.2 for iPhone12,1 (Apple's IPSW), and the Wi-Fi, Bluetooth and sound firmware of your own phone.
 
-```sh
-kernel/assemble.sh ../xnu-12377-hakios   # Apple's release + the overlay + the patches
-kernel/build.sh
-source ./envsetup.sh && lunch hakios_beyond1lte-userdebug && mka bootimage
-```
+The steps below were run on a Mac with Xcode, clang, `lld-link` and Python 3.12. They expect the folders side by side:
+this branch, a second clone on `ios-27`, and `ios27`, the unpacked iOS.
 
-What they need is in [Documentation/building.md](Documentation/building.md) and [kernel/README.md](kernel/README.md).
+1. **Kernel and boot payload**, on this branch
+   ([what they need](Documentation/building.md), [the kernel's own page](kernel/README.md)):
 
-**This branch alone does not make an image that starts on the phone.** These parts are also needed:
+   ```sh
+   kernel/assemble.sh ../xnu-12377-hakios      # Apple's release + the overlay + the patches
+   kernel/build.sh
+   source ./envsetup.sh && lunch hakios_beyond1lte-userdebug && mka bootimage
+   ```
 
-- the UEFI firmware ([Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) with the changes kept on `ios-27`);
-- the Metal driver, from `ios-27`;
-- iOS 27.2 for iPhone12,1, from Apple's IPSW, prepared by `darwin/userland/`;
-- the Wi-Fi, Bluetooth and sound firmware of your own phone;
-- the script that joins them into one image, not published yet.
+2. **Metal driver**, on `ios-27`: `gpu/scion27/b2l/mk-panvk-b2l.sh`. Its first lines say what it needs. The shaders
+   compiled in advance are made from Apple's and are not published: without them the phone compiles its own at first use.
+3. **RAM disk**, on this branch: `darwin/userland/root26-darwin.sh` prepares iOS' files, then `tools/apfs/mkapfs.py` makes
+   `root26-darwin.apfs` from them and the Metal driver.
+4. **UEFI firmware and the image**. `MU` is the Mu-Silicium tree that `python3 tools/srctree.py boot/firmware/mu assemble`
+   makes on `ios-27`:
+
+   ```sh
+   export MU=... OUT=...
+   device/samsung/beyond1lte/image/firmware.sh
+   device/samsung/beyond1lte/image/image.sh        # OUT/boot.img
+   ```
+
+5. **On the phone**, in TWRP. This writes the BOOT partition at once, without asking:
+
+   ```sh
+   device/samsung/beyond1lte/image/flash.sh OUT/boot.img
+   ```
+
+The system itself goes to the `userdata` partition, which erases Android's data. There is no script for that step here yet.
+The whole path was never followed from two empty clones; steps 1 to 5 are how the images are made day to day.
+
+**Do not share an image you made**: it holds Apple's files and an identity made for your phone.
 
 ## Licence and credits
 

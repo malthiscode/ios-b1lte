@@ -124,6 +124,8 @@ run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
 run s10_mic_calc_test "$HERE/s10_mic_calc_test.c"
 # ... and its rear camera's (drivers/board/s10_camera_calc.h)
 run s10_camera_calc_test "$HERE/s10_camera_calc_test.c"
+# ... its video decoder's (drivers/board/s10_mfc_calc.h)
+run s10_mfc_calc_test "$HERE/s10_mfc_calc_test.c"
 # ... its battery's and its clock's (drivers/board/s10_power_calc.h)
 run s10_power_calc_test "$HERE/s10_power_calc_test.c"
 # ... its panel's refresh (drivers/iokit/PanelRefresh.h)

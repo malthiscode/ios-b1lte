@@ -175,6 +175,8 @@ public:
 	 * still to send), and what that driver's cache bookkeeping keeps of the surface (zero here: always cleaned).
 	 */
 	volatile uint64_t               maliSeq;
+	uint64_t                        maliUsed;       /* the last job of a program that has the surface, drawn into or not */
+	bool                            maliAnnounced;  /* its drivers say when they draw into it (kHakiosMaliSurfaceSeq) */
 	uint32_t                        writes, cpuUses, cleanedAt;
 	bool                            cpuMapped, cleanSkipped, flushOnce, flushedOnce, snapSource;
 

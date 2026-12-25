@@ -134,6 +134,7 @@ enum {
 	kPanfrostGetParam       = 0x44,
 	kPanfrostGetBOOffset    = 0x45,
 	kPanfrostMadvise        = 0x48,
+	kHakiosMaliSurfaceSent  = 0x77,         /* ours: the frame announced with kHakiosMaliSurfaceSeq is queued (struct mali_surface_seq) */
 	kHakiosMaliSubmitMany   = 0x78,         /* ours: a whole frame's chains in one call (struct mali_submit_many) */
 	kHakiosMaliSelectGpu    = 0x79,         /* ours: the GPU driver for the next backboardd, which is restarted (char[16]) */
 	kHakiosMaliCacheClean   = 0x7a,         /* ours: clean and invalidate a range of the caller's pages (struct mali_cache_clean) */
@@ -190,6 +191,10 @@ struct mali_surface_seq {
 	uint64_t seq;
 };
 #define MALI_SEQ_PENDING        (~0ull)
+/* kHakiosMaliSurfaceSent: every frame announced so is sent; the last job of a program that has the surface (`maliUsed`) is
+ * the one to wait for. Once a surface was announced, a submit alone does not change what the display waits for: a program
+ * names every surface it has at every submit, so that another frame's submit took PENDING away and a surface was shown
+ * before it was drawn, or waited for jobs that never touched it. */
 
 /* kHakiosMaliCacheClean: the caller's range, cleaned to the point of coherency here in one call. EL0's own DC CIVAC traps
  * on this kernel (SCTLR.UCI 0, for the Exynos' IC IVAU): mali-metal's line-by-line clean of 23 MB was 370,000 traps,
@@ -1612,7 +1617,10 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				if (b != NULL) {
 					b->last_seq = seq;
 					if (b->surface != NULL && !b->snap) {   /* (B1L-0477: a copy's reader does not draw the surface) */
-						b->surface->maliSeq = seq;      /* (HakiosMaliDrawn) */
+						b->surface->maliUsed = seq;
+						if (!b->surface->maliAnnounced) {
+							b->surface->maliSeq = seq;      /* (HakiosMaliDrawn) */
+						}
 					}
 				}
 			}
@@ -1667,7 +1675,8 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		r.import.va = b->address;
 		break;
 	}
-	case kHakiosMaliSurfaceSeq: {
+	case kHakiosMaliSurfaceSeq:
+	case kHakiosMaliSurfaceSent: {
 		MiniIOSurface * surface = MiniIOSurfaceCopy(r.sseq.surface);
 
 		if (surface != NULL) {
@@ -1676,7 +1685,8 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			static uint32_t overDisplayed;
 
 			(void) overDisplayed;   /* B2L: no display use counts on B2LSurface */
-			surface->maliSeq = r.sseq.seq;
+			surface->maliAnnounced = true;
+			surface->maliSeq = selector == kHakiosMaliSurfaceSent ? surface->maliUsed : r.sseq.seq;
 			MiniIOSurfaceDrop(surface);
 			wakeup((caddr_t) &surface->maliSeq);
 		} else {

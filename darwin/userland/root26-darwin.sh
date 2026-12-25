@@ -509,6 +509,9 @@ echo "/hakios/lib/libhakios-gnss.dylib gpsd" >> $T/etc/inject.conf
 # their registration, talks to gpsd in a protocol gpsd does not serve, and blocks every client behind its
 # harvest controller's send to fairplayd, which exits as soon as it starts here.
 echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
+# iOS 27 decodes video for every program in videocodecd: the Galaxy S10's decoder there (components/video/inject_video.c),
+# which registers nothing unless the kernel has it (s10_mfc=2 or 3, and the phone's own fw/mfc_fw.bin)
+echo "/hakios/lib/libhakios-video.dylib videocodecd" >> $T/etc/inject.conf
 # Weather and the programs of its bundle that link WeatherCore (and the two others that do): the state Weather
 # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
 # part in every one of them, Weather's own only in Weather)

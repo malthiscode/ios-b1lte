@@ -125,6 +125,31 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBNotGiven);
  */
 #define kFBDefaultScale         3
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
+/*
+ * Boot-arg fb_size=WIDTH: a sharper display, drawn at 3 pixels a point (0, the default: the identity's 828x1792 at 2).
+ *   1170: 1170x2532, 390x844 points, an iPhone 14's       1242: 1242x2688, 414x896 points, those of 828x1792
+ *   1440: the S10's own panel, 480x1013 points, which no iPhone has: a trial, everything 14 % smaller
+ * SpringBoardHome (24B119, 0x1c59a4d1c) takes a layout only where width, height, scale and artwork-device-subtype all
+ * agree, so the subtype goes with the size: 1440 is given the largest iPhone's. MobileGestalt reads scale and subtype from
+ * the device tree, and init drops its cache at every boot. After the S9+ port's AppleCLCD::resize
+ * (github.com/danstronics/ios27-s9plus-exynos). It overrides fbwidth=, fbheight= and fbscale=.
+ */
+static TUNABLE(uint32_t, gFBSize, "fb_size", 0);
+static const struct fb_size {
+	uint32_t width, height, subtype;
+} kFBSizes[] = { { 1170, 2532, 2532 }, { 1242, 2688, 2688 }, { 1440, 3040, 2868 } };
+
+/* a number of the loader's device tree, before any program reads it */
+static void
+deviceTreeSet(const char * path, const char * name, uint32_t value)
+{
+	IORegistryEntry * node = IORegistryEntry::fromPath(path, gIODTPlane);
+
+	if (node != NULL) {
+		node->setProperty(name, &value, sizeof(value));
+		node->release();
+	}
+}
 /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
 static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
 
@@ -962,19 +987,26 @@ IOMobileFramebuffer::start(IOService * provider)
 	fWidth = width ? width : fPanelWidth;
 	fHeight = height ? height : fPanelHeight;
 	if (gFBScale != 0 && gFBScale != ownScale) {
-		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
-		uint32_t scale = gFBScale;
-
-		fWidth = fWidth / ownScale * scale;
-		fHeight = fHeight / ownScale * scale;
+		fWidth = fWidth / ownScale * gFBScale;
+		fHeight = fHeight / ownScale * gFBScale;
 		/* what the loader's device tree says about the scale is where MobileGestalt has it from */
-		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
-			IORegistryEntry * node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
+		deviceTreeSet("/chosen", "display-scale", gFBScale);
+		deviceTreeSet("/product", "artwork-scale-factor", gFBScale);
+	}
+	if (gFBSize != 0) {
+		const struct fb_size * size = NULL;
 
-			if (node != NULL) {
-				node->setProperty(places[i][1], &scale, sizeof(scale));
-				node->release();
-			}
+		for (unsigned i = 0; i < sizeof(kFBSizes) / sizeof(kFBSizes[0]); i++) {
+			size = kFBSizes[i].width == gFBSize ? &kFBSizes[i] : size;
+		}
+		if (size == NULL) {
+			printf("MiniIOMobileFramebuffer: fb_size=%u is not 1170, 1242 or 1440: ignored\n", gFBSize);
+		} else {
+			deviceTreeSet("/chosen", "display-scale", 3);
+			deviceTreeSet("/product", "artwork-scale-factor", 3);
+			deviceTreeSet("/product", "artwork-device-subtype", size->subtype);
+			fWidth = size->width;
+			fHeight = size->height;
 		}
 	}
 	fColumn = IONewZero(uint32_t, fPanelWidth);

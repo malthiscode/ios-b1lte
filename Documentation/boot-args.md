@@ -127,13 +127,59 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `tl_console` | tl_console=1: into the kernel's console as well. |
 | `touch_lat` | touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displa… |
-| `fb_swapwait` | fb_swapwait=1 (0, the default), or the sysctl kern.hakios.fb_swapwait while running: SwapWait tells the window server whether its swap has been shown or its surface is free, waiting at most 100 ms, instead of "now" always. |
+
+### `bsd/dev/board/s10_ssp.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_ssp` | s10_ssp=N 0 (default) nothing read or written; 1 the clocks and pins read, nothing written; 2 the hub powered, its ROM asked its version, then standby; 3 its firmware (the phone's own fw/bcm_sensorhub_s10.bin, made by device/samsung/beyond1lte/shubfw.py) and the light sensor, for the automatic brigh… |
+
+### `bsd/dev/board/ssc.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `sensors` | The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the audio DSP up (adsp=1), on whose router the hub is QMI service 400. |
+
+### `bsd/dev/board/virtio_input.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `virtio_input` | Only with boot-arg virtio_input=1: the bus address is QEMU's and means nothing on the phone. |
+
+### `iokit/Kernel/BoardGPU.cpp`
+
+| Argument | What the source says |
+| --- | --- |
+| `gpu_cached` | freedreno; boot-arg gpu_cached=1 makes them ordinary memory, pushed out of the cache whenever the GPU is given something to do: see submit()). |
+| `gpu_client_snapshot` | gpu_client_snapshot, default 1) The pixels as they are now, copied into memory of the GPU's own, rather than the program's pages themselves: iconservicesagent hands the window server an icon made around its own memory and then draws the next picture -- a label -- into that same memory, and the icons… |
+| `gpu_fair_ms` | gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's 40-55 ms ones, widgets) has the window server's frames wait behind all of them. |
+| `gpu_keep` | gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again |
+| `touch_lat` | touch_lat=1: a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up (tools/frames.py). |
+
+### `iokit/Kernel/MiniIOMobileFramebuffer.cpp`
+
+| Argument | What the source says |
+| --- | --- |
+| `fb_beat` | fb_beat=0: at once): frames then follow each other at an even pace whatever each took to draw, as long as there is one for every beat. |
+| `fb_diff` | fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) |
+| `fb_double` | fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the panel's memory afterwards. |
+| `fb_filter` | fb_filter=0: the picture is scaled to the panel nearest neighbour, as it once was. |
+| `fb_flip` | Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through, soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). |
+| `fb_fps` | and second by second ("fps:" lines, fb_fps=1, the default): the frames shown in it, the time they moved (the frame-to-frame times under FRAME_PAUSE), the longest of those, how many were over 20 ms (a refresh missed at 60 a second) and over 34 (two missed) |
+| `fb_gpu` | fb_gpu=1 (off by default), the S10 with DECON's flipping: the Mali stretches the window server's frame into the panel's back buffer, not four processors. A frame it cannot take or has not done in 100 ms is drawn by the processors (and the next 60 with it); after three failed jobs all are. |
+| `fb_hz` | 60 Hz (boot-arg fb_hz=N: at N), with one colour mode, 8-bit RGB. |
+| `fb_queue` | By default two frames may wait (boot-arg fb_queue=1: one, as before): CoreAnimation draws on a clock of its own, and a SwapEnd held past its next tick makes that tick late, the clock going on from there (rc.jobs.fps: 28% of the frames over 16.7 ms with two, 33% with one). |
+| `fb_scan` | The panel's own refresh (boot-arg fb_scan, on by default; bsd/dev/board/adreno.c says where it is read from). |
+| `fb_scan_lead` | fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) |
+| `fb_scanout` | fb_scanout (1 by default, with flipping): a frame that is the window server's one surface over the whole display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all -- the pipe fetches the surface itself and its scaler stretches it to the panel, as Android's display driver show… |
+| `fb_size` | fb_size=WIDTH: a sharper display, drawn at 3 pixels a point (0, the default: the identity's 828x1792 at 2). 1170: 1170x2532, 390x844 points; 1242: 1242x2688, 414x896 points, those of 828x1792; 1440: the S10's own panel, 480x1013 points, a trial. It overrides fbwidth=, fbheight= and fbscale=. |
 | `fb_small` | fb_small=0: the drawers anywhere, as before. |
 | `fb_threads` | fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see drawRows()). |
 | `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as a… |
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |
 | `fbscale` | fbscale=N: the same points drawn at N pixels a point instead of the iPhone's own scale (fbscale=2 on an iPhone X's 375 x 812 points). |
 | `fbtrace` | fbtrace=N: log the first N calls of every selector (default 3). |
+| `fb_swapwait` | fb_swapwait=1 (0, the default), or the sysctl kern.hakios.fb_swapwait while running: SwapWait tells the window server whether its swap has been shown or its surface is free, waiting at most 100 ms, instead of "now" always. |
 | `fbwidth` | fbwidth= and fbheight= change the size reported (0: the panel's). |
 | `metal` | With boot-arg metal=1 the service names our Metal plug-in from the start: MetalPluginName "HakiosMetal", MetalPluginClassName "HakiosMetalDevice" (components/metal/plugin/plugin/HakiosMetalCA.m, installed as /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device g… |
 | `rec_mb` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place when… |
@@ -334,51 +380,6 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_mic` | s10_mic=1 on (default off: nothing read or written) |
 | `s10_mic_stage` | s10_mic_stage=N for bring-up: 1 read only, 2 + the codec powered and its ID read, 3 + its clocks, 4 + the microphone, 5 (default) + AIF1 and /dev/hakios-mic. 2 is undone afterwards, as is a failure. |
 
-### `bsd/dev/board/s10_ssp.c`
-
-| Argument | What the source says |
-| --- | --- |
-| `s10_ssp` | s10_ssp=N 0 (default) nothing read or written; 1 the clocks and pins read, nothing written; 2 the hub powered, its ROM asked its version, then standby; 3 its firmware (the phone's own fw/bcm_sensorhub_s10.bin, made by device/samsung/beyond1lte/shubfw.py) and the light sensor, for the automatic brigh… |
-
-### `bsd/dev/board/ssc.c`
-
-| Argument | What the source says |
-| --- | --- |
-| `sensors` | The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the audio DSP up (adsp=1), on whose router the hub is QMI service 400. |
-
-### `bsd/dev/board/virtio_input.c`
-
-| Argument | What the source says |
-| --- | --- |
-| `virtio_input` | Only with boot-arg virtio_input=1: the bus address is QEMU's and means nothing on the phone. |
-
-### `iokit/Kernel/BoardGPU.cpp`
-
-| Argument | What the source says |
-| --- | --- |
-| `gpu_cached` | freedreno; boot-arg gpu_cached=1 makes them ordinary memory, pushed out of the cache whenever the GPU is given something to do: see submit()). |
-| `gpu_client_snapshot` | gpu_client_snapshot, default 1) The pixels as they are now, copied into memory of the GPU's own, rather than the program's pages themselves: iconservicesagent hands the window server an icon made around its own memory and then draws the next picture -- a label -- into that same memory, and the icons… |
-| `gpu_fair_ms` | gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's 40-55 ms ones, widgets) has the window server's frames wait behind all of them. |
-| `gpu_keep` | gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again |
-| `touch_lat` | touch_lat=1: a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up (tools/frames.py). |
-
-### `iokit/Kernel/MiniIOMobileFramebuffer.cpp`
-
-| Argument | What the source says |
-| --- | --- |
-| `fb_beat` | fb_beat=0: at once): frames then follow each other at an even pace whatever each took to draw, as long as there is one for every beat. |
-| `fb_diff` | fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) |
-| `fb_double` | fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the panel's memory afterwards. |
-| `fb_filter` | fb_filter=0: the picture is scaled to the panel nearest neighbour, as it once was. |
-| `fb_flip` | Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through, soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). |
-| `fb_fps` | and second by second ("fps:" lines, fb_fps=1, the default): the frames shown in it, the time they moved (the frame-to-frame times under FRAME_PAUSE), the longest of those, how many were over 20 ms (a refresh missed at 60 a second) and over 34 (two missed) |
-| `fb_gpu` | fb_gpu=1 (off by default), the S10 with DECON's flipping: the Mali stretches the window server's frame into the panel's back buffer, not four processors. A frame it cannot take or has not done in 100 ms is drawn by the processors (and the next 60 with it); after three failed jobs all are. |
-| `fb_hz` | 60 Hz (boot-arg fb_hz=N: at N), with one colour mode, 8-bit RGB. |
-| `fb_queue` | By default two frames may wait (boot-arg fb_queue=1: one, as before): CoreAnimation draws on a clock of its own, and a SwapEnd held past its next tick makes that tick late, the clock going on from there (rc.jobs.fps: 28% of the frames over 16.7 ms with two, 33% with one). |
-| `fb_scan` | The panel's own refresh (boot-arg fb_scan, on by default; bsd/dev/board/adreno.c says where it is read from). |
-| `fb_scan_lead` | fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) |
-| `fb_scanout` | fb_scanout (1 by default, with flipping): a frame that is the window server's one surface over the whole display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all -- the pipe fetches the surface itself and its scaler stretches it to the panel, as Android's display driver show… |
-| `fb_size` | fb_size=WIDTH: a sharper display, drawn at 3 pixels a point (0, the default: the identity's 828x1792 at 2). 1170: 1170x2532, 390x844 points; 1242: 1242x2688, 414x896 points, those of 828x1792; 1440: the S10's own panel, 480x1013 points, a trial. It overrides fbwidth=, fbheight= and fbscale=. |
 ### `bsd/dev/board/s10_haptic.c`
 
 | Argument | What the source says |

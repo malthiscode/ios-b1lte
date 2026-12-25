@@ -90,7 +90,7 @@ void hakios_mali_unmap(uint64_t gpu, uint64_t size);
 void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
     uint32_t format, uint32_t offset);
 uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
-uint64_t hakios_mali_enqueue(uint64_t chain, bool fragment, bool paired);
+uint64_t hakios_mali_enqueue(uint64_t chain, bool fragment, bool paired, bool early);
 void hakios_mali_room(uint32_t count);
 bool hakios_mali_map_display(uint64_t gpu, uint64_t phys, uint64_t size);
 void hakios_mali_unmap_fixed(uint64_t gpu, uint64_t size);
@@ -164,8 +164,12 @@ struct mali_import_host {
  * is the last one's number. Every program's (b2l_many=0: the window server's only, as until 497fb5f2). */
 struct mali_chain {
 	uint64_t jc;
-	uint32_t requirements, pad;
+	uint32_t requirements;
+	uint32_t flags;                 /* MALI_CHAIN_EARLY */
 };
+/* A vertex chain that reads nothing the pass right before it in this request writes, its tiler heap another than that
+ * pass's: with mali_direct=2 it runs beside that pass's fragment chain. */
+#define MALI_CHAIN_EARLY        1u
 struct mali_submit_many {
 	uint64_t chains, bo_handles;
 	uint32_t count, bo_handle_count;
@@ -1582,15 +1586,17 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				}
 			}
 		}
-		bool vertex = false;    /* the chain before this one, of the same request, is a vertex chain */
+		bool vertex = false, drew = false;      /* the chain before this one, of the same request: vertex, fragment */
 		for (uint32_t i = 0; i < count; i++) {
 			if (chains[i].jc != 0) {
 				const bool fragment = chains[i].requirements & PANFROST_JD_REQ_FS;
 
 				/* shortcut: a compute chain before a pass without draws counts as its vertex chain; the driver has to say
 				 * which chains are one pass's before mali_pair is on by default */
-				seq = hakios_mali_enqueue(chains[i].jc, fragment, fragment && vertex);
+				seq = hakios_mali_enqueue(chains[i].jc, fragment, fragment && vertex,
+				    !fragment && drew && (chains[i].flags & MALI_CHAIN_EARLY));
 				vertex = !fragment;
+				drew = fragment;
 			}
 		}
 		b2l_perf_note(B2L_PERF_SUBMIT, mach_absolute_time() - b2l_t0, 0);

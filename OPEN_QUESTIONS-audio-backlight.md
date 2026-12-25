@@ -12,14 +12,24 @@
   (the old port only drove the loudspeaker; the mic was out of the task's scope).
 
 ## Backlight
-- board/backlight.c has no backend for an Exynos DSIM; s10_backlight.c reads hw.backlight.level / power instead of
-  adding one. So automatic brightness and the thermal cap are not followed. A hook in backlight.c would fix it.
+- board/backlight.c has no backend for an Exynos DSIM; s10_backlight.c reads hw.backlight.level / power, and
+  hw.backlight.shown when automatic brightness is on. By hand, the thermal cap is still not followed.
 - Mapping HakiOS level (0..1000, perceptual) -> nits: chosen here as 1 + 1059 * level^2.2 nits (backlight_core.h's
   curve); the old port took nits directly from CoreBrightness. To be checked by eye.
 - Display off (power 0) goes to the darkest AOR (2 nits), not black: the closed command list has no 0 and no
   display-off; turning the panel fully dark needs a command the old port never validated.
 - Top luminance is set by the bootloader's gamma (old shortcut); if 1060 nits looks too dim, the gamma would need driving.
 - Assumes S-Boot leaves DSIM0 in command mode (checked at start; the driver stops if not).
+
+## Light sensor (s10_ssp.c)
+- Never run on a phone: the pins, the clocks, the hub's answers and its firmware are from Samsung's sources, the live
+  device tree and the owner's boot image. SCION saw the same hub work on a Galaxy S9, Jesvi on a Galaxy S20.
+- The panel's light, which Samsung tells the hub so that it can take it off the reading: the AOR's ratio is Samsung's own
+  sum; the brightness beside it is worked out for a gamma left at 420 nits, which is what S-Boot is thought to leave.
+  How the hub's firmware uses either is not known. A reading that rises with our own brightness in a dark room would
+  mean one of them is wrong (the curve would then feed itself: `sysctl hw.backlight.auto=0` stops it).
+- The curve is backlight.c's for every phone, not made for this panel or this sensor's window. To be checked by eye.
+- Motion, compass, pressure and proximity are behind the same hub and are not started.
 
 ## Darwin 27 (iPhone12,1) on top of these drivers
 - Real-time threads: Darwin asks for them in ticks of Apple's 24 MHz timebase (audiomxd's I/O thread: 1200 = 50 us).

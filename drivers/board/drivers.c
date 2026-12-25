@@ -39,6 +39,7 @@ extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
 extern void hakios_s10_audio_init(void);        /* bsd/dev/board/s10_audio.c */
 extern void hakios_s10_mic_init(void);          /* bsd/dev/board/s10_mic.c */
 extern void hakios_s10_backlight_init(void);    /* bsd/dev/board/s10_backlight.c */
+extern void hakios_s10_ssp_init(void);          /* bsd/dev/board/s10_ssp.c */
 extern void hakios_s10_haptic_init(void);       /* bsd/dev/board/s10_haptic.c */
 extern void hakios_s10_torch_init(void);        /* bsd/dev/board/s10_torch.c */
 extern void hakios_s10_camera_init(void);       /* bsd/dev/board/s10_camera.c */
@@ -143,6 +144,7 @@ hakios_drivers_init(void)
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
 	}
 	hakios_s10_backlight_init();    /* boot-arg s10_backlight=1: the Galaxy S10's panel, from hw.backlight.* */
+	hakios_s10_ssp_init();         /* boot-arg s10_ssp=N: the Galaxy S10's light sensor, for hw.backlight.auto */
 	if (CONFIG_QCOM_THERMAL) {
 		hakios_thermal_init();  /* boot-arg thermal=N: held back when hot, hw.thermal.* */
 	}

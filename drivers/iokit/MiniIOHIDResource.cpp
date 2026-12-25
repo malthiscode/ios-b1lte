@@ -321,3 +321,28 @@ MiniIOHIDResourceStart(void)
 	}
 	service->release();
 }
+
+/*
+ * An ambient light sensor is there (board/s10_ssp.c, at its first reading). MobileGestalt answers
+ * "ambient-light-sensor" from a registry entry of these usages, and Settings shows the Auto-Brightness switch by that
+ * answer. The readings do not come this way.
+ */
+extern "C" void HakiosLightSensorReady(void);
+void
+HakiosLightSensorReady(void)
+{
+	IOService * resources = IOService::getResourceService();
+	IOService * sensor = OSTypeAlloc(IOService);
+
+	if (resources == NULL || sensor == NULL || !sensor->init() || !sensor->attach(resources)) {
+		OSSafeReleaseNULL(sensor);
+		hakios_tl("hid: cannot publish the light sensor\n");
+		return;
+	}
+	sensor->setName("HakiosAmbientLightSensor");
+	sensor->setProperty("PrimaryUsagePage", 0xff00ULL, 32);
+	sensor->setProperty("PrimaryUsage", 4ULL, 32);
+	sensor->setProperty("Built-In", true);
+	sensor->registerService();
+	sensor->release();
+}

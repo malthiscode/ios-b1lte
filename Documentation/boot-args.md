@@ -128,6 +128,12 @@ beside the code, so the file named in each heading has the full explanation.
 | `tl_console` | tl_console=1: into the kernel's console as well. |
 | `touch_lat` | touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every sample posted ("tl: p TYPE FINGER X Y at US", the time in microseconds of mach_absolute_time), to be matched with the window server's lines about reading it (userland/src/inject.c), drawing (eagl.c) and the displa… |
 
+### `bsd/dev/board/s10_ssp.c`
+
+| Argument | What the source says |
+| --- | --- |
+| `s10_ssp` | s10_ssp=N 0 (default) nothing read or written; 1 the clocks and pins read, nothing written; 2 the hub powered, its ROM asked its version, then standby; 3 its firmware (the phone's own fw/bcm_sensorhub_s10.bin, made by device/samsung/beyond1lte/shubfw.py) and the light sensor, for the automatic brigh… |
+
 ### `bsd/dev/board/ssc.c`
 
 | Argument | What the source says |
@@ -167,13 +173,13 @@ beside the code, so the file named in each heading has the full explanation.
 | `fb_scan_lead` | fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) |
 | `fb_scanout` | fb_scanout (1 by default, with flipping): a frame that is the window server's one surface over the whole display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all -- the pipe fetches the surface itself and its scaler stretches it to the panel, as Android's display driver show… |
 | `fb_size` | fb_size=WIDTH: a sharper display, drawn at 3 pixels a point (0, the default: the identity's 828x1792 at 2). 1170: 1170x2532, 390x844 points; 1242: 1242x2688, 414x896 points, those of 828x1792; 1440: the S10's own panel, 480x1013 points, a trial. It overrides fbwidth=, fbheight= and fbscale=. |
+| `fb_swapwait` | fb_swapwait=1 (0, the default), or the sysctl kern.hakios.fb_swapwait while running: SwapWait tells the window server whether its swap has been shown or its surface is free, waiting at most 100 ms, instead of "now" always. |
 | `fb_small` | fb_small=0: the drawers anywhere, as before. |
 | `fb_threads` | fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see drawRows()). |
 | `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as a… |
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |
 | `fbscale` | fbscale=N: the same points drawn at N pixels a point instead of the iPhone's own scale (fbscale=2 on an iPhone X's 375 x 812 points). |
 | `fbtrace` | fbtrace=N: log the first N calls of every selector (default 3). |
-| `fb_swapwait` | fb_swapwait=1 (0, the default), or the sysctl kern.hakios.fb_swapwait while running: SwapWait tells the window server whether its swap has been shown or its surface is free, waiting at most 100 ms, instead of "now" always. |
 | `fbwidth` | fbwidth= and fbheight= change the size reported (0: the panel's). |
 | `metal` | With boot-arg metal=1 the service names our Metal plug-in from the start: MetalPluginName "HakiosMetal", MetalPluginClassName "HakiosMetalDevice" (components/metal/plugin/plugin/HakiosMetalCA.m, installed as /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device g… |
 | `rec_mb` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place when… |

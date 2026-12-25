@@ -732,19 +732,20 @@ slot_surface(uint32_t i, uint32_t sid)
 	struct slot *s = &I.slot[i];
 	struct mfc_planes p;
 	void *surface = hakios_mfc_surface_hold(sid, &p);
-	uint32_t gap, bytes;
+	uint32_t lead, gap, bytes;
 	static unsigned told;
 
 	if (surface == NULL) {
 		return ENXIO;
 	}
 	gap = p.uv > p.y && p.uv - p.y < SLOT_BYTES ? (uint32_t)(p.uv - p.y) : 0;
-	bytes = gap + I.plane1;
+	lead = (uint32_t)((uintptr_t)p.y & (PAGE_4K - 1));      /* (CoreVideo's own bytes come before the first plane) */
+	bytes = lead + gap + I.plane1;
 	if (p.y_stride != I.stride || p.uv_stride != I.stride || p.y_bytes < I.plane0 || p.uv_bytes < I.plane1 || gap < I.plane0 ||
-	    (gap & 0xFF) != 0 || bytes > SLOT_BYTES || ((uintptr_t)p.y & (PAGE_4K - 1)) != 0) {
+	    (gap & 0xFF) != 0 || (lead & 0xFF) != 0 || bytes > SLOT_BYTES) {
 		if (told++ < 4) {
-			hakios_say("s10_mfc: surface %u is not of the shape wanted: %u and %u a row (%u), %u + %u bytes (%u + %u), %u apart\n", sid,
-			    p.y_stride, p.uv_stride, I.stride, p.y_bytes, p.uv_bytes, I.plane0, I.plane1, gap);
+			hakios_say("s10_mfc: surface %u is not of the shape wanted: %u and %u a row (%u), %u + %u bytes (%u + %u), %u apart, %u in\n", sid,
+			    p.y_stride, p.uv_stride, I.stride, p.y_bytes, p.uv_bytes, I.plane0, I.plane1, gap, lead);
 		}
 		hakios_mfc_surface_drop(surface);
 		return ENXIO;
@@ -752,10 +753,10 @@ slot_surface(uint32_t i, uint32_t sid)
 	s->surface = surface;
 	s->y = p.y;
 	s->uv = p.uv;
-	s->y_dma = SLOT_IOVA + i * SLOT_BYTES;
+	s->y_dma = SLOT_IOVA + i * SLOT_BYTES + lead;
 	s->mapped = MFC_ROUND(bytes, PAGE_4K);
-	FLUSH(s->y, bytes);                                     /* (nothing of the processor's may land on the picture) */
-	if (!slot_map(i, s->y, s->mapped)) {
+	FLUSH(s->y, bytes - lead);                                   /* (nothing of the processor's may land on the picture) */
+	if (!slot_map(i, s->y - lead, s->mapped)) {
 		slot_empty(i);
 		return ENXIO;
 	}

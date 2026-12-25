@@ -28,8 +28,9 @@ hakios_mfc_surface_hold(uint32_t sid, struct mfc_planes *p)
 	p->uv = s->pixels() + s->planes[1].offset;
 	p->y_stride = s->planes[0].bytesPerRow;
 	p->uv_stride = s->planes[1].bytesPerRow;
-	p->y_bytes = s->planes[0].size;
-	p->uv_bytes = s->planes[1].size;
+	/* the room each has: a plane's own size may leave out the rows below the picture, which the decoder writes too */
+	p->y_bytes = s->planes[1].offset - s->planes[0].offset;
+	p->uv_bytes = s->info.allocSize - s->planes[1].offset;
 	return s;
 }
 

@@ -173,6 +173,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |
 | `fbscale` | fbscale=N: the same points drawn at N pixels a point instead of the iPhone's own scale (fbscale=2 on an iPhone X's 375 x 812 points). |
 | `fbtrace` | fbtrace=N: log the first N calls of every selector (default 3). |
+| `fb_swapwait` | fb_swapwait=1 (0, the default), or the sysctl kern.hakios.fb_swapwait while running: SwapWait tells the window server whether its swap has been shown or its surface is free, waiting at most 100 ms, instead of "now" always. |
 | `fbwidth` | fbwidth= and fbheight= change the size reported (0: the panel's). |
 | `metal` | With boot-arg metal=1 the service names our Metal plug-in from the start: MetalPluginName "HakiosMetal", MetalPluginClassName "HakiosMetalDevice" (components/metal/plugin/plugin/HakiosMetalCA.m, installed as /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device g… |
 | `rec_mb` | rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which is 520 frames) that is left in place when… |

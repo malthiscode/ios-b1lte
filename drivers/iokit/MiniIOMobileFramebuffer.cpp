@@ -255,6 +255,13 @@ swapQueue(void)
 	return gQueue >= 1 && gQueue <= SWAP_QUEUE ? gQueue : 1;
 }
 /*
+ * Boot-arg fb_swapwait=1, and the sysctl kern.hakios.fb_swapwait: SwapWait tells the window server when a swap is shown or
+ * its surface free, not "now" always (swapDone(); the S9+ port, danstronics/ios27-s9plus-exynos, does it so).
+ */
+static TUNABLE_WRITEABLE(uint32_t, gSwapWait, "fb_swapwait", 0);
+static SInt32 gSwapWaitDone, gSwapWaitBusy;
+#define FB_SWAPWAIT_MS          100
+/*
  * Boot-arg touch_lat=1: a line for every swap handed over ("tl: s ID at US") and for every frame
  * put on the panel ("tl: v ID ready US shown US done US": the GPU done with it, its beat come, the
  * pixels in the panel's memory), in microseconds of mach_absolute_time, for measuring how long a
@@ -672,6 +679,7 @@ public:
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void presenter(void);
+	bool swapDone(uint32_t swap, bool released, bool wait);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
@@ -1245,6 +1253,9 @@ refreshSysctl(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused 
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_swapwait, CTLFLAG_RW | CTLFLAG_LOCKED, &gSwapWait, 0, "SwapWait says when a swap is shown");
+SYSCTL_INT(_kern_hakios, OID_AUTO, fb_swapwait_done, CTLFLAG_RD | CTLFLAG_LOCKED, &gSwapWaitDone, 0, "SwapWait: answered yes");
+SYSCTL_INT(_kern_hakios, OID_AUTO, fb_swapwait_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gSwapWaitBusy, 0, "SwapWait: answered busy");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, refresh, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, refreshSysctl,
     "A", "where the window server's refresh comes from, and how well it is kept");
 
@@ -2734,6 +2745,36 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	IOLockUnlock(fSwapLock);
 }
 
+/*
+ * fb_swapwait: whether SWAP is on the panel or, RELEASED, whether the surface of the swap before it is free: neither is
+ * while the swap is queued (a frame is stretched out of its surface before it leaves the queue), or while DECON still
+ * reads a surface that another replaced. WAIT: up to FB_SWAPWAIT_MS for it.
+ */
+bool
+IOMobileFramebuffer::swapDone(uint32_t swap, bool released, bool wait)
+{
+	AbsoluteTime deadline;
+	bool done;
+
+	clock_interval_to_deadline(FB_SWAPWAIT_MS, kMillisecondScale, &deadline);
+	for (;;) {
+		(void) pollFlipSettle();
+		IOLockLock(fSwapLock);
+		done = fPendingSurface == NULL;
+		for (unsigned i = 0; i < fSwapsWaiting; i++) {
+			const int32_t after = (int32_t) (swap - swapWord(fSwap[(fSwapFirst + i) % SWAP_QUEUE], SWAP_ID));
+
+			done = done && !(released ? after > 0 : after >= 0);
+		}
+		if (done || !wait || mach_absolute_time() >= deadline) {
+			IOLockUnlock(fSwapLock);
+			return done;
+		}
+		(void) IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, min(deadline, mach_absolute_time() + usToAbs(1000)), THREAD_UNINT);
+		IOLockUnlock(fSwapLock);
+	}
+}
+
 void
 IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
 {
@@ -2839,7 +2880,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fSwapsWaiting--;
 			fStatLost++;
 			fReportLost++;
-			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+			IOLockWakeup(fSwapLock, &fSwapsWaiting, false);
 			IOLockUnlock(fSwapLock);
 			return;
 		}
@@ -3173,7 +3214,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	IOLockLock(fSwapLock);
 	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
 	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+	IOLockWakeup(fSwapLock, &fSwapsWaiting, false);
 	IOLockUnlock(fSwapLock);
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
@@ -3654,6 +3695,13 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+		}
+		/* (in[1]: bit 0, the surface it replaces is meant; bit 31, asked only, not waited for) */
+		if (gSwapWait != 0 && args->scalarInputCount > 1 && in[0] != 0) {
+			const bool done = fOwner->swapDone((uint32_t) in[0], (in[1] & 1) != 0, (in[1] & 0x80000000u) == 0);
+
+			OSIncrementAtomic(done ? &gSwapWaitDone : &gSwapWaitBusy);
+			return done ? kIOReturnSuccess : kIOReturnBusy;
 		}
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:

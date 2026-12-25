@@ -232,7 +232,7 @@ keeps the modem's writes in a private copy. [R] `cellular/provisioning.md`.
 | Core | MPIDR | State |
 |---|---|---|
 | A55 0 | 0x000 | loader stays on it |
-| A55 1 | **0x100** | left out: same number as M4 0 |
+| A55 1 | **0x100** | runs with `core_twin=1` only: same number as M4 0 (5.3) |
 | A55 2, 3 | 0x200, 0x300 | run |
 | A75 0, 1 | 0x400, 0x500 | run |
 | M4 0 | 0x100 | runs |
@@ -244,19 +244,33 @@ not print the identity of core 0x100, but in our old port the same number, start
 an M4. [V] OLD `docs/build-0081.md`, `build-0082.md`. One log line of `MIDR_EL1` per core would settle it here (A55
 0x411FD050, A75 0x412FD0A1, M4 0x531F0030: [V] OLD `docs/build-0076.md`).
 
-### 5.2 The governor's mistake (small and first)
+### 5.2 The governor
 
-`mali.c`: `core = (phys_id >> 8) & 0xff; g = core < 4 ? 0 : (core < 6 ? 1 : 2)`. For 0x100 and 0x101 `core` is 1, group 0
-(A55); group 2 (M4) is never seen. [V] Effects, from the code: the M4s' rate never follows their load, and a busy M4
-raises the A55s. [V] How much heat or battery it costs is not measured. Repair: 0x100 and 0x101 go to group 2 (none of our
-running A55s has that number). Proof: `s10_thermal` lines with an M4 load above 0. `mali.c` is being edited by another
-agent today, so this was left to its owner.
+The mistake first described here (the M4s counted with the A55s, so that their rate never followed their load) is repaired:
+the `s10_thermal` lines give the M4s a load and a rate of their own. [V] `boot-hw38.txt`. Left to try, with
+`tools/s10-measure.py` before and after:
 
-### 5.3 Two more A55 cores
+- `kern.hakios.s10_gov_floor=N` (live): while the interface moves, the A75s and M4s no slower than N % of what the throttle
+  allows. Bit 0x4 of `kern.hakios.s10_gov_move` holds the M4s at the top instead, which costs more heat. Neither is measured. [A]
+- The A55s hardly work: 0 to 7 % busy while the A75s are at 56 to 58 % and 2210 MHz (hw38). [V] `park_small` (on by default,
+  `cpufreq.c`) keeps them out until every big core is 85 % busy, and every bucket of the scheduler prefers the performance
+  cluster, as nothing here does CLPC's part. `park_small=0 sched_bg_e=1` lets them run and sends background work there.
+  Whether that is cooler, and as smooth, is not measured: parking was chosen for smoothness, on another phone. [A]
 
-Worth little: two slow cores. A55 1 shares 0x100, so every table keyed by MPIDR (interrupt routing included) would have to
-key by something else; OLD builds 76 to 82 fought exactly this. [V] A55 0 needs the loader to leave it. **Recommendation:
-do not do it.**
+### 5.3 The other two A55s
+
+- **A55 1** runs with the boot argument `core_twin=1` (the loader's, off by default; not tried on a phone yet). It and M4 0
+  both read MPIDR 0x100: OLD builds 80 and 81 read 0x80000100 on the M4 that PSCI 0x100 started, and builds 76 to 85 ran all
+  eight cores by telling the two apart by MIDR. [V] Here the loader names it 0x600, a number no core reads, and gives its real
+  MPIDR and the maker and part of its MIDR; the reset vector and `psci_smp_phys_id_of()` translate. The kernel logs each core's
+  MIDR, MPIDR and GIC target bit ("gic: v2, cpu N"): a GIC-400 has no redistributors and so no GICR_TYPER, and the target bit
+  is what tells the cores apart there. If it does not come up, the boot goes on, 5 seconds later, but the scheduler is never
+  told that all cores are there (`cpusReady()`) and the system does not sleep: take the argument out again.
+- **A55 0** cannot be handed over yet. The loader on it is the phone's storage: with `ufs=2` each read and write of the flash
+  is a request that UEFI's UFS driver serves on that core, and it feeds the watchdog. [V] `run_on_other_cpu()`. It needs a
+  native driver for the Exynos UFS controller first; `ufshc.c` is for Qualcomm's and never writes, and OLD
+  `docs/native-ufs-transport.md` has one for this phone, made for another file system. That driver writes the owner's data, so
+  it is work of its own. The core sleeps in WFE between requests; it is not lost to heat. [A]
 
 ### 5.4 Sleep
 

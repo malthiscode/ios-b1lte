@@ -11,9 +11,8 @@ Doubts, not facts. Each is to be settled on the phone before it is relied on.
    not by S-Boot, as far as the tree shows; to be checked.
 4. **The GIC's target byte.** The kernel reads its CPU interface number from the banked GICD_ITARGETSR0..7 and
    panics when it is not one bit; on a GIC-400 it should be one bit for each core.
-5. **The secondary cores.** The PSCI ids are 0..5 then 0x100, 0x101; soc.dtsi has the table. The second A55 reads the first
-   M4's MPIDR, 0x100, and is started with `core_twin=1` only, told by its MIDR: not tried on a phone. The first A55 stays the
-   loader's until the kernel has a UFS driver of its own (Documentation/s10-hardware-research.md, 5.3).
+5. **The secondary cores.** The PSCI ids are 0..5 then 0x100, 0x101; the MPIDRs of the M4s (0x100, 0x101) collide
+   with the A55 cpu1's. The loader's cpus node (reg = core << 8) is right for the A55/A75 only. SMP needs a table.
 6. **The framebuffer's colour order.** S-Boot's DECON window format is not read; colours may be swapped (cosmetic).
 7. **Darwin.** No iPhone identity (DeviceTree.bin from an IPSW) is on this machine, so the loader is built with the
    placeholder: the kernel can start, Darwin cannot. And there is no root: no UFS for Exynos in OpenDuet or the kernel.

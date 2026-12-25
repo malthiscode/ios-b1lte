@@ -1159,17 +1159,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -63,6 +63,9 @@
- #include <kern/coalition.h>
- #include <pexpert/device_tree.h>
- #include <pexpert/arm64/board_config.h>
-+#if defined(GENERIC_PSCI_SMP)
-+#include <arm64/psci_smp.h>
-+#endif
- #include <kern/smr.h>
- 
- #include <IOKit/IOPlatformExpert.h>
-@@ -907,6 +910,9 @@ ml_get_machine_mem(void)
+@@ -907,6 +907,9 @@ ml_get_machine_mem(void)
  	return machine_info.memory_size;
  }
  
@@ -1179,7 +1169,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  __attribute__((noreturn))
  void
  halt_all_cpus(boolean_t reboot)
-@@ -918,6 +924,9 @@ halt_all_cpus(boolean_t reboot)
+@@ -918,6 +921,9 @@ halt_all_cpus(boolean_t reboot)
  		printf("CPU halted\n");
  		PEHaltRestart(kPEHaltCPU);
  	}
@@ -1189,7 +1179,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	while (1) {
  		;
  	}
-@@ -1140,6 +1149,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -1140,6 +1146,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
  #endif
  }
  
@@ -1251,7 +1241,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  void
  ml_parse_cpu_topology(void)
  {
-@@ -1153,6 +1217,7 @@ ml_parse_cpu_topology(void)
+@@ -1153,6 +1214,7 @@ ml_parse_cpu_topology(void)
  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
@@ -1259,7 +1249,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
-@@ -1218,6 +1283,11 @@ ml_parse_cpu_topology(void)
+@@ -1218,6 +1280,11 @@ ml_parse_cpu_topology(void)
  
  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
  
@@ -1271,7 +1261,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
-@@ -1334,6 +1404,7 @@ ml_parse_cpu_topology(void)
+@@ -1334,6 +1401,7 @@ ml_parse_cpu_topology(void)
  	cluster_offsets[0] = 0;
  #endif
  	assert(topology_info.boot_cpu != NULL);
@@ -1279,7 +1269,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ml_read_chip_revision(&topology_info.chip_revision);
  	ml_cluster_power_override(&topology_info.cluster_power_down);
  
-@@ -1414,7 +1485,7 @@ ml_get_boot_cluster_type(void)
+@@ -1414,7 +1482,7 @@ ml_get_boot_cluster_type(void)
  int
  ml_get_cpu_number(uint32_t phys_id)
  {
@@ -1288,43 +1278,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
  		if (topology_info.cpus[i].phys_id == phys_id) {
-@@ -1438,6 +1509,17 @@ ml_get_cluster_number(uint32_t phys_id)
- 	return cpu->cluster_id;
- }
- 
-+/* the running core's number in the device tree, by its MPIDR_EL1 */
-+static inline uint32_t
-+local_phys_id(uint64_t mpidr)
-+{
-+#if defined(GENERIC_PSCI_SMP)
-+	return psci_smp_phys_id_of(__builtin_arm_rsr64("MIDR_EL1"), mpidr);     /* (two cores may read the same) */
-+#else
-+	return (uint32_t)mpidr;
-+#endif
-+}
-+
- unsigned int
- ml_get_cpu_number_local(void)
- {
-@@ -1446,7 +1528,7 @@ ml_get_cpu_number_local(void)
- 
- 	/* We identify the CPU based on the constant bits of MPIDR_EL1. */
- 	MRS(mpidr_el1_value, "MPIDR_EL1");
--	cpu_id = ml_get_cpu_number((uint32_t)mpidr_el1_value);
-+	cpu_id = ml_get_cpu_number(local_phys_id(mpidr_el1_value));
- 
- 	assert(cpu_id <= (unsigned int)ml_get_max_cpu_number());
- 
-@@ -1461,7 +1543,7 @@ ml_get_cluster_number_local()
- 
- 	/* We identify the cluster based on the constant bits of MPIDR_EL1. */
- 	MRS(mpidr_el1_value, "MPIDR_EL1");
--	cluster_id = ml_get_cluster_number((uint32_t)mpidr_el1_value);
-+	cluster_id = ml_get_cluster_number(local_phys_id(mpidr_el1_value));
- 
- 	assert(cluster_id <= (unsigned int)ml_get_max_cluster_number());
- 
-@@ -1705,6 +1787,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1705,6 +1773,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  
  	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
  	*processor_out = processor;
@@ -1337,7 +1291,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2465,6 +2553,26 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2465,6 +2539,26 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -1364,7 +1318,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2476,6 +2584,15 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2476,6 +2570,15 @@ ml_set_decrementer(uint32_t dec_value)
  	assert(ml_get_interrupts_enabled() == FALSE);
  	cdp->cpu_decrementer = dec_value;
  
@@ -1380,7 +1334,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
-@@ -2490,7 +2607,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2490,7 +2593,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -1389,7 +1343,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +2619,7 @@ static inline uint64_t
+@@ -2502,7 +2605,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -1398,7 +1352,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2736,11 @@ ml_get_decrementer(void)
+@@ -2619,6 +2722,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -1410,7 +1364,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2677,6 +2799,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2677,6 +2785,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
  
  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
  
@@ -1423,7 +1377,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
  	cntkctl |= CNTKCTL_EL1_EVNTEN;
  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
-@@ -2685,7 +2813,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,7 +2799,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -1432,7 +1386,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2708,11 +2836,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2822,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1452,7 +1406,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -2762,6 +2898,9 @@ wfe_timeout_configure(void)
+@@ -2762,6 +2884,9 @@ wfe_timeout_configure(void)
  		events_per_sec = USEC_PER_SEC;
  	}
  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
@@ -1462,7 +1416,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3394,6 +3533,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3519,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -1853,7 +1807,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  
  
  
-@@ -143,8 +165,24 @@ LEXT(reset_vector)
+@@ -143,8 +165,10 @@ LEXT(reset_vector)
  	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
  	add		x19, x19, EXT(ResetHandlerData)@pageoff
  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
@@ -1863,24 +1817,10 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 +	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
 +	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
 +	and		x0, x15, #0xFFFFFF					// CPU number in Affinity0, cluster ID in Affinity1 and 2
-+#if defined(GENERIC_PSCI_SMP)
-+	// psci_smp_phys_id_of() (psci_smp.h): a core whose MPIDR is another one's too is told by its MIDR
-+	adrp	x2, EXT(psci_smp_twin)@page
-+	add		x2, x2, EXT(psci_smp_twin)@pageoff
-+	ldp		w3, w4, [x2]						// { midr, mpidr, phys_id }
-+	ldr		w2, [x2, #8]
-+	mrs		x5, MIDR_EL1
-+	mov		w1, #0xfff0
-+	movk	w1, #0xff00, lsl #16				// PSCI_SMP_MIDR_KIND
-+	and		w5, w5, w1
-+	cmp		w5, w3
-+	ccmp	w0, w4, #0, eq
-+	csel	w0, w2, w0, eq
-+#endif
  #else
  	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
  #endif
-@@ -243,40 +281,177 @@ LEXT(_start)
+@@ -243,40 +267,175 @@ LEXT(_start)
  	.global	EXT(LowExceptionVectorBase)
  LEXT(LowExceptionVectorBase)
  	/* EL1 SP 0 */
@@ -2036,7 +1976,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 +
 +	.align	3
 +Lsecondary_early_exception:
-+	// struct psci_smp_start_fault: { valid, MPIDR, ESR, ELR, FAR, LR, SP, MIDR }
++	// struct psci_smp_start_fault: { valid, MPIDR, ESR, ELR, FAR, LR, SP }
 +	adrp	x9, EXT(psci_smp_start_fault)@page
 +	add		x9, x9, EXT(psci_smp_start_fault)@pageoff
 +	mrs		x10, MPIDR_EL1
@@ -2050,8 +1990,6 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 +	str		lr, [x9, #40]
 +	mov		x10, sp
 +	str		x10, [x9, #48]
-+	mrs		x10, MIDR_EL1
-+	str		x10, [x9, #56]
 +	mov		x10, #1
 +	str		x10, [x9]
 +	dc		cvac, x9
@@ -2074,7 +2012,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  	.align 12, 0
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
-@@ -463,22 +638,51 @@ start_cpu:
+@@ -463,22 +622,51 @@ start_cpu:
   * Cold boot init routine.  Called from __start
   *   x0 - Boot args
   */
@@ -2129,7 +2067,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  
  	// Get the kernel memory parameters from the boot args
  	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
-@@ -623,6 +827,7 @@ Lkernelcache_base_found:
+@@ -623,6 +811,7 @@ Lkernelcache_base_found:
  	/* Ensure TTEs are visible */
  	dsb		ish
  
@@ -2137,7 +2075,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  
  	b		common_start
  
-@@ -743,10 +948,11 @@ common_start:
+@@ -743,10 +932,11 @@ common_start:
  1:
  	MSR_VBAR_EL1_X0
  
@@ -2151,7 +2089,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  	// Enable caches, MMU, ROP and JOP
  	MOV64   x0, SCTLR_EL1_DEFAULT
  	MSR_SCTLR_EL1_X0
-@@ -757,6 +963,7 @@ common_start:
+@@ -757,6 +947,7 @@ common_start:
  	cmp		x0, x1
  	bne		.
  #endif /* !VMAPPLE */
@@ -2159,7 +2097,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  
  #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
  	/* Watchtower
-@@ -773,6 +980,40 @@ common_start:
+@@ -773,6 +964,40 @@ common_start:
  	// Clear thread pointer
  	msr		TPIDR_EL1, xzr						// Set thread register
  
@@ -2200,7 +2138,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  
  #if defined(APPLE_ARM64_ARCH_FAMILY)
  	mrs		x12, MDSCR_EL1
-@@ -785,6 +1026,7 @@ common_start:
+@@ -785,6 +1010,7 @@ common_start:
  	mrs x12, MIDR_EL1
  
  	APPLY_TUNABLES x12, x13, x14
@@ -2208,7 +2146,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  
  #if HAS_CLUSTER && !NO_CPU_OVRD
  	// Unmask external IRQs if we're restarting from non-retention WFI
-@@ -813,6 +1055,7 @@ common_start:
+@@ -813,6 +1039,7 @@ common_start:
  	mov	lr, x21
  #endif
  

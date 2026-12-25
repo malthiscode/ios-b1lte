@@ -365,45 +365,6 @@ diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 +extern bool sched_slow_secondaries;
 +
  #endif  /* _KERN_SCHED_H_ */
-diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
---- a/osfmk/kern/sched_clutch.c
-+++ b/osfmk/kern/sched_clutch.c
-@@ -1379,6 +1379,14 @@ sched_clutch_bucket_init(
- 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
- }
- 
-+/*
-+ * sched_bg_e=1: the background bucket of the thread groups made from here on prefers the efficiency cluster. CLPC says so
-+ * on an iPhone; without it every bucket prefers the boot processor's cluster, the performance one. The Edge scheduler
-+ * never spills from E to P, so this work then stays there -- but while that cluster is not recommended (park_small).
-+ */
-+static TUNABLE(bool, sched_bg_e, "sched_bg_e", false);
-+static pset_id_t _Atomic sched_bg_pset = PSET_ID_INVALID;
-+
- /*
-  * sched_clutch_bucket_group_init()
-  *
-@@ -1401,7 +1409,9 @@ sched_clutch_bucket_group_init(
- 
- 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
- 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
--	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
-+	const pset_id_t bg_pset = os_atomic_load(&sched_bg_pset, relaxed);
-+	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset,
-+	    bucket == TH_BUCKET_SHARE_BG && bg_pset != PSET_ID_INVALID ? bg_pset : sched_boot_pset->pset_id, relaxed);
- 	/*
- 	 * All thread groups should be initialized to be interactive; this allows the newly launched
- 	 * thread groups to fairly compete with already running thread groups.
-@@ -6346,6 +6356,9 @@ sched_edge_cpu_init_completed(void)
- 			os_atomic_or(&sched_edge_p_core_map, pset->cpu_bitmask, relaxed);
- 		} else {
- 			os_atomic_or(&sched_edge_non_p_core_map, pset->cpu_bitmask, relaxed);
-+			if (sched_bg_e && pset->pset_type == PSET_AMP_E) {
-+				os_atomic_store(&sched_bg_pset, pset->pset_id, relaxed);
-+			}
- 		}
- 	}
- 	/* Build policy table for setting edge weight tunables based on pset types */
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c

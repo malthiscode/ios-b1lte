@@ -205,12 +205,6 @@
 		cores = <8>;                    // the cpu@ nodes
 		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...
 		small-cores = <0x0f>;           // optional: a bit for each core of the lowest capacity-dmips-mhz
-		// Optional, for cores whose numbers do not follow core-shift (an Exynos 9820's): by place, what each core reads
-		// in MPIDR_EL1 and the number PSCI knows it by (the cpu@ node's reg); and, where two read the same MPIDR, the
-		// place of one of them (a number no core reads in core-mpidr), that MPIDR, and its MIDR_EL1 & 0xff00fff0
-		// core-mpidr = <0x000 0x100 0x200 0x300 0x400 0x500 0x101 0x600>;
-		// core-psci = <0x0 0x100 0x2 0x3 0x4 0x5 0x101 0x1>;
-		// core-twin = <7 0x100 0x4100d050>;
 		psci = "smc";                   // the psci node's method: "smc" or "hvc"
 		timeout-scale = <20>;           // optional: how many times longer the kernel waits for a lock; for emulators
 	};

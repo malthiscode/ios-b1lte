@@ -139,7 +139,6 @@ dt_property(const DTEntry entry, const char *name, void const **value, unsigned 
 	}
 	return kError;
 }
-#define ml_io_map(pa, size)     ((vm_offset_t)0)        /* (no mailbox of the loader in the test's /chosen) */
 #define SecureDTLookupEntry     dt_lookup
 #define SecureDTGetProperty     dt_property
 
@@ -189,8 +188,6 @@ bool hakios_buttons_power_down(void) { return false; }
 bool hakios_sleep_alive(bool feed) { (void)feed; return true; }
 void gic_v3_irq_sleep_enter(void) {}
 void gic_v3_irq_sleep_exit(void) {}
-uint32_t gic_v3_irq_sleep_take(void) { return 1023; }
-uint64_t gic_v3_irq_pending(void) { return 1023; }
 void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys) { (void)cpu_data_ptr; (void)hib_header_phys; abort(); }
 #undef volatile
 #undef __asm__
@@ -396,24 +393,6 @@ ending_core_takes_device_interrupts(void)
 	CHECK(cpu_data[1].cpu_sleep_token == 0, "no sleep said: 0x%x", cpu_data[1].cpu_sleep_token);
 }
 
-/*
- * The Exynos 9820's second A55 reads the MPIDR of its first M4 (0x100): only the A55 goes by the number the loader gave
- * it, on any A55 revision, and with no twin named every core goes by its MPIDR, an A55 at 0x100 too.
- */
-static void
-twin_told_by_midr(void)
-{
-	const uint64_t a55 = 0x411fd050, m4 = 0x531f0030;
-
-	CHECK(psci_smp_phys_id_of(a55, 0x80000100) == 0x100, "no twin named");
-	CHECK(psci_smp_phys_id_of(0, 0x80000000) == 0, "no twin named, core 0");
-	psci_smp_twin = (struct psci_smp_twin){ .midr = 0x4100d050, .mpidr = 0x100, .phys_id = 0x600 };
-	CHECK(psci_smp_phys_id_of(a55, 0x80000100) == 0x600, "the A55");
-	CHECK(psci_smp_phys_id_of(0x412fd051, 0x80000100) == 0x600, "another revision of it");
-	CHECK(psci_smp_phys_id_of(m4, 0x80000100) == 0x100, "the M4");
-	CHECK(psci_smp_phys_id_of(a55, 0x80000200) == 0x200, "another A55");
-}
-
 int
 main(int argc, char **argv)
 {
@@ -423,7 +402,6 @@ main(int argc, char **argv)
 		{ "late_fault_of_another_core", late_fault_of_another_core },
 		{ "sleeping_core_leaves_device_interrupts", sleeping_core_leaves_device_interrupts },
 		{ "ending_core_takes_device_interrupts", ending_core_takes_device_interrupts },
-		{ "twin_told_by_midr", twin_told_by_midr },
 	};
 
 	if (argc < 2) {

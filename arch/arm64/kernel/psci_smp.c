@@ -94,11 +94,9 @@ static uint64_t psci_smp_loader_entry;
  * cache line to itself so that looking at memory does not disturb anything else.
  */
 struct psci_smp_start_fault {
-	uint64_t valid, mpidr, esr, elr, far, lr, sp, midr;
+	uint64_t valid, mpidr, esr, elr, far, lr, sp, unused;
 } psci_smp_start_fault __attribute__((aligned(64)));
 _Static_assert(sizeof(struct psci_smp_start_fault) == 64, "one cache line");
-
-struct psci_smp_twin psci_smp_twin;     /* (psci_smp.h; start.s reads this too, at its physical address) */
 
 static uint32_t psci_smp_cpu_stage[MAX_CPUS];   /* PSCI_SMP_CPU_*, by cpu number */
 static uint32_t psci_smp_started;               /* a bit per core that CPU_ON was granted for */
@@ -195,13 +193,6 @@ psci_smp_init(void)
 			memcpy(&psci_smp_ids[psci_smp_id_count].reg, reg, sizeof(uint32_t));
 			memcpy(&psci_smp_ids[psci_smp_id_count].psci, id, sizeof(uint32_t));
 			psci_smp_id_count++;
-			if (SecureDTGetProperty(cpu, "twin-midr", &id, &id_size) == kSuccess && id_size == sizeof(uint32_t)) {
-				memcpy(&psci_smp_twin.midr, id, sizeof(uint32_t));
-				memcpy(&psci_smp_twin.phys_id, reg, sizeof(uint32_t));
-			}
-			if (SecureDTGetProperty(cpu, "twin-mpidr", &id, &id_size) == kSuccess && id_size == sizeof(uint32_t)) {
-				memcpy(&psci_smp_twin.mpidr, id, sizeof(uint32_t));
-			}
 		}
 	}
 
@@ -352,11 +343,10 @@ psci_smp_start_cpu(int cpu)
 		/* memory, not this processor's copy of it */
 		FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
 		/*
-		 * ... and the note of this core, by its phys_id (as the reset vector finds it): one
+		 * ... and the note of this core, by its MPIDR (Aff2 to Aff0, as the reset vector compares them): one
 		 * whose start was given up on earlier can take its exception only now, while this one is waited for.
 		 */
-		faulted = psci_smp_start_fault.valid != 0 &&
-		    psci_smp_phys_id_of(psci_smp_start_fault.midr, psci_smp_start_fault.mpidr) == (phys_id & 0xFFFFFF);
+		faulted = psci_smp_start_fault.valid != 0 && (psci_smp_start_fault.mpidr & 0xFFFFFF) == (phys_id & 0xFFFFFF);
 		if (faulted) {
 			break;
 		}

@@ -3507,10 +3507,6 @@ s10_gov2_level(const uint32_t *rate, uint32_t n, uint32_t cap, uint32_t lv, uint
 static uint32_t s10_gov_move = 0x8;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, s10_gov_move, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &s10_gov_move, 0,
     "groups held at their fastest level while the interface moves: 1 A55, 2 A75, 4 M4, 8 G3D");
-/* ... and, with s10_gov=2, the A75s and M4s no slower than so much of what the throttle allows: less heat than held at the top */
-static uint32_t s10_gov_floor;
-SYSCTL_UINT(_kern_hakios, OID_AUTO, s10_gov_floor, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &s10_gov_floor, 0,
-    "percent of the rate the throttle allows that the A75s and M4s keep while the interface moves (0: their load alone)");
 extern bool hakios_interface_moving(void);     /* board/cpufreq.c */
 
 static void
@@ -3568,8 +3564,8 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 		bool seen[4] = { false, false, false, true };
 
 		for (unsigned i = 0; span && i < topology->num_cpus && i < 16; i++) {
-			/* 0x100 and 0x101 are the M4s, 0x400 and 0x500 the A75s, the rest A55s (0x600: core_twin=1, soc.dtsi) */
-			uint32_t core = (topology->cpus[i].phys_id >> 8) & 0xff, g = core == 1 ? 2 : (core == 4 || core == 5 ? 1 : 0);
+			/* 0x100 and 0x101 are the M4s; the A55 that also answers to 0x100 is never started (s10-hardware-research.md, 5) */
+			uint32_t core = (topology->cpus[i].phys_id >> 8) & 0xff, g = core == 1 ? 2 : (core < 4 ? 0 : 1);
 			uint64_t idle = 0, used;
 
 			if (!ml_cpu_idle_time((int)i, &idle)) {
@@ -3586,8 +3582,7 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 		busy[3] = span == 0 ? 0 : (gpu - gpu_before >= span ? 100 : (uint32_t)(100 * (gpu - gpu_before) / span));
 		gpu_before = gpu;
 		then = now;
-		const bool moving = hakios_interface_moving();
-		const uint32_t held = moving ? s10_gov_move : 0, keep = moving && s10_gov_floor <= 100 ? s10_gov_floor : 0;
+		const uint32_t held = hakios_interface_moving() ? s10_gov_move : 0;
 		/* once a second, the temperatures: each group's cap */
 		if (tick % per_second == 0) {
 			int32_t hottest = INT32_MIN;
@@ -3629,11 +3624,8 @@ s10_thermal_thread(__unused void *parameter, __unused wait_result_t result)
 				gpu_quiet = load[c] < S10_GOV_DOWN ? gpu_quiet + 1 : 0;
 			}
 			if (gov == 2 && c != 3 && seen[c] && (held & (1u << c)) == 0) {
-				uint32_t level = s10_gov2_level(rate[c], n[c], cap[c], lv[c], busy[c]);
+				const uint32_t level = s10_gov2_level(rate[c], n[c], cap[c], lv[c], busy[c]);
 
-				while (c != 0 && level > cap[c] && rate[c][level] < rate[c][cap[c]] / 100 * keep) {
-					level--;
-				}
 				down_to[c] = down_looks[c] == 0 || level < down_to[c] ? level : down_to[c];
 				down_looks[c] = level > lv[c] ? down_looks[c] + 1 : 0;
 				if (level < lv[c] || down_looks[c] >= S10_GOV2_DOWN_MS / S10_GOV2_MS) {
@@ -3689,7 +3681,6 @@ s10_thermal_start(const struct s10_acpm *a)
 	}
 	s10_thr_acpm = *a;     /* (its sequence numbers go on from the boot's requests) */
 	if (kernel_thread_start(s10_thermal_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "s10-governor");
 		thread_deallocate(thread);
 	}
 }

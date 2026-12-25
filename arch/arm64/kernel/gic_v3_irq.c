@@ -688,9 +688,6 @@ gic_v2_cpu_init(int cpu)
 	}
 	gic_v2_target[cpu] = (uint8_t)target;
 	gic_v2_phys[cpu] = getCpuDatap()->cpu_phys_id;   /* (what cpu_signal() and psci_smp.c name it by) */
-	/* (two cores with one MPIDR differ in the other two) */
-	printf("gic: v2, cpu %d (phys id 0x%x): MIDR 0x%llx, MPIDR 0x%llx, target 0x%x\n", cpu, gic_v2_phys[cpu],
-	    __builtin_arm_rsr64("MIDR_EL1"), __builtin_arm_rsr64("MPIDR_EL1"), target);
 
 	if (ml_get_cpu_count() > 1) {
 		uint32_t sgis = (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);

@@ -73,7 +73,6 @@ written_at_all(const char *name)
 #define ISB_SY                                  0xf
 #define __builtin_arm_dsb(what)                 ((void)(what), __sync_synchronize())
 #define DSB_SY                                  0xf
-#define DSB_ISHST                               0xa
 
 /* ---- what the kernel gives it ------------------------------------------------------------------ */
 
@@ -91,7 +90,7 @@ written_at_all(const char *name)
 
 static int this_cpu = 1;
 #define cpu_number()                            this_cpu
-static struct { uint64_t cpu_decrementer; uint32_t cpu_phys_id; } cpu_data;
+static struct { uint64_t cpu_decrementer; } cpu_data;
 #define getCpuDatap()                           (&cpu_data)
 static unsigned timer_ticks, signals, stops;
 static void rtclock_intr(int user) { (void)user; timer_ticks++; }

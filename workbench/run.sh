@@ -99,6 +99,8 @@ python3 "$HERE/bootargs_test.py" 2>&1 | tail -3 || failed=1
 echo "== porting_test (Documentation/porting.md on a made-up phone)"
 "$HERE/porting_test.sh" || failed=1
 
+echo "== s10-measure (tools/s10-measure.py)"
+python3 "$HERE/../tools/s10-measure.py" --self-test || failed=1
 echo "== kernel_tools_test"
 "$HERE/kernel_tools_test.sh" || failed=1
 echo "== place_kernel_test (kernel/host/llvm/place-kernel.py: the kernel ld64.lld links, laid out to boot)"

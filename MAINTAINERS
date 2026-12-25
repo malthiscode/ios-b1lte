@@ -195,6 +195,7 @@ F:	arch/arm64/boot/mkboot.py
 F:	arch/arm64/boot/mkpayload.py
 F:	arch/arm64/boot/mkidentity.py
 F:	tools/identity.py
+F:	tools/s10-measure.py
 T:	workbench/image_test.py
 T:	workbench/mkboot_test.py
 T:	workbench/identity_test.py

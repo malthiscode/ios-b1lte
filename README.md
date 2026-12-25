@@ -1,110 +1,70 @@
-# HakiOS kernel
+# iOS 27 on the Samsung Galaxy S10
 
-Apple's XNU kernel (`xnu-12377.121.6`, Darwin 26 and 27) made to boot on Qualcomm phones and in QEMU.
-On top of Apple's release there is a loader, drivers, and replacements for Apple's closed parts.
+An open kernel, loader and drivers that start iOS 27.2 (24B119) on a Galaxy S10 (SM-G973F, `beyond1lte`, Exynos 9820,
+Mali-G76). The kernel is Apple's open-source XNU with the [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) work
+on top, and the S10's own drivers added here.
 
-No Apple files are in this repository: no firmware, no IPSW, no system images, no screenshots. You make them on
-your own machine from files you have.
+This is a research project, not a daily phone. It can crash, there is no mobile network, and installing it erases
+Android's data. No file of Apple's or Samsung's is in this repository: you need your own.
 
-Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
+## What works
 
-## This fork: Samsung Galaxy S10
+State of 24 December 2026, image `boot-hw38`. "Works" means seen on a real S10.
 
-Branch `main` is the kernel, the loader and the drivers for the Samsung Galaxy S10 (`beyond1lte`, Exynos 9820,
-Mali-G76), on top of [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel). Darwin 27.2 (24B119) reaches the home
-screen on that phone. It is work in progress. The Metal driver for the Mali and the tools for the computer are on the
-branch `ios-27`. The status below is HakiOS' own, for its phones.
-
-## Status
-
-| What | State |
+| Part | State |
 | --- | --- |
-| Darwin 27.2 (24B119) | Home screen on a Snapdragon 780G phone, booted from RAM, drawn in software (`gpu=0`). Lock screen in QEMU. |
-| Darwin 26.6.2 (23G90) | Home screen on the same phone, first on 31 October 2026. |
-| Written, not yet seen on a phone | Bluetooth (`bt=2`), the kernel's own UFS driver (`phone_perf`), one image for a phone. Covered by the host tests and, where possible, by QEMU. |
-| Not working | What Darwin draws with the GPU (app icons, Liquid Glass) while the GPU is off. |
+| Start to the home screen, data kept after a restart | works |
+| Screen, touch, brightness, buttons, vibration | works |
+| Wi-Fi (joins again by itself after a restart) | works; WPA3-only networks are refused |
+| Bluetooth sound | works; pairing is lost at each restart |
+| Speaker, microphone, battery level, clock | works |
+| Installing an unencrypted `.ipa` over USB | works |
+| Files, Safari, Photos, Maps, Settings | open and draw |
+| Interface drawn by the GPU | works, not smooth enough yet: see below |
+| Torch | partly |
+| Processor | 6 of 8 cores |
+| Camera, hardware video decoding | drivers written, not tried on the phone |
+| Mobile data, calls, SMS, GPS, NFC, fingerprint, rotation, SD card, real sleep | not there |
 
-"Seen on a phone", "runs in QEMU" and "passes the host tests" are three different things here.
+Measured on the phone: a scrolling list runs at 59 frames a second, Control Center at about 48, a screen full of Liquid
+Glass at about 30. The goal is 60 everywhere. Known fault: the screen can flash when much glass is shown.
 
-More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
-[images](Documentation/images.md), [Metal and glass](Documentation/metal-glass.md).
+## What is where
 
-## Build
-
-Unified product workflow (`envsetup.sh` / `out/target/product/<codename>/`):
-
-    source ./envsetup.sh
-    lunch hakios_redwood-userdebug
-    mka bootimage        # OpenCore EFI + OpenDuet boot.img
-    mka package          # out/target/product/redwood/ bundle (manifest, SHA256SUMS, zip)
-
-Or directly step by step:
-
-1. Kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools).
-2. Loader & OpenCore/OpenDuet: `arch/arm64/boot/build.sh`, then `tools/opencore.sh` (or `make package DEVICE=redwood`).
-3. Darwin's images: `darwin/userland/inj26.sh`, then `darwin/userland/root26-darwin.sh`.
-
-What each step needs: [Documentation/building.md](Documentation/building.md).
-
-## Run
-
-In QEMU:
-
-    make qemu
-
-On a phone:
-
-    ./bench enter
-    ./bench ramdisk IMAGE
-    BENCH_DEFCONFIG=NAME ./bench run
-
-On a phone's first day NAME goes `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf`.
-`tools/defconfig.py --list` names all the defconfigs. The runs in order and what each must say:
-[Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
-
-A new phone: [Documentation/porting.md](Documentation/porting.md), and on one page
-[Documentation/porting-checklist.md](Documentation/porting-checklist.md). The Redwood (POCO X5 Pro) files are kept in the
-separate `poco-x5-pro-device` and `poco-x5-pro-uefi` repositories; this kernel is not tied to one phone.
-
-## Layout
-
-| Directory | What |
+| Where | What |
 | --- | --- |
-| `boot/opencore/` | **HakiOS OpenCore** & **OpenDuet** UEFI boot kit (portable Snapdragon ADB dumper, `EFI/` builder, `boot.img` packager) |
-| `device/` | Declarative device and SoC product manifests (`device/common/`, `device/qcom/`, `device/xiaomi/redwood/`) |
-| `arch/arm64/` | The loader, the UEFI port, the boards (`boot/dts/`), the defconfigs (`configs/`) |
-| `drivers/` | The drivers (`board/`) and the IOKit replacements (`iokit/`) |
-| `fs/` | APFS, read and written, and the file system in memory |
-| `crypto/`, `security/` | The kernel's cryptography provider and the AMFI replacement |
-| `init/`, `lib/` | The first programs Darwin runs and their small C library |
-| `graphics/arcturus/` | **Arcturus Engine** GPU driver, PM4/GMEM scheduler, AIR→NIR→IR3 compiler, runtime plug-in & Rust helper |
-| `components/` | Parts of Darwin: Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/`, `scripts/` | The tools, the tests that need no phone, and what you run by hand |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig |
+| `drivers/board/s10_*.c`, `mali.c`, `ufs.c`, `sec_ts.c`, `sec_keys.c` | the S10's drivers |
+| `drivers/iokit/` | what iOS talks to: display, surfaces, GPU, Wi-Fi |
+| `arch/arm64/boot/` | the loader; the S10's board is in `dts/beyond1lte/` |
+| `device/samsung/beyond1lte/` | how its boot image is put together |
+| `fs/apfs/`, `tools/apfs/` | the APFS file system, and the tool that makes a RAM disk |
+| `kernel/` | the patches to Apple's release and the build |
+| `Documentation/` | HakiOS' documents, and the S10's (`s10-*.md`, `OPEN_QUESTIONS-*.md`) |
+| branch `ios-27` | the Metal driver for the Mali, the UEFI firmware's changes, the USB tools |
 
-The whole map: [Documentation/layout.md](Documentation/layout.md). Who keeps what: `MAINTAINERS`.
+## Building
 
-## Contributing
+The kernel and the loader build from this branch, on macOS or Linux:
 
-* Change the file where it is kept (`drivers/board/thermal.c`), not a copy in an assembled tree.
-* `make check` must pass; for a kernel change also `kernel/verify.sh` and `kernel/syntax-check.sh`.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`), the body says why.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
+```sh
+kernel/assemble.sh ../xnu-12377-hakios   # Apple's release + the overlay + the patches
+kernel/build.sh
+source ./envsetup.sh && lunch hakios_beyond1lte-userdebug && mka bootimage
+```
 
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
+What they need is in [Documentation/building.md](Documentation/building.md) and [kernel/README.md](kernel/README.md).
 
-## Developers
+**This branch alone does not make an image that starts on the phone.** These parts are also needed:
 
-* @oodze
-* @netusd
-* @chainarb
-* @wryzzew
-* @hxfuxyyXD
-* 🇨🇳 @hualuo520, Rhaenja Hun｜杭润嘉, Developer / Sponsor
+- the UEFI firmware ([Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) with the changes kept on `ios-27`);
+- the Metal driver, from `ios-27`;
+- iOS 27.2 for iPhone12,1, from Apple's IPSW, prepared by `darwin/userland/`;
+- the Wi-Fi, Bluetooth and sound firmware of your own phone;
+- the script that joins them into one image, not published yet.
 
-## Licence
+## Licence and credits
 
-Our work is MIT (`LICENSES/preferred/MIT`). What extends Apple's kernel and what came from HakiOS is APSL 2.0
-(`LICENSES/other/APSL-2.0`). The list: [NOTICE.md](NOTICE.md).
+New code is MIT; what extends Apple's kernel or comes from HakiOS is APSL 2.0. The list is in [NOTICE.md](NOTICE.md).
+
+The base is the work of the HakiOS team. The S10's firmware starts from Project Silicium's Mu-Silicium and orhunnx's
+[beyond2lte](https://github.com/orhunnx/beyond2lte-ios) ports.

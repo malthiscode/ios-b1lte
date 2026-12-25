@@ -56,6 +56,7 @@ enum { MM_USE_TARGET, MM_USE_TEXTURE, MM_USE_INDEX, MM_USE_VERTEX, MM_USE_VS_CON
 extern const char *const mm_use_kind_names[MM_USE_KINDS];
 void mm_range_take_why(struct mm_range *into, const struct mm_range *from);
 
+#define MM_CHAIN_EARLY 1ull
 struct mm_gpu_ops {
    bool (*bo_new)(void *impl, uint64_t size, bool exec, const char *name, struct mm_bo *out);
    /* Maps caller-owned, page-aligned memory for the GPU (the IOSurface path); NULL where the backend cannot. */
@@ -70,7 +71,7 @@ struct mm_gpu_ops {
     * after its wait, the ones it wrote. ranges NULL: every imported buffer. NULL where the backend needs none. */
    void (*sync)(void *impl, const struct mm_range *ranges, unsigned n);
    /* n submissions in order, each {vtc_jc, frag_jc} as submit takes them: how many the GPU has (fewer than n: the next
-    * one failed), seqno the last one's. NULL where the backend has no better way than submit, n times. */
+    * one failed), seqno the last one's. MM_CHAIN_EARLY in a vtc_jc (chains are 64-byte aligned): mm_pass_early. NULL where the backend has no better way than submit, n times. */
    unsigned (*submit_many)(void *impl, const uint64_t (*jcs)[2], unsigned n, uint64_t *seqno);
 };
 
@@ -658,6 +659,9 @@ bool mm_pass_dispatch_report(const struct mm_pass *, unsigned dispatch, struct m
 /* The memory the pass reads and writes (its targets, the textures and buffers its draws name), for the caller's cache
  * maintenance of imported memory: overlapping or touching ranges merged, as many as it uses (N10.2: no limit but
  * memory's); *all only when that memory ran out (then sync everything). */
+/* Whether PASS's vertex chain may run beside PREV's fragment chain, PREV submitted right before it: it reads nothing PREV
+ * writes, writes no memory itself and bins into the other tiler heap. Always false without MM_EARLY=1. */
+bool mm_pass_early(const struct mm_pass *prev, const struct mm_pass *pass);
 unsigned mm_pass_uses(const struct mm_pass *, const struct mm_range **ranges, bool *all);
 /* After the GPU ran a pass: each job of a chain as the GPU left its header (exception status 0x01 = done, 0 = never
  * run; a fault's code otherwise), walked from the chain's first job through the pass's own descriptors. */

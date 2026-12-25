@@ -1038,6 +1038,7 @@ mm_switches_init(void)
    mm_sw.hang_reports = mm_env_uint("MM_HANG_REPORTS", 1, 1000);
    mm_sw.check_jobs = mm_env_uint("MM_CHECK_JOBS", 0, 1);
    mm_sw.no_load_hygiene = mm_env_uint("MM_NO_LOAD_HYGIENE", 0, 1);
+   mm_sw.early = mm_env_uint("MM_EARLY", 0, 1);
    mm_sw.any = mm_sw.skip_pipelines[0] || mm_sw.draw_limit != UINT32_MAX || mm_sw.pass_limit != UINT32_MAX ||
                mm_sw.skip_instanced || mm_sw.skip_indexed || mm_sw.skip_blend_shaders || mm_sw.skip_textured ||
                mm_sw.no_tiler;
@@ -1099,6 +1100,8 @@ mm_device_new(struct mm_gpu *gpu)
    }
 
    if (!gpu->ops->bo_new(gpu->impl, mm_sw.tiler_heap_bytes, false, "mm-tiler-heap", &dev->tiler_heap) ||
+       (mm_sw.early &&
+        !gpu->ops->bo_new(gpu->impl, mm_sw.tiler_heap_bytes, false, "mm-tiler-heap", &dev->tiler_heap2)) ||
        !gpu->ops->bo_new(gpu->impl, pan_sample_positions_buffer_size(), false, "mm-sample-positions",
                          &dev->sample_positions)) {
       mm_device_destroy(dev);
@@ -1154,6 +1157,8 @@ mm_device_destroy(struct mm_device *dev)
    }
    if (dev->glsl_types)
       glsl_type_singleton_decref();
+   if (dev->tiler_heap2.size)
+      dev->gpu->ops->bo_free(dev->gpu->impl, &dev->tiler_heap2);
    if (dev->tiler_heap.size)
       dev->gpu->ops->bo_free(dev->gpu->impl, &dev->tiler_heap);
    if (dev->sample_positions.size)
@@ -2554,6 +2559,36 @@ mm_pass_use(struct mm_pass *pass, uint64_t gpu, uint64_t size, bool written, uns
       pass->uses_dirty = true;
 }
 
+/* The same, by the vertex chain (mm_pass_early) */
+static void
+mm_pass_vs_use(struct mm_pass *pass, uint64_t gpu, uint64_t size, bool written, unsigned kind, unsigned slot)
+{
+   mm_pass_use(pass, gpu, size, written, kind, slot);
+   if (!mm_sw.early || !gpu || !size || pass->vs_any)
+      return;
+   for (unsigned i = 0; i < pass->nr_vs_reads && !written; i++)
+      if (gpu >= pass->vs_reads[i].lo && gpu + size <= pass->vs_reads[i].hi)
+         return;
+   if (written || pass->nr_vs_reads == ARRAY_SIZE(pass->vs_reads)) {
+      pass->vs_any = true;
+      return;
+   }
+   pass->vs_reads[pass->nr_vs_reads].lo = gpu;
+   pass->vs_reads[pass->nr_vs_reads++].hi = gpu + size;
+}
+
+bool
+mm_pass_early(const struct mm_pass *prev, const struct mm_pass *pass)
+{
+   if (!mm_sw.early || pass->compute || prev->compute || pass->heap == prev->heap || pass->vs_any || prev->uses_all)
+      return false;
+   for (unsigned u = 0; u < prev->nr_uses; u++)
+      for (unsigned i = 0; i < pass->nr_vs_reads && prev->uses[u].written; i++)
+         if (pass->vs_reads[i].lo < prev->uses[u].gpu + prev->uses[u].size && prev->uses[u].gpu < pass->vs_reads[i].hi)
+            return false;
+   return true;
+}
+
 /* The whole of an image's memory (every level; a view's image is its texture's). */
 static void
 mm_pass_use_image(struct mm_pass *pass, const struct mm_image *img, bool written, unsigned kind, unsigned slot)
@@ -2756,11 +2791,13 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
    GENX(pan_emit_tls)(&pass->tls_info, pass->vs_tls.cpu);
 
    /* The tiler: jm_emit_tiler_desc() / panvk cmd_prepare_tiler_context(). */
+   pass->heap = dev->tiler_heap2.size && (__atomic_fetch_add(&dev->heap_turn, 1, __ATOMIC_RELAXED) & 1)
+                   ? &dev->tiler_heap2 : &dev->tiler_heap;
    pan_cast_and_pack(pass->tiler_heap_desc.cpu, TILER_HEAP, heap) {
-      heap.size = dev->tiler_heap.size;
-      heap.base = dev->tiler_heap.gpu;
-      heap.bottom = dev->tiler_heap.gpu;
-      heap.top = dev->tiler_heap.gpu + dev->tiler_heap.size;
+      heap.size = pass->heap->size;
+      heap.base = pass->heap->gpu;
+      heap.bottom = pass->heap->gpu;
+      heap.top = pass->heap->gpu + pass->heap->size;
    }
    pass->hierarchy_mask = GENX(pan_select_tiler_hierarchy_mask)(width, height, dev->tiler_max_levels,
                                                                 pass->layout.tile_size_px, dev->tiler_heap.size);
@@ -3462,9 +3499,11 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
    for (unsigned i = 0; i < d->texture_count; i++)
       mm_pass_use_image(pass, d->textures[i], false, MM_USE_TEXTURE, i);
    for (unsigned i = 0; i < d->vs_texture_count; i++)
-      mm_pass_use_image(pass, d->vs_textures[i], false, MM_USE_TEXTURE, i);
+      if (d->vs_textures[i] && !d->vs_textures[i]->memoryless)
+         mm_pass_vs_use(pass, d->vs_textures[i]->plane.base, d->vs_textures[i]->plane.layout.data_size_B, false,
+                        MM_USE_TEXTURE, i);
    if (d->index_size)
-      mm_pass_use(pass, d->index_gpu, (uint64_t)d->vertex_count * d->index_size, false, MM_USE_INDEX, 0);
+      mm_pass_vs_use(pass, d->index_gpu, (uint64_t)d->vertex_count * d->index_size, false, MM_USE_INDEX, 0);
    for (unsigned b = 0; b < p->attribute_buffer_count; b++) {
       if (d->vertex_bytes[b] || mm_sync_mutation == 2)
          continue;
@@ -3480,7 +3519,7 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
          hi = MIN2(hi, end ? stride * (first + range - 1) + end : 0);
       }
       if (lo < hi)
-         mm_pass_use(pass, d->vertex_buffers[b] + lo, hi - lo, false, MM_USE_VERTEX, b);
+         mm_pass_vs_use(pass, d->vertex_buffers[b] + lo, hi - lo, false, MM_USE_VERTEX, b);
    }
    for (unsigned s = 0; s < 2; s++) {
       const struct mm_shader *sh = s ? &p->fs : &p->vs;
@@ -3499,9 +3538,9 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
             size = size > lo ? size - lo : 0;
          }
          if (size)
-            mm_pass_use(pass, d->buffers[s][i].gpu + lo, size, sh->info.writes_global && device,
-                        device ? (s ? MM_USE_FS_DEVICE : MM_USE_VS_DEVICE) : (s ? MM_USE_FS_CONSTANT : MM_USE_VS_CONSTANT),
-                        i);
+            (s ? mm_pass_use : mm_pass_vs_use)(
+               pass, d->buffers[s][i].gpu + lo, size, sh->info.writes_global && device,
+               device ? (s ? MM_USE_FS_DEVICE : MM_USE_VS_DEVICE) : (s ? MM_USE_FS_CONSTANT : MM_USE_VS_CONSTANT), i);
       }
    }
    pass->max_tls[MM_SLOT_VERTEX] = MAX2(pass->max_tls[MM_SLOT_VERTEX], p->vs.info.tls_size);
@@ -4369,7 +4408,7 @@ mm_dump_cpu(const struct mm_pass *pass, uint64_t gpu, uint64_t size)
             return (const char *)bo->cpu + (gpu - bo->gpu);
       }
    }
-   const struct mm_bo *h = &pass->dev->tiler_heap;
+   const struct mm_bo *h = pass->heap;
    if (gpu >= h->gpu && gpu + size <= h->gpu + h->size)
       return (const char *)h->cpu + (gpu - h->gpu);
    return NULL;
@@ -4381,7 +4420,7 @@ mm_dump_cpu(const struct mm_pass *pass, uint64_t gpu, uint64_t size)
 static void
 mm_dump_polygon_list(const struct mm_pass *pass, FILE *f)
 {
-   const struct mm_bo *h = &pass->dev->tiler_heap;
+   const struct mm_bo *h = pass->heap;
    uint64_t plist = 0, bottom = 0;
    memcpy(&plist, pass->tiler_ctx_desc.cpu, 8);
    memcpy(&bottom, (const char *)pass->tiler_heap_desc.cpu + 16, 8);
@@ -4774,7 +4813,7 @@ mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_j
                 rt, util_format_short_name(pass->layout.rt_formats[rt]), (unsigned long long)r.base, r.row_stride,
                 r.write_enable, r.internal_format);
    }
-   const struct mm_bo *h = &pass->dev->tiler_heap;
+   const struct mm_bo *h = pass->heap;
    uint64_t plist = 0, bottom = 0, top = 0;
    memcpy(&plist, pass->tiler_ctx_desc.cpu, 8);
    memcpy(&bottom, (const char *)pass->tiler_heap_desc.cpu + 16, 8);

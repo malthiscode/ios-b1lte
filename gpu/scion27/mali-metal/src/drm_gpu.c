@@ -557,8 +557,10 @@ drm_submit_many(void *impl, const uint64_t (*jcs)[2], unsigned n, uint64_t *seqn
          for (unsigned c = 0; c < 2; c++) {
             if (!jcs[end][c])
                continue;
-            chains[nr][0] = jcs[end][c];
-            chains[nr++][1] = c ? PANFROST_JD_REQ_FS : 0;
+            /* HakiosMali's struct mali_chain: the address, then the requirements and, above them, MALI_CHAIN_EARLY */
+            const bool early = !c && (jcs[end][0] & MM_CHAIN_EARLY);
+            chains[nr][0] = jcs[end][c] & ~(c ? 0 : MM_CHAIN_EARLY);
+            chains[nr++][1] = c ? PANFROST_JD_REQ_FS : (uint64_t)early << 32;
          }
       }
       if (!nr)
@@ -594,7 +596,7 @@ drm_submit_many(void *impl, const uint64_t (*jcs)[2], unsigned n, uint64_t *seqn
          done = end;
       }
    }
-   while (done < n && drm_submit(impl, jcs[done][0], jcs[done][1], seqno))
+   while (done < n && drm_submit(impl, jcs[done][0] & ~MM_CHAIN_EARLY, jcs[done][1], seqno))
       done++;
    return done;
 }

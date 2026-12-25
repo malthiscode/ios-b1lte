@@ -5210,7 +5210,7 @@ mo_submit_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned first, unsig
       const struct mmd_pass *rec = &cb->passes[first + i];
       mo_xr_pass(rec, false);
       mo_pass_changed(rec, first + i, cb, false);
-      jcs[i][0] = rec->vtc_jc;
+      jcs[i][0] = rec->vtc_jc | (i && rec->vtc_jc && mm_pass_early(rec[-1].pass, rec->pass) ? MM_CHAIN_EARLY : 0);
       jcs[i][1] = rec->frag_jc;
    }
    const unsigned went = gpu->ops->submit_many(gpu->impl, jcs, n, seqno);

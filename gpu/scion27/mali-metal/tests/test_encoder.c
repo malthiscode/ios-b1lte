@@ -1962,6 +1962,63 @@ test_levels(void)
    fixture_finish(&x);
 }
 
+/* mm_pass_early (MM_EARLY=1): pass 1 draws into an image; pass 2 samples it, which its fragment chain does: its vertex
+ * chain may go ahead. Not if its vertices come from what pass 1 writes, nor on the same tiler heap, nor by default. */
+static void
+test_early(void)
+{
+   mm_sw.early = 1;
+   struct fixture x;
+   if (!fixture_init(&x)) {
+      mm_sw.early = 0;
+      return;
+   }
+   struct mm_gpu *g = &x.f->gpu;
+   struct mm_bo bo;
+   CHECK(g->ops->bo_new(g->impl, 256 * 1024, false, "early", &bo), "early bo");
+   struct mm_image *img = mm_image_new(x.dev, MM_FMT_BGRA8_UNORM, 64, 64, bo.gpu, 0);
+   struct mm_pipeline_desc pdesc = {
+      .vs = MM_VS_POS_UV,
+      .fs = MM_FS_TEXTURED,
+      .color_formats = {MM_FMT_BGRA8_UNORM},
+      .attribute_count = 2,
+      .attributes = {{29, 0, 0}, {29, 8, 0}},
+      .buffer_stride = {16},
+   };
+   struct mm_pipeline *pipe = mm_pipeline_new(x.dev, &pdesc);
+   struct mm_pass_desc into = {.colors[0] = {.image = img, .load = MM_LOAD_CLEAR, .store = MM_STORE_STORE}},
+                       after = {.colors[0] = {.image = x.rt, .load = MM_LOAD_CLEAR, .store = MM_STORE_STORE}};
+   CHECK(img && pipe, "an image and a pipeline: %s", mm_last_error());
+   for (unsigned from_image = 0; from_image < 2 && img && pipe; from_image++) {
+      struct mm_pass *a = mm_pass_begin(x.dev, &into), *b = mm_pass_begin(x.dev, &after), *c = mm_pass_begin(x.dev, &after);
+      struct mm_draw d = {
+         .pipeline = pipe, .primitive = MM_PRIM_TRIANGLE_STRIP, .vertex_count = 4,
+         .vertex_buffers = {from_image ? bo.gpu + 1024 : x.vbo.gpu}, .vertex_buffer_size = {64},
+         .textures = {img}, .samplers = {x.sampler}, .texture_count = 1, .sampler_count = 1,
+      };
+      CHECK(a && b && c && mm_pass_draw(b, &d) && mm_pass_draw(c, &d), "three passes: %s", mm_last_error());
+      if (a && b && c) {
+         CHECK(mm_pass_early(a, b) == !from_image, "vertices %s", from_image ? "from what pass 1 draws: in order" : "of its own: early");
+         CHECK(!mm_pass_early(a, c), "on pass 1's tiler heap: in order");
+         mm_sw.early = 0;
+         CHECK(!mm_pass_early(a, b), "without MM_EARLY: in order");
+         mm_sw.early = 1;
+      }
+      struct mm_pass *all[] = {a, b, c};
+      for (unsigned i = 0; i < 3; i++)
+         if (all[i])
+            mm_pass_destroy(all[i]);
+      struct mm_pass *turn = mm_pass_begin(x.dev, &after); /* (an odd number of passes: the next round starts on heap 1) */
+      if (turn)
+         mm_pass_destroy(turn);
+   }
+   mm_pipeline_destroy(pipe);
+   mm_image_destroy(img);
+   g->ops->bo_free(g->impl, &bo);
+   fixture_finish(&x);
+   mm_sw.early = 0;
+}
+
 /* ---- scratch for shaders that spill (panvk_per_arch(cmd_close_batch)) ------------------------------------------- */
 
 /* The thread storage a pass's vertex and tiler jobs point at (a v6 framebuffer has none): PanVK's GENX(pan_emit_tls) of the largest spill of the
@@ -2318,6 +2375,7 @@ mm_test_encoder(void)
    test_kept_targets();
    test_renderbox_shapes();
    test_levels();
+   test_early();
    test_scratch();
    test_vertex_textures();
    test_many_pass_ranges();

@@ -95,7 +95,8 @@ struct mm_device {
    const struct pan_model *model;
    unsigned tiler_max_levels;
    bool glsl_types; /* holds a reference on Mesa's GLSL type cache */
-   struct mm_bo tiler_heap;
+   struct mm_bo tiler_heap, tiler_heap2; /* the second (MM_EARLY=1): passes take them by turns */
+   unsigned heap_turn;
    struct mm_scratch *scratch[MM_SLOTS];
    struct mm_bo sample_positions;
    struct mm_pool state; /* pipelines, textures, samplers: packed once */
@@ -216,6 +217,7 @@ struct mm_switches {
     * them on the encoding and submitting threads, from memory the phone maps write-combined. */
    unsigned check_jobs;
    unsigned no_load_hygiene; /* MM_NO_LOAD_HYGIENE=1: the pre-frame loads no draw needs are kept */
+   unsigned early; /* MM_EARLY=1: a second tiler heap, vertex chains told apart that may pass the last fragment chain */
    bool any;
 };
 extern struct mm_switches mm_sw;
@@ -247,6 +249,10 @@ struct mm_pass {
    struct mm_range *uses;                            /* what the pass reads and writes (mm_pass_uses): grown */
    unsigned nr_uses, cap_uses;
    bool uses_all;                                    /* out of memory for uses: every imported buffer is synced */
+   const struct mm_bo *heap;                         /* the device's tiler heap it bins into */
+   struct { uint64_t lo, hi; } vs_reads[24];         /* what its vertex chain reads (mm_pass_early) */
+   unsigned nr_vs_reads;
+   bool vs_any;                                      /* or anything: too many, or it writes memory */
    bool uses_dirty;                                  /* unsorted/unmerged uses appended in O(1); coalesced in end/uses */
    uint64_t zero_ubo_gpu;                            /* shared 16 zero bytes for unused UBO slots in this pass */
    struct mm_draw_stats stats;                       /* P5: what its draws copied and read (mm_pass_draw_stats) */

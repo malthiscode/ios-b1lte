@@ -38,6 +38,7 @@ static struct {
    struct mm_fake_gpu *mem;
    int fd; /* /dev/null's, as starbite-drm's */
    bool no_device, fail_submit;
+   unsigned nr_early;
    bool many; /* takes a frame's chains in one request (hakios_drm_submit_many) */
    unsigned nr_many, nr_refused;
    struct mm_bo bo[K_MAX_BOS];
@@ -959,7 +960,7 @@ test_submit_many(void)
          return;
       static uint64_t jcs[200][2];
       for (unsigned i = 0; i < 200; i++) {
-         jcs[i][0] = i % 3 ? bo.gpu + i * 64 : 0; /* (a pass that only clears has no vertex chain) */
+         jcs[i][0] = i % 3 ? (bo.gpu + i * 64) | (i % 3 == 2 ? MM_CHAIN_EARLY : 0) : 0; /* (a pass that only clears has no vertex chain) */
          jcs[i][1] = bo.gpu + 32768 + i * 64;
       }
       uint64_t seqno = 0;
@@ -971,9 +972,10 @@ test_submit_many(void)
       for (unsigned i = 0, at = 0; i < 200; i++)
          for (unsigned c = 0; c < 2; c++)
             if (jcs[i][c]) {
-               same &= K.sub[at].jc == jcs[i][c] && K.sub[at].requirements == (c ? PANFROST_JD_REQ_FS : 0) && K.sub[at].bos_ok;
+               same &= K.sub[at].jc == (jcs[i][c] & ~MM_CHAIN_EARLY) && K.sub[at].requirements == (c ? PANFROST_JD_REQ_FS : 0) && K.sub[at].bos_ok;
                at++;
             }
+      CHECK(K.nr_early == (many ? 66u : 0u), "%u early chains (many=%u)", K.nr_early, many);
       CHECK(same, "in order, each with its slot and every live buffer (many=%u)", many);
       const uint64_t before = seqno;
       K.nr_subs = 0;
@@ -1594,6 +1596,7 @@ hakios_drm_submit_many(const uint64_t (*chains)[2], uint32_t count, const uint32
       return K.bad++, ENOSYS;
    K.nr_many++;
    for (uint32_t i = 0; i < count; i++) {
+      K.nr_early += chains[i][1] >> 32;
       struct drm_panfrost_submit s = {.jc = chains[i][0], .requirements = (uint32_t)chains[i][1], .out_sync = out_sync,
                                       .bo_handles = (uintptr_t)handles, .bo_handle_count = handle_count};
       if (k_submit(&s))

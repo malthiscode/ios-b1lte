@@ -99,7 +99,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: HAKIOS_IOS27)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -Wl,-U,_FigCapturePreloadShaders -o "$O/libhakios-capture.dylib" \
-	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c"
+	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" \
+	"$RN/../components/camera/src/camera_rotate.c"
 # the Galaxy S10's video decoder in videocodecd, before the software ones: the kernel's /dev/hakios-mfc
 # (components/video/inject_video.c; without the device it registers nothing)
 $DYN -O2 -dynamiclib -install_name /hakios/lib/libhakios-video.dylib -framework CoreFoundation -framework CoreMedia -framework CoreVideo \

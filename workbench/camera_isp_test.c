@@ -66,6 +66,7 @@ counted_free(void *p)
 #define calloc(n, s)    counted_calloc(n, s)
 #define free(p)         counted_free(p)
 #include "../components/camera/src/camera_isp.c"
+#include "../components/camera/src/camera_turn.h"
 #undef malloc
 #undef calloc
 #undef free
@@ -542,6 +543,58 @@ scenario_quick(void)
 	free(ten.raw), free(wide.raw);
 }
 
+/* a plane turned each of the eight ways, whole or a part of it, in pieces: each pixel the source's between its four nearest */
+static void
+scenario_turn(void)
+{
+	enum { W = 414, H = 310 };
+	uint8_t *src = malloc(2 * W * H);
+
+	for (int c = 0; c < 32; c++) {
+		int way = c & 7, n = c & 8 ? 2 : 1;
+		bool part = c & 16;
+		uint32_t dw = way & 1 ? 208 : 276, dh = way & 1 ? 276 : 208, w = W;
+		float sx = part ? 30.5f : 0, sy = part ? 20.25f : 0, sw = w - 2 * sx, sh = H - 2.5f * sy;
+		uint8_t *dst = malloc((size_t)n * dw * dh);
+		double most = 0;
+
+		for (int i = 0; i < W * H; i++) {
+			src[n * i] = (uint8_t)(20 + 150.0 * (i % W) / W + 60.0 * (i / W) / H);
+			if (n == 2) {
+				src[2 * i + 1] = (uint8_t)(128 + 100 * sin((i % W) / 40.0) * cos(i / W / 30.0));
+			}
+		}
+		struct r_plane p = { src, (size_t)n * w, w, H, dst, (size_t)n * dw, dw, dh, n, way, sx, sy, sw, sh };
+		for (uint32_t i = 0; i < 8; i++) {
+			CHECK(r_rows(&p, dh * i / 8, dh * (i + 1) / 8), "no memory");
+		}
+		for (uint32_t y = 0; y < dh; y++) {
+			for (uint32_t x = 0; x < dw; x++) {
+				double u = (x + 0.5) / dw, v = (y + 0.5) / dh, t = u;
+
+				if (way & 1) {
+					u = v, v = t;
+				}
+				double px = sx + (way & 2 ? 1 - u : u) * sw - 0.5, py = sy + (way & 4 ? 1 - v : v) * sh - 0.5;
+				px = px < 0 ? 0 : px > w - 1 ? w - 1 : px, py = py < 0 ? 0 : py > H - 1 ? H - 1 : py;
+				uint32_t x0 = (uint32_t)px > w - 2 ? w - 2 : (uint32_t)px, y0 = (uint32_t)py > H - 2 ? H - 2 : (uint32_t)py;
+				double fx = px - x0, fy = py - y0;
+
+				for (int k = 0; k < n; k++) {
+					const uint8_t *a = src + (size_t)n * (y0 * w + x0) + k, *b = a + (size_t)n * w;
+					double want = (a[0] * (1 - fx) + a[n] * fx) * (1 - fy) + (b[0] * (1 - fx) + b[n] * fx) * fy;
+					double d = fabs(want - dst[n * (y * dw + x) + (uint32_t)k]);
+
+					most = d > most ? d : most;
+				}
+			}
+		}
+		CHECK(most < 2, "way %d, %d bytes a pixel, %s: %.1f steps off", way, n, part ? "a part" : "whole", most);
+		free(dst);
+	}
+	free(src);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -552,6 +605,7 @@ main(int argc, char **argv)
 		{ "no_memory", scenario_no_memory },
 		{ "merge", scenario_merge },
 		{ "quick", scenario_quick },
+		{ "turn", scenario_turn },
 	};
 
 	if (argc < 2) {

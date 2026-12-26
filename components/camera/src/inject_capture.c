@@ -59,6 +59,7 @@ static unsigned level_said;
 static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
+void hakios_camera_rotate_init(void);  /* camera_rotate.c */
 
 static void
 say(const char *format, ...)
@@ -595,6 +596,7 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
+	hakios_camera_rotate_init();
 	register_hevc_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }

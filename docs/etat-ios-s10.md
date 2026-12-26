@@ -1,39 +1,13 @@
 # iOS 27.2 sur le Galaxy S10 : où on en est
 
-Mis à jour le 24 décembre 2026, 10 h 00. Image sur le téléphone : `boot-hw34` (noyau et pilote GPU, flashée à 9 h 54).
-Prochaine image : ce qui tient un gros cœur occupé au repos, suite de la fluidité.
-Contenu du système : voir [contenu-image-systeme.md](contenu-image-systeme.md).
-Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`.
+Mis à jour le 26 décembre 2026. État vu sur `boot-hw48` ; `boot-hw49` corrige les proportions de la caméra, pas encore confirmé.
+Port : noyau HakiOS, identité iPhone 11, branche `hakios-s10`. Contenu du système : [contenu-image-systeme.md](contenu-image-systeme.md).
 
 | Signe | Sens |
 |---|---|
 | ✅ | marche, vu ou mesuré sur le téléphone |
-| 🟡 | marche en partie |
-| 🔄 | quelqu'un travaille dessus maintenant |
-| ⬜ | pas commencé sur ce port |
-| ⏸️ | en pause, découvertes notées |
-
-## En ce moment
-
-Tout le travail porte sur **le pilote GPU natif** (fond d'écran, horloge, widgets, shaders refusés) et sur **ce qui charge le processeur** (noyau, Fichiers). Le reste est en pause depuis le 22 décembre, 15 h 25.
-
-| Chantier | État | Ce qu'on a découvert | Ce qui reste |
-|---|---|---|---|
-| PanVK et choix au démarrage | ⏸️ | Volume bas au démarrage choisit PanVK. Il garde le GPU depuis `boot-hw15`, affiche fond d'écran et icônes, mais il est lent, l'horloge est brouillée et les widgets sont vides | plus de corrections : il sert de modèle pour le pilote natif |
-| Plantage du GPU | ⏸️ | une image partagée était effacée pendant que le GPU la lisait ; corrigé dans `boot-hw13` | trouver ce qui remplissait la mémoire du noyau |
-| Fond d'écran, widgets | 🔄 | affichés ; un rectangle autour d'un widget ne montre parfois que le fond d'écran, le temps d'un flash, aussi dans la page Aujourd'hui ; le widget Notes a flashé sur `boot-hw21` ; cause inconnue | trouver la passe en cause ; aperçus de Maps |
-| Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) : le noyau annonçait en 8 bits par couleur une image qui en a 10 | rien |
-| Fluidité | 🔄 | même parcours : 39 % d'images en retard sur `boot-hw16`, 17 % sur `boot-hw18` ; aucune tâche ratée du GPU dans les 90 premières secondes de `boot-hw21` ; `boot-hw21` monte le GPU à sa vitesse maximale permise quand l'interface bouge (effet pas encore mesuré) ; le noyau prenait environ 70 % d'un cœur en permanence : en partie les pilotes du tactile et du stockage qui tournent à vide, le reste inconnu | mesurer `boot-hw21` ; essayer `boot-hw22` (ces deux pilotes dorment au lieu de tourner) ; Control Center lent après une attente |
-| Capture d'écran d'iOS | ⬜ | Power + Volume haut arrivent au noyau, mais la capture ne se déclenche pas, aucune photo trouvée | voir ce qu'iOS en fait |
-| Photos | ✅ | s'ouvre et affiche sa photo sur `boot-hw32` : le shader refusé est accepté | rien |
-| Icônes | ✅ | toutes dessinées par le GPU et correctes sur `boot-hw28`, stock refait à neuf (captures de l'accueil et de Réglages) | refaire le stock tout seul quand le pilote change |
-| Décodage vidéo matériel | 🔄 | pilote branché dans le noyau (`s10_mfc=2`, éteint par défaut) et relié à VideoToolbox (H.264, HEVC avec `s10_mfc=3`) ; `boot-hw40` : le bloc décode 30 images H.264 sur 30 au bit près (640x368), aussi par l'IOMMU ; aucune app ne l'a encore utilisé | essayer 1080p, HEVC, puis une vidéo dans Photos |
-| Appareil photo | ⏸️ | pilote écrit | premier essai sur le téléphone |
-| Shaders | 🔄 | paquet frais de 1037 entrées dans `boot-hw21`, lu par le pilote ; dégradés refusés corrigés : compilation vérifiée sur le Mac, image pas encore confirmée sur le téléphone ; nombre encore préparés sur le téléphone pas remesuré | confirmer l'image des dégradés ; remesurer les compilations |
-| Fichiers et téléchargements | ✅ | « Parcourir », « Sur mon iPhone » et les téléchargements Safari marchent, et le fichier reste après un redémarrage ; l'aperçu s'ouvre en quelques secondes sur `boot-hw34` | rien |
-
-**Dernières réussites :** le GPU agrandit l'image (1,5 ms par image, contre environ 20 ms de processeur avant), l'horloge interne
-corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
+| 🟡 | marche en partie, ou pas encore vérifié |
+| ⬜ | absent ou jamais essayé |
 
 ## La fiche du téléphone
 
@@ -42,106 +16,94 @@ corrigée, et l'écran de réglage de la lampe ne fait plus planter l'interface.
 | Fonction | État | Détail |
 |---|---|---|
 | Démarrer iOS jusqu'à l'écran d'accueil | ✅ | |
-| Processeur | 🟡 | 6 cœurs sur 8 : les 4 rapides et 2 des 4 économes ; la fréquence des 2 plus rapides est gérée depuis `boot-hw7`, gain pas mesuré |
-| Fréquences et limite de chaleur | ✅ | le processeur ralentit à partir de 83 °C |
-| Horloge interne | ✅ | iOS la lit à 24 MHz depuis `boot-hw9` ; avant, des attentes ne duraient rien |
-| Garder ses données après un redémarrage | ✅ | stockage permanent de 64 Go depuis `boot-hw18` : un fichier témoin et les shaders retrouvés après redémarrage |
-| Vraie veille écran éteint | ⬜ | |
+| Garder ses données après un redémarrage | ✅ | 64 Go, depuis `boot-hw18` |
+| Processeur | 🟡 | 6 cœurs sur 8, choix du propriétaire |
+| Limite de chaleur | ✅ | le processeur ralentit à partir de 83 °C |
+| Widgets et noms des apps au démarrage | 🟡 | widgets plus rapides sans le widget Bourse ; les noms arrivent encore un par un |
 | Batterie : niveau affiché | ✅ | la température n'est pas lue |
-| Heure juste sans internet | ✅ | lue sur l'horloge du téléphone |
+| Heure juste sans internet | ✅ | |
+| Vraie veille écran éteint | ⬜ | |
 | Code de verrouillage | ⬜ | |
 
 ### Écran et graphismes
 
 | Fonction | État | Détail |
 |---|---|---|
-| Affichage | ✅ | dessiné en 828 x 1792, agrandi par le GPU en 1,5 ms par image |
+| Affichage | ✅ | dessiné en 1242 x 2688 depuis `boot-hw40`, agrandi par le GPU sur la dalle de 1440 x 3040 |
 | Tactile multipoint | ✅ | |
-| Luminosité | ✅ | le curseur marche |
-| Luminosité automatique | ⬜ | demande le capteur de lumière |
-| Interface dessinée par le GPU | 🟡 | animations plus fluides depuis `boot-hw9` ; saccades quand un shader se compile, éléments parfois absents |
-| Déverrouillage | 🟡 | un peu mieux depuis `boot-hw4`, pas mesuré |
-| Fond d'écran | 🟡 | sur `boot-hw33`, les planètes ouvertes ont leurs vraies couleurs (vu par le propriétaire) et les fonds « iOS 27 » sont dessinés ; reste la fluidité, et le fond « iOS 27 » qui prenait 97 % d'un cœur derrière les autres apps sur `boot-hw32` |
-| Horloge de l'écran de verrouillage | ✅ | bien dessinée depuis `boot-hw24` (vu par le propriétaire) |
-| Centre de contrôle | 🟡 | tous les boutons et le verre présents sur une capture de `boot-hw19` ; l'ouverture peut rester lente après une attente |
-| Shaders prêts d'avance | 🟡 | 1588 dans `boot-hw33` (1562 dans `boot-hw32`) |
+| Luminosité : curseur | ✅ | |
+| Luminosité automatique | ✅ | mesurée sur `boot-hw44` : l'écran monte et baisse avec la lumière de la pièce ; réglage dans Accessibilité ; plein soleil pas mesuré |
+| Interface dessinée par le GPU | 🟡 | liste à 59 images par seconde, centre de contrôle vers 48, écran plein de verre vers 30 ; flashs possibles quand il y a beaucoup de verre |
+| Icônes, horloge, fonds d'écran | ✅ | planètes et fonds « iOS 27 » compris |
+| Jeux 3D (Metal) | 🟡 | S10 Arcade restait noir sur `boot-hw48` : le pilote refuse le lissage 4x des images à couleurs étendues |
+| Rotation de l'écran | ⬜ | demande l'accéléromètre |
 
 ### Réseau
 
 | Fonction | État | Détail |
 |---|---|---|
-| Wi-Fi : trouver et rejoindre un réseau | ✅ | se reconnecte tout seul au démarrage depuis `boot-hw27` : adresse reçue en 18 s, une fois sur une |
-| Wi-Fi : internet | ✅ | 24 Mo reçus et l'heure réglée par le réseau, d'après le journal |
-| Wi-Fi : tenue et débit | 🟡 | des paquets perdus à l'envoi pendant un gros téléchargement |
-| Wi-Fi : réseaux WPA3 seulement | ⬜ | refusés |
-| Bluetooth : trouver et connecter un appareil | ✅ | l'appairage est oublié à chaque redémarrage |
-| Bluetooth : son dans les écouteurs | ✅ | entendu dans les écouteurs le 22 décembre |
-| Données mobiles | ⬜ | réaliste, compter plusieurs semaines |
-| SMS | ⬜ | probable après les données |
-| Appels | ⬜ | incertain |
-| GPS | ⬜ | difficile, dépend d'un programme fermé de Broadcom |
+| Wi-Fi | ✅ | se reconnecte seul ; pertes à l'envoi pendant un gros téléchargement ; réseaux WPA3 seulement refusés |
+| Bluetooth : appareils et son | ✅ | l'appairage était oublié à chaque redémarrage, pas revérifié |
+| Données mobiles, SMS, appels | ⬜ | pas commencé ; plusieurs semaines, appels incertains |
+| GPS | ⬜ | dépend d'un programme fermé de Broadcom |
 | NFC | ⬜ | |
 
 ### Son et vibrations
 
 | Fonction | État | Détail |
 |---|---|---|
-| Haut-parleur | ✅ | sons du système |
-| Clic du clavier | ⬜ | muet, cause inconnue |
-| Micro | ✅ | la courbe suit la voix |
-| Enregistrer dans Dictaphone | ✅ | enregistre et relit ; perdu au redémarrage |
+| Haut-parleur | ✅ | |
+| Micro et Dictaphone | ✅ | |
 | Vibrations | ✅ | |
+| Clic du clavier | ⬜ | muet, cause inconnue |
 
 ### Photo et vidéo
 
 | Fonction | État | Détail |
 |---|---|---|
-| Caméra arrière | 🔄 | pilote écrit, jamais essayé sur ce port |
-| Autres caméras | ⬜ | téléobjectif et grand-angle répondaient sur l'ancien noyau |
-| Lampe torche | 🟡 | allumer, éteindre et régler l'intensité marchent ; le panneau est lent et incomplet au début |
-| Décodage vidéo matériel | ⬜ | les vidéos sont décodées par le processeur ; faisable d'après un pilote qui marche sur le Galaxy S9 |
+| Caméra arrière : aperçu et photo | 🟡 | 30 images par seconde sur `boot-hw47` ; proportions fausses jusqu'à `boot-hw48` ; couleurs encore étranges |
+| Zoom 1x et 2x | ✅ | vu sur `boot-hw48` ; zoom fait par calcul, pas par le téléobjectif |
+| Filmer | 🟡 | le micro donne tout le son demandé ; le son de la vidéo enregistrée n'est pas vérifié |
+| Puce de traitement photo (ISP) | ⬜ | étudiée, pas commencée : c'est le processeur qui fait l'image |
+| Caméra avant, grand-angle, téléobjectif | ⬜ | |
+| Lampe torche | 🟡 | marche ; le panneau est lent et incomplet au début |
+| Décodage vidéo matériel | ✅ | vidéo dans Safari jugée parfaite sur `boot-hw44` ; H.264 seulement |
+| Encodage vidéo matériel | 🟡 | pilote H.264 branché dans l'image, pas vérifié sur une vidéo filmée |
 
 ### Boutons, capteurs et prises
 
 | Fonction | État | Détail |
 |---|---|---|
-| Volume haut et bas | ✅ | |
-| Bouton marche | ✅ | éteint et rallume l'écran, réveil lent |
+| Boutons volume et marche | ✅ | |
 | Bouton Bixby en bouton d'accueil | 🟡 | ajouté, pas confirmé |
-| Rotation de l'écran | ⬜ | demande l'accéléromètre |
+| Capteur de lumière | ✅ | |
+| Accéléromètre, gyroscope, boussole | ⬜ | derrière la même puce que le capteur de lumière, qui répond |
 | Capteur de proximité | ⬜ | |
 | Empreinte digitale | ⬜ | |
-| USB : console de diagnostic | 🟡 | revient seule après 30 s à chaque flash depuis `boot-hw27` ; s'est tue deux fois sur `boot-hw26` et `boot-hw27`, cause inconnue |
-| USB : fichiers depuis un ordinateur | ⬜ | |
+| Capture d'écran par les boutons | ⬜ | les boutons arrivent au noyau, iOS ne déclenche rien |
+| USB : console et envoi de fichiers depuis le Mac | ✅ | |
+| USB : fichiers vus par un ordinateur | ⬜ | |
 | Carte SD | ⬜ | |
 
 ### Applications
 
 | Fonction | État | Détail |
 |---|---|---|
-| Réglages | 🟡 | icônes correctes depuis `boot-hw28` ; la page Wi-Fi se figeait, pas revérifiée |
-| Fichiers | ✅ | s'ouvre et montre les téléchargements ; Quick Look s'ouvre en quelques secondes depuis `boot-hw34` |
-| Installer une app (`.ipa`) | ✅ | depuis le Mac, par USB, avec l'installateur d'iOS ; app d'essai installée et ouverte sur `boot-hw27` ; pas les apps de l'App Store, chiffrées |
-| Traits sur les emojis et le chronomètre | ✅ | disparus depuis `boot-hw23` (vu par le propriétaire) |
-| Photos | 🔄 | se ferme dès l'ouverture |
-| News | 🟡 | présente, mais cachée hors États-Unis, Royaume-Uni, Australie et Canada (très probable) |
-| Safari | 🟡 | Google s'affiche ; les téléchargements s'enregistrent dans Fichiers depuis `boot-hw32` |
-| Safari : petits dessins d'une page | 🔄 | loupe et micro de Google parfois traversés de fines lignes horizontales ; nouveau, cause inconnue, on ne sait pas si le GPU ou le processeur les dessine |
-| Safari dessiné par le GPU | ✅ | vu dans le journal du 22 décembre |
-| Météo, Bourse | 🟡 | s'ouvrent, contenu pas vérifié |
-| App Store et compte Apple | ⬜ | pas essayés sur ce port |
+| Réglages, Fichiers, Photos | ✅ | |
+| Safari | 🟡 | moteur JavaScript accéléré depuis `boot-hw47` ; les blocs manquants pendant le défilement ne sont pas revérifiés |
+| Plans | 🟡 | s'ouvre ; vignettes cassées encore sur `boot-hw36` |
+| Installer une app (`.ipa`) | ✅ | par USB, signée par l'outil ; pas les apps chiffrées de l'App Store |
+| Météo | 🟡 | s'ouvre, contenu pas vérifié |
+| App Store et compte Apple | ⬜ | demande de vraies réponses d'Apple pour ce téléphone |
 
 ## La suite, dans l'ordre
 
-1. **Internet utilisable :** Safari ouvre des pages, le Wi-Fi tient plusieurs minutes sans coupure.
-2. **Écran rapide et fiable :** mémoire du GPU d'abord, puis horloge et fond d'écran au démarrage.
-3. **Shaders :** remplir le cache de l'image, puis le garder d'un démarrage à l'autre.
-4. **Son complet :** Dictaphone, écouteurs Bluetooth, clavier.
-5. **Appareil photo et lampe torche.**
-6. **Données gardées sur le téléphone.** Beaucoup d'autres points en dépendent.
-7. **Batterie, rotation, veille.**
-8. **Décodage vidéo matériel.**
-9. **Modem.** Le plus gros et le moins documenté.
+1. **Pilote GPU :** lissage des images à couleurs étendues, puis le verre à 60 images par seconde.
+2. **Caméra :** proportions, puis images brutes prises directement par la puce, couleurs, image faite par le GPU ; l'ISP après.
+3. **Capteurs :** accéléromètre et gyroscope, pour la rotation ; ils passent par la puce déjà pilotée pour la lumière.
+4. **Autres caméras :** avant d'abord.
+5. **Vraie veille,** pour la batterie.
+6. **Modem.** Le plus gros et le moins documenté.
 
 Une ligne passe à ✅ seulement quand c'est vu ou mesuré sur le téléphone. Les notes techniques sont dans
 `feuille-de-route.md` et dans `Documentation/` du dépôt HakiOS.

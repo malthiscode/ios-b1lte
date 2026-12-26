@@ -4224,10 +4224,20 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
       tls.tls.size = info->tls_size;
       const unsigned size =
          pan_get_total_stack_size(info->tls_size, pan_query_thread_tls_alloc(&props), core_id_range);
-      struct pan_ptr scratch = pan_pool_alloc_aligned(pool, size, 4096);
-      if (!scratch.cpu)
-         return false;
-      tls.tls.ptr = rep.scratch = scratch.gpu;
+      /* the device's, as a draw's (mm_pass_scratch): 35 MB for the camera's kernel, zeroed each frame when it was the
+       * pass's own. The slot runs one chain at a time, and its threads have a piece each. */
+      struct mm_scratch **held = &pass->scratch[MM_SLOT_VERTEX];
+      if (!*held)
+         *held = mm_scratch_get(pass->dev, MM_SLOT_VERTEX, size);
+      if (*held && (*held)->bo.size >= size)
+         tls.tls.ptr = (*held)->bo.gpu;
+      else { /* an earlier dispatch of the pass holds a smaller one */
+         struct pan_ptr scratch = pan_pool_alloc_aligned(pool, size, 4096);
+         if (!scratch.cpu)
+            return false;
+         tls.tls.ptr = scratch.gpu;
+      }
+      rep.scratch = tls.tls.ptr;
    }
    if (wls) {
       const struct pan_compute_dim local = {l[0], l[1], l[2]}, dim = {g[0], g[1], g[2]};

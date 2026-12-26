@@ -26,7 +26,7 @@ been plugged in again. Everything below is a console line to the kernel; the ans
     launch BUNDLE_ID [--log S]    open an app (then its log and the rest for S seconds)
     open URL [--log S]            open a URL (settings: App-prefs:root=General, web: https://..., b2ldiag://all)
     install APP.ipa [--launch]    given to iOS's own installer (tools/host/appinst, in the boot image): a user app, kept
-                                  across restarts; for apps we build (ad-hoc signed)
+                                  across restarts; its programs are signed again on the Mac first
     uninstall NAME.app [--no-respring]   moved to /private/var/b2l-sideload/removed/, LaunchServices rebuilt
     lsreset [sb]                  LaunchServices rebuilt from /Applications (lsd restarted; "sb": SpringBoard too)
     uiperf [SECONDS] [--sc]       B2L Diag's UI perf (b2ldiag://uiperf) with real finger swipes in its "doigt" phase;
@@ -39,7 +39,7 @@ been plugged in again. Everything below is a console line to the kernel; the ans
     reboot [--ready]              restart iOS (B1L-0380); --ready: then wait and unlock
     reboot recovery               restart into TWRP, then wait for it in adb (to flash; back: adb reboot system)
 """
-import errno, fcntl, glob, os, plistlib, re, select, struct, subprocess, sys, termios, time, zipfile, zlib
+import errno, fcntl, glob, os, plistlib, re, select, struct, subprocess, sys, tempfile, termios, time, zipfile, zlib
 
 LIVE = os.path.expanduser('~/Developer/s10-port/beyond2lte-ios/out/logs/usb-live.txt')
 SCREEN_W, SCREEN_H = 1440, 3040
@@ -238,6 +238,41 @@ INBOX = '/private/var/local/appinst'   # tools/host/appinst: /hakios/bin/appinst
 PART = 1 << 20   # an .ipa goes in parts, each checked, that appinst puts together: a lost packet costs one part
 
 
+def signed_again(src, work):
+    """a copy of the .ipa whose every program has a valid ad-hoc signature, with the entitlements it had: a decrypted app's
+    signature no longer matches its code, and iOS's installer refuses it (0xe8008019)"""
+    def run(*a):
+        r = subprocess.run(a, capture_output=True)
+        if r.returncode:
+            sys.exit(f'{os.path.basename(a[0])}: {r.stderr.decode(errors="replace").strip()[-300:]}')
+        return r.stdout
+    run('/usr/bin/ditto', '-x', '-k', src, work + '/x')
+    code = [os.path.join(d, n) for d, ds, fs in os.walk(work + '/x/Payload') for n in ds + fs
+            if n.endswith(('.framework', '.dylib', '.appex', '.app', '.xpc'))]
+    for c in sorted(code, key=lambda c: -c.count('/')):   # what is inside first
+        options = []
+        if c.endswith(('.framework', '.appex', '.app', '.xpc')):
+            try:
+                with open(c + '/Info.plist', 'rb') as f:
+                    exe = os.path.join(c, plistlib.load(f)['CFBundleExecutable'])
+            except (OSError, KeyError):
+                continue   # resources only
+            if not os.path.isfile(exe):
+                continue
+            if re.search(rb'cryptid [1-9]', run('/usr/bin/otool', '-l', exe)):
+                sys.exit(f'{os.path.basename(c)} is still encrypted by the App Store: it cannot start on this phone')
+            os.chmod(exe, 0o755)
+            if not c.endswith('.framework'):
+                ent = subprocess.run(['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', exe], capture_output=True).stdout
+                if ent.strip():
+                    with open(work + '/ent.plist', 'wb') as f:
+                        f.write(ent)
+                    options = ['--entitlements', work + '/ent.plist']
+        run('/usr/bin/codesign', '-f', '-s', '-', *options, c)
+    subprocess.run(['/usr/bin/zip', '-q', '-r', '-y', '-1', work + '/signed.ipa', 'Payload'], cwd=work + '/x', check=True)
+    return work + '/signed.ipa'
+
+
 def install(p, src, launch):
     """an .ipa given to iOS's own installer by appinst; the app lands in the data volume, as any user app"""
     with zipfile.ZipFile(src) as z:
@@ -248,7 +283,9 @@ def install(p, src, launch):
     if not remote_exists(p, INBOX):
         sys.exit(f'{INBOX} is not on the phone: its boot image has no appinst (tools/host/appinst/build.sh)')
     name = re.sub(r'[^A-Za-z0-9._-]', '_', ident) + '.ipa'
-    data = open(src, 'rb').read()
+    print(f'{ident}: signing its programs again', flush=True)
+    with tempfile.TemporaryDirectory() as work, open(signed_again(src, work), 'rb') as f:
+        data = f.read()
     print(f'{ident}: {len(data)} bytes')
     parts = [data[i:i + PART] for i in range(0, len(data), PART)]
     start = shown = time.time()

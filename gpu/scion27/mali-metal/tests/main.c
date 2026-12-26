@@ -19,6 +19,7 @@ main(int argc, char **argv)
    static char self[4096];
    mm_test_self = realpath(argv[0], self) ? self : argv[0];
    mm_test_scratch();
+   mm_test_first_iteration();
    mm_test_encoder();
    mm_test_objects();
    mm_test_queue();

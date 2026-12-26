@@ -52,6 +52,74 @@ centre_position(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    return true;
 }
 
+/* The Metal compiler turns `for (i = 0; i < 2; i++)` into a loop that leaves on a flag which is true the first time and
+ * false from then on: `%first = phi [true, entry], [false, loop]`. nir_loop_analyze sees no counter in it, so the loop
+ * is never unrolled, and an array it indexes keeps ALL of the stack in memory (nir_lower_scratch_to_var makes one
+ * variable of it). VideoToolbox's VTMTSComputeFunction did 647 loads and stores of the stack a thread this way, and
+ * nothing of them is left once the loop is unrolled. The flag becomes the comparison of a counter, and the loop, which
+ * runs twice at most, is marked to be unrolled. */
+static bool
+breaks_on(nir_loop *loop, nir_def *flag)
+{
+   foreach_list_typed(nir_cf_node, node, node, &loop->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      nir_def *cond = nif->condition.ssa;
+      nir_alu_instr *alu = nir_src_as_alu(nif->condition);
+      if (cond != flag && !(alu && alu->op == nir_op_inot && alu->src[0].src.ssa == flag))
+         continue;
+      const nir_instr *then_last = nir_block_last_instr(nir_if_last_then_block(nif));
+      const nir_instr *else_last = nir_block_last_instr(nir_if_last_else_block(nif));
+      if ((then_last && then_last->type == nir_instr_type_jump) || (else_last && else_last->type == nir_instr_type_jump))
+         return true;
+   }
+   return false;
+}
+
+static bool
+count_first_iterations(nir_function_impl *impl)
+{
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_loop *loop = block->cf_node.parent && block->cf_node.parent->type == nir_cf_node_loop
+                          ? nir_cf_node_as_loop(block->cf_node.parent) : NULL;
+      if (!loop || nir_loop_first_block(loop) != block)
+         continue;
+      nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+      nir_foreach_phi_safe(phi, block) {
+         int first = -1, later = -1;
+         bool constant = phi->def.bit_size == 1 && phi->def.num_components == 1;
+         nir_foreach_phi_src(src, phi) {
+            if (!constant || !nir_src_is_const(src->src)) {
+               constant = false;
+               break;
+            }
+            int *v = src->pred == before ? &first : &later, value = nir_src_as_bool(src->src);
+            constant = *v < 0 || *v == value;
+            *v = value;
+         }
+         if (!constant || first < 0 || later < 0 || first == later || !breaks_on(loop, &phi->def))
+            continue;
+         b.cursor = nir_before_block(nir_start_block(impl));
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_phi_instr *count = nir_phi_instr_create(b.shader);
+         nir_def_init(&count->instr, &count->def, 1, 32);
+         b.cursor = nir_after_phis(block);
+         nir_def *next = nir_iadd_imm(&b, &count->def, 1);
+         nir_def *flag = first ? nir_ieq_imm(&b, &count->def, 0) : nir_ine_imm(&b, &count->def, 0);
+         nir_foreach_phi_src(src, phi)
+            nir_phi_instr_add_src(count, src->pred, src->pred == before ? zero : next);
+         nir_instr_insert(nir_before_block(block), &count->instr);
+         nir_def_replace(&phi->def, flag);
+         loop->control = nir_loop_control_unroll;
+         progress = true;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 void
 air_lower_panfrost_nir(nir_shader *nir)
 {
@@ -84,6 +152,8 @@ air_lower_panfrost_nir(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_half_image_store,
             nir_metadata_control_flow, NULL);
+   nir_foreach_function_impl(impl, nir)
+      count_first_iterations(impl);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 

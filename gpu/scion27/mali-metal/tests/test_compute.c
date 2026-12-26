@@ -609,6 +609,31 @@ mm_test_scratch(void)
    }
 }
 
+/* A loop of two turns that ends on a flag is unrolled, and the private array it indexes is no memory (air_lower_nir.c,
+ * count_first_iterations); an array indexed by a value of run time still is. */
+void
+mm_test_first_iteration(void)
+{
+   struct mm_fake_gpu *f = mm_fake_gpu_new();
+   struct mm_device *dev = mm_device_new(&f->gpu);
+   uint32_t tls[2] = {~0u, 0};
+   for (unsigned i = 0; i < 2; i++) {
+      struct mm_air_library *lib = i ? mm_air_library_new(mm_scratch_cs_bc, mm_scratch_cs_bc_size, true)
+                                     : mm_air_library_new(mm_first_cs_bc, mm_first_cs_bc_size, true);
+      struct mm_air_function *fn = lib ? mm_air_function_new(lib, i ? "mm_scratch_cs" : "mm_first_cs") : NULL;
+      struct mm_kernel *k = fn ? mm_kernel_new(dev, fn) : NULL;
+      if (k)
+         tls[i] = k->cs.info.tls_size;
+      mm_kernel_destroy(k);
+      mm_air_function_destroy(fn);
+      mm_air_library_destroy(lib);
+   }
+   CHECK(!tls[0] && tls[1], "scratch of the loop of two turns %u bytes (0), of the array indexed at run time %u (some): %s",
+         tls[0], tls[1], mm_last_error());
+   mm_device_destroy(dev);
+   mm_fake_gpu_destroy(f);
+}
+
 /* ---- 1D textures (N5: QuartzCore's lookup tables) ---------------------------------------------------------------- */
 
 /* The image PanVK makes for a VK_IMAGE_TYPE_1D linear image and its 1D view, emitted against the same payload address. */

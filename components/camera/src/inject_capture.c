@@ -60,6 +60,7 @@ static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
 void hakios_camera_rotate_init(void);  /* camera_rotate.c */
+bool hakios_register_h264_encoder(void);  /* components/video/encode_h264.c: only with /dev/hakios-mfc */
 
 static void
 say(const char *format, ...)
@@ -598,6 +599,7 @@ camera_init(void)
 	preview_path();
 	hakios_camera_rotate_init();
 	register_hevc_encoder();
+	hakios_register_h264_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 

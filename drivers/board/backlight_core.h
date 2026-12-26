@@ -142,8 +142,10 @@ bl_auto_level(uint32_t millilux)
 static inline uint32_t
 bl_auto_target(uint32_t millilux, int32_t offset)
 {
-	int32_t level = (int32_t)bl_auto_level(millilux) + offset;
+	int32_t curve = (int32_t)bl_auto_level(millilux), level = curve + offset;
 
+	/* never under a third of the curve: the slider at its lowest in the sun kept the panel at its lowest everywhere */
+	level = level < curve / 3 ? curve / 3 : level;
 	return level < 0 ? 0 : level > BL_LEVEL_MAX ? BL_LEVEL_MAX : (uint32_t)level;
 }
 

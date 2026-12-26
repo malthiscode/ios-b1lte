@@ -1904,6 +1904,10 @@ test_ycbcr_refusals(void)
    CHECK(c540 && !n11_pass(&fr, rp, c540, 0, 1, NULL, &sub) && strstr(mmd_last_error(), "rendering into"),
          "a pass into 540 (subsampled codes) refused by name: %s", mmd_last_error());
    mmd_texture_release(c540);
+   NmbRenderPipeline *p540 = n11_pipeline(&fr, 540);
+   CHECK(!p540 && strstr(mmd_last_error(), "subsampled YCbCr codes"), "a pipeline that draws into 540 refused by name: %s",
+         mmd_last_error());
+   mmd_render_pipeline_release(p540);
    mmd_render_pipeline_release(rp);
    mmd_buffer_release(sbuf);
    free(mem);

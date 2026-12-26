@@ -6039,14 +6039,17 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
       if (undef_operand(in->operands[k]))
          continue;
       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
-      if (!e) {
+      if (!e && in->operands[k]->kind != AIR_VALUE_CONSTANT) {
          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
          continue;
       }
-      struct air_val *v = e->data;
-      if (!v || v->kind != AIR_VAL_PTR)
+      /* a constant (a sampler of the shader's own, by an expression) is made at its first use, which this may be */
+      struct air_val *v = e ? e->data : air_get(c, in->operands[k]);
+      if (!v)
+         return false;
+      if (v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a phi of pointers one of whose operands is "
-                             "%s", v && v->kind == AIR_VAL_PTR_SELECT
+                             "%s", v->kind == AIR_VAL_PTR_SELECT
                                       ? "itself a pointer chosen at run time"
                                       : "not a resolved pointer");
       if (!first)

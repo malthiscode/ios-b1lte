@@ -4300,6 +4300,12 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
          continue;
       struct mmt_pixel_format_info fi;
       struct mmt_blend_result br;
+      if (c->format == 540 || c->format == 541 || c->format == 543 || c->format == 544) {
+         /* no pass renders into them (src/ycbcr.h): said here, where the program can still do without */
+         MO_REFUSE("render_pipeline_new", "mali-metal: not supported: colour format %llu on attachment %u (rendering into "
+                   "subsampled YCbCr codes)", (unsigned long long)c->format, i);
+         return NULL;
+      }
       const uint64_t format = mo_pipeline_format(c->format);
       if (format > UINT32_MAX || !mmt_pixel_format((uint32_t)format, &fi) || !fi.supported || !fi.render_target) {
          MO_REFUSE("render_pipeline_new", "mali-metal: not supported: colour format %llu on attachment %u (%s)",

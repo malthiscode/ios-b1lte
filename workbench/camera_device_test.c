@@ -120,6 +120,7 @@ static void derived_finalize(struct cf *o);
 #define kCFStringEncodingUTF8   0x08000100
 #define kCVReturnSuccess        0
 #define kCVAttachmentMode_ShouldPropagate 1
+#define kCVAttachmentMode_ShouldNotPropagate 0
 #define kCMAttachmentMode_ShouldPropagate 1
 #define QOS_CLASS_USER_INTERACTIVE 0x21
 #define CF_CONSTANT(t, ...)     { .magic = CF_MAGIC, .type = (t), .refs = -1, __VA_ARGS__ }
@@ -1000,9 +1001,10 @@ scenario_frames(void)
 
 /*
  * iOS 27's change of the output's configuration before a photograph, the number of buffers alone: the pool stays, the
- * pictures go on. Then a graph that lets go of nothing: past the pictures it may keep, one in four is still made for it.
+ * pictures go on. Then a graph that lets go of nothing: past the pictures it may keep, none is made for it until two seconds have gone by.
  */
 static unsigned frames_wanted;
+static bool one_more_kept(void) { return kept_n > HELD; }
 static bool enough_frames(void) { return stream_of(stream_back)->out[0].left_out >= frames_wanted; }
 
 static void
@@ -1024,8 +1026,9 @@ scenario_behind(void)
 	slow_graph = true;
 	frames_wanted = 30;
 	CHECK(wait_for(enough_frames, 20000), "pictures left out: %u", stream_of(stream_back)->out[0].left_out);
+	CHECK(kept_n >= HELD && kept_n <= HELD + 1, "pictures waiting in the graph: %u", kept_n);
+	CHECK(wait_for(one_more_kept, 5000), "the preview stopped for good");
 	CHECK(stream_stop(stream_back) == 0, "the stream stops");
-	CHECK(kept_n >= 30 / 3 && kept_n <= 30 / 3 + HELD + 4, "one in four made: %u", kept_n);
 	for (unsigned i = 0; i < kept_n; i++) {
 		CFRelease(kept[i]);
 	}

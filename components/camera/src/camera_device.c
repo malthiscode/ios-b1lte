@@ -439,7 +439,8 @@ struct output {
 	uint64_t        delivered, refused;
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
-	unsigned        left_out, left_out_row; /* the pictures not made because the graph was behind: all, and since the last made */
+	unsigned        left_out;       /* the pictures not made because the graph was behind */
+	uint64_t        given_at;       /* when the last one was made (ns) */
 	bool            said_pool;
 	bool            said_lock;
 };
@@ -963,6 +964,7 @@ struct render_job {
 };
 
 static uint64_t render_wall, render_busy, render_cpu_ns;   /* (the moving picture's jobs since the last "timing:" line) */
+static uint64_t given_age, given;       /* (...those given to the graph, and how old they were then) */
 
 static void
 render_piece(void *context, size_t i)
@@ -1137,18 +1139,21 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	/*
 	 * The graph puts the moving pictures into queues with no end: slower than the camera, it has them pile up there, each
 	 * later on the screen than the one before, until the memory is gone (seen by danstronics on the Galaxy S9+ under
-	 * iOS 27: 1.1 GB in two minutes). While it still has the one given HELD pictures ago, this one is left out, but
-	 * never more than three in a row.
+	 * iOS 27: 1.1 GB in two minutes). While it still has the one given HELD pictures ago, this one is left out: the
+	 * next one shown is then a new one. (Every fourth was given all the same: 7 a second to a graph that took one, and
+	 * the preview fell further behind for as long as it was open: hw44.) Only a graph that kept one for good would
+	 * stop the preview so: one is given when two seconds have passed without.
 	 */
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
 	if (strcmp(out->name, "StillImage") != 0 && out->held[out->held_next] != NULL &&
-	    CFGetRetainCount(out->held[out->held_next]) > 1 && out->left_out_row < 3) {
-		out->left_out_row++;
+	    CFGetRetainCount(out->held[out->held_next]) > 1 && now - out->given_at < 2000000000ull) {
 		if (++out->left_out % 100 == 1) {
 			say("%s: the graph is behind: a picture left out (%u so far)", out->name, out->left_out);
 		}
 		return false;
 	}
-	out->left_out_row = 0;
+	out->given_at = now;
 	/*
 	 * (LOCK: the stream's, taken here for the graph's pool and for its handler and nothing else, the picture made
 	 * without it -- a photograph made on its own queue, the frames going on meanwhile; NULL: the caller holds it)
@@ -1245,7 +1250,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+	CFTypeRef taken = number_i((int64_t)f->time);           /* (for camera_rotate.c: how old the picture is once it is turned) */
 
+	CVBufferSetAttachment(pb, CFSTR("HakiosTaken"), taken, kCVAttachmentMode_ShouldNotPropagate);
+	CFRelease(taken);
+	if (!job.still) {
+		given_age += mach_absolute_time() - f->time;
+		given++;
+	}
 	if (lock != NULL) {
 		pthread_mutex_lock(lock);
 		if (s->graph_running && out->handler != NULL) {
@@ -1911,15 +1923,15 @@ worker(void *context)
 			double span = (double)(mark - window_start) * tb.numer / tb.denom / 1e9, k = (double)tb.numer / tb.denom / 1e6 / 60;
 
 			say("timing: 60 frames in %.2f s (%.1f a second); a frame: waiting %.1f ms, read %.1f, statistics %.1f, focus %.1f; "
-			    "pictures on %.1f cores (%.1f ms of processor a picture); %s %.1f ms x %llu, %s %.1f x %llu, %s %.1f x %llu", span,
+			    "pictures on %.1f cores (%.1f ms of processor a picture), %llu given, %.1f ms old; %s %.1f ms x %llu, %s %.1f x %llu, %s %.1f x %llu", span,
 			    60 / span, t_wait * k, t_read * k, t_stats * k, t_af * k, render_wall ? (double)render_busy / render_wall : 0.0,
-			    n_out[0] ? render_cpu_ns / 1e6 / n_out[0] : 0.0,
+			    given ? render_cpu_ns / 1e6 / given : 0.0, (unsigned long long)given, given ? given_age * k * 60 / given : 0.0,
 			    output_names[0], n_out[0] ? t_out[0] * k * 60 / n_out[0] : 0.0, (unsigned long long)n_out[0], output_names[1],
 			    n_out[1] ? t_out[1] * k * 60 / n_out[1] : 0.0, (unsigned long long)n_out[1], output_names[2],
 			    n_out[2] ? t_out[2] * k * 60 / n_out[2] : 0.0, (unsigned long long)n_out[2]);
 			window_frames = 0;
 			window_start = mark;
-			render_wall = render_busy = render_cpu_ns = 0;
+			render_wall = render_busy = render_cpu_ns = given_age = given = 0;
 			t_read = t_stats = t_af = t_wait = 0;
 			for (int i = 0; i < OUTPUTS; i++) t_out[i] = n_out[i] = 0;
 		}

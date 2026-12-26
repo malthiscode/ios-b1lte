@@ -1998,6 +1998,11 @@ static struct mali_jobs mq = { .wanted = ~0ull };        /* hakios.mali_queue.h 
 /* boot-arg mali_trace=1: a line for every job, "tl: j SEQ f|v q QUEUED b BEGAN e ENDED" in us of mach_absolute_time */
 static uint32_t mali_trace;
 static struct { uint64_t seq, queued, began, ended; } mali_ran[256];     /* the last jobs' times, by seq % 256 */
+/* sysctl kern.hakios.mali_ran: how long the last 1024 chains ran, for a driver that asks which of its passes take the time
+ * (mali-metal's MM_PASS_TIMES). A chain's address is used again: the job's number tells its runs apart. */
+static struct { uint64_t seq, chain, ns; } mali_took[1024];
+SYSCTL_OPAQUE(_kern_hakios, OID_AUTO, mali_ran, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &mali_took, sizeof(mali_took),
+    "S", "the last 1024 job chains: number, address, nanoseconds");
 /* B1L-0385: the GPU's idle time between two jobs, in three: no job queued yet (backboardd had sent none), the worker
  * waking for one that came to an empty queue, and between a job and the next one already queued (mach time units) */
 static uint64_t idle_empty, idle_wake, idle_queued, prev_ended;
@@ -2485,6 +2490,9 @@ mali_ends(struct mali_job *over, uint64_t ended, uint32_t status)
 	mali_ran[j.seq % 256].queued = j.queued;
 	mali_ran[j.seq % 256].began = j.began;
 	mali_ran[j.seq % 256].ended = ended;
+	absolutetime_to_nanoseconds(ended - j.began, &mali_took[j.seq % 1024].ns);
+	mali_took[j.seq % 1024].chain = j.chain;
+	mali_took[j.seq % 1024].seq = j.seq;
 	slot_busy[j.fragment] += ended - j.began;
 	slot_jobs[j.fragment]++;
 	sec_jobs++;

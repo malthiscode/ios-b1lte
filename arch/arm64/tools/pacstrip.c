@@ -32,7 +32,7 @@
  *   PACGA Xd,Xn,Xm                   -> EOR Xd,Xn,Xm
  *   LDRAA/LDRAB Xt,[Xn,#off]         -> LDR Xt,[Xn,#off] (0..4088) or LDUR (-256..-8)
  *   LDRAA/LDRAB Xt,[Xn,#off]!        -> LDR Xt,[Xn,#off]! (-256..248)
- *   LDAPUR{B,H,,} Rt,[Xn,#0]         -> LDAPR{B,H,,} Rt,[Xn]
+ *   LDAPR{B,H,,} Rt,[Xn], LDAPUR{B,H,,} Rt,[Xn,#0] -> LDAR{B,H,,} Rt,[Xn] (orders more; Samsung's M4 has no LDAPR)
  *   STLUR{B,H,,} Rt,[Xn,#0]          -> STLR{B,H,,} Rt,[Xn]
  * Hint-space PAC (PACIBSP, AUTIBSP, XPACLRI, *1716, ...) are NOPs on ARMv8.2 and stay. Everything
  * else such a CPU cannot execute is counted as left over (for the kernel's EL0 emulator), per class and
@@ -66,7 +66,7 @@
 
 enum {
 	R_RETA, R_BRA, R_BLRA, R_BRAZ, R_BLRAZ, R_PACAUT, R_XPAC, R_PACGA,
-	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPUR0, R_STLUR0,
+	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPR, R_STLUR0,
 	NREW
 };
 static const char *const rew_name[NREW] = {
@@ -81,7 +81,7 @@ static const char *const rew_name[NREW] = {
 	"LDRAA/LDRAB #off>=0 -> LDR (imm12)",
 	"LDRAA/LDRAB #-256..-8 -> LDUR",
 	"LDRAA/LDRAB ! #-256..248 -> LDR pre-index",
-	"LDAPUR{B,H,W,X} #0 -> LDAPR",
+	"LDAPR, LDAPUR #0 {B,H,W,X} -> LDAR",
 	"STLUR{B,H,W,X} #0 -> STLR",
 };
 
@@ -194,6 +194,10 @@ classify(uint32_t x, uint32_t *out)
 		}
 		return LEFT0 + L_LDRA_WB;
 	}
+	if ((x & 0x3ffffc00u) == 0x38bfc000u) {
+		*out = (x & 0xc0000000u) | 0x08dffc00u | base;
+		return R_LDAPR;
+	}
 	if ((x & 0x3f200c00u) == 0x19000000u) {
 		/* RCPC2: size at 31..30, opc at 23..22, imm9 at 20..12 */
 		uint32_t size = x >> 30, opc = (x >> 22) & 3, imm9 = (x >> 12) & 0x1ff;
@@ -207,8 +211,8 @@ classify(uint32_t x, uint32_t *out)
 		case 1: /* LDAPURB/LDAPURH/LDAPUR W/X */
 			if (imm9 != 0)
 				return LEFT0 + L_RCPC2_OFF;
-			*out = size << 30 | 0x38bfc000u | base;
-			return R_LDAPUR0;
+			*out = size << 30 | 0x08dffc00u | base;
+			return R_LDAPR;
 		case 2: /* LDAPURSB/LDAPURSH/LDAPURSW Xt; size 3 unallocated */
 			return size < 3 ? LEFT0 + L_LDAPURS : C_NONE;
 		default: /* LDAPURSB/LDAPURSH Wt; size 2/3 unallocated */

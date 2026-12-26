@@ -61,6 +61,7 @@ counted_free(void *p)
 	free(p);
 }
 
+#include "neon_in_c.h"
 #define malloc(n)       counted_malloc(n)
 #define calloc(n, s)    counted_calloc(n, s)
 #define free(p)         counted_free(p)
@@ -171,7 +172,12 @@ scenario_frames_taken(void)
 	f.format = 0;
 	CHECK(!isp_frame_readable(&f), "format 0");
 	f.format = 2;
-	CHECK(!isp_frame_readable(&f), "format 2");
+	CHECK(!isp_frame_readable(&f), "format 2, lines too short for 16 bits a pixel");
+	f.stride = 8000;
+	CHECK(isp_frame_readable(&f), "format 2, 16 bits a pixel");
+	f.format = 3;
+	CHECK(!isp_frame_readable(&f), "format 3");
+	f.stride = 5008;
 	f.format = 1;
 	for (uint32_t width = 1; width <= 4003; width += width < 40 ? 1 : 997) {
 		uint32_t least = (width + 3) / 4 * 5;
@@ -450,6 +456,92 @@ scenario_merge(void)
 	free(first);
 }
 
+/*
+ * The preview: the same scene as RAW10 and in 16 bits gives the same picture by every way there is, and the quick one
+ * (NEON) is within a few steps of the long one's, drawn whole or in the capture device's eight pieces, turned or not.
+ */
+static void
+scenario_quick(void)
+{
+	enum { W = 504, H = 376, PW = 414, PH = 310 };
+	struct frame ten, wide;
+	struct picture slow, quick, other;
+
+	frame_make(&ten, W, H, W / 4 * 5);
+	frame_make(&wide, W, H, 2 * W);
+	wide.f.format = 2;
+	ten.f.bayer = wide.f.bayer = 1;
+	for (int y = 0; y < H; y++) {
+		for (int x = 0; x < W; x++) {
+			double level = 300 + 200 * sin(x / 60.0) * cos(y / 50.0) + 100.0 * x / W;
+			int red = !(y & 1) && (x & 1), blue = (y & 1) && !(x & 1);
+			unsigned v = 64 + (unsigned)(level * (red ? 0.5 : blue ? 0.6 : 1));
+
+			((uint16_t *)(void *)wide.raw)[y * W + x] = (uint16_t)v;
+			uint8_t *g = ten.raw + (size_t)y * ten.f.stride + (size_t)(x / 4) * 5;
+			g[x & 3] = (uint8_t)(v >> 2);
+			g[4] = (uint8_t)((g[4] & ~(3 << 2 * (x & 3))) | (v & 3) << 2 * (x & 3));
+		}
+	}
+	isp_init(&isp);
+	isp.wb[0] = 1.9f, isp.wb[2] = 1.6f;
+	isp_set_ccm(&isp, (const float[9]){ 1.5f, -0.4f, -0.1f, -0.2f, 1.4f, -0.2f, 0, -0.5f, 1.5f });
+	isp.lsc.on = true;
+	for (int c = 0; c < 3; c++) {
+		for (int gy = 0; gy < LSC_H; gy++) {
+			for (int gx = 0; gx < LSC_W; gx++) {
+				isp.lsc.gain[c][gy][gx] = 1 + 0.01f * ((gx - 8) * (gx - 8) + (gy - 6) * (gy - 6)) + 0.05f * c;
+			}
+		}
+	}
+	picture_make(&slow, PW, PH), picture_make(&quick, PW, PH), picture_make(&other, PW, PH);
+	for (int turned = 0; turned < 2; turned++) {
+		isp.turned = turned;
+		isp.zoom = turned ? 1.7f : 1;
+		isp_reference = true;
+		isp_render_nv12(&isp, &ten.f, ten.raw, slow.y, PW, slow.uv, PW, PW, PH, 0, PH, false);
+		isp_reference = false;
+		isp_render_nv12(&isp, &wide.f, wide.raw, quick.y, PW, quick.uv, PW, PW, PH, 0, PH, false);
+		CHECK(render_nv12_quick(&isp, &wide.f, wide.raw, other.y, PW, other.uv, PW, PW, PH, 0, PH, false), "the quick way not taken");
+		for (int i = 0; i < 8; i++) {
+			isp_render_nv12(&isp, &ten.f, ten.raw, other.y, PW, other.uv, PW, PW, PH, (uint32_t)i * 39, i == 7 ? PH : ((uint32_t)i * 39 + 39) & ~1u, false);
+		}
+		CHECK(memcmp(other.y, quick.y, PW * PH) == 0 && memcmp(other.uv, quick.uv, PW * PH / 2) == 0, "RAW10 in pieces is another picture");
+		int most[2] = { 0, 0 };
+		for (int i = 0; i < PW * PH; i++) {
+			most[0] = abs(slow.y[i] - quick.y[i]) > most[0] ? abs(slow.y[i] - quick.y[i]) : most[0];
+			most[1] = i < PW * PH / 2 && abs(slow.uv[i] - quick.uv[i]) > most[1] ? abs(slow.uv[i] - quick.uv[i]) : most[1];
+		}
+		CHECK(most[0] <= 3 && most[1] <= 3, "luma %d steps from the long way's, chroma %d", most[0], most[1]);
+	}
+	/* (the ways the photographs and the levels take: 16 bits the same as ten) */
+	struct isp_stats a, b;
+	float la, lb;
+
+	isp_measure(&isp, &ten.f, ten.raw, &a);
+	isp_measure(&isp, &wide.f, wide.raw, &b);
+	CHECK(memcmp(&a, &b, sizeof(a)) == 0, "other levels");
+	CHECK(isp_sharpness(&ten.f, ten.raw, 0.2f, 0.2f, 0.8f, 0.8f, &la) == isp_sharpness(&wide.f, wide.raw, 0.2f, 0.2f, 0.8f, 0.8f, &lb) &&
+	    la == lb, "another sharpness");
+	still(&ten, &slow, 0, PH);
+	still(&wide, &quick, 0, PH);
+	CHECK(memcmp(slow.y, quick.y, PW * PH) == 0 && memcmp(slow.uv, quick.uv, PW * PH / 2) == 0, "another photograph");
+	isp.zoom = 0.5f;
+	isp_render_nv12(&isp, &ten.f, ten.raw, slow.y, 160, slow.uv, 160, 160, 120, 0, 120, false);
+	isp_render_nv12(&isp, &wide.f, wide.raw, quick.y, 160, quick.uv, 160, 160, 120, 0, 120, false);
+	CHECK(memcmp(slow.y, quick.y, 160 * 120) == 0, "another small picture");
+	uint8_t *tens[2] = { ten.raw, malloc((size_t)W / 4 * 5 * H) }, *wides[2] = { wide.raw, malloc((size_t)2 * W * H) };
+	memcpy(tens[1], ten.raw, (size_t)W / 4 * 5 * H), memcpy(wides[1], wide.raw, (size_t)2 * W * H);
+	CHECK(isp_merge(&ten.f, tens, 2) && isp_merge(&wide.f, wides, 2), "not made one");
+	still(&ten, &slow, 0, PH);
+	still(&wide, &quick, 0, PH);
+	CHECK(memcmp(slow.y, quick.y, PW * PH) == 0, "another photograph of two frames");
+	CHECK(outstanding == 0, "%ld allocations not given back", outstanding);
+	free(tens[1]), free(wides[1]);
+	picture_free(&slow), picture_free(&quick), picture_free(&other);
+	free(ten.raw), free(wide.raw);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -459,6 +551,7 @@ main(int argc, char **argv)
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
 		{ "merge", scenario_merge },
+		{ "quick", scenario_quick },
 	};
 
 	if (argc < 2) {

@@ -84,8 +84,8 @@ struct isp {
 
 void isp_init(struct isp *isp);
 /*
- * Whether a frame's header is one these functions can read within its lines: RAW10 (format 1), at least 4x4
- * pixels, and each line at least the five bytes of every four pixels long. What the kernel's header says is to
+ * Whether a frame's header is one these functions can read within its lines: RAW10 (format 1) or 16 bits a pixel
+ * (format 2), at least 4x4 pixels, and each line long enough for them. What the kernel's header says is to
  * be checked with this before a frame is handed to any of them.
  */
 bool isp_frame_readable(const struct hakios_camera_frame *f);

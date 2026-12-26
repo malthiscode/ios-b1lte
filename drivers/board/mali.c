@@ -3338,9 +3338,13 @@ s10_acpm_level_below(const struct s10_acpm *a, uint32_t idx, uint32_t below)
 	return 0;
 }
 
+/* the queue's front is read, then moved: two senders at once would lose one's request, the throttle's perhaps */
+static LCK_GRP_DECLARE(s10_acpm_group, "s10-acpm");
+static LCK_MTX_DECLARE(s10_acpm_lock, &s10_acpm_group);
+
 /* one request: the queue's slot at front, front moved on, the doorbell (fire and forget, as Linux on this channel) */
 static int
-s10_acpm_send_rate(struct s10_acpm *a, uint32_t idx, uint32_t khz)
+s10_acpm_queue_rate(struct s10_acpm *a, uint32_t idx, uint32_t khz)
 {
 	uint32_t cmd[4] = { idx, khz, 0 /* FREQ_REQ */, 0 };
 	uint32_t slot, front = 0, next = 0;
@@ -3378,6 +3382,16 @@ s10_acpm_send_rate(struct s10_acpm *a, uint32_t idx, uint32_t khz)
 	*(volatile uint32_t *)(a->mbox + S10_ACPM_INTGR0) = (1u << a->id) << 16;
 	delay(500);
 	return 0;
+}
+
+/* (from a thread: it may wait) */
+static int
+s10_acpm_send_rate(struct s10_acpm *a, uint32_t idx, uint32_t khz)
+{
+	lck_mtx_lock(&s10_acpm_lock);
+	int sent = s10_acpm_queue_rate(a, idx, khz);
+	lck_mtx_unlock(&s10_acpm_lock);
+	return sent;
 }
 
 /* this core's clock, kHz: its cycle counter over 200 us of the system timer (B2LCPU.cpp's b2l_measure_cpu_khz) */
@@ -3422,8 +3436,35 @@ s10_measure_khz(void)
 #define S10_TMU_SIZE    0x800u
 
 static struct s10_acpm s10_thr_acpm;
+static bool s10_thr_on;                 /* the throttle runs: s10_thr_acpm is whole */
 static uint32_t s10_thr_target[4];      /* kHz asked at boot per group (0: not asked), A55 A75 M4 G3D */
 static volatile uint8_t *s10_tmu[2];
+
+/*
+ * Another driver's clock (s10_mfc.c's), of a vclk that is not one of the four above: only a rate that the phone's own table
+ * has, and only with the throttle running (s10_dvfs, s10_thermal). EINVAL: no such rate; ENXIO: nothing to send with.
+ */
+int hakios_s10_rate(uint32_t vclk, uint32_t khz);
+int
+hakios_s10_rate(uint32_t vclk, uint32_t khz)
+{
+	static uint32_t rate[S10_ACPM_MAX_LV];
+	bool known = false;
+
+	if (!__atomic_load_n(&s10_thr_on, __ATOMIC_ACQUIRE)) {
+		return ENXIO;
+	}
+	if ((vclk >= 2 && vclk <= 4) || vclk == 10) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&s10_acpm_lock);
+	for (uint32_t i = 0, n = s10_acpm_table(&s10_thr_acpm, vclk, rate); i < n; i++) {
+		known |= rate[i] == khz;
+	}
+	int sent = known ? s10_acpm_queue_rate(&s10_thr_acpm, vclk, khz) : 0;
+	lck_mtx_unlock(&s10_acpm_lock);
+	return !known ? EINVAL : sent != 0 ? EIO : 0;
+}
 
 /* the hottest valid sensor of SENSORS in block B, millidegrees, or INT32_MIN (B2LThermal.h: the 9820's map) */
 static int32_t
@@ -3689,6 +3730,7 @@ s10_thermal_start(const struct s10_acpm *a)
 	}
 	s10_thr_acpm = *a;     /* (its sequence numbers go on from the boot's requests) */
 	if (kernel_thread_start(s10_thermal_thread, NULL, &thread) == KERN_SUCCESS) {
+		__atomic_store_n(&s10_thr_on, true, __ATOMIC_RELEASE);
 		thread_deallocate(thread);
 	}
 }

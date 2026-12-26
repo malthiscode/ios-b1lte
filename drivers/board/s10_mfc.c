@@ -1,6 +1,7 @@
 /*
  * The Galaxy S10's (beyond1lte) hardware video decoder, the Exynos 9820's MFC v13: H.264 and HEVC, 8 bits, for
- * /dev/hakios-mfc (include/board/mfc.h), which a VideoToolbox decoder in videocodecd is to use.
+ * /dev/hakios-mfc (include/board/mfc.h), which a VideoToolbox decoder in videocodecd is to use; and its H.264 encoder, for
+ * the camera's videos.
  *
  * Ported from Scion-Project/hackios-xnu-kernel, drivers/gpu/hakios.exynos_mfc.c (the Galaxy S9's, MFC v10, APSL-2.0,
  * Copyright (c) 2026 the HakiOS contributors), where the protocol with the firmware is explained at length and was seen to
@@ -8,6 +9,8 @@
  * the same meaning. What is the S10's here is from LineageOS android_kernel_samsung_exynos9820 @ a412cfa (GPL-2.0, read as
  * data, nothing copied): exynos9820-mfc.dtsi, exynos9820-sysmmu.dtsi, cal-if/exynos9820 (flexpmu_cal_local, cmucal-sfr),
  * exynos-iommu.h and -reg.h. The planes' spare bytes were found by danstronics/ios27-s9plus-exynos on the Galaxy S9+.
+ * The encoder's order of commands and most of its values are that project's too (bsd/dev/hakios.mfc_enc.h, APSL-2.0); each
+ * register and size was compared with the 9820's mfc_regs.h, mfc_enc_param.c, mfc_macros.h and enc_param_val in its device tree.
  * Documentation/OPEN_QUESTIONS-video.md has what is not proven.
  *
  * Nothing is read or written at boot. The block is first touched when a program opens the device or the sysctl is set:
@@ -20,6 +23,8 @@
  *   kern.hakios.mfc=4    the same of test.265
  *   +10 (13, 14)         into scattered memory through the SysMMU, instead of one piece below 4 GB
  *   kern.hakios.mfc=5    the power domain switched off and on again, and the firmware started: to be tried before s10_mfc=12
+ *   kern.hakios.mfc=6    30 pictures drawn here, encoded at 640x360, and the stream given to the decoder: how far each is from
+ *                        what was drawn; 16 the same at 1920x1080
  *   read                 0 nothing asked yet, 1 the last one went well, 2 it runs, -1 it failed: the log says why
  *
  * The firmware, mfc_fw.bin, is Samsung's, from the phone's own VENDOR partition; never in the repository. It is read when
@@ -178,6 +183,53 @@ static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
 #define D_RET_TAG_TOP           0xF674
 #define D_USED_LOWER            0xF724
 
+/* the encoder's */
+#define E_CROPPED_WIDTH         0xF778
+#define E_CROPPED_HEIGHT        0xF77C
+#define E_PICTURE_PROFILE       0xF788          /* level << 8 | profile */
+#define E_FIXED_QP              0xF794          /* B << 16 | P << 8 | I */
+#define E_RC_CONFIG             0xF798
+#define E_RC_QP_BOUND           0xF79C
+#define E_RC_QP_BOUND_PB        0xF7A0
+#define E_RC_MODE               0xF7A4
+#define E_MV_HOR_RANGE          0xF7B4
+#define E_MV_VER_RANGE          0xF7B8
+#define E_VIDEO_SIGNAL          0xF7C4
+#define E_SAO_WEIGHT1           0xF7CC          /* (the last of the first run of parameters) */
+#define E_NUM_DPB               0xF890
+#define E_MIN_SCRATCH           0xF894
+#define E_LUMA_DPB              0xF8C0
+#define E_CHROMA_DPB            0xF904
+#define E_ME_BUFFER             0xF948
+#define E_SCRATCH_ADDR          0xF98C
+#define E_SCRATCH_SIZE          0xF990
+#define E_TMV0                  0xF994
+#define E_TMV1                  0xF998
+#define E_SOURCE_Y              0xF9E0
+#define E_SOURCE_UV             0xF9E4
+#define E_SOURCE_Y_STRIDE       0xF9EC
+#define E_SOURCE_UV_STRIDE      0xF9F0
+#define E_STREAM_ADDR           0xF9F8
+#define E_STREAM_SIZE           0xF9FC
+#define E_ROI_BUFFER            0xFA00
+#define E_PARAM_CHANGE          0xFA04          /* bit 2: the bit rate */
+#define E_GOP_CONFIG            0xFA0C
+#define E_FRAME_INSERTION       0xFA1C          /* 1: an I picture */
+#define E_FRAME_RATE            0xFA20          /* units a second << 16 | units a picture */
+#define E_BIT_RATE              0xFA24
+#define E_ROI_CTRL              0xFA2C
+#define E_PICTURE_TAG           0xFA30
+#define E_MAX_BIT_COUNT         0xFA38
+#define E_MIN_BIT_COUNT         0xFA3C
+#define E_STREAM_OFFSET         0xFA58
+#define E_WEIGHT                0xFA60          /* (the last of the second run) */
+#define E_BYTES                 0xFA80
+#define E_SLICE_TYPE            0xFA84
+#define E_ASPECT_RATIO          0xFB4C
+#define E_H264_OPTIONS          0xFB54
+#define E_NUM_T_LAYER           0xFBAC
+#define E_LAYER_QP6             0xFBC8          /* (the last of the third run) */
+
 #define H2R_SYS_INIT            1
 #define H2R_OPEN_INSTANCE       2
 #define H2R_SEQ_HEADER          3
@@ -198,6 +250,7 @@ static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
 #define R2H_ERR                 32
 #define CODEC_H264              0
 #define CODEC_HEVC              17
+#define CODEC_H264_ENCODER      20
 
 #define WINDOW_OFFSET           (98ull << 20)
 #define WINDOW_BYTES            (30u << 20)
@@ -205,6 +258,9 @@ static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
 #define DEV_CTX                 0x8000u
 #define INST_CTX                (2u << 20)
 #define CPB_SIZE                (6u << 20)
+#define ENC_CTX                 0x19000u        /* h264_enc_ctx */
+#define ENC_STREAM              (2u << 20)
+#define ENC_REFERENCES          16u
 #define MAX_SLOTS               32u
 #define SLOT_IOVA               0x10000000u
 #define SLOT_BYTES              (16u << 20)     /* (4096 x 2304 fits) */
@@ -1020,6 +1076,202 @@ slots_let_go(void)
 	}
 }
 
+/* ---- the H.264 encoder ------------------------------------------------------------------------------------------------ */
+
+static struct {
+	bool open;
+	uint32_t number, width, height, stride, bitrate, tag, mark, pictures;
+	uint64_t bytes, us;
+	uint8_t *y, *uv, *stream;
+} E;
+
+static void
+encoder_close(void)
+{
+	if (!E.open) {
+		return;
+	}
+	if (!dead) {
+		W(INSTANCE_ID, E.number);
+		(void)expect(H2R_CLOSE_INSTANCE, R2H_CLOSE_INSTANCE, "CLOSE_INSTANCE");
+	}
+	if (E.pictures != 0) {
+		hakios_say("s10_mfc: the encoder closes: %u pictures, %llu bytes, %llu us each in the block\n", E.pictures, E.bytes, E.us / E.pictures);
+	}
+	window_used = E.mark;
+	E.open = false;
+}
+
+static void
+encoder_parameters(const struct hakios_mfc_encode_open *o)
+{
+	static const uint16_t runs[][2] = { { E_CROPPED_WIDTH, E_SAO_WEIGHT1 }, { E_ROI_BUFFER, E_WEIGHT }, { E_ASPECT_RATIO, E_LAYER_QP6 } };
+
+	for (unsigned i = 0; i < 3; i++) {
+		for (uint32_t at = runs[i][0]; at <= runs[i][1]; at += 4) {
+			W(at, 0);
+		}
+	}
+	W(PIXEL_FORMAT, 0);                                     /* NV12 */
+	W(E_CROPPED_WIDTH, o->width);
+	W(E_CROPPED_HEIGHT, o->height);
+	W(E_PICTURE_PROFILE, (o->level != 0 ? o->level : mfc_h264_level(o->width, o->height, o->fps)) << 8 | o->profile);
+	W(E_VIDEO_SIGNAL, o->signal);
+	W(E_MV_HOR_RANGE, 0x100);
+	W(E_MV_VER_RANGE, 0x100);
+	W(E_ROI_CTRL, 0x3FD00);
+	W(E_MAX_BIT_COUNT, 0x2710);
+	W(E_MIN_BIT_COUNT, 0x3E8);
+	W(E_NUM_T_LAYER, 0x78);
+	/* a variable rate, by picture and by macroblock, from these quantizers and within those */
+	W(E_FIXED_QP, 28u << 16 | 28u << 8 | 26);
+	W(E_RC_CONFIG, 1u << 14 | 3u << 8 | 26);
+	W(E_RC_MODE, 0x12);
+	W(E_RC_QP_BOUND, 44u << 8 | 12);
+	W(E_RC_QP_BOUND_PB, 44u << 24 | 12u << 16 | 46u << 8 | 12);
+	W(E_GOP_CONFIG, 1u << 19 | o->gop);
+	W(E_FRAME_RATE, o->fps << 16 | 1);
+	W(E_BIT_RATE, o->bitrate);
+	/* CABAC but in baseline, which is said to be constrained; high's 8x8 transforms */
+	W(E_H264_OPTIONS, o->profile == 0 ? 1u << 26 : o->profile == 2 ? 1u | 3u << 12 : 1u);
+}
+
+static void
+encoder_buffers(void)
+{
+	W(E_SOURCE_Y_STRIDE, E.stride);
+	W(E_SOURCE_UV_STRIDE, E.stride);
+	W(E_STREAM_ADDR, PA(E.stream));
+	W(E_STREAM_SIZE, ENC_STREAM);
+	W(E_STREAM_OFFSET, 0);
+	W(INSTANCE_ID, E.number);
+}
+
+/* the parameter sets are at E.stream, o->header_bytes of them */
+static int
+encoder_open(struct hakios_mfc_encode_open *o)
+{
+	uint32_t mark = window_used, rows = MFC_ROUND(o->height, 16), references, scratch;
+	struct mfc_reference size;
+	uint8_t *context, *own;
+	int error;
+
+	if (o->width < 144 || o->height < 144 || ((o->width | o->height) & 1) != 0 || o->width > 1920 || o->height > 1920 ||
+	    ((o->width + 15) / 16) * ((o->height + 15) / 16) > 8160 || o->fps == 0 || o->fps > 240 || o->bitrate < 10000 ||
+	    o->bitrate > 100000000 || o->gop == 0 || o->gop > 0xFFFF || o->profile > 2 || o->level > 51) {
+		return EINVAL;
+	}
+	bzero(&E, sizeof(E));
+	E.mark = mark;
+	E.width = o->width;
+	E.height = o->height;
+	E.stride = MFC_ROUND(o->width, 64);
+	E.bitrate = o->bitrate;
+	context = window_take(ENC_CTX);
+	E.stream = window_take(ENC_STREAM);
+	E.y = window_take(E.stride * rows + 256);
+	E.uv = window_take(E.stride * rows / 2 + 256);
+	if (context == NULL || E.stream == NULL || E.y == NULL || E.uv == NULL) {
+		window_used = mark;
+		return ENOMEM;
+	}
+	bzero(window + mark, window_used - mark);
+	FLUSH(window + mark, window_used - mark);
+	W(CODEC_TYPE, CODEC_H264_ENCODER);
+	W(CONTEXT_MEM_ADDR, PA(context));
+	W(CONTEXT_MEM_SIZE, ENC_CTX);
+	if ((error = expect(H2R_OPEN_INSTANCE, R2H_OPEN_INSTANCE, "the encoder's OPEN_INSTANCE")) != 0) {
+		window_used = mark;
+		return error;
+	}
+	E.number = R(RET_INSTANCE_ID);
+	E.open = true;
+	encoder_parameters(o);
+	encoder_buffers();
+	if ((error = expect(H2R_SEQ_HEADER, R2H_SEQ_DONE, "the encoder's SEQ_HEADER")) != 0) {
+		goto out;
+	}
+	o->header_bytes = R(E_BYTES);
+	references = R(E_NUM_DPB);
+	scratch = R(E_MIN_SCRATCH);
+	size = mfc_reference_bytes(o->width, o->height);
+	hakios_say("s10_mfc: the encoder: %ux%u at %u, %u bits a second, profile %u: a header of %u bytes, %u references of %u + %u + %u, scratch %u\n",
+	    o->width, o->height, o->fps, o->bitrate, o->profile, o->header_bytes, references, size.luma, size.chroma, size.motion, scratch);
+	if (o->header_bytes == 0 || o->header_bytes > HAKIOS_MFC_HEADER || references == 0 || references > ENC_REFERENCES ||
+	    scratch == 0 || scratch > WINDOW_BYTES) {
+		error = ENOTSUP;
+		goto out;
+	}
+	FLUSH(E.stream, HAKIOS_MFC_HEADER);
+	scratch = MFC_ROUND(scratch, 256);
+	own = window_take(scratch + references * (size.luma + size.chroma + size.motion));
+	if (own == NULL) {
+		hakios_say("s10_mfc: no room for the encoder's references: %u of %u bytes used\n", window_used, WINDOW_BYTES);
+		error = ENOMEM;
+		goto out;
+	}
+	FLUSH(own, scratch + references * (size.luma + size.chroma + size.motion));
+	W(E_SCRATCH_ADDR, PA(own));
+	W(E_SCRATCH_SIZE, scratch);
+	own += scratch;
+	for (uint32_t i = 0; i < references; i++) {
+		W(E_LUMA_DPB + 4 * i, PA(own) + i * size.luma);
+		W(E_CHROMA_DPB + 4 * i, PA(own) + references * size.luma + i * size.chroma);
+		W(E_ME_BUFFER + 4 * i, PA(own) + references * (size.luma + size.chroma) + i * size.motion);
+	}
+	own += references * (size.luma + size.chroma + size.motion);
+	W(E_TMV0, PA(own));                                     /* (none of H.264's: where they would start, as Samsung's driver says) */
+	W(E_TMV1, PA(own));
+	W(INSTANCE_ID, E.number);
+	if ((error = expect(H2R_INIT_BUFFERS, R2H_INIT_BUFFERS, "the encoder's INIT_BUFFERS")) == 0) {
+		rate_for((uint64_t)((o->width + 15) / 16) * ((o->height + 15) / 16) * o->fps);
+		return 0;
+	}
+out:
+	encoder_close();
+	return error;
+}
+
+/* the picture at E.y and E.uv; its unit is at E.stream, *bytes of it */
+static int
+encoder_picture(bool idr, uint32_t bitrate, uint32_t *bytes, uint32_t *type)
+{
+	uint64_t began = now_us();
+	uint32_t answer;
+
+	CLEAN(E.y, E.stride * MFC_ROUND(E.height, 16));
+	CLEAN(E.uv, E.stride * MFC_ROUND(E.height, 16) / 2);
+	W(E_SOURCE_Y, PA(E.y));
+	W(E_SOURCE_UV, PA(E.uv));
+	encoder_buffers();
+	W(E_PICTURE_TAG, ++E.tag);
+	W(E_FRAME_INSERTION, idr);
+	if (bitrate >= 10000 && bitrate <= 100000000 && bitrate != E.bitrate) {
+		E.bitrate = bitrate;
+		W(E_BIT_RATE, bitrate);
+		W(E_PARAM_CHANGE, 1u << 2);
+	} else {
+		W(E_PARAM_CHANGE, 0);
+	}
+	answer = command(H2R_NAL_START);
+	if (answer != R2H_FRAME_DONE) {
+		hakios_say("s10_mfc: a picture to encode: answer %u, error %#x\n", answer, last_error);
+		dead = dead || answer != R2H_ERR;
+		return EIO;
+	}
+	*bytes = R(E_BYTES);
+	*type = R(E_SLICE_TYPE);
+	if (*bytes > ENC_STREAM) {
+		hakios_say("s10_mfc: a unit of %u bytes, more than its room\n", *bytes);
+		return EIO;
+	}
+	FLUSH(E.stream, *bytes);
+	E.us += now_us() - began;
+	E.bytes += *bytes;
+	E.pictures++;
+	return 0;
+}
+
 /* ---- the test: a stream and its pictures' CRCs, from files ------------------------------------------------------------ */
 
 static uint32_t
@@ -1126,6 +1378,103 @@ out:
 	return error == 0 && shown != 0 && right == shown && shown == (crc_bytes + 1) / 9;
 }
 
+#define DRAWN                   30u
+
+/* the mean square of what differs between a decoded picture and the one drawn, in hundredths */
+static uint32_t
+picture_distance(const struct slot *s, uint32_t n)
+{
+	uint64_t sum = 0;
+
+	for (uint32_t y = 0; y < I.crop_h; y++) {
+		const uint8_t *luma = s->y + (y + I.crop_y) * I.stride + I.crop_x, *chroma = s->uv + (y / 2 + I.crop_y / 2) * I.stride + (I.crop_x & ~1u);
+
+		for (uint32_t x = 0; x < I.crop_w; x++) {
+			int d = luma[x] - mfc_test_luma(n, I.crop_w, I.crop_h, x, y), c = (y & 1) == 0 ? chroma[x] - mfc_test_chroma(x, y / 2) : 0;
+
+			sum += (uint64_t)(d * d + c * c);
+		}
+	}
+	return (uint32_t)(sum * 100 / (I.crop_w * I.crop_h * 3 / 2));
+}
+
+/* pictures drawn here, encoded, decoded again and compared */
+static bool
+test_encode(uint32_t width, uint32_t height)
+{
+	const uint32_t room = 8u << 20;
+	struct hakios_mfc_encode_open o = { .width = width, .height = height, .fps = 30, .bitrate = width * height * 4, .gop = 15, .profile = 2 };
+	uint32_t end[DRAWN], bytes = 0, used, type = 0, consumed = 0, shown = 0, keys = 0, worst = 0, distance, n = 0;
+	uint8_t *stream = kalloc_data(room, Z_WAITOK);
+	struct result r = { .shown = -1 };
+	uint64_t us = 0;
+	int error = ENOMEM;
+
+	if (stream == NULL || (error = encoder_open(&o)) != 0) {
+		goto out;
+	}
+	memcpy(stream, E.stream, o.header_bytes);
+	bytes = o.header_bytes;
+	for (n = 0; n < DRAWN; n++) {
+		for (uint32_t y = 0; y < height; y++) {
+			for (uint32_t x = 0; x < width; x++) {
+				E.y[y * E.stride + x] = mfc_test_luma(n, width, height, x, y);
+				if ((y & 1) == 0) {
+					E.uv[y / 2 * E.stride + x] = mfc_test_chroma(x, y / 2);
+				}
+			}
+		}
+		if ((error = encoder_picture(false, 0, &used, &type)) != 0) {
+			goto out;
+		}
+		if (used == 0 || used > room - bytes || (type != 1 && type != 2)) {
+			hakios_say("s10_mfc: picture %u: %u bytes of type %u\n", n, used, type);
+			error = EIO;
+			goto out;
+		}
+		keys += type == 1;
+		memcpy(stream + bytes, E.stream, used);
+		bytes += used;
+		end[n] = bytes;
+	}
+	us = E.us / DRAWN;
+	encoder_close();
+
+	if ((error = instance_open(CODEC_H264, SCATTERED)) != 0) {
+		goto out;
+	}
+	memcpy(I.cpb, stream, end[0]);
+	if ((error = instance_header(end[0], true, &consumed)) != 0 || (error = instance_buffers()) != 0) {
+		goto out;
+	}
+	if (I.crop_w != width || I.crop_h != height) {
+		error = ERANGE;
+		goto out;
+	}
+	for (n = 0; error == 0 && shown < DRAWN && n < DRAWN; n++) {
+		uint32_t from = n == 0 ? consumed : end[n - 1];
+
+		memcpy(I.cpb, stream + from, end[n] - from);
+		error = instance_decode(0, end[n] - from, n, false, 0, &r);
+		if (error == 0 && r.shown >= 0) {
+			distance = picture_distance(&I.slot[r.shown], shown++);
+			worst = MAX(worst, distance);
+		}
+	}
+	hakios_say("s10_mfc: %ux%u: %u pictures encoded, %u of them whole, %u bytes, %llu us each; %u decoded, the furthest %u.%02u from what was "
+	    "drawn: %s\n", width, height, DRAWN, keys, bytes, us, shown, worst / 100, worst % 100, shown == DRAWN && keys == 2 && worst <= MFC_TEST_FAR ? "RIGHT" : "WRONG");
+out:
+	if (error != 0) {
+		hakios_say("s10_mfc: the encoder's test stops at picture %u: error %d\n", n, error);
+	}
+	encoder_close();
+	instance_close();
+	if (stream != NULL) {
+		kfree_data(stream, room);
+	}
+	return error == 0 && shown == DRAWN && keys == 2 && worst <= MFC_TEST_FAR;
+}
+
 static int asked, outcome;
 static thread_call_t idle_call;
 
@@ -1164,6 +1513,8 @@ ask_thread(__unused void *parameter, __unused wait_result_t result)
 		good = look() && (asked != 5 || (power_off() && look())) && (asked == 1 || firmware_start());
 		if (good && (asked % 10 == 3 || asked % 10 == 4)) {
 			good = test_decode(asked % 10 == 4, asked > 10 ? SCATTERED : IN_WINDOW);
+		} else if (good && asked % 10 == 6) {
+			good = asked > 10 ? test_encode(1920, 1080) : test_encode(640, 360);
 		}
 		idle_begins();
 	}
@@ -1187,7 +1538,7 @@ sysctl_mfc SYSCTL_HANDLER_ARGS
 	if (level == 0) {
 		return ENXIO;
 	}
-	if (value != 1 && (level < 2 || (value != 2 && value != 3 && value != 4 && value != 5 && value != 13 && value != 14))) {
+	if (value != 1 && (level < 2 || (value != 2 && value != 3 && value != 4 && value != 5 && value != 6 && value != 13 && value != 14 && value != 16))) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&mfc_lock);
@@ -1209,7 +1560,7 @@ sysctl_mfc SYSCTL_HANDLER_ARGS
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, mfc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, sysctl_mfc, "I",
-    "the video decoder: 1 a look, 2 its firmware, 3 and 4 a test, 5 off and on (board/s10_mfc.c)");
+    "the video decoder: 1 a look, 2 its firmware, 3 and 4 a test, 5 off and on, 6 the encoder (board/s10_mfc.c)");
 
 /* ---- /dev/hakios-mfc ----------------------------------------------------------------------------------------------------- */
 
@@ -1237,6 +1588,7 @@ mfc_close(__unused dev_t dev, __unused int flags, __unused int type, __unused st
 {
 	lck_mtx_lock(&mfc_lock);
 	instance_close();
+	encoder_close();
 	in_use = false;
 	idle_begins();
 	lck_mtx_unlock(&mfc_lock);
@@ -1271,6 +1623,7 @@ request_open(struct hakios_mfc_open *o)
 	int error;
 
 	instance_close();
+	encoder_close();
 	if (o->codec > HAKIOS_MFC_HEVC || (o->codec == HAKIOS_MFC_HEVC && level < 3)) {
 		return ENOTSUP;
 	}
@@ -1334,6 +1687,57 @@ request_decode(struct hakios_mfc_decode *d)
 }
 
 static int
+request_encode_open(struct hakios_mfc_encode_open *o)
+{
+	int error;
+
+	instance_close();
+	encoder_close();
+	o->header_bytes = 0;
+	if ((error = encoder_open(o)) == 0 && (error = copyout(E.stream, (user_addr_t)o->header, o->header_bytes)) != 0) {
+		encoder_close();
+	}
+	return error;
+}
+
+/* shortcut: each picture is copied into the window, 3 MB at 1080p; the client's surface through the SysMMU when us_copy shows */
+static int
+plane_in(uint64_t from, uint32_t stride, uint8_t *to, uint32_t rows)
+{
+	int error = stride < E.width ? EINVAL : 0;
+
+	for (uint32_t i = 0; i < rows && error == 0; i++) {
+		error = copyin((user_addr_t)(from + (uint64_t)i * stride), to + i * E.stride, E.width);
+	}
+	return error;
+}
+
+static int
+request_encode(struct hakios_mfc_encode *f)
+{
+	uint64_t began = now_us(), copied;
+	int error;
+
+	f->bytes = f->type = 0;
+	if (!E.open) {
+		return ENXIO;
+	}
+	if ((error = plane_in(f->y, f->y_stride, E.y, E.height)) != 0 || (error = plane_in(f->uv, f->uv_stride, E.uv, E.height / 2)) != 0) {
+		return error;
+	}
+	copied = now_us();
+	if ((error = encoder_picture(f->force_idr != 0, f->bitrate, &f->bytes, &f->type)) != 0) {
+		return error;
+	}
+	f->us_copy = (uint32_t)(copied - began);
+	f->us_block = (uint32_t)(now_us() - copied);
+	if (f->bytes > f->room) {
+		return EFBIG;
+	}
+	return f->bytes != 0 ? copyout(E.stream, (user_addr_t)f->out, f->bytes) : 0;
+}
+
+static int
 mfc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
 {
 	int error;
@@ -1345,6 +1749,10 @@ mfc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unu
 		error = request_open((struct hakios_mfc_open *)(void *)data);
 	} else if (cmd == HAKIOS_MFC_DECODE) {
 		error = request_decode((struct hakios_mfc_decode *)(void *)data);
+	} else if (cmd == HAKIOS_MFC_ENCODE_OPEN) {
+		error = request_encode_open((struct hakios_mfc_encode_open *)(void *)data);
+	} else if (cmd == HAKIOS_MFC_ENCODE) {
+		error = request_encode((struct hakios_mfc_encode *)(void *)data);
 	} else {
 		error = ENOTTY;
 	}

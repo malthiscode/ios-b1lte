@@ -45,6 +45,26 @@ main(void)
 	assert(mfc_rate_khz(0) == 134000 && mfc_rate_khz(120 * 68 * 30) == 134000 && mfc_rate_khz(120 * 68 * 60) == 267000);
 	assert(mfc_rate_khz(1099667) == 400000 && mfc_rate_khz(240 * 135 * 60) == 666000);
 
+	/* what Samsung's macros give for 1080p, worked out by hand */
+	assert(mfc_reference_bytes(1920, 1080).luma == 1920 * 1088 + 64 && mfc_reference_bytes(1920, 1080).chroma == 1920 * 544 + 64);
+	assert(mfc_reference_bytes(1920, 1080).motion == MFC_ROUND(123 * 71 * 8 + 128 * 32 + 6656 * 127 / 8, 256));
+	assert(mfc_h264_level(1280, 720, 30) == 31 && mfc_h264_level(1280, 720, 60) == 32 && mfc_h264_level(1920, 1080, 30) == 40);
+	assert(mfc_h264_level(1920, 1080, 60) == 42 && mfc_h264_level(1920, 1080, 240) == 51);
+	/* the picture before must not pass for this one */
+	for (uint32_t w = 640, h = 360, n; w <= 1920; w += 1280, h += 720) {
+		for (n = 1; n < 30; n++) {
+			uint64_t sum = 0;
+
+			for (uint32_t i = 0; i < w * h; i++) {
+				int d = mfc_test_luma(n, w, h, i % w, i / w) - mfc_test_luma(n - 1, w, h, i % w, i / w);
+
+				sum += (uint64_t)(d * d);
+			}
+			assert(sum * 100 / (w * h * 3 / 2) > 2 * MFC_TEST_FAR);
+		}
+	}
+	assert(mfc_test_luma(0, 640, 360, 0, 90) == 220 && mfc_test_luma(1, 640, 360, 7, 90) != 220 && mfc_test_luma(1, 640, 360, 8, 90) == 220);
+
 	assert(mfc_pte_section(0xC7200000ull) == 0x0C720002);
 	assert(mfc_pte_page(0x9FFFFF000ull) == 0x9FFFFF02);                     /* above 4 GB */
 	assert(mfc_pte_table(0xC7300400ull) == 0x0C730041);

@@ -49,6 +49,50 @@ mfc_picture_layout(bool hevc, uint32_t width, uint32_t height, uint32_t least0, 
 	return p;
 }
 
+/* the H.264 encoder's memory of each reference picture (ENC_LUMA_DPB_SIZE, ENC_CHROMA_DPB_SIZE, ENC_V100_H264_ME_SIZE) */
+struct mfc_reference {
+	uint32_t luma, chroma, motion;
+};
+
+static inline struct mfc_reference
+mfc_reference_bytes(uint32_t width, uint32_t height)
+{
+	uint32_t w = (width + 15) / 16, h = (height + 15) / 16, area = MFC_ROUND(width, 64) * MFC_ROUND(height, 32);
+
+	return (struct mfc_reference){ .luma = MFC_ROUND(area + 64, 64), .chroma = MFC_ROUND(area / 2 + 64, 64),
+		.motion = MFC_ROUND((w + 3) * (h + 3) * 8 + (w * h + 63) / 64 * 32 + (h * 64 + 2304) * (w + 7) / 8, 256) };
+}
+
+/* the least H.264 level for a size and a rate (table A-1: MaxMBPS, MaxFS), of those a phone's camera has */
+static inline uint32_t
+mfc_h264_level(uint32_t width, uint32_t height, uint32_t fps)
+{
+	uint32_t mbs = ((width + 15) / 16) * ((height + 15) / 16);
+	uint64_t load = (uint64_t)mbs * fps;
+
+	return mbs <= 3600 && load <= 108000 ? 31 : mbs <= 5120 && load <= 216000 ? 32 : mbs <= 8192 && load <= 245760 ? 40 :
+	    mbs <= 8704 && load <= 522240 ? 42 : 51;
+}
+
+/* how far (a mean square, in hundredths; 35 dB) a decoded picture may be from the one drawn: less than one picture's step */
+#define MFC_TEST_FAR            2000
+
+/* the test's picture `n`: ramps that move and a bright square that crosses them, so that a stale or shifted picture shows */
+static inline uint8_t
+mfc_test_luma(uint32_t n, uint32_t width, uint32_t height, uint32_t x, uint32_t y)
+{
+	uint32_t left = n * 8 % (width - 64), v = (x + 12 * n + y / 2) & 255;
+
+	return x - left < 64 && y - height / 4 < 64 ? 220 : (uint8_t)(64 + (v < 128 ? v : 255 - v));
+}
+
+/* its Cb (even bytes of a row) and Cr */
+static inline uint8_t
+mfc_test_chroma(uint32_t x, uint32_t y)
+{
+	return (uint8_t)(x & 1 ? 150 - (y >> 4 & 31) : 100 + (x >> 5 & 31));
+}
+
 /* the block's rate for a load, as mfc_qos_table of the phone's device tree has it (without its larger burst settings) */
 static inline uint32_t
 mfc_rate_khz(uint64_t macroblocks_a_second)

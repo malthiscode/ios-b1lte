@@ -1,4 +1,4 @@
-# Open questions: the Galaxy S10's video decoder
+# Open questions: the Galaxy S10's video decoder and encoder
 
 For `drivers/board/s10_mfc.c`, `drivers/iokit/S10MfcSurface.cpp` and `components/video/inject_video.c`. Seen on the
 phone (boot-hw40): the firmware starts (version 0x1300, dated 21-07-20), and 30 pictures of H.264 at 640x368 are decoded
@@ -23,5 +23,11 @@ bit for bit, in one piece of memory and through the SysMMU. **No program has had
   session, which goes to software, is assumed.
 - **A refused unit** drops its picture; those after it are shown as the firmware conceals them, until the next sync picture.
 - **videocodecd's sandbox** may forbid opening `/dev/hakios-mfc`. cameracaptured opens its device; this one was not tried.
-- **Not done:** more than 8 bits, VP9, interlaced streams (software), encoding, two sessions at once (the second is software's),
+- **The encoder** has never run on the phone. Its registers, context (0x19000) and reference sizes are those of Samsung's 9820 sources. The
+  S9+'s driver also writes the size to 0xF770 and 0xF774: Samsung's 9820 header has no name for them, so they are not written here.
+  Taken from the S9+ and not found in Samsung's: the rate control's mode (0xF7A4 = 0x12), its quantizers' bounds, 0xFBAC = 0x78.
+- **One user at a time** of the whole block: while a video is held open by a player, the camera's encoder is told EBUSY, and the reverse.
+  That VideoToolbox then takes a software H.264 encoder is assumed.
+- **4K** is not encoded (the memory window holds 1080p's references).
+- **Not done:** more than 8 bits, VP9, interlaced streams (software), two sessions at once (the second is software's),
   the interrupt (the driver looks every 250 microseconds).

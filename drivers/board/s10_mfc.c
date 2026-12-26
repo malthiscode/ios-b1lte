@@ -19,6 +19,7 @@
  *                        with /private/var/mfc/test.264.crc (eight hex digits a line, in the order shown)
  *   kern.hakios.mfc=4    the same of test.265
  *   +10 (13, 14)         into scattered memory through the SysMMU, instead of one piece below 4 GB
+ *   kern.hakios.mfc=5    the power domain switched off and on again, and the firmware started: to be tried before s10_mfc=12
  *   read                 0 nothing asked yet, 1 the last one went well, 2 it runs, -1 it failed: the log says why
  *
  * The firmware, mfc_fw.bin, is Samsung's, from the phone's own VENDOR partition; never in the repository. It is read when
@@ -29,15 +30,22 @@
  * block through its two SysMMUs: 16 MB of addresses a slot from 0x10000000 on, the window at its own address.
  *
  * Anything unexpected leaves the block alone until the next boot (`dead`): the device then says EIO, and VideoToolbox has
- * its software decoder. The power domain is used as the bootloader leaves it, on; it is not switched.
+ * its software decoder. The power domain is used as the bootloader leaves it, on.
+ *
+ * With 10 more in s10_mfc, two things of Samsung's: the block's rate follows the picture's size, among the rates its device
+ * tree has for each load (through the APM's firmware, which sets the voltage: mali.c's hakios_s10_rate(), with s10_dvfs), and
+ * its clocks and power domain go off after IDLE_SECONDS without a client, in the order of its CAL (flexpmu_cal_local's
+ * mfc_save and mfc_off, pmucal_local.c); the firmware is started anew for the next.
  *
  * Boot-arg:
- *   s10_mfc=N    0 (default) none of this; 1 only kern.hakios.mfc=1; 2 all, and /dev/hakios-mfc for H.264; 3 for HEVC too
+ *   s10_mfc=N    0 (default) none of this; 1 only kern.hakios.mfc=1; 2 all, and /dev/hakios-mfc for H.264; 3 for HEVC too;
+ *                12 and 13 the same with the rate and the power domain switched
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/crc.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
@@ -76,6 +84,15 @@
 #define MFC_QCH                 0x3030
 #define QCH_STATE               0x4000          /* a Q-channel's state, from its control */
 #define QCH_REQUEST             (1u << 1)
+#define MFC_BUSP_DIV            0x1804
+#define MFC_CMU_OPTION          0x0800
+#define SYSREG_MFC_PA           0x18810000ull
+#define SYSREG_DRCG             0x0104
+#define SYSREG_MEMCLK           0x0108
+#define DOMAIN_SMC              0x82000410u     /* EL3's save (0) and restore (1) of the domain's firewall: Samsung's PREPARE_PD_ONOFF */
+#define DOMAIN_FIREWALL         0x18820204u     /* pd-mfc's need_smc */
+#define RATE_VCLK               14              /* devfreq_mfc's cal_id, 0x0b04000e */
+#define IDLE_SECONDS            10
 #define MFC_VERSION_S10         0x1300
 
 static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
@@ -103,6 +120,7 @@ static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
 #define MFC_RESET               0x1070
 #define HOST2RISC_CMD           0x1100
 #define RISC2HOST_CMD           0x1104
+#define MFC_BUS_STATUS          0x7018          /* 0: nothing of the block's is on the bus */
 #define MFC_OFF                 0x7120
 #define SHARED_FIRST            0xF000          /* 1024 words, cleared before a start */
 #define FW_VERSION              0xF000
@@ -195,6 +213,7 @@ static const uint64_t mmu_pa[2] = { 0x18890000ull, 0x188B0000ull };
 
 #define FIRMWARE_TRIED          "/private/var/mfc/mfc_fw.bin"
 
+extern int hakios_s10_rate(uint32_t vclk, uint32_t khz);         /* mali.c */
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
 /* drivers/iokit/S10MfcSurface.cpp: an NV12 surface held, its planes in the kernel; and let go, its pixels new or not */
@@ -209,11 +228,11 @@ extern void hakios_mfc_surface_drop(void *surface);
 static LCK_GRP_DECLARE(mfc_group, "s10-mfc");
 static LCK_MTX_DECLARE(mfc_lock, &mfc_group);           /* the block, the instance, everything below */
 
-static volatile uint8_t *regs, *pmu, *cmu_top, *cmu_mfc, *mmu[2];
+static volatile uint8_t *regs, *pmu, *cmu_top, *cmu_mfc, *sysreg, *mmu[2];
 static uint8_t *window;
 static uint32_t window_pa, window_used, level;
 static uint32_t *section_table, *page_table;            /* the SysMMU's; page_table: the slots', 512 tables of 256 entries */
-static bool looked, running, translating, dead, in_use;
+static bool looked, running, translating, dead, in_use, saver;
 static uint32_t last_error;
 
 #define R(offset)               s10_rd(regs, (offset))
@@ -224,46 +243,123 @@ static uint32_t last_error;
 
 /* ---- the block: a look, and its clocks held on ------------------------------------------------------------------ */
 
+static struct {
+	bool kept;
+	uint32_t gate, user, qch[(MFC_QCH_LAST - MFC_QCH_FIRST) / 4 + 1], divider, option, drcg, memclk;
+} found;                                                /* as the bootloader left it; the domain forgets all but the gate */
+
+static uint64_t
+domain_smc(uint64_t restore)
+{
+	register uint64_t x0 __asm__("x0") = DOMAIN_SMC, x1 __asm__("x1") = restore, x2 __asm__("x2") = DOMAIN_FIREWALL;
+	register uint64_t x3 __asm__("x3") = 0;
+
+	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+	    "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return x0;
+}
+
+static bool
+domain_switch(uint32_t on)
+{
+	s10_wr(pmu, PMU_MFC_CONFIG, (s10_rd(pmu, PMU_MFC_CONFIG) & ~1u) | on);
+	for (uint64_t until = now_us() + 10000; (s10_rd(pmu, PMU_MFC_STATUS) & 1) != on; spin_us(10)) {
+		if (now_us() > until) {
+			hakios_say("s10_mfc: the domain does not go %s: config %#x status %#x\n", on ? "on" : "off", s10_rd(pmu, PMU_MFC_CONFIG),
+			    s10_rd(pmu, PMU_MFC_STATUS));
+			return false;
+		}
+	}
+	return true;
+}
+
+/* the domain on again after power_off(). Until EL3 has restored its firewall, an access to the block is a fault: a panic */
+static bool
+domain_back(void)
+{
+	uint64_t said;
+
+	if (!domain_switch(1)) {
+		return false;
+	}
+	if ((said = domain_smc(1)) != 0) {
+		hakios_say("s10_mfc: EL3 does not restore the domain's firewall (%#llx): nothing of it is touched\n", said);
+		return false;
+	}
+	return true;
+}
+
 static bool
 look(void)
 {
-	uint32_t gate, version;
+	uint32_t version;
+	bool again = found.kept;
 
 	if (looked) {
 		return true;
 	}
-	pmu = (volatile uint8_t *)ml_io_map(PMU_PA, 0x3000);
-	cmu_top = (volatile uint8_t *)ml_io_map(CMU_TOP_PA, 0x4000);
-	cmu_mfc = (volatile uint8_t *)ml_io_map(CMU_MFC_PA, 0x8000);
-	regs = (volatile uint8_t *)ml_io_map(MFC_PA, 0x10000);
-	mmu[0] = (volatile uint8_t *)ml_io_map(mmu_pa[0], 0x9000);
-	mmu[1] = (volatile uint8_t *)ml_io_map(mmu_pa[1], 0x9000);
-	if (pmu == NULL || cmu_top == NULL || cmu_mfc == NULL || regs == NULL || mmu[0] == NULL || mmu[1] == NULL) {
+	if (pmu == NULL) {
+		cmu_top = (volatile uint8_t *)ml_io_map(CMU_TOP_PA, 0x4000);
+		cmu_mfc = (volatile uint8_t *)ml_io_map(CMU_MFC_PA, 0x8000);
+		sysreg = (volatile uint8_t *)ml_io_map(SYSREG_MFC_PA, 0x1000);
+		regs = (volatile uint8_t *)ml_io_map(MFC_PA, 0x10000);
+		mmu[0] = (volatile uint8_t *)ml_io_map(mmu_pa[0], 0x9000);
+		mmu[1] = (volatile uint8_t *)ml_io_map(mmu_pa[1], 0x9000);
+		pmu = (volatile uint8_t *)ml_io_map(PMU_PA, 0x3000);
+	}
+	if (pmu == NULL || cmu_top == NULL || cmu_mfc == NULL || sysreg == NULL || regs == NULL || mmu[0] == NULL || mmu[1] == NULL) {
 		hakios_say("s10_mfc: the registers cannot be mapped\n");
 		return false;
 	}
 	/* the PMU and CMU_TOP always answer; the rest only with the domain on and its clock running */
 	hakios_say("s10_mfc: domain: config %#x status %#x (bit 0: on)\n", s10_rd(pmu, PMU_MFC_CONFIG), s10_rd(pmu, PMU_MFC_STATUS));
-	if ((s10_rd(pmu, PMU_MFC_STATUS) & 1) == 0) {
-		hakios_say("s10_mfc: the domain is off: nothing more is read\n");
+	if ((s10_rd(pmu, PMU_MFC_STATUS) & 1) == 0 && !again) {
+		hakios_say("s10_mfc: the domain is off, and not by us: nothing more is read\n");
 		return false;
 	}
-	gate = s10_rd(cmu_top, TOP_GATE);
-	hakios_say("s10_mfc: CMU_TOP: mux %#x divider %#x gate %#x; now CMU_MFC\n", s10_rd(cmu_top, TOP_MUX), s10_rd(cmu_top, TOP_DIV), gate);
-	s10_wr(cmu_top, TOP_GATE, gate | GATE_MANUAL | GATE_ON);
+	if (!again) {
+		found.gate = s10_rd(cmu_top, TOP_GATE);
+	}
+	hakios_say("s10_mfc: CMU_TOP: mux %#x divider %#x gate %#x; now CMU_MFC\n", s10_rd(cmu_top, TOP_MUX), s10_rd(cmu_top, TOP_DIV),
+	    s10_rd(cmu_top, TOP_GATE));
+	s10_wr(cmu_top, TOP_GATE, found.gate | GATE_MANUAL | GATE_ON);
+	if (again) {
+		if (!domain_back()) {
+			dead = true;
+			return false;
+		}
+		s10_wr(cmu_mfc, MFC_BUSP_DIV, found.divider);   /* (before the fast clock) */
+	} else {
+		found.user = s10_rd(cmu_mfc, MFC_USER);
+		found.divider = s10_rd(cmu_mfc, MFC_BUSP_DIV);
+		found.option = s10_rd(cmu_mfc, MFC_CMU_OPTION);
+		for (uint32_t q = MFC_QCH_FIRST; q <= MFC_QCH_LAST; q += 4) {
+			found.qch[(q - MFC_QCH_FIRST) / 4] = s10_rd(cmu_mfc, q);
+		}
+	}
 	hakios_say("s10_mfc: CMU_MFC: user mux %#x, the MFC's Q-channel %#x state %#x\n", s10_rd(cmu_mfc, MFC_USER),
 	    s10_rd(cmu_mfc, MFC_QCH), s10_rd(cmu_mfc, MFC_QCH + QCH_STATE));
-	s10_wr(cmu_mfc, MFC_USER, s10_rd(cmu_mfc, MFC_USER) | 1u << 4);
+	s10_wr(cmu_mfc, MFC_USER, found.user | 1u << 4);
 	for (uint64_t until = now_us() + 1000; s10_rd(cmu_mfc, MFC_USER) & 1u << 7; spin_us(10)) {
 		if (now_us() > until) {
 			hakios_say("s10_mfc: the user mux stays busy (%#x): nothing more is read\n", s10_rd(cmu_mfc, MFC_USER));
+			dead = true;
 			return false;
 		}
 	}
 	for (uint32_t q = MFC_QCH_FIRST; q <= MFC_QCH_LAST; q += 4) {
-		s10_wr(cmu_mfc, q, s10_rd(cmu_mfc, q) | QCH_REQUEST);
+		s10_wr(cmu_mfc, q, found.qch[(q - MFC_QCH_FIRST) / 4] | QCH_REQUEST);
 	}
 	spin_us(100);
+	if (again) {
+		s10_wr(cmu_mfc, MFC_CMU_OPTION, found.option);
+		s10_wr(sysreg, SYSREG_DRCG, found.drcg);
+		s10_wr(sysreg, SYSREG_MEMCLK, found.memclk);
+	} else {
+		found.drcg = s10_rd(sysreg, SYSREG_DRCG);
+		found.memclk = s10_rd(sysreg, SYSREG_MEMCLK);
+		found.kept = true;
+	}
 	hakios_say("s10_mfc: clocks asked for: user mux %#x, Q-channel %#x state %#x; now the version register\n", s10_rd(cmu_mfc, MFC_USER),
 	    s10_rd(cmu_mfc, MFC_QCH), s10_rd(cmu_mfc, MFC_QCH + QCH_STATE));
 	version = R(MFC_VERSION);
@@ -273,6 +369,69 @@ look(void)
 		    s10_rd(mmu[i], MMU_VERSION), s10_rd(mmu[i], MMU_FAULT));
 	}
 	looked = true;
+	return true;
+}
+
+/* the block's rate for so many macroblocks a second; the bootloader's 133 MHz stays when it cannot be asked for */
+static void
+rate_for(uint64_t macroblocks)
+{
+	static uint32_t now_khz = 134000;
+	uint32_t khz = mfc_rate_khz(macroblocks);
+	int error;
+
+	if (!saver || khz == now_khz) {
+		return;
+	}
+	error = hakios_s10_rate(RATE_VCLK, khz);
+	if (error == 0) {
+		now_khz = khz;
+		sleep_us(1000);                                 /* (the APM's firmware does not say when it is done) */
+	}
+	hakios_say("s10_mfc: %u kHz asked for %llu macroblocks a second (error %d): CMU_TOP mux %#x divider %#x\n", khz, macroblocks, error,
+	    s10_rd(cmu_top, TOP_MUX), s10_rd(cmu_top, TOP_DIV));
+}
+
+/* the clocks and the domain off; no instance is open. What the block knew is gone: look() and firmware_start() begin again */
+static bool
+power_off(void)
+{
+	uint64_t until = now_us() + 10000, said;
+
+	if (!looked) {
+		return true;
+	}
+	if (running) {
+		while (R(MFC_BUS_STATUS) != 0) {
+			if (now_us() > until) {
+				hakios_say("s10_mfc: the block stays on the bus (%#x): not switched off\n", R(MFC_BUS_STATUS));
+				return false;
+			}
+			spin_us(10);
+		}
+		W(RISC_ON, 0);
+		W(MFC_OFF, 1);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		s10_wr(mmu[i], MMU_CTRL, 0);
+	}
+	running = translating = looked = false;
+	if ((said = domain_smc(0)) != 0) {
+		hakios_say("s10_mfc: EL3 does not save the domain's firewall (%#llx): it stays on, and is not switched again\n", said);
+		saver = false;
+		found.kept = false;                             /* (still on: the next look takes it as it is) */
+		return false;
+	}
+	for (uint32_t q = MFC_QCH_FIRST; q <= MFC_QCH_LAST; q += 4) {
+		s10_wr(cmu_mfc, q, found.qch[(q - MFC_QCH_FIRST) / 4]);
+	}
+	if (!domain_switch(0)) {
+		(void)domain_back();
+		dead = true;
+		return false;
+	}
+	s10_wr(cmu_top, TOP_GATE, found.gate);
+	hakios_say("s10_mfc: the clocks and the domain are off: status %#x\n", s10_rd(pmu, PMU_MFC_STATUS));
 	return true;
 }
 
@@ -651,6 +810,8 @@ instance_header(uint32_t bytes, bool at_once, uint32_t *consumed)
 	hakios_say("s10_mfc: %s %ux%u, shown %ux%u at %u,%u: %u pictures of %u + %u (it wants %u), %u x %u of vectors, scratch %u\n",
 	    I.codec == CODEC_H264 ? "H.264" : "HEVC", I.width, I.height, I.crop_w, I.crop_h, I.crop_x, I.crop_y, I.slots, I.plane0, I.plane1,
 	    wanted, I.mv_count, I.mv_bytes, I.scratch);
+	/* shortcut: taken for 60 a second, whatever the stream has (nobody says); at 30 a rate too many, when battery shows it */
+	rate_for((uint64_t)((I.width + 15) / 16) * ((I.height + 15) / 16) * 60);
 	return wanted > MAX_SLOTS || I.scratch > WINDOW_BYTES || I.plane0 > SLOT_BYTES || I.plane0 + I.plane1 > SLOT_BYTES ? ENOTSUP : 0;
 }
 
@@ -966,6 +1127,30 @@ out:
 }
 
 static int asked, outcome;
+static thread_call_t idle_call;
+
+/* nobody has the block any more */
+static void
+idle_begins(void)
+{
+	uint64_t deadline;
+
+	if (saver && looked && !dead) {
+		rate_for(0);
+		clock_interval_to_deadline(IDLE_SECONDS, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(idle_call, deadline);
+	}
+}
+
+static void
+idle_ends(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	lck_mtx_lock(&mfc_lock);
+	if (saver && !in_use && !dead) {
+		(void)power_off();
+	}
+	lck_mtx_unlock(&mfc_lock);
+}
 
 static void
 ask_thread(__unused void *parameter, __unused wait_result_t result)
@@ -976,7 +1161,11 @@ ask_thread(__unused void *parameter, __unused wait_result_t result)
 	if (dead || in_use) {
 		hakios_say("s10_mfc: %s\n", dead ? "the block is left alone until the next boot" : "a program has it");
 	} else {
-		good = look() && (asked == 1 || firmware_start()) && (asked < 3 || test_decode(asked % 10 == 4, asked > 10 ? SCATTERED : IN_WINDOW));
+		good = look() && (asked != 5 || (power_off() && look())) && (asked == 1 || firmware_start());
+		if (good && (asked % 10 == 3 || asked % 10 == 4)) {
+			good = test_decode(asked % 10 == 4, asked > 10 ? SCATTERED : IN_WINDOW);
+		}
+		idle_begins();
 	}
 	outcome = good ? 1 : -1;
 	lck_mtx_unlock(&mfc_lock);
@@ -998,7 +1187,7 @@ sysctl_mfc SYSCTL_HANDLER_ARGS
 	if (level == 0) {
 		return ENXIO;
 	}
-	if (value != 1 && (level < 2 || (value != 2 && value != 3 && value != 4 && value != 13 && value != 14))) {
+	if (value != 1 && (level < 2 || (value != 2 && value != 3 && value != 4 && value != 5 && value != 13 && value != 14))) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&mfc_lock);
@@ -1020,7 +1209,7 @@ sysctl_mfc SYSCTL_HANDLER_ARGS
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, mfc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, sysctl_mfc, "I",
-    "the video decoder: 1 a look, 2 its firmware, 3 and 4 a test (board/s10_mfc.c)");
+    "the video decoder: 1 a look, 2 its firmware, 3 and 4 a test, 5 off and on (board/s10_mfc.c)");
 
 /* ---- /dev/hakios-mfc ----------------------------------------------------------------------------------------------------- */
 
@@ -1049,6 +1238,7 @@ mfc_close(__unused dev_t dev, __unused int flags, __unused int type, __unused st
 	lck_mtx_lock(&mfc_lock);
 	instance_close();
 	in_use = false;
+	idle_begins();
 	lck_mtx_unlock(&mfc_lock);
 	return 0;
 }
@@ -1178,12 +1368,15 @@ hakios_s10_mfc_init(void)
 	if (!PE_parse_boot_argn("s10_mfc", &on, sizeof(on)) || on == 0 || b == NULL || b->name == NULL || strcmp(b->name, "beyond1lte") != 0) {
 		return;
 	}
-	level = on;
+	level = on % 10;
+	saver = on >= 10;
+	idle_call = thread_call_allocate(idle_ends, NULL);
+	saver = saver && idle_call != NULL;
 	if (level >= 2) {
 		major = cdevsw_add(-1, &mfc_cdevsw);
 		if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mfc") == NULL) {
 			hakios_say("s10_mfc: /dev/hakios-mfc cannot be made\n");
 		}
 	}
-	hakios_say("s10_mfc: s10_mfc=%u: nothing is touched before kern.hakios.mfc is set%s\n", level, level >= 2 ? " or /dev/hakios-mfc opened" : "");
+	hakios_say("s10_mfc: s10_mfc=%u: nothing is touched before kern.hakios.mfc is set%s\n", on, level >= 2 ? " or /dev/hakios-mfc opened" : "");
 }

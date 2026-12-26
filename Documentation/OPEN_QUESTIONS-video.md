@@ -8,9 +8,14 @@ bit for bit, in one piece of memory and through the SysMMU. **No program has had
   on boot-hw40. The driver now takes the first such answer for the end: not run on the phone yet.
 - **The version register** reads 0x1284b807 before the firmware runs, 0x1300 after: it is the firmware that writes it.
 - **HEVC and 1080p** have not been decoded on the phone.
-- **The clock.** Nothing sets the block's rate; it runs at what the bootloader left. The log of a test has the time in the block and
-  its longest picture. 1080p at 60 a second needs under 16 ms each. (At 640x368 the longest took 2.4 ms, up to 0.25 ms of it the driver's polling.) Samsung's table asks 134 MHz for 1080p at 30.
-- **Its clocks stay on** once the block was used, until the next boot. What that costs the battery is not measured.
+- **The clock.** With `s10_mfc=12` the rate is asked of the APM's firmware, vclk 14, among those of `mfc_qos_table` in the phone's
+  device tree: 134 MHz below 255325 macroblocks a second, 267 below 1099667 (1080p at 60), 400 below 1706525, then 666. Not run on the
+  phone. The same table raises the bus and the memory (INT, MIF) with it: not done here, and not known what they run at. With
+  `s10_mfc=2` nothing sets it: what the bootloader left, 133 MHz by CMU_TOP's mux and divider.
+- **Off when idle.** With `s10_mfc=12` the clocks and the power domain go off 10 s after the last client, as Samsung's CAL does it. Not run
+  on the phone: that EL3, behind the hypervisor, answers the firewall's save and restore for this domain (SMC 0x82000410 with
+  0x18820204) is the doubt; a refusal is seen and nothing is then touched. With `s10_mfc=2` they stay on after the first use. What that costs
+  the battery is not measured.
 - **Spare bytes of a plane.** 256, as Samsung's driver has them; the S9+ was seen to need 64.
 - **HEVC and still pictures.** With `s10_mfc=3` VideoToolbox may also give the block the tiles of HEIC photos, each a small
   stream of its own. Not known whether the block takes them, or whether it is slower than software. Hence `2`, H.264 only.

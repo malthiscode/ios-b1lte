@@ -42,6 +42,9 @@ main(void)
 	}
 	assert(mfc_picture_layout(false, 176, 144, 1u << 20, 0).plane0 == (1u << 20) + 256);    /* the firmware wants more */
 
+	assert(mfc_rate_khz(0) == 134000 && mfc_rate_khz(120 * 68 * 30) == 134000 && mfc_rate_khz(120 * 68 * 60) == 267000);
+	assert(mfc_rate_khz(1099667) == 400000 && mfc_rate_khz(240 * 135 * 60) == 666000);
+
 	assert(mfc_pte_section(0xC7200000ull) == 0x0C720002);
 	assert(mfc_pte_page(0x9FFFFF000ull) == 0x9FFFFF02);                     /* above 4 GB */
 	assert(mfc_pte_table(0xC7300400ull) == 0x0C730041);

@@ -49,6 +49,13 @@ mfc_picture_layout(bool hevc, uint32_t width, uint32_t height, uint32_t least0, 
 	return p;
 }
 
+/* the block's rate for a load, as mfc_qos_table of the phone's device tree has it (without its larger burst settings) */
+static inline uint32_t
+mfc_rate_khz(uint64_t macroblocks_a_second)
+{
+	return macroblocks_a_second < 255325 ? 134000 : macroblocks_a_second < 1099667 ? 267000 : macroblocks_a_second < 1706525 ? 400000 : 666000;
+}
+
 /* SysMMU v7: 36-bit addresses, 4 bits to the right; the low bits say what the entry is */
 static inline uint32_t mfc_pte_section(uint64_t pa) { return (uint32_t)(pa >> 4) | 2; }        /* 1 MB, first level */
 static inline uint32_t mfc_pte_table(uint64_t pa) { return (uint32_t)(pa >> 4) | 1; }          /* a second-level table */

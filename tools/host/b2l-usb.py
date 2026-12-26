@@ -192,13 +192,22 @@ def pull(p, remote, local):
 def push_bytes(p, data, remote, mode=0o644):
     if not data:
         sys.exit(f'push {remote}: an empty file is not sent (put needs SIZE > 0)')
-    p.send(f'put {remote} {len(data)} {mode:o}')
-    if p.wait(r'usb: put (ready|failed)', 10)[1] == 'failed':
-        sys.exit(f'push {remote}: put failed')
-    p.write(data)
-    m = p.wait(r'usb: put (done|failed) .* (\d+) of (\d+) crc ([0-9a-f]{8}) error (-?\d+)', 60 + len(data) / 200000)
-    if m[1] != 'done' or int(m[4], 16) != zlib.crc32(data):
-        sys.exit(f'push {remote}: {m[0]} (local crc {zlib.crc32(data):08x})')
+    for left in (2, 1, 0):   # a big file can lose a few KB on the way: sent again, whole
+        p.send(f'put {remote} {len(data)} {mode:o}')
+        if p.wait(r'usb: put (ready|failed)', 10)[1] == 'failed':
+            sys.exit(f'push {remote}: put failed')
+        start = shown = time.time()
+        for at in range(0, len(data), 1 << 18):
+            p.write(data[at:at + (1 << 18)])
+            if time.time() - shown > 5:
+                shown = time.time()
+                print(f'  {at * 100 // len(data)} %, {at / 1e6 / (shown - start):.1f} MB/s', file=sys.stderr)
+        m = p.wait(r'usb: put (done|failed) .* (\d+) of (\d+) crc ([0-9a-f]{8}) error (-?\d+)', 60 + len(data) / 200000)
+        if m[1] == 'done' and int(m[4], 16) == zlib.crc32(data):
+            return
+        if int(m[5]) != 0 or not left:
+            sys.exit(f'push {remote}: {m[0]} (local crc {zlib.crc32(data):08x})')
+        print(f'{int(m[3]) - int(m[2])} bytes lost on the way: sent again', file=sys.stderr)
 
 
 def remote_exists(p, path):

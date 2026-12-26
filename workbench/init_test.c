@@ -25,6 +25,7 @@
 #define chmod t_chmod
 #define mkdir t_mkdir
 #define symlink t_symlink
+#define rmdir t_rmdir
 #define getdirentries t_getdirentries
 #define fork t_fork
 #define execve t_execve
@@ -46,6 +47,7 @@
 #undef chmod
 #undef mkdir
 #undef symlink
+#undef rmdir
 #undef getdirentries
 #undef fork
 #undef execve
@@ -72,6 +74,7 @@ int     fchown(int fd, unsigned uid, unsigned gid);
 int     chmod(const char *path, unsigned mode);
 int     mkdir(const char *path, unsigned mode);
 int     symlink(const char *target, const char *path);
+int     rmdir(const char *path);
 int     fork(void);
 int     waitpid(int pid, int *status, int options);
 unsigned alarm(unsigned seconds);
@@ -283,6 +286,12 @@ int
 t_mkdir(const char *path, int mode)
 {
 	return answer(mkdir(host_path(path), (unsigned)mode));
+}
+
+int
+t_rmdir(const char *path)
+{
+	return answer(rmdir(host_path(path)));
 }
 
 int
@@ -660,6 +669,41 @@ scenario_zero_record(void)
 		CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, "%s ends on a record of length 0: %s", walks[i],
 		    WEXITSTATUS(status) == WALK_NEVER_ENDED ? "it went on until alarm() stopped it" : "it did not run");
 	}
+}
+
+/* The widgets' state: kept only when asked, and only after a boot that kept it had its home screen seen (the mark gone). */
+static void
+scenario_widgets(void)
+{
+	static const struct { const char *line; int home_seen, kept, marked; const char *what; } boots[] = {
+		{ "debug=0x8", 0, 0, 0, "not asked for" },
+		{ "keep_widgets=0", 0, 0, 0, "refused" },
+		{ "keep_widgets=1", 0, 1, 1, "the first boot that keeps it" },
+		{ "keep_widgets=1", 1, 1, 1, "after a home screen that was seen" },
+		{ "keep_widgets=1", 0, 0, 0, "after a boot that did not get there" },
+		{ "keep_widgets=1", 0, 1, 1, "the state made anew by that boot" },
+		{ "debug=0x8", 0, 0, 0, "no longer asked for, the mark still there" },
+	};
+	struct host_statx x;
+
+	mkdir(in_root("/private"), 0755);
+	mkdir(in_root("/private/var"), 0755);
+	mkdir(in_root("/private/var/mobile"), 0755);
+	mkdir(in_root("/private/var/mobile/Library"), 0755);
+	for (unsigned i = 0; i < sizeof(boots) / sizeof(boots[0]); i++) {
+		mkdir(in_root(WIDGETS), 0755);          /* (chronod has made it, if it was gone) */
+		if (boots[i].home_seen) {
+			unlink(in_root(WIDGETS_TRIED));
+		}
+		boot_line = boots[i].line;
+		drop_stale_var();
+		CHECK((host_statx(in_root(WIDGETS), 0, &x) == 0) == boots[i].kept, "%s: the state", boots[i].what);
+		CHECK((host_statx(in_root(WIDGETS_TRIED), 0, &x) == 0) == boots[i].marked, "%s: the mark", boots[i].what);
+	}
+	boot_line = "keep_widgets=1";
+	drop_stale_var();
+	CHECK(host_statx(in_root(WIDGETS_TRIED), 0, &x) != 0, "no state to keep, no mark");
+	boot_line = "";
 }
 
 /* Numbers from a boot argument or a job line with more digits than they can be. */
@@ -1141,6 +1185,7 @@ main(void)
 	scenario_rtc_applied();
 	scenario_exec();
 	scenario_zero_record();
+	scenario_widgets();
 
 	{
 		char command[700];

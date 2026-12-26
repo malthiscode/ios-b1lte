@@ -1931,6 +1931,62 @@ quarter_blurs(void)
 	say("hakios: sb-blur4: whole-screen blurs at a quarter\n");
 }
 
+/*
+ * keep_widgets=1: init kept the widgets' state for this boot and left a mark (init/init.c, widgets_kept()), taken away
+ * here once the home screen is on the panel. The fault it is there for was a SpringBoard alive at the boot logo with no
+ * frame drawn, so its being alive says nothing: the home screen's controller has appeared, the lock screen is off, and
+ * the panel has taken frames since the last look that found it not so.
+ */
+#define WIDGETS_TRIED   "/private/var/mobile/Library/hakios-widgets-tried"
+static void (*original_home_did_appear)(id self, SEL selector, BOOL animated);
+static bool home_appeared;
+
+static void
+home_did_appear(id self, SEL selector, BOOL animated)
+{
+	original_home_did_appear(self, selector, animated);
+	home_appeared = true;
+}
+
+static void
+home_screen_seen(int frames_before)
+{
+	int frames = sysctl_int("kern.redwood.b2l_fb_swaps");
+	Class cls = objc_getClass("SBLockScreenManager");
+	id manager = cls != NULL ? ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("sharedInstance")) : NULL;
+
+	if (!home_appeared || manager == NULL || ((BOOL (*)(id, SEL))objc_msgSend)(manager, sel_registerName("isUILocked"))) {
+		frames_before = frames;
+	} else if (frames >= 0 && frames - frames_before >= 10) {
+		say("hakios: the home screen is shown: the widgets' state is good to keep%s\n",
+		    unlink(WIDGETS_TRIED) == 0 ? "" : " (but its mark stays)");
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		home_screen_seen(frames_before);
+	});
+}
+
+static void
+widgets_kept(void)
+{
+	Class home = objc_getClass("SBHomeScreenViewController"), lock = objc_getClass("SBLockScreenManager");
+	Method m = home != NULL ? class_getInstanceMethod(home, sel_registerName("viewDidAppear:")) : NULL;
+
+	if (!boot_arg_is_set("keep_widgets=1") || access(WIDGETS_TRIED, F_OK) != 0) {
+		return;
+	}
+	if (m == NULL || lock == NULL || class_getClassMethod(lock, sel_registerName("sharedInstance")) == NULL ||
+	    class_getInstanceMethod(lock, sel_registerName("isUILocked")) == NULL) {
+		say("hakios: the home screen cannot be told: the widgets' state goes at the next boot\n");
+		return;
+	}
+	original_home_did_appear = (void (*)(id, SEL, BOOL))method_setImplementation(m, (IMP)home_did_appear);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		home_screen_seen(sysctl_int("kern.redwood.b2l_fb_swaps"));
+	});
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1972,6 +2028,7 @@ hakios_springboard_init(void)
 	display_link_rates();
 	focus_updates_off();
 	home_screen_pages();
+	widgets_kept();
 	quarter_blurs();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output

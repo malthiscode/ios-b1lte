@@ -1067,6 +1067,10 @@ static int host_rtc_offset_known;
 #define DRIVER_KEPT     "/private/var/db/hakios-driver-id"
 #define SHADER_CACHE    "/private/var/local/m2v-cache"
 #define DRIVER_REFUSED  "/private/var/local/mtl2-native-refused"        /* the programs the driver refused */
+/* chronod's state, and the mark that a boot which kept it leaves until its home screen is seen (libhakios-sb takes it away:
+ * in mobile's own directory, that SpringBoard may) */
+#define WIDGETS         "/private/var/mobile/Library/chronod"
+#define WIDGETS_TRIED   "/private/var/mobile/Library/hakios-widgets-tried"
 static int var_is_apfs;
 
 static uint64_t
@@ -1253,6 +1257,36 @@ remove_tree(const char *path, int depth)
 }
 
 /*
+ * keep_widgets=1: the widgets' state (chronod's) stays for this boot, so that they are not black until each is drawn
+ * again. Once it had SpringBoard stand at the boot logo (var_store.c), why is not known: a boot that keeps it is marked
+ * first, on the flash, and the next one after a boot whose home screen was not seen -- or that lost its power before --
+ * begins without it. Off by default.
+ */
+static int
+widgets_kept(void)
+{
+	const char *wanted = boot_arg("keep_widgets");
+	struct stat st;
+	int fd, marked;
+
+	if (wanted == NULL || strcmp(wanted, "1") != 0 || lstat(WIDGETS, &st) != 0) {
+		return 0;
+	}
+	if (lstat(WIDGETS_TRIED, &st) == 0) {
+		printf("  the widgets' state goes: the last boot that kept it did not get to the home screen\n");
+		return 0;
+	}
+	if ((fd = open(WIDGETS_TRIED, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644)) < 0) {
+		printf("  the widgets' state goes: %s: %s\n", WIDGETS_TRIED, strerror(errno));
+		return 0;
+	}
+	marked = fsync(fd) == 0;
+	close(fd);
+	printf("  the widgets' state %s\n", marked ? "kept (keep_widgets=1)" : "goes: its mark did not reach the flash");
+	return marked;
+}
+
+/*
  * What the volume on the flash must not bring into this boot, as var_store leaves it out of the store (its SKIP, which
  * says why): the widgets' state, with which SpringBoard stood at the boot logo, and the trash launchd's boot task fills
  * at every boot. The programs the driver refused: a mark stays after a power cut in a program's first seconds, and sends
@@ -1262,7 +1296,7 @@ remove_tree(const char *path, int depth)
 static void
 drop_stale_var(void)
 {
-	static const char *const stale[] = { "/private/var/mobile/Library/chronod", "/private/var/dirs_cleaner",
+	static const char *const stale[] = { WIDGETS, "/private/var/dirs_cleaner",
 		                             "/private/var/mobile/dirs_cleaner", DRIVER_REFUSED };
 	static const char *const drivers[] = { "/lib/HakiosMetal.bundle/libmali_metal.dylib",
 		                               "/lib/HakiosMetal.bundle/StarbiteMetal",
@@ -1272,9 +1306,11 @@ drop_stale_var(void)
 	ssize_t n = 0;
 	int fd;
 
-	for (unsigned i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+	for (unsigned i = widgets_kept() ? 1 : 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
 		if (!remove_tree(stale[i], 0)) {
 			printf("  %s: not removed: %s\n", stale[i], strerror(errno));
+		} else if (i == 0) {
+			(void)unlink(WIDGETS_TRIED);    /* (what it is about is gone) */
 		}
 	}
 	for (unsigned i = 0; i < sizeof(drivers) / sizeof(drivers[0]) && n == 0; i++) {

@@ -273,6 +273,17 @@ else
 	echo "== (no clang: camera_device_test is left out)"
 fi
 
+# a capture session's microphone that does not start (components/camera/src/inject_capture.c): the file is Objective-C
+# runtime calls, so a Mac's
+if [ "$(uname)" = Darwin ]; then
+	echo "== camera_audio_test (macOS)"
+	if clang -Wall -Wno-deprecated-declarations "$HERE/camera_audio_test.m" -framework Foundation -framework CoreMedia -o "$WORK/camera_audio_test"; then
+		"$WORK/camera_audio_test" || failed=1
+	else
+		failed=1
+	fi
+fi
+
 # backboardd's touch screen and buttons on Darwin 26 (userland/userland/src/inject26.c): the part of the file between its
 # "---- backboardd" and "---- big thread stacks" lines, cut out unchanged (the rest is Objective-C runtime calls and
 # blocks), with what it needs of Darwin's frameworks and of the device in the test, on the host under the sanitizers;

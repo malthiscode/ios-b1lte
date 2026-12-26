@@ -350,12 +350,11 @@ no_stabilization(__unused id self, __unused SEL selector)
 }
 
 /*
- * The microphone, which the capture stack has none of here: a session's audio source node's start comes
- * back with 'nope' (the HAL's "no such thing"), and the graph took that for the whole session's error.
- * That one error is swallowed: the node gives no sound and the rest -- the preview, the photograph -- runs.
+ * The microphone. A session's audio source is started after the preview's first picture, and the graph takes an error of
+ * that start for the whole session's: Camera.app then makes the session anew, for ever -- five pictures, two seconds of
+ * nothing (16.5, with 'nope', the HAL's "no such thing"; the Galaxy S10's hw46 looks the same). No error of the
+ * microphone's is worth the picture: whatever it is, it is said and swallowed, and that session has no sound.
  */
-#define ERROR_NO_SUCH_THING     1852797029      /* 'nope' */
-
 typedef BOOL (*start_fn)(id, SEL, id *);
 static start_fn original_audio_start;
 
@@ -373,18 +372,47 @@ audio_source_start(id self, SEL selector, id *error)
 		*((bool *)(void *)self + ivar_getOffset(fill)) = true;
 	}
 	BOOL started = original_audio_start(self, selector, error);
-	id made = error != NULL ? *error : NULL;
-	static bool said;
+	static long said;
 
-	if (started || made == NULL || ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) != ERROR_NO_SUCH_THING) {
-		return started;
+	if (started) {
+		return YES;
 	}
-	*error = NULL;
-	if (!said) {
-		said = true;
-		say("hakios: cameracaptured: no capture audio on this phone: the session's audio source gives nothing\n");
+	long code = error != NULL && *error != NULL ? ((long (*)(id, SEL))objc_msgSend)(*error, sel_registerName("code")) : -1;
+
+	if (error != NULL) {
+		*error = NULL;
+	}
+	if (code != said) {
+		said = code;
+		say("hakios: cameracaptured: the microphone does not start (error %ld, %#lx): this session has no sound\n", code,
+		    code & 0xffffffff);
 	}
 	return YES;
+}
+
+/* Why a session ends: iOS says it only to its own log, and Camera.app starts another at once */
+typedef void (*session_stop_fn)(id, SEL, int, int);
+static session_stop_fn original_session_stop;
+
+static void
+session_stop(id self, SEL selector, int interruption, int error)
+{
+	if (interruption != 0 || error != 0) {
+		say("hakios: cameracaptured: the session stops: interruption %d, error %d\n", interruption, error);
+	}
+	original_session_stop(self, selector, interruption, error);
+}
+
+typedef BOOL (*session_failed_fn)(id, SEL, int);
+static session_failed_fn original_session_failed;
+
+static BOOL
+session_failed(id self, SEL selector, int error)
+{
+	if (error != 0) {
+		say("hakios: cameracaptured: the session's graph fails: error %d\n", error);
+	}
+	return original_session_failed(self, selector, error);
 }
 
 /* A photograph's quality prioritization, "speed" at the most: one frame, no SIS bracket nothing here fuses */
@@ -568,6 +596,13 @@ camera_init(void)
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
 	if (replace("BWAudioSourceNode", "start:", "B@:^@", (IMP)audio_source_start, &was)) {
 		original_audio_start = (start_fn)was;
+	}
+	if (replace("FigCaptureSessionStateManager", "sessionWillStopWithInterruptionError:runtimeError:", "v@:ii",
+	    (IMP)session_stop, &was)) {
+		original_session_stop = (session_stop_fn)was;
+	}
+	if (replace("FigCaptureSessionStateManager", "sessionGraphFailedToStartWithError:", "B@:i", (IMP)session_failed, &was)) {
+		original_session_failed = (session_failed_fn)was;
 	}
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;

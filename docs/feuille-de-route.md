@@ -222,8 +222,12 @@ Notre Mu UEFI, le loader et le noyau HakiOS d'oosexgang, identité iPhone12,1, i
 - [ ] `cameracaptured` qui plantait en boucle (préchargement des shaders de capture) : corrigé dans
       `libhakios-capture.dylib`, pas encore démarré sur le téléphone.
 - [ ] Lampe torche (`torch=3 s10_torch=1`) : pilote porté de l'ancien noyau, pas encore essayé.
-- [ ] Caméra arrière S5K2L4 (`cam=5 s10_cam=2`, tables Samsung dans `fw/camera-s5k2l4.s10`) : pilote porté, pas encore
-      essayé ; photo agrandie depuis 2016 x 1512 ; mise au point (`s10_cam_focus=1`) jamais essayée.
+- [ ] Caméra arrière S5K2L4 (`cam=5 s10_cam=2`, tables Samsung dans `fw/camera-s5k2l4.s10`) : aperçu en direct dans
+      l'app le 26 décembre 2026 (`boot-hw41`), flou et lent. À faire : mise au point (`s10_cam_focus=1`, jamais essayée),
+      plus de réemballage RAW10 dans le noyau (21,5 ms par image), aperçu en NEON, plantage de l'app, photo.
+- [ ] Plus tard, quand la caméra sera fluide (propriétaire, 26 décembre 2026) : l'ISP du 9820 par la bibliothèque DDK
+      fermée de Samsung, pour la qualité photo ; 4 à 8 semaines estimées, sans garantie, jamais commitée. Étude :
+      `hakios-s10/Documentation/OPEN_QUESTIONS-isp.md`.
 - [ ] Boutons, rétroéclairage (`buttons=0 backlight=0` pour l'instant).
 - [ ] Rendu : iOS dessine en 828 x 1792 (iPhone 11, 2x), mis à l'échelle par le processeur (bilinéaire) sur 1440 x 3040.
 - [ ] USB du loader : les commandes fastboot restent sans réponse.

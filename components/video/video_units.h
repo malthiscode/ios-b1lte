@@ -51,6 +51,40 @@ video_annexb(bool hevc, int length_size, const uint8_t *in, size_t bytes, uint8_
 	return to;
 }
 
+/*
+ * The encoder's Annex B as length-prefixed NAL units at `out`, 4 bytes each; the size there, 0 when they do not fit. The
+ * parameter sets, a delimiter and filler are left out but for `sets`: they go into the format.
+ */
+static inline size_t
+video_lengths(const uint8_t *in, size_t bytes, uint8_t *out, size_t room, bool sets)
+{
+	size_t to = 0, at = 0, end, next;
+
+	while (at + 3 <= bytes && (in[at] != 0 || in[at + 1] != 0 || in[at + 2] != 1)) {
+		at++;
+	}
+	for (at += 3; at < bytes; at = next + 3) {
+		for (next = at; next + 3 <= bytes && (in[next] != 0 || in[next + 1] != 0 || in[next + 2] != 1); next++) {
+		}
+		next = next + 3 <= bytes ? next : bytes;
+		for (end = next; end > at && in[end - 1] == 0; end--) {         /* (a zero more before a start code) */
+		}
+		uint32_t type = in[at] & 0x1F;
+		size_t unit = end - at;
+
+		if (unit == 0 || (!sets && (type == 7 || type == 8 || type == 9 || type == 12))) {
+			continue;
+		}
+		if (unit + 4 > room - to) {
+			return 0;
+		}
+		memcpy(out + to, (const uint8_t[4]){ (uint8_t)(unit >> 24), (uint8_t)(unit >> 16), (uint8_t)(unit >> 8), (uint8_t)unit }, 4);
+		memcpy(out + to + 4, in + at, unit);
+		to += unit + 4;
+	}
+	return to;
+}
+
 /* why software is to decode the stream of these parameter sets, NULL when the block may */
 static inline const char *
 video_left_to_software(bool hevc, const uint8_t *sets, size_t bytes, uint32_t width, uint32_t height)

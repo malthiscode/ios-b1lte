@@ -132,6 +132,8 @@ run s10_mfc_calc_test "$HERE/s10_mfc_calc_test.c"
 if [ "$(uname)" = Darwin ]; then
 	run video_decoder_test -Wno-four-char-constants -fobjc-arc -framework Foundation -framework CoreMedia -framework CoreVideo \
 		-framework VideoToolbox -framework IOSurface "$HERE/video_decoder_test.m"
+	run video_encoder_test -Wno-four-char-constants -fobjc-arc -framework Foundation -framework CoreMedia -framework CoreVideo \
+		-framework VideoToolbox "$HERE/video_encoder_test.m"
 fi
 # ... its battery's and its clock's (drivers/board/s10_power_calc.h)
 run s10_power_calc_test "$HERE/s10_power_calc_test.c"

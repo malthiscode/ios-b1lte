@@ -12,7 +12,7 @@
  * A stream's frames go to the capture graph through the blocks it is given in its property
  * "VideoOutputHandlers" ({ output: { PixelBufferHandler: ^(CVPixelBufferRef, CMTime) } }), for the
  * outputs "VideoOutputConfigurations" describes (the graph's own buffer pools) and "VideoOutputsEnabled"
- * switches on. A frame: read from the kernel's /dev/hakios-camera (RAW10), made into a picture by
+ * switches on. A frame: read from the kernel's /dev/hakios-camera (RAW10 or 16 bits a pixel), made into a picture by
  * camera_isp.c (exposure, white balance kept to the sensor's reference lights, the colour matrix and
  * lens shading of the camera's own tuning, gamma, zoom), one pixel buffer for each output, with the
  * metadata the graph keeps its frame statistics and its zoom by. The kernel gives one sensor's frames
@@ -1750,9 +1750,8 @@ worker(void *context)
 				continue;
 			}
 			/*
-			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: anything
-			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
-			 * here, where RAW10 takes five bytes for four pixels)
+			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: neither
+			 * RAW10 nor 16 bits a pixel, too small, or lines too short for their pixels)
 			 */
 			if (head.header_bytes < sizeof(head) || head.header_bytes > 4096 || !isp_frame_readable(&head) ||
 			    (uint64_t)head.stride * head.height > (64u << 20)) {

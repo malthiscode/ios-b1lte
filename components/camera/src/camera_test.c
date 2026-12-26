@@ -160,12 +160,15 @@ cycle(int frames)
 	return failures == 0 ? 0 : 1;
 }
 
-/* the value of pixel x of line y of a RAW10 frame */
+/* the value of pixel x of line y of a frame: RAW10, or 16 bits a pixel (format 2) */
 static inline int
 raw10(const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t x, uint32_t y)
 {
-	const uint8_t *g = raw + (size_t)y * f->stride + (size_t)(x >> 2) * 5;
+	const uint8_t *line = raw + (size_t)y * f->stride, *g = line + (size_t)(x >> 2) * 5;
 
+	if (f->format == 2) {
+		return line[2 * x] | (line[2 * x + 1] & 3) << 8;
+	}
 	return g[x & 3] << 2 | (g[4] >> ((x & 3) * 2) & 3);
 }
 

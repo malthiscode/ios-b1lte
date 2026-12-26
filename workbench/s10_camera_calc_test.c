@@ -37,16 +37,6 @@ main(void)
 	lines = ~0u, frame = ~0u;
 	cam_exposure_limits(&lines, &gain, &frame);
 	assert(frame == 0xffff && lines == frame - CAM_MARGIN);
-
-	_Alignas(8) uint16_t pixels[8] = { 0x3ff, 0, 0x155, 0x2aa, 1, 2, 3, 0x100 };
-	uint8_t packed[10];
-
-	cam_pack(packed, pixels, 8);
-	for (unsigned i = 0; i < 8; i++) {
-		const uint8_t *p = packed + i / 4 * 5;
-
-		assert((unsigned)(p[i % 4] << 2 | (p[4] >> (2 * (i % 4)) & 3)) == pixels[i]);
-	}
 	puts("s10_camera_calc_test: passed");
 	return 0;
 }

@@ -73,19 +73,4 @@ cam_exposure_limits(uint32_t *lines, uint32_t *gain, uint32_t *frame)
 	*frame = *frame < CAM_FRAME_LINES ? CAM_FRAME_LINES : *frame > 0xffff ? 0xffff : *frame;
 }
 
-/* 10 bits in 16 -> MIPI RAW10: four pixels' high bytes, then their low pairs; `width' a multiple of four */
-static inline void
-cam_pack(uint8_t *to, const uint16_t *from, uint32_t width)
-{
-	for (uint32_t x = 0; x < width; x += 4, from += 4, to += 5) {
-		uint64_t four = *(const uint64_t *)(const void *)from;     /* (a line begins on 8 bytes: one load for the four) */
-
-		to[0] = (uint8_t)(four >> 2);
-		to[1] = (uint8_t)(four >> 18);
-		to[2] = (uint8_t)(four >> 34);
-		to[3] = (uint8_t)(four >> 50);
-		to[4] = (uint8_t)((four & 3) | (four >> 14 & 0xc) | (four >> 28 & 0x30) | (four >> 42 & 0xc0));
-	}
-}
-
 #endif /* HAKIOS_S10_CAMERA_CALC_H */

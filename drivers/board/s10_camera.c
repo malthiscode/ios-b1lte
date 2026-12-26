@@ -400,7 +400,6 @@ lens_stop(void)
 #define HEIGHT          1512u
 #define LINE_BYTES      (WIDTH * 2)     /* the DMA's: a pixel in 16 bits, the low ten */
 #define FRAME_BYTES     (LINE_BYTES * HEIGHT)
-#define STRIDE          (WIDTH * 5 / 4) /* the reader's: MIPI RAW10 */
 #define SLOTS           4u
 #define RING_BYTES      (FRAME_BYTES * SLOTS)
 #define RING_OFFSET     (36ull << 20)
@@ -842,7 +841,6 @@ s10_camera_close(__unused dev_t dev, __unused int flags, __unused int type, __un
 static int
 s10_camera_read_locked(struct uio *uio)
 {
-	static uint8_t line[STRIDE];
 	struct hakios_camera_frame f;
 	const uint8_t *from;
 	int slot, error;
@@ -875,8 +873,8 @@ s10_camera_read_locked(struct uio *uio)
 	f.header_bytes = sizeof(f);
 	f.width = WIDTH;
 	f.height = HEIGHT;
-	f.stride = STRIDE;
-	f.format = 1;
+	f.stride = LINE_BYTES;
+	f.format = 2;
 	f.bayer = 1;
 	f.black = 64;                                           /* (assumed: no source of Samsung's gives it) */
 	f.sequence = ++sequence;
@@ -902,16 +900,17 @@ s10_camera_read_locked(struct uio *uio)
 	}
 	from = ring + (uint32_t)slot * FRAME_BYTES;
 	hakios_cache_flush((uintptr_t)from, (uintptr_t)from + FRAME_BYTES);
+	uint64_t flushed = mach_absolute_time();
+	/* (as the DMA wrote it: packed into RAW10 here, a frame took some 21 ms of one core before its reader had it) */
 	// shortcut: no check that the DMA came round to this slot during the copy (three frames, 100 ms), add one if a picture tears.
-	for (uint32_t y = 0; y < HEIGHT && uio_resid(uio) > 0 && error == 0; y++) {
-		cam_pack(line, (const uint16_t *)(const void *)(from + y * LINE_BYTES), WIDTH);
-		error = uiomove((caddr_t)line, (int)MIN((user_ssize_t)STRIDE, uio_resid(uio)), uio);
-	}
+	error = uiomove(__DECONST(caddr_t, from), (int)MIN((user_ssize_t)FRAME_BYTES, uio_resid(uio)), uio);
 	if (f.sequence == 1 || f.sequence % 300 == 0) {
-		uint64_t ns;
+		uint64_t ns, flush_ns;
 
 		absolutetime_to_nanoseconds(mach_absolute_time() - f.time, &ns);
-		hakios_say("s10_camera: frame %llu given in %llu us, exposure %u lines, gain %u/32\n", f.sequence, ns / 1000, lines_now, gain_now);
+		absolutetime_to_nanoseconds(flushed - f.time, &flush_ns);
+		hakios_say("s10_camera: frame %llu given in %llu us (%llu to flush it), exposure %u lines, gain %u/32\n", f.sequence, ns / 1000,
+		    flush_ns / 1000, lines_now, gain_now);
 	}
 	return error;
 }

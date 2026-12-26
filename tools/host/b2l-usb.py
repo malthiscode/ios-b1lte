@@ -192,22 +192,23 @@ def pull(p, remote, local):
 def push_bytes(p, data, remote, mode=0o644):
     if not data:
         sys.exit(f'push {remote}: an empty file is not sent (put needs SIZE > 0)')
-    for left in (2, 1, 0):   # a big file can lose a few KB on the way: sent again, whole
+    done = r'usb: put (done|failed) .* (\d+) of (\d+) crc ([0-9a-f]{8}) error (-?\d+)'
+    for left in range(5, -1, -1):   # about one packet in 30,000 is lost on the way: sent again, whole
         p.send(f'put {remote} {len(data)} {mode:o}')
         if p.wait(r'usb: put (ready|failed)', 10)[1] == 'failed':
             sys.exit(f'push {remote}: put failed')
-        start = shown = time.time()
-        for at in range(0, len(data), 1 << 18):
-            p.write(data[at:at + (1 << 18)])
-            if time.time() - shown > 5:
-                shown = time.time()
-                print(f'  {at * 100 // len(data)} %, {at / 1e6 / (shown - start):.1f} MB/s', file=sys.stderr)
-        m = p.wait(r'usb: put (done|failed) .* (\d+) of (\d+) crc ([0-9a-f]{8}) error (-?\d+)', 60 + len(data) / 200000)
+        p.write(data)
+        end, m = time.time() + 60 + len(data) / 200000, None
+        while not m and time.time() < end:
+            m = next(filter(None, (re.search(done, l) for l in p.lines(2))), None)
+            if not m:
+                p.write(b'\n' * 4096)   # in place of lost bytes: the phone ends the file now, not after 10 s of silence
+        if not m:
+            sys.exit(f'push {remote}: no answer')
         if m[1] == 'done' and int(m[4], 16) == zlib.crc32(data):
             return
         if int(m[5]) != 0 or not left:
             sys.exit(f'push {remote}: {m[0]} (local crc {zlib.crc32(data):08x})')
-        print(f'{int(m[3]) - int(m[2])} bytes lost on the way: sent again', file=sys.stderr)
 
 
 def remote_exists(p, path):
@@ -234,6 +235,7 @@ def sb(p, request, seconds=15):
 
 
 INBOX = '/private/var/local/appinst'   # tools/host/appinst: /hakios/bin/appinst watch, from the boot image
+PART = 1 << 20   # an .ipa goes in parts, each checked, that appinst puts together: a lost packet costs one part
 
 
 def install(p, src, launch):
@@ -248,7 +250,14 @@ def install(p, src, launch):
     name = re.sub(r'[^A-Za-z0-9._-]', '_', ident) + '.ipa'
     data = open(src, 'rb').read()
     print(f'{ident}: {len(data)} bytes')
-    push_bytes(p, data, f'{INBOX}/{name}', 0o600)
+    parts = [data[i:i + PART] for i in range(0, len(data), PART)]
+    start = shown = time.time()
+    for i, part in enumerate(parts):
+        push_bytes(p, part, f'{INBOX}/{name}.{i}', 0o600)
+        if time.time() - shown > 5:
+            shown = time.time()
+            print(f'  {(i + 1) * 100 // len(parts)} %, {(i + 1) * PART / 1e6 / (shown - start):.1f} MB/s', file=sys.stderr)
+    push_bytes(p, f'{len(parts)} {len(data)}'.encode(), f'{INBOX}/{name}.join', 0o600)
     for l in p.lines(620):
         m = re.search(rf'appinst: {re.escape(name)}: (.*)', l)
         if m:

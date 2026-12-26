@@ -2,7 +2,8 @@
  *
  *   appinst watch            as root, from the boot's job list: every 3 s, each NAME.ipa in INBOX is given to iOS's own
  *                            installer, then deleted; each NAME.url is a file whose text is a URL to open, or
- *                            app:BUNDLE_ID to start an app.
+ *                            app:BUNDLE_ID to start an app. A big .ipa comes as NAME.ipa.0, .1, ... and then
+ *                            NAME.ipa.join, whose text is "PARTS BYTES".
  *   appinst install FILE     as mobile (501): one .ipa
  *   appinst open TEXT        as mobile: one URL, or app:BUNDLE_ID
  *
@@ -112,6 +113,33 @@ static int as_mobile(const char *verb, NSString *argument)
 	return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+/* NAME.ipa made of its parts, which are deleted as they are read */
+static BOOL join(NSString *joinName)
+{
+	NSString *joinPath = [@INBOX stringByAppendingPathComponent:joinName], *path = joinPath.stringByDeletingPathExtension;
+	NSString *temporary = [@INBOX stringByAppendingPathComponent:@".join"];
+	int parts = 0;
+	long long bytes = 0, written = 0;
+	NSString *text = [NSString stringWithContentsOfFile:joinPath encoding:NSUTF8StringEncoding error:nil];
+	unlink(joinPath.fileSystemRepresentation);
+	BOOL ok = text && sscanf(text.UTF8String, "%d %lld", &parts, &bytes) == 2;
+	int out = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	for (int i = 0; i < parts; i++) {
+		@autoreleasepool {
+			NSString *part = [path stringByAppendingFormat:@".%d", i];
+			NSData *data = [NSData dataWithContentsOfFile:part];
+			ok = ok && data && write(out, data.bytes, data.length) == (ssize_t)data.length;
+			written += data.length;
+			unlink(part.fileSystemRepresentation);
+		}
+	}
+	ok = out >= 0 && close(out) == 0 && ok && written == bytes &&
+	    rename(temporary.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
+	if (!ok)
+		unlink(temporary.fileSystemRepresentation);
+	return ok;
+}
+
 static void take(NSString *name)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
@@ -121,6 +149,12 @@ static void take(NSString *name)
 		unlink(path.fileSystemRepresentation);
 		text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 		say(@"open: %@", text.length && as_mobile("open", text) == 0 ? @"done" : @"failed");
+	} else if ([name.pathExtension isEqualToString:@"join"]) {
+		NSString *ipa = name.stringByDeletingPathExtension;
+		if (join(name))
+			take(ipa);
+		else
+			say(@"%@: failed: its parts do not make the file", ipa);
 	} else if ([name.pathExtension isEqualToString:@"ipa"]) {
 		NSString *staged = [@STAGING stringByAppendingPathComponent:name];
 		[fm createDirectoryAtPath:@STAGING withIntermediateDirectories:YES

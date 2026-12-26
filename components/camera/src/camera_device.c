@@ -861,6 +861,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
+				/* (kCFNull where a recording starts, "none any more": called as a block, it was cameracaptured's end on hw49) */
+				if (h != NULL && (CFGetTypeID(h) == CFNullGetTypeID() || CFGetTypeID(h) == CFBooleanGetTypeID())) {
+					h = NULL;
+				}
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}

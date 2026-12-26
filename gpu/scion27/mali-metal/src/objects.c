@@ -22,6 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -5291,6 +5294,21 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
    }
    if (has_seqno && waited == 0 && status == 4)
       mo_sync_segment(cb, gpu, first, end, true);
+#ifdef __APPLE__
+   if (mm_switch_pass_times() && has_seqno && waited == 0 && status == 4) {
+      struct { uint64_t seq, chain, ns; } ran[1024]; /* kern.hakios.mali_ran: the last jobs, an address used again among them */
+      size_t size = sizeof(ran);
+      if (sysctlbyname("kern.hakios.mali_ran", ran, &size, NULL, 0) == 0)
+         for (unsigned i = first; i < end; i++) {
+            int run = -1;
+            for (unsigned k = 0; k < size / sizeof(ran[0]); k++)
+               if (ran[k].chain == cb->passes[i].frag_jc && ran[k].seq <= last_seqno && (run < 0 || ran[k].seq > ran[run].seq))
+                  run = k;
+            if (run >= 0 && ran[run].chain)
+               mm_pass_time(cb->passes[i].pass, ran[run].ns);
+         }
+   }
+#endif
    for (unsigned i = first; i < end; i++) {
       if (waited == 0 && status == 4)
          mm_pass_resolve_queries(cb->passes[i].pass);

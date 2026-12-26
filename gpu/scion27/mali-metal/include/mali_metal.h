@@ -719,6 +719,10 @@ bool mm_pass_rt_report(const struct mm_pass *, unsigned rt, struct mm_rt_report 
 
 /* ---- the Metal ABI's objects (src/objects.c) --------------------------------------------------------------- */
 
+/* MM_PASS_TIMES: a finished pass, whose fragment chain ran for NS */
+void mm_pass_time(const struct mm_pass *, uint64_t ns);
+unsigned mm_switch_pass_times(void);
+
 /* The fake GPU under a device opened with nmb_device_open("fake", ...): for the host tests' decoding. NULL otherwise. */
 struct NmbDevice;
 struct NmbCommandBuffer;

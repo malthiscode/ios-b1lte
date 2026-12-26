@@ -975,6 +975,12 @@ mm_switch_eager(void)
    return mm_sw.eager && mm_sw.pass_limit == UINT32_MAX;
 }
 
+unsigned
+mm_switch_pass_times(void)
+{
+   return mm_sw.pass_times;
+}
+
 uint32_t
 mm_switch_pass_limit(void)
 {
@@ -1051,6 +1057,7 @@ mm_switches_init(void)
    mm_sw.no_load_hygiene = mm_env_uint("MM_NO_LOAD_HYGIENE", 0, 1);
    mm_sw.early = mm_env_uint("MM_EARLY", 0, 1);
    mm_sw.eager = mm_env_uint("MM_EAGER", 0, 2);
+   mm_sw.pass_times = mm_env_uint("MM_PASS_TIMES", 0, 600);
    mm_sw.full_area = mm_env_uint("MM_FULL_AREA", 0, 1);
    mm_sw.any = mm_sw.skip_pipelines[0] || mm_sw.draw_limit != UINT32_MAX || mm_sw.pass_limit != UINT32_MAX ||
                mm_sw.skip_instanced || mm_sw.skip_indexed || mm_sw.skip_blend_shaders || mm_sw.skip_textured ||
@@ -3781,6 +3788,69 @@ mm_pass_end(struct mm_pass *pass, uint64_t *vtc_jc, uint64_t *frag_jc)
    *frag_jc = frag.first_job;
    mm_pass_barrier();
    return true;
+}
+
+/* MM_PASS_TIMES: the fragment time of the finished passes by what they draw -- their fragment functions in order, how the
+ * first target begins -- and the 24 that took the most, said every so often. */
+void
+mm_pass_time(const struct mm_pass *pass, uint64_t ns)
+{
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   static struct { char key[200]; uint64_t ns, count, kpx; } kinds[256];
+   static uint64_t since, all_ns, all;
+   static unsigned nr;
+   char key[sizeof(kinds[0].key)];
+   const unsigned load = pass->load.rts[0].in_bounds_load, area = pass->layout.width_px * pass->layout.height_px;
+   const unsigned drawn = pass->draws ? (pass->drawn.max_x - pass->drawn.min_x + 1u) * (pass->drawn.max_y - pass->drawn.min_y + 1u) : 0;
+   int n = snprintf(key, sizeof(key), "%s%s", load == PAN_FB_LOAD_IMAGE ? "load" : load == PAN_FB_LOAD_CLEAR ? "clear" : "none",
+                    area > 1000000 ? " screen" : "");
+   for (unsigned i = 0, run = 0; i < pass->nr_notes && n < (int)sizeof(key); i++) {
+      const struct mm_pipeline *p = pass->notes[i].pipeline;
+      run++;
+      if (i + 1 < pass->nr_notes && pass->notes[i + 1].pipeline == p)
+         continue;
+      const char *fs = strstr(p->label, " / ");
+      n += snprintf(key + n, sizeof(key) - n, " %s*%u", fs ? fs + 3 : p->label, run);
+      run = 0;
+   }
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   const uint64_t now = (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
+   pthread_mutex_lock(&lock);
+   unsigned k = 0;
+   while (k < nr && strcmp(kinds[k].key, key))
+      k++;
+   if (k < ARRAY_SIZE(kinds)) { /* (more kinds than that: in the sum only) */
+      if (k == nr) {
+         nr++;
+         memset(&kinds[k], 0, sizeof(kinds[k]));
+         memcpy(kinds[k].key, key, sizeof(key));
+      }
+      kinds[k].ns += ns;
+      kinds[k].count++;
+      kinds[k].kpx += drawn / 1000;
+   }
+   all_ns += ns;
+   all++;
+   since = since ? since : now;
+   if (now - since >= mm_sw.pass_times * 1000000000ull) {
+      mm_log("mali-metal: pass times: %.1f s, %llu passes, %.1f ms of fragment work", (now - since) / 1e9,
+             (unsigned long long)all, all_ns / 1e6);
+      for (unsigned i = 0; i < 24; i++) {
+         unsigned most = 0;
+         for (unsigned j = 1; j < nr; j++)
+            most = kinds[j].ns > kinds[most].ns ? j : most;
+         if (!nr || !kinds[most].ns)
+            break;
+         mm_log("mali-metal: pass times: %.1f ms, %llu x %.0f us, %llu kpx: %s", kinds[most].ns / 1e6,
+                (unsigned long long)kinds[most].count, kinds[most].ns / 1e3 / kinds[most].count,
+                (unsigned long long)(kinds[most].kpx / kinds[most].count), kinds[most].key);
+         kinds[most].ns = 0;
+      }
+      nr = 0;
+      since = all_ns = all = 0;
+   }
+   pthread_mutex_unlock(&lock);
 }
 
 /* ---- compute (M3) ----------------------------------------------------------------------------------------- */

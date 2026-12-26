@@ -221,6 +221,7 @@ struct mm_switches {
    /* MM_EAGER=1: backboardd's passes go to the GPU while the frame is still encoded (mo_eager_publish); 2: every
     * process's. What a pass reads must then be written before the pass ends, not only before the commit as Metal asks. */
    unsigned eager;
+   unsigned pass_times; /* MM_PASS_TIMES=S: every S seconds, what the GPU's time went to (mm_pass_time) */
    unsigned full_area; /* MM_FULL_AREA=1: every fragment job over its whole target (mm_pass_end) */
    bool any;
 };

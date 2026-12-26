@@ -456,7 +456,9 @@ static const uint32_t qchannels[3] = { 0x304c, 0x305c, 0x3064 };                
 static const uint32_t dma_top_regs[4] = { 0x0, 0x8, 0xC, 0x10 };
 static uint32_t slot_offset, slots_written, slots_checked;
 static uint64_t sequence;
-static uint32_t lines_now, gain_now, frame_now;
+/* the exposure the sensor was last given, the one the frames had before it, and until when they still have that */
+static uint32_t lines_now, gain_now, frame_now, lines_before, gain_before, frame_before;
+static uint64_t exposure_from;
 
 static void
 bits(volatile uint8_t *base, uint32_t offset, unsigned at, unsigned count, uint32_t value)
@@ -528,6 +530,11 @@ exposure(uint32_t lines, uint32_t gain, uint32_t frame)
 	bool ok;
 
 	cam_exposure_limits(&lines, &gain, &frame);
+	if (now_us() >= exposure_from) {
+		lines_before = lines_now;
+		gain_before = gain_now;
+		frame_before = frame_now;
+	}
 	ok = sensor_write(0x0104, 1, 1) && sensor_write(0x0340, (uint16_t)frame, 2) && sensor_write(0x0202, (uint16_t)lines, 2) &&
 	    sensor_write(0x0204, (uint16_t)gain, 2);
 	ok = sensor_write(0x0104, 0, 1) && ok;          /* (the hold let go whatever happened) */
@@ -535,6 +542,11 @@ exposure(uint32_t lines, uint32_t gain, uint32_t frame)
 		lines_now = lines;
 		gain_now = gain;
 		frame_now = frame;
+		/*
+		 * The frame being read out ends, the next one was exposed before this, and the reader may be a frame late: said
+		 * at once, as it was, the exposure's control answered to frames that did not have it yet, and overshot.
+		 */
+		exposure_from = running ? now_us() + 2ull * (frame_before + frame) * LINE_NS / 1000 : 0;
 	}
 	return ok;
 }
@@ -658,7 +670,8 @@ stream_start(void)
 			return false;
 		}
 	}
-	if (!exposure(1000, CAM_GAIN_UNITY, 0)) {
+	/* (as it was left the last time: the first pictures are not dark while the exposure is looked for) */
+	if (!(lines_now != 0 ? exposure(lines_now, gain_now, frame_now) : exposure(CAM_FRAME_LINES - CAM_MARGIN, CAM_GAIN_UNITY, 0))) {
 		return false;
 	}
 	lens_start();
@@ -868,12 +881,16 @@ s10_camera_read_locked(struct uio *uio)
 	f.black = 64;                                           /* (assumed: no source of Samsung's gives it) */
 	f.sequence = ++sequence;
 	f.time = mach_absolute_time();
-	f.exposure_lines = lines_now;
+	lck_mtx_lock(&cam_lock);
+	bool given = now_us() >= exposure_from;
+
+	f.exposure_lines = given ? lines_now : lines_before;
+	f.gain = given ? gain_now : gain_before;
+	f.frame_lines = given ? frame_now : frame_before;
+	lck_mtx_unlock(&cam_lock);
 	f.line_ns = LINE_NS;
-	f.gain = gain_now;
 	f.gain_unity = CAM_GAIN_UNITY;
 	f.gain_max = CAM_GAIN_MAX;
-	f.frame_lines = frame_now;
 	f.frame_lines_min = CAM_FRAME_LINES;
 	f.frame_lines_max = 0xffff;
 	f.margin = CAM_MARGIN;

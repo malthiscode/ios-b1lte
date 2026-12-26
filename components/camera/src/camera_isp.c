@@ -1231,6 +1231,269 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	free(unpacked);
 }
 
+/* ---- several frames made one ---------------------------------------------------------------------------- */
+
+#define LEVELS          4               /* a frame's greens, by cells, then halved three times */
+#define SHARE           16              /* a frame's whole weight: ISP_MERGE of them and ten bits stay within 16 */
+
+struct greens {
+	uint32_t        w[LEVELS], h[LEVELS];
+	uint16_t        *g[LEVELS];     /* (one allocation, g[0]'s) */
+};
+
+static bool
+greens_make(const struct hakios_camera_frame *f, struct greens *p)
+{
+	size_t all = 0;
+
+	for (int l = 0; l < LEVELS; l++) {
+		p->w[l] = f->width / 2 >> l;
+		p->h[l] = f->height / 2 >> l;
+		all += (size_t)p->w[l] * p->h[l];
+	}
+	p->g[0] = malloc(all * sizeof(uint16_t));
+	for (int l = 1; l < LEVELS && p->g[0] != NULL; l++) {
+		p->g[l] = p->g[l - 1] + (size_t)p->w[l - 1] * p->h[l - 1];
+	}
+	return p->g[0] != NULL;
+}
+
+/* the frame's values as they come (the black level in them: cut off there, the dark's noise would not average out) */
+static void
+unpack_raw(const struct hakios_camera_frame *f, const uint8_t *raw, uint32_t y, uint16_t *out)
+{
+	const uint8_t *in = raw + (size_t)y * f->stride;
+
+	for (uint32_t x = 0; x < f->width; x += 4, in += 5, out += 4) {
+		for (int i = 0; i < 4; i++) {
+			out[i] = (uint16_t)(in[i] << 2 | (in[4] >> (2 * i) & 3));
+		}
+	}
+}
+
+/* LINES: two of the frame's width */
+static void
+greens_read(const struct hakios_camera_frame *f, const uint8_t *raw, struct greens *p, uint16_t *lines)
+{
+	int r, b, top, bottom;
+
+	cell_places(f->bayer, &r, &b);
+	top = r < 2 ? 1 - r : 1 - b;            /* (one green in each line of a cell: beside its red or its blue) */
+	bottom = 1 - top;
+	for (uint32_t cy = 0; cy < p->h[0]; cy++) {
+		uint16_t *g = p->g[0] + (size_t)cy * p->w[0];
+
+		unpack_raw(f, raw, 2 * cy, lines);
+		unpack_raw(f, raw, 2 * cy + 1, lines + f->width);
+		for (uint32_t cx = 0; cx < p->w[0]; cx++) {
+			g[cx] = (uint16_t)(lines[2 * cx + (uint32_t)top] + lines[f->width + 2 * cx + (uint32_t)bottom]);
+		}
+	}
+	for (int l = 1; l < LEVELS; l++) {
+		for (uint32_t y = 0; y < p->h[l]; y++) {
+			const uint16_t *a = p->g[l - 1] + (size_t)2 * y * p->w[l - 1], *c = a + p->w[l - 1];
+			uint16_t *g = p->g[l] + (size_t)y * p->w[l];
+
+			for (uint32_t x = 0; x < p->w[l]; x++) {
+				g[x] = (uint16_t)((a[2 * x] + a[2 * x + 1] + c[2 * x] + c[2 * x + 1] + 2) >> 2);
+			}
+		}
+	}
+}
+
+/* the mean difference of two frames' greens at a level, the other's (x + dx, y + dy) on the first's (x, y) */
+static double
+greens_apart(const struct greens *a, const struct greens *o, int l, int dx, int dy)
+{
+	int w = (int)a->w[l], h = (int)a->h[l], x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? w - dx : w, step = l < 2 ? 4 : 1;
+	uint64_t sum = 0, n = 0;
+
+	for (int y = dy < 0 ? -dy : 0; y < (dy > 0 ? h - dy : h); y += step) {
+		const uint16_t *p = a->g[l] + (size_t)y * (size_t)w, *q = o->g[l] + (size_t)(y + dy) * (size_t)w;
+		uint32_t line = 0;
+
+		for (int x = x0; x < x1; x++) {
+			line += (uint32_t)abs(p[x] - q[x + dx]);
+		}
+		sum += line;
+		n += (uint64_t)(x1 > x0 ? x1 - x0 : 0);
+	}
+	return n > 0 ? (double)sum / (double)n : INFINITY;
+}
+
+/* how far the other frame moved, in cells: up to 4 of the coarsest level's, then one either way at each finer one */
+static void
+greens_move(const struct greens *a, const struct greens *o, int at[2])
+{
+	at[0] = at[1] = 0;
+	for (int l = LEVELS - 1; l >= 0; l--) {
+		int radius = l == LEVELS - 1 ? 4 : 1, cx = at[0] * 2, cy = at[1] * 2;
+		double best = greens_apart(a, o, l, cx, cy);
+
+		at[0] = cx;
+		at[1] = cy;
+		for (int dy = cy - radius; dy <= cy + radius; dy++) {
+			for (int dx = cx - radius; dx <= cx + radius; dx++) {
+				double d = greens_apart(a, o, l, dx, dy);
+
+				if (d < best) {
+					best = d;
+					at[0] = dx;
+					at[1] = dy;
+				}
+			}
+		}
+	}
+}
+
+#define BINS            32              /* levels of green (its sum of two: 2046 at the most), the noise's own at each */
+#define BUCKET          4
+
+static uint32_t
+median(const uint32_t hist[256], uint32_t n)
+{
+	uint32_t seen = 0, i = 0;
+
+	while (i < 255 && (seen += hist[i]) * 2 < n) {
+		i++;
+	}
+	return i * BUCKET + BUCKET / 2;
+}
+
+/*
+ * The noise: green's usual step from a cell to the next, at each level of light. (Between the frames it would be the
+ * movement's too, and all of a scene that moved would pass for noise.)
+ */
+static void
+noise_measure(const struct greens *a, uint32_t noise[BINS])
+{
+	static const uint32_t few = 256;
+	uint32_t hist[BINS + 1][256] = { { 0 } }, n[BINS + 1] = { 0 };
+
+	for (uint32_t y = 0; y < a->h[0]; y += 4) {
+		const uint16_t *g = a->g[0] + (size_t)y * a->w[0];
+
+		for (uint32_t x = 0; x + 1 < a->w[0]; x += 2) {
+			uint32_t bin = (uint32_t)(g[x] + g[x + 1]) >> 7, d = (uint32_t)abs(g[x] - g[x + 1]) / BUCKET;
+
+			d = d > 255 ? 255 : d;
+			hist[bin][d]++;
+			hist[BINS][d]++;
+			n[bin]++;
+			n[BINS]++;
+		}
+	}
+	for (int i = 0; i < BINS; i++) {
+		noise[i] = n[i] >= few ? median(hist[i], n[i]) : median(hist[BINS], n[BINS]);
+	}
+}
+
+bool
+isp_merge(const struct hakios_camera_frame *f, uint8_t *const raw[], unsigned n)
+{
+	uint32_t w = f->width / 2, h = f->height / 2, noise[BINS];
+	struct greens a = { .g = { NULL } }, o = { .g = { NULL } };
+	uint16_t *sum = NULL, *line = NULL;
+	int32_t *rows = NULL;
+	uint8_t *shares = NULL;
+	bool ok = false;
+
+	/* (whole groups of four pixels, whole cells, and enough of them for the coarsest level) */
+	if (n < 2 || n > ISP_MERGE || !isp_frame_readable(f) || f->width % 4 != 0 || f->height % 2 != 0 || w < 128 || h < 128) {
+		return false;
+	}
+	sum = malloc((size_t)f->width * f->height * sizeof(*sum));
+	shares = malloc((size_t)w * h);
+	line = malloc((size_t)f->width * 2 * sizeof(*line));
+	rows = malloc((size_t)w * 3 * sizeof(*rows));
+	if (sum == NULL || shares == NULL || line == NULL || rows == NULL || !greens_make(f, &a) || !greens_make(f, &o)) {
+		goto out;
+	}
+	greens_read(f, raw[0], &a, line);
+	noise_measure(&a, noise);
+	memset(shares, SHARE, (size_t)w * h);
+	for (uint32_t y = 0; y < f->height; y++) {
+		uint16_t *s = sum + (size_t)y * f->width;
+
+		unpack_raw(f, raw[0], y, s);
+		for (uint32_t x = 0; x < f->width; x++) {
+			s[x] *= SHARE;
+		}
+	}
+	for (unsigned i = 1; i < n; i++) {
+		int at[2], x0, x1, y0, y1;
+
+		greens_read(f, raw[i], &o, line);
+		greens_move(&a, &o, at);
+		x0 = at[0] < 0 ? -at[0] : 0;
+		x1 = at[0] > 0 ? (int)w - at[0] : (int)w;
+		y0 = at[1] < 0 ? -at[1] : 0;
+		y1 = at[1] > 0 ? (int)h - at[1] : (int)h;
+		/* (the cells whose neighbours are all in both frames) */
+		for (int cy = y0 + 1; cy < y1 - 1; cy++) {
+			const uint16_t *g = a.g[0] + (size_t)cy * w;
+			uint16_t *s0 = sum + (size_t)cy * 2 * f->width, *s1 = s0 + f->width;
+			uint8_t *share = shares + (size_t)cy * w;
+
+			for (int k = cy == y0 + 1 ? -1 : 1; k <= 1; k++) {
+				const uint16_t *p = a.g[0] + (size_t)(cy + k) * w, *q = o.g[0] + (size_t)(cy + k + at[1]) * w;
+				int32_t *d = rows + (size_t)((cy + k) % 3) * w;
+
+				for (int x = x0; x < x1; x++) {
+					d[x] = q[x + at[0]] - p[x];
+				}
+			}
+			unpack_raw(f, raw[i], 2 * (uint32_t)(cy + at[1]), line);
+			unpack_raw(f, raw[i], 2 * (uint32_t)(cy + at[1]) + 1, line + f->width);
+			for (int x = x0 + 1; x < x1 - 1; x++) {
+				const int32_t *r0 = rows + x, *r1 = r0 + w, *r2 = r1 + w;
+				uint32_t apart = (uint32_t)abs(r0[-1] + r0[0] + r0[1] + r1[-1] + r1[0] + r1[1] + r2[-1] + r2[0] + r2[1]);
+				/*
+				 * Nine cells' difference summed has three times a cell's noise, which is what the step between two
+				 * cells has. Its median is two thirds of its deviation: whole to three medians (two deviations),
+				 * nothing from six.
+				 */
+				uint32_t usual = 9 * noise[g[x] >> 6], v;
+				const uint16_t *q0 = line + 2 * (x + at[0]), *q1 = q0 + f->width;
+
+				if (apart >= 2 * usual) {
+					continue;
+				}
+				v = apart <= usual ? SHARE : SHARE * (2 * usual - apart) / usual;
+				s0[2 * x] += (uint16_t)(v * q0[0]);
+				s0[2 * x + 1] += (uint16_t)(v * q0[1]);
+				s1[2 * x] += (uint16_t)(v * q1[0]);
+				s1[2 * x + 1] += (uint16_t)(v * q1[1]);
+				share[x] += (uint8_t)v;
+			}
+		}
+	}
+	for (uint32_t y = 0; y < f->height; y++) {
+		const uint16_t *s = sum + (size_t)y * f->width;
+		const uint8_t *share = shares + (size_t)(y / 2) * w;
+		uint8_t *to = raw[0] + (size_t)y * f->stride;
+
+		for (uint32_t x = 0; x < f->width; x += 4, to += 5) {
+			to[4] = 0;
+			for (uint32_t i = 0; i < 4; i++) {
+				uint32_t d = share[(x + i) / 2], v = (s[x + i] + d / 2) / d;
+
+				to[i] = (uint8_t)(v >> 2);
+				to[4] |= (uint8_t)((v & 3) << (2 * i));
+			}
+		}
+	}
+	ok = true;
+out:
+	free(a.g[0]);
+	free(o.g[0]);
+	free(sum);
+	free(shares);
+	free(line);
+	free(rows);
+	return ok;
+}
+
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */
 
 bool

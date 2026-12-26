@@ -536,6 +536,7 @@ struct stream {
 	int             torch;
 	uint64_t        frames, stills_given;
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
+	struct still_job *burst;                /* the one that waits for the next frames (the frames' thread's) */
 };
 
 static struct stream *
@@ -1289,7 +1290,8 @@ struct still_job {
 	struct output *out;
 	struct isp isp;
 	struct hakios_camera_frame f;
-	uint8_t *raw;
+	uint8_t *raw[ISP_MERGE];
+	unsigned frames, wanted;        /* those copied, and to be */
 	CFDictionaryRef metadata;
 };
 
@@ -1298,9 +1300,18 @@ still_work(void *context)
 {
 	struct still_job *j = context;
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
+	if (j->frames > 1) {
+		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		bool merged = isp_merge(&j->f, j->raw, j->frames);
+
+		say("the photograph: %u frames %s in %.0f ms", j->frames, merged ? "made one" : "NOT made one: the first alone",
+		    (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+	}
+	deliver(j->s, j->out, &j->isp, &j->f, j->raw[0], j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
 	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
-	free(j->raw);
+	for (unsigned i = 0; i < j->frames; i++) {
+		free(j->raw[i]);
+	}
 	if (j->metadata != NULL) {
 		CFRelease(j->metadata);
 	}
@@ -1308,31 +1319,76 @@ still_work(void *context)
 	free(j);
 }
 
-/* (the frame's thread, holding the stream's lock: false if it could not be queued -- then made here, as before) */
+static bool
+still_frame(struct still_job *j, const uint8_t *raw)
+{
+	size_t bytes = (size_t)j->f.stride * j->f.height;
+
+	if ((j->raw[j->frames] = malloc(bytes)) == NULL) {
+		return false;
+	}
+	memcpy(j->raw[j->frames++], raw, bytes);
+	return true;
+}
+
+/* the photograph waiting for more frames, if there is one, made of those it has */
+static void
+still_go(struct stream *s)
+{
+	static dispatch_queue_t q;
+	static dispatch_once_t once;
+
+	if (s->burst == NULL) {
+		return;
+	}
+	dispatch_once(&once, ^{
+		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+	});
+	dispatch_async_f(q, s->burst, still_work);
+	s->burst = NULL;
+}
+
+/* another frame, for the photograph waiting for it: one unlike its first (the exposure changed) ends the wait */
+static void
+still_more(struct stream *s, const struct hakios_camera_frame *f, const uint8_t *raw)
+{
+	struct still_job *j = s->burst;
+
+	if (j != NULL && (f->exposure_lines != j->f.exposure_lines || f->gain != j->f.gain || !still_frame(j, raw) ||
+	    j->frames == j->wanted)) {
+		still_go(s);
+	}
+}
+
+/*
+ * In the dark, from 4x of the sensor's gain, a photograph is this frame and the next ones, made one (isp_merge()).
+ * (the frame's thread, holding the stream's lock: false if it could not be queued -- then made here, as before)
+ */
 static bool
 still_queue(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
     CFDictionaryRef metadata)
 {
-	static dispatch_queue_t q;
-	static dispatch_once_t once;
-	size_t bytes = (size_t)f->stride * f->height;
 	struct still_job *j = calloc(1, sizeof(*j));
 
-	dispatch_once(&once, ^{
-		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-	});
-	if (j == NULL || q == NULL || (j->raw = malloc(bytes)) == NULL) {
+	if (j == NULL) {
+		return false;
+	}
+	j->f = *f;
+	if (!still_frame(j, raw)) {
 		free(j);
 		return false;
 	}
-	memcpy(j->raw, raw, bytes);
 	j->s = s;
 	j->out = out;
 	j->isp = *isp;
-	j->f = *f;
+	j->wanted = f->gain >= 4 * f->gain_unity ? ISP_MERGE : 1;
 	j->metadata = metadata != NULL ? CFRetain(metadata) : NULL;
 	__atomic_add_fetch(&s->stills_pending, 1, __ATOMIC_ACQUIRE);
-	dispatch_async_f(q, j, still_work);
+	still_go(s);                            /* (one still waiting: it has what it has) */
+	s->burst = j;
+	if (j->wanted == 1) {
+		still_go(s);
+	}
 	return true;
 }
 
@@ -1797,6 +1853,7 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		uint64_t d_first = mach_absolute_time();
+		still_more(s, f, raw);
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
@@ -1873,6 +1930,9 @@ worker(void *context)
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
+	pthread_mutex_lock(&s->lock);
+	still_go(s);                            /* (the frames ended: what was waiting for more goes with those it has) */
+	pthread_mutex_unlock(&s->lock);
 	free(buffer);
 	close(device);
 	if (isp.tuning != NULL) {

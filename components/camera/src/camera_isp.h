@@ -128,6 +128,14 @@ void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_fra
 void isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
 /*
+ * A photograph's noise in the dark: N frames (2 to ISP_MERGE) of one shape and exposure, taken one after the other, made
+ * one in RAW[0], the first. Each of the others is moved as the hand moved the phone (whole cells), and a cell of it counts
+ * only as far as it is the first's but for noise: what moved in the scene stays the first frame's. False, and RAW[0] as it
+ * was, for want of memory or of a frame it reads.
+ */
+#define ISP_MERGE       4
+bool isp_merge(const struct hakios_camera_frame *f, uint8_t *const raw[], unsigned n);
+/*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if
  * the frame is too dark or clipped for it. min_ratio: the darkest point's level over the brightest's.

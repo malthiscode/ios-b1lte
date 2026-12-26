@@ -600,8 +600,8 @@ mach_absolute_time(void)
 
 static int mach_timebase_info(mach_timebase_info_data_t *tb) { tb->numer = tb->denom = 1; return 0; }
 
-/* the still's queue (one serial queue of utility class, made once): here the work is done at once, on the caller's
- * thread; dispatch_once's block calls nothing of a blocks runtime (a global block: its isa is all it needs) */
+/* the still's queue (one serial queue of utility class, made once): here the work is done on a thread of
+ * its own, as the caller holds the stream's lock; dispatch_once's block calls nothing of a blocks runtime (a global block: its isa is all it needs) */
 typedef unsigned int dispatch_qos_class_t;
 typedef long dispatch_once_t;
 typedef void *dispatch_queue_attr_t;
@@ -624,9 +624,40 @@ dispatch_queue_attr_make_with_qos_class(dispatch_queue_attr_t attr, dispatch_qos
 	return attr;
 }
 static dispatch_queue_t dispatch_queue_create(const char *label, dispatch_queue_attr_t attr) { (void)label; (void)attr; return (dispatch_queue_t)1; }
-static void dispatch_async_f(dispatch_queue_t queue, void *context, void (*work)(void *)) { (void)queue; work(context); }
+
+struct later {
+	void            (*work)(void *);
+	void            *context;
+};
+
+static void *
+later_run(void *p)
+{
+	struct later l = *(struct later *)p;
+
+	free(p);
+	l.work(l.context);
+	return NULL;
+}
+
+static void
+dispatch_async_f(dispatch_queue_t queue, void *context, void (*work)(void *))
+{
+	struct later *l = malloc(sizeof(*l));
+	pthread_t t;
+
+	(void)queue;
+	*l = (struct later){ work, context };
+	pthread_create(&t, NULL, later_run, l);
+	pthread_detach(t);
+}
+
 /* the capture thread's class (user interactive, as the preview's frames need): the host's scheduler is left as it is */
 static int pthread_set_qos_class_self_np(unsigned int qos, int relative) { (void)qos; (void)relative; return 0; }
+
+#ifndef CLOCK_UPTIME_RAW
+#define CLOCK_UPTIME_RAW        CLOCK_MONOTONIC
+#endif
 
 /* the thread's processor time, as Darwin's clock_gettime_nsec_np gives it */
 static uint64_t
@@ -681,11 +712,13 @@ test_open(const char *path, int flags, ...)
 	return -1;
 }
 
+static uint32_t kernel_gain = 32;      /* the frames' */
+
 static ssize_t
 test_read(int fd, void *buffer, size_t bytes)
 {
 	struct hakios_camera_frame f = { .header_bytes = sizeof(f), .width = WIDTH, .height = HEIGHT, .stride = STRIDE, .format = 1,
-		.black = 64, .exposure_lines = 1000, .line_ns = 10000, .gain = 32, .gain_unity = 32, .gain_max = 512, .frame_lines = 3300,
+		.black = 64, .exposure_lines = 1000, .line_ns = 10000, .gain = __atomic_load_n(&kernel_gain, __ATOMIC_RELAXED), .gain_unity = 32, .gain_max = 512, .frame_lines = 3300,
 		.frame_lines_min = 3300, .frame_lines_max = 60000, .margin = 8, .focus = HAKIOS_CAMERA_NO_FOCUS, .chip = "S5KHM2SD",
 		.darwin_back = 0, .darwin_front = 1 };
 	size_t n;
@@ -1143,6 +1176,52 @@ scenario_floats_from_the_graph(void)
 	device_end();
 }
 
+static bool
+photograph_given(void)
+{
+	return __atomic_load_n(&stream_of(stream_back)->stills_given, __ATOMIC_ACQUIRE) >= want_pictures &&
+	    __atomic_load_n(&stream_of(stream_back)->stills_pending, __ATOMIC_ACQUIRE) == 0;
+}
+
+/*
+ * Photographs in the dark, each of several frames: two asked for one after the other, and one whose next frames never come
+ * as the kernel's camera has a fault: each is given, and nothing is kept.
+ */
+static void
+scenario_stills_in_the_dark(void)
+{
+	CVPixelBufferPoolRef pool = pool_make(WIDTH / 2, HEIGHT / 2, PF_420F);
+	CFDictionaryRef config = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("BufferPool") }, (const void *[]){ pool }, 1, NULL, NULL);
+	CFDictionaryRef handler = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("PixelBufferHandler") },
+	    (const void *[]){ &handler_block }, 1, NULL, NULL);
+
+	kernel_gain = 512;
+	device_make();
+	set_one(stream_back, "VideoOutputConfigurations", "StillImage", config);
+	set_one(stream_back, "VideoOutputHandlers", "StillImage", handler);
+	set_one(stream_back, "VideoOutputsEnabled", "StillImage", kCFBooleanTrue);
+	CHECK(stream_start(stream_back) == 0, "the stream starts");
+	for (int i = 0; i < 2; i++) {
+		CHECK(stream_set_property(stream_back, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == 0, "a photograph asked for");
+	}
+	want_pictures = 2;
+	CHECK(wait_for(photograph_given, 20000), "photographs given: %llu", (unsigned long long)stream_of(stream_back)->stills_given);
+	pthread_mutex_lock(&kernel.lock);
+	pthread_mutex_lock(&stream_of(stream_back)->lock);
+	kernel.fault_after = kernel.sequence + 2;
+	stream_of(stream_back)->stills_wanted++;
+	pthread_mutex_unlock(&stream_of(stream_back)->lock);
+	pthread_mutex_unlock(&kernel.lock);
+	want_pictures = 3;
+	CHECK(wait_for(photograph_given, 20000), "the last one given: %llu", (unsigned long long)stream_of(stream_back)->stills_given);
+	CHECK(stream_stop(stream_back) == 0, "the stream stops");
+	CFRelease(handler);
+	CFRelease(config);
+	CFRelease(pool);
+	device_end();
+	CHECK(__atomic_load_n(&outstanding, __ATOMIC_RELAXED) == 0, "%ld allocations not given back", outstanding);
+}
+
 /* frames of stripes, the plainer the nearer the lens is to `sharp'; the frames until the lens rests on it, 0 if never */
 static unsigned
 focus_on(struct af *af, uint32_t sharp, bool locked)
@@ -1199,6 +1278,7 @@ static const struct {
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
 	{ "focus", scenario_focus },
+	{ "stills_in_the_dark", scenario_stills_in_the_dark },
 };
 
 int

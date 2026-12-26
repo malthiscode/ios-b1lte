@@ -31,6 +31,11 @@ phone is said as such.
   stripes of 64 bytes would mean that this does not hold in the loader's window.
 - Black level 64: assumed, as on the old port. No colour matrix (`fw/camera-s5k2l4.isp` does not exist): colours will be off.
 - The sensor runs at 2016x1512, so a photo is that picture enlarged to 4032x3024 (camera_device.c), not 12 megapixels.
+  Its 12 megapixel mode needs the sensor stopped and started again around each photo, over a slow bus, and 24 MB a frame.
+- In the dark (from 4x of gain) a photo is four frames made one (`isp_merge()`): tried on made-up frames only.
+- An exposure takes effect some two frames after it is written, and the frames say it after two old and two new frame times:
+  Samsung's sources give no exact figure for this sensor. Said at once, as it was, the exposure's control swung without end in
+  a simulation where the delay was three frames; whether the phone's picture did is not known.
 - The CPU copies and packs each frame. The old port measured about 48 ms of CPU a frame for its whole chain; not measured here.
 - The lens (AK7374, `s10_cam_focus=1`): never addressed on a phone, by either port. Address, bus, product, first position and
   the sleep before the first move are Samsung's (fimc-is-actuator-ak737x.c, the device tree). The walk back to 0 before its

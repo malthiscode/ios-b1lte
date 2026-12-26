@@ -338,6 +338,118 @@ scenario_no_memory(void)
 	free(fr.raw);
 }
 
+/* ---- several frames made one --------------------------------------------------------------------------------- */
+
+#define MERGE_W         512
+#define MERGE_H         384
+#define MERGE_STRIDE    (MERGE_W / 4 * 5)
+
+static float
+gauss(void)
+{
+	float u = (float)(rand() + 1.0) / ((float)RAND_MAX + 2.0f), v = (float)rand() / (float)RAND_MAX;
+
+	return sqrtf(-2 * logf(u)) * cosf(6.2831853f * v);
+}
+
+/* a scene of patches, seen from (dx, dy) cells further, a bright square of it at `square' cells from its left edge */
+static float
+scene(int x, int y, int dx, int dy, int square)
+{
+	int cx = x / 2 + dx, cy = y / 2 + dy;
+
+	if (cx - dx >= square && cx - dx < square + 20 && cy - dy >= 100 && cy - dy < 120) {
+		return 600;
+	}
+	return 100 + (float)(((cx + 64) / 9 * 7 + (cy + 64) / 11 * 13) % 17) * 8;
+}
+
+static void
+scene_make(uint8_t *raw, int dx, int dy, int square, float noise)
+{
+	memset(raw, 0, MERGE_STRIDE * MERGE_H);
+	for (int y = 0; y < MERGE_H; y++) {
+		for (int x = 0; x < MERGE_W; x++) {
+			int v = (int)lroundf(scene(x, y, dx, dy, square) + noise * gauss());
+
+			v = v < 0 ? 0 : v > 1023 ? 1023 : v;
+			raw[y * MERGE_STRIDE + x / 4 * 5 + x % 4] = (uint8_t)(v >> 2);
+			raw[y * MERGE_STRIDE + x / 4 * 5 + 4] |= (uint8_t)((v & 3) << (x % 4 * 2));
+		}
+	}
+}
+
+/* the deviation from the first frame's scene without its noise, within the lines and columns given */
+static double
+off_scene(const struct hakios_camera_frame *f, const uint8_t *raw, int square, int x0, int x1, int y0, int y1)
+{
+	uint16_t line[MERGE_W];
+	double sum = 0;
+
+	for (int y = y0; y < y1; y++) {
+		unpack_raw(f, raw, (uint32_t)y, line);
+		for (int x = x0; x < x1; x++) {
+			double d = line[x] - scene(x, y, 0, 0, square);
+
+			sum += d * d;
+		}
+	}
+	return sqrt(sum / ((x1 - x0) * (double)(y1 - y0)));
+}
+
+/*
+ * Four frames of a hand that moves: the noise falls to near half, no edge is smeared, and what moved in the scene stays
+ * where the first frame has it, without a ghost. A frame of another scene altogether changes nothing. Whatever allocation is
+ * refused, the first frame stays as it was.
+ */
+static void
+scenario_merge(void)
+{
+	static const int moved[4][3] = { { 0, 0, 40 }, { 3, -2, 70 }, { -7, 5, 100 }, { 21, 13, 130 } };
+	const float noise = 20;
+	struct hakios_camera_frame f = { .format = 1, .width = MERGE_W, .height = MERGE_H, .stride = MERGE_STRIDE, .bayer = 1, .black = 64 };
+	uint8_t *raw[4], *first = malloc(MERGE_STRIDE * MERGE_H);
+	double before, after;
+
+	srand(1);
+	for (int i = 0; i < 4; i++) {
+		raw[i] = malloc(MERGE_STRIDE * MERGE_H);
+		scene_make(raw[i], moved[i][0], moved[i][1], moved[i][2], noise);
+	}
+	memcpy(first, raw[0], MERGE_STRIDE * MERGE_H);
+	allocations = 0;
+	refuse = 0;
+	before = off_scene(&f, raw[0], 40, 0, MERGE_W, 0, MERGE_H);
+	CHECK(isp_merge(&f, raw, 4), "merged");
+	after = off_scene(&f, raw[0], 40, 64, MERGE_W - 64, 32, MERGE_H - 32);
+	CHECK(after < before * 0.65, "noise %.1f, merged %.1f", before, after);
+	for (int i = 0; i < 4; i++) {
+		double there = off_scene(&f, raw[0], 40, 2 * moved[i][2], 2 * moved[i][2] + 40, 200, 240);
+
+		CHECK(there < before * 1.2, "where the square is in frame %d: %.1f off", i, there);
+	}
+	CHECK(outstanding == 0, "%ld allocations not given back", outstanding);
+
+	int made = allocations;
+	for (refuse = 1; refuse <= made; refuse++) {
+		memcpy(raw[0], first, MERGE_STRIDE * MERGE_H);
+		allocations = 0;
+		CHECK(!isp_merge(&f, raw, 4), "its allocation %d refused: merged", refuse);
+		CHECK(memcmp(raw[0], first, MERGE_STRIDE * MERGE_H) == 0 && outstanding == 0, "its allocation %d refused", refuse);
+	}
+	refuse = 0;
+
+	memset(raw[1], 0xf0, MERGE_STRIDE * MERGE_H);
+	CHECK(isp_merge(&f, raw, 2) && memcmp(raw[0], first, MERGE_STRIDE * MERGE_H) == 0, "a frame of something else changes nothing");
+	CHECK(!isp_merge(&f, raw, 1) && !isp_merge(&f, raw, 5), "one frame, or too many");
+	f.width = MERGE_W - 2;
+	CHECK(!isp_merge(&f, raw, 2), "a width that is not whole groups");
+	for (int i = 0; i < 4; i++) {
+		free(raw[i]);
+	}
+	free(first);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -346,6 +458,7 @@ main(int argc, char **argv)
 		{ "odd_frames", scenario_odd_frames },
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
+		{ "merge", scenario_merge },
 	};
 
 	if (argc < 2) {

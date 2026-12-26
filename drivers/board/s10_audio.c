@@ -22,6 +22,8 @@
  *                        4 + amplifier set-up, 5 + UAIF1 clock check (undone), 6 + a 1 kHz beep (undone),
  *                        7 (default) the path kept for Darwin
  *   s10_audio_max=N      the loudest, eighths of a dB under 0 dB (default 48, at least 24)
+ *   s10_stereo=1         the earpiece rcv@41 plays the left channel, the loudspeaker mostly the right (default off)
+ *   s10_audio_rcv=N      how far under the loudspeaker the earpiece stays, eighths of a dB (default 96, at least 48)
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -570,6 +572,9 @@ struct b2l_aud_svc {
     volatile bool running;
     uint32_t wahead;   /* frames the writer was ahead of the RDMA when last seen; only shrinks until a write */
     bool wvalid, amp_on, dead;
+    bool stereo, rcv_on;    /* s10_stereo=1, until rcv@41 has an error; rcv@41 plays */
+    uint32_t rcv_below;
+    int64_t low;            /* the left channel's bass, kept from the earpiece */
 };
 static struct b2l_aud_svc b2l_aud_svc;
 
@@ -589,9 +594,9 @@ static void b2l_aud_ring_clean(int32_t *ring, uint32_t from, uint32_t n)
     if (n > first) b2l_aud_dma_clean(ring, (n - first) * 16);
 }
 /* AMP_DIG_VOL_CTRL PCM volume (1/8 dB, two's complement) for iOS's setting under the guard's ceiling. */
-static uint32_t b2l_aud_vol_code(const struct b2l_aud_svc *s)
+static uint32_t b2l_aud_vol_code(const struct b2l_aud_svc *s, uint8_t addr)
 {
-    const uint32_t total = s->max_below + s->below;
+    const uint32_t total = s->max_below + s->below + (addr == 0x41 ? s->rcv_below : 0);
     return s->muted || total >= 816 ? 0x4cfu : (0x800u - total) & 0x7ffu;
 }
 
@@ -614,8 +619,14 @@ static uint32_t b2l_audio_sink(const int16_t *lr, uint32_t n)
         for (uint32_t i = 0; i < taken; ++i) {
             int32_t *f = s->ring + 4 * ((s->wpos + i) % N);
             const int32_t m = ((int32_t)lr[2 * i] + (int32_t)lr[2 * i + 1]) * 32768;   /* (L + R) / 2, 32 bit */
-            f[0] = 0; f[1] = m; f[2] = 0; f[3] = 0;
-            loud = loud || m;
+            if (s->stereo) {   /* left without its bass (one pole, 480 Hz) up, three quarters right and one left down */
+                const int64_t l = (int64_t)lr[2 * i] * 65536, h = l - s->low;
+                s->low += h / 16;
+                f[0] = (int32_t)(h > INT32_MAX ? INT32_MAX : h < INT32_MIN ? INT32_MIN : h);
+                f[1] = ((int32_t)lr[2 * i] + 3 * (int32_t)lr[2 * i + 1]) * 16384;
+            } else { f[0] = 0; f[1] = m; }
+            f[2] = 0; f[3] = 0;
+            loud = loud || m || (s->stereo && (lr[2 * i] || lr[2 * i + 1]));
             const uint32_t a = m < 0 ? (uint32_t)-(int64_t)m : (uint32_t)m;
             if (a > s->peak) s->peak = a;
         }
@@ -634,37 +645,46 @@ static void b2l_audio_volume_set(uint32_t below, uint32_t muted)
     s->below = below > 816 ? 816 : below; s->muted = muted != 0; s->vol_gen++;
 }
 
-/* bot@40: DAPM order (PCM source ASP, CLASS H, output unmuted, AMP_EN, boost off), power-up patch, GLOBAL_EN,
+/* An amplifier: DAPM order (PCM source ASP, CLASS H, output unmuted, AMP_EN, boost off), power-up patch, GLOBAL_EN,
  * PUP_DONE, then the volume with the soft ramp.  0 = playing, else the step that failed. */
-static unsigned b2l_aud_amp_up(struct b2l_aud_svc *s)
+static unsigned b2l_aud_amp_up(struct b2l_aud_svc *s, uint8_t addr)
 {
     struct b2l_aud_bus *b = &s->bus;
     uint32_t v = 0;
     const uint32_t dapm[4][3] = { { 0x04c00, 0x7f, 0x08 }, { 0x0201c, 0x10, 0x10 }, { 0x02024, 0x10, 0 }, { 0x02018, 0x31, 0x01 } };
-    for (unsigned i = 0; i < 4; ++i) if (b2l_aud_upd(b, 0x40, dapm[i][0], dapm[i][1], dapm[i][2], NULL)) return 1;
-    if (b2l_aud_write32(b, 0x40, B2L_CS_IRQ1_STATUS1, (3u << 23) | B2L_CS_ERR_BITS)) return 2;   /* sticky bits cleared (W1C) */
-    if (!b2l_aud_seq(b, 0x40, b2l_aud_pup, 5) || b2l_aud_upd(b, 0x40, B2L_CS_PWR_CTRL1, 1, 1, NULL)) return 3;
-    if (b2l_aud_poll(b, 0x40, B2L_CS_IRQ1_STATUS1, 1u << 24, 20, &v) > 20) return 4;
+    for (unsigned i = 0; i < 4; ++i) if (b2l_aud_upd(b, addr, dapm[i][0], dapm[i][1], dapm[i][2], NULL)) return 1;
+    if (b2l_aud_write32(b, addr, B2L_CS_IRQ1_STATUS1, (3u << 23) | B2L_CS_ERR_BITS)) return 2;   /* sticky bits cleared (W1C) */
+    if (!b2l_aud_seq(b, addr, b2l_aud_pup, 5) || b2l_aud_upd(b, addr, B2L_CS_PWR_CTRL1, 1, 1, NULL)) return 3;
+    if (b2l_aud_poll(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 24, 20, &v) > 20) return 4;
     if (v & B2L_CS_ERR_BITS) return 5;
-    if (b2l_aud_upd(b, 0x40, B2L_CS_VOL, (0x7ffu << 3) | 7u, (b2l_aud_vol_code(s) << 3) | 3u, NULL)) return 6;
+    if (b2l_aud_upd(b, addr, B2L_CS_VOL, (0x7ffu << 3) | 7u, (b2l_aud_vol_code(s, addr) << 3) | 3u, NULL)) return 6;
     return 0;
 }
-static void b2l_aud_amp_down(struct b2l_aud_svc *s)
+static void b2l_aud_amp_down(struct b2l_aud_svc *s, uint8_t addr)
 {
     struct b2l_aud_bus *b = &s->bus;
     uint32_t v = 0;
-    b2l_aud_upd(b, 0x40, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, NULL);
+    b2l_aud_upd(b, addr, B2L_CS_VOL, 0x7ffu << 3, 0x4cfu << 3, NULL);
     spin_us(20000);   /* the ramp down */
-    b2l_aud_write32(b, 0x40, B2L_CS_IRQ1_STATUS1, 1u << 23);
-    b2l_aud_upd(b, 0x40, B2L_CS_PWR_CTRL1, 1, 0, NULL);
+    b2l_aud_write32(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 23);
+    b2l_aud_upd(b, addr, B2L_CS_PWR_CTRL1, 1, 0, NULL);
     spin_us(1000);
-    b2l_aud_seq(b, 0x40, b2l_aud_pdn, 5);
-    b2l_aud_poll(b, 0x40, B2L_CS_IRQ1_STATUS1, 1u << 23, 20, &v);
-    b2l_aud_upd(b, 0x40, 0x02018, 0x01, 0, NULL);
+    b2l_aud_seq(b, addr, b2l_aud_pdn, 5);
+    b2l_aud_poll(b, addr, B2L_CS_IRQ1_STATUS1, 1u << 23, 20, &v);
+    b2l_aud_upd(b, addr, 0x02018, 0x01, 0, NULL);
+}
+/* The earpiece's, on its own: an error of its leaves the loudspeaker playing, in mono, until the next boot. */
+static void b2l_aud_rcv_fault(struct b2l_aud_svc *s, const char *what, uint32_t v)
+{
+    b2l_aud_amp_down(s, 0x41);
+    s->rcv_on = s->stereo = false;
+    hakios_say("B2L AUDIO: ios-fault rcv@41 %s value=%08x | mono-until-reboot\n", what, v);
 }
 static void b2l_aud_fault(struct b2l_aud_svc *s, const char *what, uint32_t v)
 {
-    b2l_aud_amp_down(s);
+    if (s->rcv_on) b2l_aud_amp_down(s, 0x41);
+    s->rcv_on = false;
+    b2l_aud_amp_down(s, 0x40);
     s->amp_on = false;
     s->cool = s->tick + 3000;
     s->dead = ++s->faults >= 3;
@@ -705,13 +725,20 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
     if (s->dead) return;
     if (sound && !s->amp_on && t >= s->cool) {
         s->vol_seen = s->vol_gen;
-        const unsigned e = b2l_aud_amp_up(s);
+        const unsigned e = b2l_aud_amp_up(s, 0x40);
         if (e) { b2l_aud_fault(s, "amp-up", e); return; }
         s->amp_on = true;
+        if (s->stereo) {
+            const unsigned e2 = b2l_aud_amp_up(s, 0x41);
+            if (e2) b2l_aud_rcv_fault(s, "amp-up", e2);
+            else { s->rcv_on = true; hakios_say("B2L AUDIO: ios-play rcv@41=on vol=%03x\n", b2l_aud_vol_code(s, 0x41)); }
+        }
         hakios_say("B2L AUDIO: ios-play amp=on vol=%03x below=%u muted=%u in=%llu lost=%llu resyncs=%llu rpos=%u\n",
-            b2l_aud_vol_code(s), s->below, s->muted, (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, r);
+            b2l_aud_vol_code(s, 0x40), s->below, s->muted, (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, r);
     } else if (!sound && s->amp_on) {
-        b2l_aud_amp_down(s);
+        if (s->rcv_on) b2l_aud_amp_down(s, 0x41);
+        s->rcv_on = false;
+        b2l_aud_amp_down(s, 0x40);
         s->amp_on = false;
         hakios_say("B2L AUDIO: ios-stop amp=off in=%llu lost=%llu resyncs=%llu played=%llu peak=%08x\n",
             (unsigned long long)in, (unsigned long long)lost, (unsigned long long)resyncs, (unsigned long long)s->played, s->peak);
@@ -720,12 +747,17 @@ static void b2l_aud_svc_step(struct b2l_aud_svc *s)
         uint32_t v = 0;
         if (s->vol_seen != s->vol_gen) {
             s->vol_seen = s->vol_gen;
-            b2l_aud_upd(&s->bus, 0x40, B2L_CS_VOL, 0x7ffu << 3, b2l_aud_vol_code(s) << 3, NULL);
-            hakios_say("B2L AUDIO: ios-volume below=%u muted=%u vol=%03x\n", s->below, s->muted, b2l_aud_vol_code(s));
+            b2l_aud_upd(&s->bus, 0x40, B2L_CS_VOL, 0x7ffu << 3, b2l_aud_vol_code(s, 0x40) << 3, NULL);
+            if (s->rcv_on) b2l_aud_upd(&s->bus, 0x41, B2L_CS_VOL, 0x7ffu << 3, b2l_aud_vol_code(s, 0x41) << 3, NULL);
+            hakios_say("B2L AUDIO: ios-volume below=%u muted=%u vol=%03x\n", s->below, s->muted, b2l_aud_vol_code(s, 0x40));
         }
         if (t % 10 == 0) {   /* every 100 ms */
             if (b2l_aud_read32(&s->bus, 0x40, B2L_CS_IRQ1_STATUS1, &v)) b2l_aud_fault(s, "i2c", 0);
             else if (v & B2L_CS_ERR_BITS) b2l_aud_fault(s, "amp-error", v & B2L_CS_ERR_BITS);
+            if (s->rcv_on) {
+                if (b2l_aud_read32(&s->bus, 0x41, B2L_CS_IRQ1_STATUS1, &v)) b2l_aud_rcv_fault(s, "i2c", 0);
+                else if (v & B2L_CS_ERR_BITS) b2l_aud_rcv_fault(s, "amp-error", v & B2L_CS_ERR_BITS);
+            }
         }
     }
 }
@@ -740,6 +772,10 @@ static bool b2l_aud_svc_start(const struct b2l_aud_bus *b, volatile uint8_t *x, 
     uint32_t max = 48;
     PE_parse_boot_argn("s10_audio_max", &max, sizeof(max));
     s->max_below = max < 24 ? 24 : max;
+    uint32_t stereo = 0, rcv = 96;
+    PE_parse_boot_argn("s10_stereo", &stereo, sizeof(stereo));
+    PE_parse_boot_argn("s10_audio_rcv", &rcv, sizeof(rcv));
+    s->stereo = stereo != 0; s->rcv_below = rcv < 48 ? 48 : rcv;
     s->bus = *b; s->x = x; s->ring = ring; s->tick = 1;
     const uint32_t r = b2l_aud_rpos(x);
     s->zpos = r < B2L_AUD_RING_FRAMES ? r : 0;

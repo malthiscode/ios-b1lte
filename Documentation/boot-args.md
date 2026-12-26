@@ -372,6 +372,8 @@ beside the code, so the file named in each heading has the full explanation.
 | `s10_audio` | s10_audio=1 (Galaxy S10 only, default off): the loudspeaker (ABOX RDMA0 -> UAIF1 -> CS35L40 bot@40) as the sink of /dev/hakios-audio |
 | `s10_audio_stage` | s10_audio_stage=N the old port's bring-up stages: 1 read only, 2 + amplifier IDs, 3 + ABOX read, 4 + amplifier set-up, 5 + UAIF1 clock check (undone), 6 + a 1 kHz beep (undone), 7 (default) the path kept for Darwin |
 | `s10_audio_max` | s10_audio_max=N the loudest, eighths of a dB under 0 dB (default 48, at least 24) |
+| `s10_stereo` | s10_stereo=1: the earpiece rcv@41 plays the left channel without its bass, the loudspeaker mostly the right (default off) |
+| `s10_audio_rcv` | s10_audio_rcv=N how far under the loudspeaker the earpiece stays, eighths of a dB (default 96, at least 48) |
 
 ### `bsd/dev/board/s10_mic.c`
 

@@ -263,34 +263,45 @@ wanted(void)
 	return on != 0;
 }
 
+/* the way the session turns, of the eight, tried at its first picture: -1 when none of them is VideoToolbox's */
+static int
+way_of(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
+{
+	enum { KINDS = 16 };            /* (four rotations, two flips: all there are) */
+	static struct { struct kind k; int way; } known[KINDS];
+	static unsigned have;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	struct kind k = { property(session, CFSTR("Rotation")), property(session, CFSTR("FlipHorizontalOrientation")),
+		property(session, CFSTR("FlipVerticalOrientation")) };
+	unsigned i = 0;
+	int way;
+
+	pthread_mutex_lock(&lock);
+	while (i < have && memcmp(&known[i].k, &k, sizeof(k)) != 0) {
+		i++;
+	}
+	if (i == have && have < KINDS) {
+		known[i].k = k;
+		known[i].way = find_way(session, src, dst);
+		have++;
+	}
+	way = i < have ? known[i].way : -1;
+	pthread_mutex_unlock(&lock);
+	return way;
+}
+
 /* true: turned here; false: it is VideoToolbox's to do */
 static bool
 ours(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr)
 {
-	enum { KINDS = 16 };            /* (four rotations, two flips: all there are) */
-	static struct { struct kind k; int way; } known[KINDS];
-	static unsigned have, turned;
+	static unsigned turned;
 	static double sum, age;
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	uint64_t t;
 
 	if (wanted() && session != NULL && src != NULL && dst != NULL && plain(src, sr, dst, dr)) {
-		struct kind k = { property(session, CFSTR("Rotation")), property(session, CFSTR("FlipHorizontalOrientation")),
-			property(session, CFSTR("FlipVerticalOrientation")) };
-		unsigned i = 0;
-		int way;
+		int way = way_of(session, src, dst);
 
-		pthread_mutex_lock(&lock);
-		while (i < have && memcmp(&known[i].k, &k, sizeof(k)) != 0) {
-			i++;
-		}
-		if (i == have && have < KINDS) {
-			known[i].k = k;
-			known[i].way = find_way(session, src, dst);
-			have++;
-		}
-		way = i < have ? known[i].way : -1;
-		pthread_mutex_unlock(&lock);
 		t = mach_absolute_time();
 		if (way >= 0 && turn(src, sr, dst, dr, way)) {
 			CFTypeRef taken = CVBufferCopyAttachment(src, CFSTR("HakiosTaken"), NULL);
@@ -359,27 +370,20 @@ hakios_camera_preview_frame(double aspect, double x, double y)
 static bool
 placed(void *session, CVPixelBufferRef src, CGRect *sr, CVPixelBufferRef dst, CGRect *dr)
 {
-	static int (*copy)(void *, CFStringRef, CFAllocatorRef, void *);
 	static volatile uint64_t told;
 	uint32_t f = CVPixelBufferGetPixelFormatType(dst), w = (uint32_t)CVPixelBufferGetWidth(dst), h = (uint32_t)CVPixelBufferGetHeight(dst);
 	uint32_t sw = (uint32_t)CVPixelBufferGetWidth(src), sh = (uint32_t)CVPixelBufferGetHeight(src);
 	struct r_rect from, to;
-	CFStringRef rotation = NULL;
-	bool quarter;
+	int way;
 
 	if ((f != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange && f != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) || session == NULL ||
+	    CVPixelBufferGetPixelFormatType(src) != f ||
 	    sw < 64 || sh < 64 || w < 64 || h < 64 || ((sw | sh | w | h) & 1) != 0) {
 		return false;
 	}
-	if (copy == NULL) {
-		copy = (int (*)(void *, CFStringRef, CFAllocatorRef, void *))dlsym(RTLD_DEFAULT, "VTSessionCopyProperty");
-	}
-	if (copy == NULL || copy(session, CFSTR("Rotation"), NULL, &rotation) != 0 || rotation == NULL) {
-		return false;
-	}
-	quarter = CFEqual(rotation, CFSTR("CW90")) || CFEqual(rotation, CFSTR("CCW90"));
-	CFRelease(rotation);
-	if (!r_place(sw, sh, quarter, w, h, frame_aspect, frame_x, frame_y, &from, &to) ||
+	/* the way found by trying: the session's "Rotation", read as text, said no quarter turn where there was one (hw48) */
+	way = way_of(session, src, dst);
+	if (!r_place(sw, sh, way >= 0 ? way & 1 : (sw > sh) != (w > h), w, h, frame_aspect, frame_x, frame_y, &from, &to) ||
 	    CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
 		return false;
 	}
@@ -392,8 +396,8 @@ placed(void *session, CVPixelBufferRef src, CGRect *sr, CVPixelBufferRef dst, CG
 	uint64_t now = (uint64_t)sw << 48 ^ (uint64_t)from.w << 36 ^ (uint64_t)to.w << 24 ^ (uint64_t)to.h << 12 ^ to.y;
 
 	if (__atomic_exchange_n(&told, now, __ATOMIC_RELAXED) != now) {
-		say("the preview's place: %ux%u of %ux%u to %ux%u at %u,%u of %ux%u (the app's frame %.3f about %.3f, %.3f)", from.w, from.h, sw, sh,
-		    to.w, to.h, to.x, to.y, w, h, frame_aspect, frame_x, frame_y);
+		say("the preview's place: %ux%u of %ux%u to %ux%u at %u,%u of %ux%u (the app's frame %.3f about %.3f, %.3f; way %d)", from.w, from.h, sw,
+		    sh, to.w, to.h, to.x, to.y, w, h, frame_aspect, frame_x, frame_y, way);
 	}
 	*sr = CGRectMake(from.x, from.y, from.w, from.h);
 	*dr = CGRectMake(to.x, to.y, to.w, to.h);

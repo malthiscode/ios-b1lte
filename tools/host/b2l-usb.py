@@ -27,6 +27,7 @@ been plugged in again. Everything below is a console line to the kernel; the ans
     open URL [--log S]            open a URL (settings: App-prefs:root=General, web: https://..., b2ldiag://all)
     install APP.ipa [--launch]    given to iOS's own installer (tools/host/appinst, in the boot image): a user app, kept
                                   across restarts; its programs are signed again on the Mac first
+    delete BUNDLE_ID              a user app and its data deleted by iOS's own installer (appinst)
     uninstall NAME.app [--no-respring]   moved to /private/var/b2l-sideload/removed/, LaunchServices rebuilt
     lsreset [sb]                  LaunchServices rebuilt from /Applications (lsd restarted; "sb": SpringBoard too)
     uiperf [SECONDS] [--sc]       B2L Diag's UI perf (b2ldiag://uiperf) with real finger swipes in its "doigt" phase;
@@ -310,7 +311,7 @@ def install(p, src, launch):
 
 
 def ask_open(p, text):
-    """a URL, or app:BUNDLE_ID, opened by appinst"""
+    """a URL or app:BUNDLE_ID opened, or remove:BUNDLE_ID deleted, by appinst"""
     push_bytes(p, text.encode(), f'{INBOX}/open.url', 0o600)
     answer = p.wait(r'appinst: open: (done|failed)', 30)[1]
     print(f'open {text}: {answer}')
@@ -471,6 +472,8 @@ def main():
         print(f'kept in {out}')
     elif mode == 'install':
         install(p, a[0], '--launch' in a)
+    elif mode == 'delete':
+        ask_open(p, f'remove:{a[0]}')
     elif mode == 'uninstall':
         app = a[0] if a[0].endswith('.app') else a[0] + '.app'
         final = f'/Applications/{app}'

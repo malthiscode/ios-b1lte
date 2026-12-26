@@ -2,10 +2,10 @@
  *
  *   appinst watch            as root, from the boot's job list: every 3 s, each NAME.ipa in INBOX is given to iOS's own
  *                            installer, then deleted; each NAME.url is a file whose text is a URL to open, or
- *                            app:BUNDLE_ID to start an app. A big .ipa comes as NAME.ipa.0, .1, ... and then
+ *                            app:BUNDLE_ID to start an app, or remove:BUNDLE_ID to delete it and its data. A big .ipa comes as NAME.ipa.0, .1, ... and then
  *                            NAME.ipa.join, whose text is "PARTS BYTES".
  *   appinst install FILE     as mobile (501): one .ipa
- *   appinst open TEXT        as mobile: one URL, or app:BUNDLE_ID
+ *   appinst open TEXT        as mobile: one URL, app:BUNDLE_ID or remove:BUNDLE_ID
  *
  * The install is the call Apple's mobile_installation_proxy makes for Xcode (24B119: IXAppInstallCoordinator
  * installApplication:consumeSource:options:legacyProgressBlock:completion:), with its entitlements, so the app is a normal
@@ -47,6 +47,7 @@ static void say(NSString *format, ...)
 + (void)installApplication:(NSURL *)url consumeSource:(BOOL)consume options:(id)options
     legacyProgressBlock:(void (^)(NSDictionary *))progress completion:(void (^)(id, NSError *))completion;
 - (instancetype)initWithLegacyOptionsDictionary:(NSDictionary *)options;
++ (BOOL)uninstallAppWithBundleID:(NSString *)identifier requestUserConfirmation:(BOOL)ask waitForDeletion:(BOOL)wait error:(NSError **)error;
 + (instancetype)defaultWorkspace;
 - (BOOL)openApplicationWithBundleID:(NSString *)identifier;
 - (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error;
@@ -79,6 +80,17 @@ static int install(NSString *path)
 	return result;
 }
 
+static BOOL remove_app(NSString *identifier, NSError **error)
+{
+	dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
+	Class coordinator = NSClassFromString(@"IXAppInstallCoordinator");
+	if (![coordinator respondsToSelector:@selector(uninstallAppWithBundleID:requestUserConfirmation:waitForDeletion:error:)]) {
+		say(@"open: reason: this iOS has no such uninstaller call");
+		return NO;
+	}
+	return [coordinator uninstallAppWithBundleID:identifier requestUserConfirmation:NO waitForDeletion:YES error:error];
+}
+
 static int open_text(NSString *text)
 {
 	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
@@ -87,6 +99,8 @@ static int open_text(NSString *text)
 	BOOL ok = NO;
 	if ([text hasPrefix:@"app:"])
 		ok = [workspace openApplicationWithBundleID:[text substringFromIndex:4]];
+	else if ([text hasPrefix:@"remove:"])
+		ok = remove_app([text substringFromIndex:7], &error);
 	else if ([NSURL URLWithString:text])
 		ok = [workspace openSensitiveURL:[NSURL URLWithString:text] withOptions:@{} error:&error];
 	if (error)
@@ -182,7 +196,7 @@ int main(int argc, char **argv)
 			return open_text(@(argv[2]));
 	}
 	if (argc != 2 || strcmp(argv[1], "watch") != 0) {
-		fprintf(stderr, "usage: appinst watch | install FILE.ipa | open URL|app:BUNDLE_ID\n");
+		fprintf(stderr, "usage: appinst watch | install FILE.ipa | open URL|app:BUNDLE_ID|remove:BUNDLE_ID\n");
 		return 2;
 	}
 	mkdir(INBOX, 0700);

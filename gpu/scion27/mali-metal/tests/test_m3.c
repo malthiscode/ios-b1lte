@@ -320,6 +320,13 @@ test_samplers(void)
 
 /* ---- empty scissors and the texture table -------------------------------------------------------------------------- */
 
+static const void *
+m3_cpu(struct mm_fake_gpu *f, uint64_t gpu, uint64_t size)
+{
+   const struct mm_bo *bo = mm_fake_gpu_find(f, gpu, size);
+   return bo ? (const char *)bo->cpu + (gpu - bo->gpu) : NULL;
+}
+
 static void
 test_scissor_and_slots(void)
 {
@@ -401,6 +408,27 @@ test_scissor_and_slots(void)
          char *text = NULL;
          CHECK(mm_test_decode(f, f->submits[round].vtc_jc, &text), "pandecode, round %u:\n%s", round, text);
          free(text);
+      }
+      mmd_command_buffer_release(cb);
+   }
+   /* the fragment job's tiles: the draws' scissors together where the target is loaded, all of them where it is cleared */
+   for (unsigned clear = 0; clear < 2 && rp && f; clear++) {
+      pass->colors[0].load = clear ? 2 : 1;
+      const uint64_t one[4] = {17, 0, 10, 16}, two[4] = {20, 34, 13, 10};
+      NmbCommandBuffer *cb = mmd_command_buffer_new(q);
+      NmbEncoder *enc = mmd_render_encoder_new(cb, pass);
+      CHECK(enc && mmd_render_set_pipeline(enc, rp) && mmd_encoder_set_buffer(enc, 1, vbo, 0, 0) &&
+               mmd_render_set_scissor(enc, one) && mmd_render_draw(enc, 4, 0, 4, 1, 0) &&
+               mmd_render_set_scissor(enc, two) && mmd_render_draw(enc, 4, 0, 4, 1, 0) && mmd_encoder_end(enc) &&
+               mmd_command_buffer_commit(cb) && mmd_command_buffer_wait(cb, 1000) == 0,
+            "two small draws: %s", mmd_last_error());
+      const void *job = m3_cpu(f, f->submits[f->nr_submits - 1].frag_jc, pan_size(FRAGMENT_JOB));
+      CHECK(job, "a fragment job");
+      if (job) {
+         pan_section_unpack(job, FRAGMENT_JOB, PAYLOAD, p);
+         CHECK(p.bound_min_x == !clear && p.bound_min_y == 0 && p.bound_max_x == (clear ? 3 : 2) &&
+                  p.bound_max_y == (clear ? 3 : 2),
+               "clear %u: tiles %u,%u..%u,%u", clear, p.bound_min_x, p.bound_min_y, p.bound_max_x, p.bound_max_y);
       }
       mmd_command_buffer_release(cb);
    }

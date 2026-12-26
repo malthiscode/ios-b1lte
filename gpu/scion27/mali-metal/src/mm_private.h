@@ -221,6 +221,7 @@ struct mm_switches {
    /* MM_EAGER=1: backboardd's passes go to the GPU while the frame is still encoded (mo_eager_publish); 2: every
     * process's. What a pass reads must then be written before the pass ends, not only before the commit as Metal asks. */
    unsigned eager;
+   unsigned full_area; /* MM_FULL_AREA=1: every fragment job over its whole target (mm_pass_end) */
    bool any;
 };
 extern struct mm_switches mm_sw;
@@ -236,6 +237,7 @@ struct mm_pass {
    struct pan_jc vtc_jc;
    struct pan_ptr tls, vs_tls, tiler_heap_desc, tiler_ctx_desc, fbd, frag_job;
    uint32_t draws;
+   struct pan_fb_bbox drawn; /* the draws' scissors together, where there are any */
    uint32_t skipped; /* draws an experiment left out (mm_sw) */
    uint32_t rt_written_mask; /* bit rt: at least one draw writes attachment rt with non-zero color mask */
    uint32_t rt_read_mask;    /* bit rt: at least one draw blends or framebuffer-fetches attachment rt */

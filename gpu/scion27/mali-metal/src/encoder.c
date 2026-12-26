@@ -1051,6 +1051,7 @@ mm_switches_init(void)
    mm_sw.no_load_hygiene = mm_env_uint("MM_NO_LOAD_HYGIENE", 0, 1);
    mm_sw.early = mm_env_uint("MM_EARLY", 0, 1);
    mm_sw.eager = mm_env_uint("MM_EAGER", 0, 2);
+   mm_sw.full_area = mm_env_uint("MM_FULL_AREA", 0, 1);
    mm_sw.any = mm_sw.skip_pipelines[0] || mm_sw.draw_limit != UINT32_MAX || mm_sw.pass_limit != UINT32_MAX ||
                mm_sw.skip_instanced || mm_sw.skip_indexed || mm_sw.skip_blend_shaders || mm_sw.skip_textured ||
                mm_sw.no_tiler;
@@ -3221,6 +3222,10 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
       cfg.minimum_z = MIN2(zn, zf);
       cfg.maximum_z = MAX2(zn, zf);
    }
+   pass->drawn.min_x = pass->draws ? MIN2(pass->drawn.min_x, minx) : minx;
+   pass->drawn.min_y = pass->draws ? MIN2(pass->drawn.min_y, miny) : miny;
+   pass->drawn.max_x = pass->draws ? MAX2(pass->drawn.max_x, maxx - 1) : maxx - 1;
+   pass->drawn.max_y = pass->draws ? MAX2(pass->drawn.max_y, maxy - 1) : maxy - 1;
 
    /* Textures and samplers: each stage's tables of the descriptors packed when the objects were made. */
    uint64_t textures[2] = {0}, samplers[2] = {0};
@@ -3754,12 +3759,18 @@ mm_pass_end(struct mm_pass *pass, uint64_t *vtc_jc, uint64_t *frag_jc)
    };
    const uint64_t tagged_fbd = pass->fbd.gpu | GENX(pan_emit_fb_desc)(&info, &descs);
 
-   /* panvk_cmd_prepare_fragment_job(). */
+   /* panvk_cmd_prepare_fragment_job(). Where no attachment is written in a tile without a primitive (none is cleared), the
+    * GPU goes over the tiles inside the draws' scissors only, as Gallium's batches do: a small glass drawn onto the screen
+    * does not walk the whole of it. */
+   const struct pan_fb_clean_tile clean = GENX(pan_fb_get_clean_tile)(&info);
+   struct pan_fb_bbox area = pass->layout.tiling_area_px;
+   if (pass->draws && !clean.rts && !clean.zs && !clean.s && !mm_sw.full_area)
+      area = pass->drawn;
    pan_section_pack(pass->frag_job.cpu, FRAGMENT_JOB, PAYLOAD, payload) {
-      payload.bound_min_x = pass->layout.tiling_area_px.min_x >> MALI_TILE_SHIFT;
-      payload.bound_min_y = pass->layout.tiling_area_px.min_y >> MALI_TILE_SHIFT;
-      payload.bound_max_x = pass->layout.tiling_area_px.max_x >> MALI_TILE_SHIFT;
-      payload.bound_max_y = pass->layout.tiling_area_px.max_y >> MALI_TILE_SHIFT;
+      payload.bound_min_x = area.min_x >> MALI_TILE_SHIFT;
+      payload.bound_min_y = area.min_y >> MALI_TILE_SHIFT;
+      payload.bound_max_x = area.max_x >> MALI_TILE_SHIFT;
+      payload.bound_max_y = area.max_y >> MALI_TILE_SHIFT;
       payload.framebuffer = tagged_fbd;
    }
    struct pan_jc frag = {0};

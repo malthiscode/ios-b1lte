@@ -1,31 +1,39 @@
 /*
- * The preview's quarter turn. CMCapture turns and scales each picture of the camera with VideoToolbox, whose rotation has
- * Apple's scaler (AppleM2ScalerCSCDriver) or, here, nothing quick. The plain case -- 4:2:0 in 8 bits, one size to another
- * not much smaller -- is done by camera_turn.h instead, on every core. VideoToolbox itself says which of the eight ways a
- * turn is: the first picture of each kind is a test picture turned by both, and a kind that matches none stays its.
+ * The preview's quarter turn. CMCapture's Preview Scaler (-[BWPixelTransferNode renderSampleBuffer:forInput:]) turns and
+ * scales each picture of the camera to the screen's size with VTPixelRotationSessionRotateImage, or ...RotateSubImage when
+ * it is cropped: Apple's scaler (AppleM2ScalerCSCDriver) or, here, a compute pass that held the GPU some 800 ms a picture (hw44). The plain case
+ * -- 4:2:0 in 8 bits, onto a whole picture not much smaller -- is done by camera_turn.h instead, on every core.
+ * VideoToolbox itself says which of the eight ways a turn is: a small test picture is turned by both the first time, and
+ * a turn that matches none stays its.
  *
- * After camera_rotate.c of ios27-s9plus-exynos (danstronics, https://github.com/danstronics/ios27-s9plus-exynos,
- * patches/0003, tools/ios27/camera; MIT License, the Scion contributors).
+ * The turning is after camera_rotate.c of ios27-s9plus-exynos (danstronics,
+ * https://github.com/danstronics/ios27-s9plus-exynos, patches/0003, tools/ios27/camera; MIT License, the Scion
+ * contributors), which replaces a method of CMCapture's that this preview does not come through.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <ptrauth.h>
 #include <stdio.h>
 #include "camera_turn.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #define say hakios_camera_say
 
-typedef int (*rotate_fn)(id, SEL, void *, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect, BOOL);
+typedef int (*rotate_fn)(void *, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect);
+typedef int (*rotate_whole_fn)(void *, CVPixelBufferRef, CVPixelBufferRef);
 static rotate_fn original_rotate;
+static rotate_whole_fn original_whole;
 
-enum { PIECES = 8, MOST = 2240 };
+enum { PIECES = 8, MOST = 2240, MOST_ROWS = 4096 };
 
 static double
 ms_since(uint64_t t)
@@ -58,9 +66,9 @@ piece(void *context, size_t i)
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
-/* the picture turned into its rectangle, black around it */
+/* a part of a picture turned into the whole of another */
 static bool
-turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, int way, bool video)
+turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, int way)
 {
 	struct job j = { .failed = 0 };
 
@@ -72,21 +80,10 @@ turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, int way, 
 		return false;
 	}
 	for (int n = 0; n < 2; n++) {
-		uint8_t *d = CVPixelBufferGetBaseAddressOfPlane(dst, n);
-		size_t stride = CVPixelBufferGetBytesPerRowOfPlane(dst, n), w0 = CVPixelBufferGetWidth(dst), h0 = CVPixelBufferGetHeightOfPlane(dst, n);
-		uint32_t x = (uint32_t)dr.origin.x, y = (uint32_t)dr.origin.y >> n, w = (uint32_t)dr.size.width, h = (uint32_t)dr.size.height >> n;
-		int black = n ? 128 : video ? 16 : 0;
-
-		for (size_t r = 0; r < h0; r++) {
-			if (r < y || r >= y + h) {
-				memset(d + r * stride, black, w0);
-			} else {
-				memset(d + r * stride, black, x);
-				memset(d + r * stride + x + w, black, w0 - x - w);
-			}
-		}
 		j.p[n] = (struct r_plane){ CVPixelBufferGetBaseAddressOfPlane(src, n), CVPixelBufferGetBytesPerRowOfPlane(src, n),
-			(uint32_t)CVPixelBufferGetWidth(src) >> n, (uint32_t)CVPixelBufferGetHeight(src) >> n, d + y * stride + x, stride, w >> n, h,
+			(uint32_t)CVPixelBufferGetWidth(src) >> n, (uint32_t)CVPixelBufferGetHeight(src) >> n,
+			CVPixelBufferGetBaseAddressOfPlane(dst, n), CVPixelBufferGetBytesPerRowOfPlane(dst, n),
+			(uint32_t)CVPixelBufferGetWidth(dst) >> n, (uint32_t)CVPixelBufferGetHeight(dst) >> n,
 			n + 1, way, (float)sr.origin.x / (n + 1), (float)sr.origin.y / (n + 1), (float)sr.size.width / (n + 1),
 			(float)sr.size.height / (n + 1) };
 	}
@@ -98,7 +95,7 @@ turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, int way, 
 }
 
 static CVPixelBufferRef
-like(CVPixelBufferRef pb)
+like(CVPixelBufferRef pb, size_t width, size_t height)
 {
 	const void *key = kCVPixelBufferIOSurfacePropertiesKey;
 	CFDictionaryRef empty = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -106,7 +103,7 @@ like(CVPixelBufferRef pb)
 	CFDictionaryRef a = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	CVPixelBufferRef out = NULL;
 
-	CVPixelBufferCreate(NULL, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetPixelFormatType(pb), a, &out);
+	CVPixelBufferCreate(NULL, width, height, CVPixelBufferGetPixelFormatType(pb), a, &out);
 	CFRelease(a);
 	CFRelease(empty);
 	if (out != NULL) {
@@ -140,9 +137,9 @@ draw_test(CVPixelBufferRef s)
 	CVPixelBufferUnlockBaseAddress(s, 0);
 }
 
-/* the mean difference of two pictures inside the rectangle, a plane (around it VideoToolbox may leave the colours at 0) */
+/* the mean difference of two pictures, a plane */
 static void
-apart(CVPixelBufferRef a, CVPixelBufferRef b, CGRect dr, double e[2])
+apart(CVPixelBufferRef a, CVPixelBufferRef b, double e[2])
 {
 	CVPixelBufferLockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
 	CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
@@ -151,8 +148,8 @@ apart(CVPixelBufferRef a, CVPixelBufferRef b, CGRect dr, double e[2])
 		size_t ps = CVPixelBufferGetBytesPerRowOfPlane(a, n), qs = CVPixelBufferGetBytesPerRowOfPlane(b, n), k = 0;
 		uint64_t sum = 0;
 
-		for (size_t y = (size_t)dr.origin.y >> n; y < (size_t)(dr.origin.y + dr.size.height) >> n; y += 7) {
-			for (size_t x = (size_t)dr.origin.x; x < (size_t)(dr.origin.x + dr.size.width); x += 5, k++) {
+		for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(a, n); y += 7) {
+			for (size_t x = 0; x < CVPixelBufferGetWidth(a); x += 5, k++) {
 				sum += (uint64_t)abs(p[y * ps + x] - q[y * qs + x]);
 			}
 		}
@@ -164,26 +161,30 @@ apart(CVPixelBufferRef a, CVPixelBufferRef b, CGRect dr, double e[2])
 
 /* VideoToolbox's own answer on the test picture against each of the eight ways: the one that matches, or -1 */
 static int
-find_way(id self, SEL sel, void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, BOOL black, bool video)
+find_way(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
 {
-	CVPixelBufferRef s = like(src), d = like(dst), m = like(dst);
+	enum { W = 640, H = 480 };
+	bool wide = CVPixelBufferGetWidth(dst) > CVPixelBufferGetHeight(dst);
+	size_t dw = wide ? W : 432, dh = wide ? 432 : W;
+	CGRect sr = CGRectMake(0, 0, W, H), dr = CGRectMake(0, 0, dw, dh);
+	CVPixelBufferRef s = like(src, W, H), d = like(dst, dw, dh), m = like(dst, dw, dh);
 	double least[2] = { 1e9, 1e9 }, theirs = 0, ours = 0;
 	int best = -1, r = -1;
 
 	if (s != NULL && d != NULL && m != NULL) {
 		draw_test(s);
 		uint64_t t = mach_absolute_time();
-		r = original_rotate(self, sel, session, s, sr, d, dr, black);
+		r = original_rotate(session, s, sr, d, dr);
 		theirs = ms_since(t);
 		for (int way = 0; r == 0 && way < 8; way++) {
 			double e[2];
 
 			t = mach_absolute_time();
-			if (!turn(s, sr, m, dr, way, video)) {
+			if (!turn(s, sr, m, way)) {
 				continue;
 			}
 			ours = ms_since(t);
-			apart(d, m, dr, e);
+			apart(d, m, e);
 			if (e[0] + e[1] < least[0] + least[1]) {
 				least[0] = e[0], least[1] = e[1], best = way;
 			}
@@ -191,8 +192,9 @@ find_way(id self, SEL sel, void *session, CVPixelBufferRef src, CGRect sr, CVPix
 	}
 	bool same = best >= 0 && least[0] < 1.5 && least[1] < 1.5;
 
-	say("the preview's turn, %zux%zu to %.0fx%.0f: VideoToolbox's (%d, %.1f ms) is way %d (ours %.1f ms), %.2f and %.2f from it: %s",
-	    CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src), dr.size.width, dr.size.height, r, theirs, best, ours, least[0], least[1],
+	say("the preview's turn, %zux%zu to %zux%zu: tried on %dx%d, VideoToolbox's (%d, %.1f ms) is way %d (ours %.1f ms), %.2f and %.2f from it: %s",
+	    CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src), CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), W, H, r, theirs,
+	    best, ours, least[0], least[1],
 	    same ? "ours from here on" : "left to VideoToolbox");
 	CVPixelBufferRelease(s);
 	CVPixelBufferRelease(d);
@@ -219,50 +221,42 @@ property(void *session, CFStringRef key)
 	return r;
 }
 
-/* whether camera_turn.h can do it: whole even rectangles inside their pictures, not much smaller than their source */
+/* whether camera_turn.h can do it: a part of a picture onto the whole of another, not much smaller */
 static bool
-plain(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, BOOL black)
+plain(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr)
 {
-	uint32_t sf = CVPixelBufferGetPixelFormatType(src);
-	size_t w0 = CVPixelBufferGetWidth(src), h0 = CVPixelBufferGetHeight(src), dw = CVPixelBufferGetWidth(dst), dh = CVPixelBufferGetHeight(dst);
-	CGFloat sw = sr.size.width, sh = sr.size.height, w = dr.size.width, h = dr.size.height;
+	uint32_t f = CVPixelBufferGetPixelFormatType(src);
+	size_t w0 = CVPixelBufferGetWidth(src), h0 = CVPixelBufferGetHeight(src), w = CVPixelBufferGetWidth(dst), h = CVPixelBufferGetHeight(dst);
+	CGFloat sw = sr.size.width, sh = sr.size.height;
 
 	/* (first the comparisons a NaN fails: BWPixelTransferNode's crop rect was one) */
-	if (!(sr.origin.x >= 0 && sr.origin.y >= 0 && sw >= 64 && sh >= 64 && sr.origin.x + sw <= w0 && sr.origin.y + sh <= h0 && dr.origin.x >= 0 &&
-	    dr.origin.y >= 0 && w >= 64 && h >= 64 && dr.origin.x + w <= dw && dr.origin.y + h <= dh)) {
-		return false;
-	}
-	uint32_t x = (uint32_t)dr.origin.x, y = (uint32_t)dr.origin.y, iw = (uint32_t)w, ih = (uint32_t)h;
-	return (sf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || sf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) &&
-	    CVPixelBufferGetPixelFormatType(dst) == sf && dr.origin.x == x && dr.origin.y == y && w == iw && h == ih &&
-	    ((x | y | iw | ih | w0 | h0) & 1) == 0 && w0 <= MOST && h0 <= MOST && w <= MOST && h <= MOST && fmax(sw, sh) < TURN_SMALLER * fmax(w, h) &&
-	    fmin(sw, sh) < TURN_SMALLER * fmin(w, h) && (black || (w == dw && h == dh));
+	return sr.origin.x >= 0 && sr.origin.y >= 0 && sw >= 64 && sh >= 64 && sr.origin.x + sw <= w0 && sr.origin.y + sh <= h0 &&
+	    dr.origin.x == 0 && dr.origin.y == 0 && dr.size.width == w && dr.size.height == h && w >= 64 && h >= 64 &&
+	    (f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) &&
+	    CVPixelBufferGetPixelFormatType(dst) == f && ((w0 | h0 | w | h) & 1) == 0 && w0 <= MOST && h0 <= MOST && w <= R_LINE && h <= MOST_ROWS &&
+	    fmax(sw, sh) < TURN_SMALLER * fmin(w, h);
 }
 
 struct kind {
-	uint32_t rotation, flip_x, flip_y, sw, sh, format, dw, dh, dx, dy;
-	float part[4];
+	uint32_t rotation, flip_x, flip_y;
 };
 
-static int
-rotate(id self, SEL sel, void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, BOOL black)
+/* true: turned here; false: it is VideoToolbox's to do */
+static bool
+ours(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr)
 {
-	enum { KINDS = 12 };
+	enum { KINDS = 16 };            /* (four rotations, two flips: all there are) */
 	static struct { struct kind k; int way; } known[KINDS];
 	static unsigned have, turned;
-	static double sum;
+	static double sum, age;
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	int way = -1;
+	uint64_t t;
 
-	if (session != NULL && src != NULL && dst != NULL && plain(src, sr, dst, dr, black)) {
-		uint32_t format = CVPixelBufferGetPixelFormatType(src);
-		bool video = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	if (session != NULL && src != NULL && dst != NULL && plain(src, sr, dst, dr)) {
 		struct kind k = { property(session, CFSTR("Rotation")), property(session, CFSTR("FlipHorizontalOrientation")),
-			property(session, CFSTR("FlipVerticalOrientation")), (uint32_t)CVPixelBufferGetWidth(src), (uint32_t)CVPixelBufferGetHeight(src),
-			format, (uint32_t)dr.size.width, (uint32_t)dr.size.height, (uint32_t)dr.origin.x, (uint32_t)dr.origin.y,
-			{ (float)sr.origin.x, (float)sr.origin.y, (float)sr.size.width, (float)sr.size.height } };
-		uint64_t t = mach_absolute_time();
+			property(session, CFSTR("FlipVerticalOrientation")) };
 		unsigned i = 0;
+		int way;
 
 		pthread_mutex_lock(&lock);
 		while (i < have && memcmp(&known[i].k, &k, sizeof(k)) != 0) {
@@ -270,48 +264,146 @@ rotate(id self, SEL sel, void *session, CVPixelBufferRef src, CGRect sr, CVPixel
 		}
 		if (i == have && have < KINDS) {
 			known[i].k = k;
-			known[i].way = find_way(self, sel, session, src, sr, dst, dr, black, video);
+			known[i].way = find_way(session, src, dst);
 			have++;
-			t = mach_absolute_time();
 		}
 		way = i < have ? known[i].way : -1;
 		pthread_mutex_unlock(&lock);
-		if (way >= 0 && turn(src, sr, dst, dr, way, video)) {
+		t = mach_absolute_time();
+		if (way >= 0 && turn(src, sr, dst, way)) {
+			CFTypeRef taken = CVBufferCopyAttachment(src, CFSTR("HakiosTaken"), NULL);
+			int64_t when = 0;
+
 			CVBufferPropagateAttachments(src, dst);
+			if (taken != NULL) {
+				CFNumberGetValue(taken, kCFNumberSInt64Type, &when);
+				CFRelease(taken);
+			}
 			pthread_mutex_lock(&lock);
 			sum += ms_since(t);
+			age += when != 0 ? ms_since((uint64_t)when) : 0;
 			if (++turned % 300 == 0) {
-				say("the preview's turn: %.1f ms a picture (%u so far)", sum / 300, turned);
-				sum = 0;
+				say("the preview's turn: %.1f ms a picture, done %.0f ms after the sensor's frame (%u so far)", sum / 300, age / 300, turned);
+				sum = age = 0;
 			}
 			pthread_mutex_unlock(&lock);
-			return 0;
+			return true;
 		}
 	}
-	static volatile unsigned others;
+	return false;
+}
 
-	uint64_t t = mach_absolute_time();
-	int r = original_rotate(self, sel, session, src, sr, dst, dr, black);
+static void
+say_theirs(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, int r, uint64_t t)
+{
+	static volatile unsigned others;
 
 	if (src != NULL && dst != NULL && __atomic_fetch_add(&others, 1, __ATOMIC_RELAXED) % 300 == 0) {
 		say("a turn of VideoToolbox's: %zux%zu %08x, %.0fx%.0f of it, to %.0fx%.0f of %zux%zu %08x: %d, %.1f ms", CVPixelBufferGetWidth(src),
 		    CVPixelBufferGetHeight(src), CVPixelBufferGetPixelFormatType(src), sr.size.width, sr.size.height, dr.size.width, dr.size.height,
 		    CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), CVPixelBufferGetPixelFormatType(dst), r, ms_since(t));
 	}
+}
+
+static int
+rotate(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr)
+{
+	uint64_t t = mach_absolute_time();
+	int r = 0;
+
+	if (!ours(session, src, sr, dst, dr)) {
+		r = original_rotate(session, src, sr, dst, dr);
+		say_theirs(src, sr, dst, dr, r, t);
+	}
 	return r;
+}
+
+/* the whole of a picture onto the whole of another (VideoToolbox makes a clean aperture anew: one that has it is its) */
+static int
+rotate_whole(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
+{
+	uint64_t t = mach_absolute_time();
+	CGRect sr = CGRectMake(0, 0, 0, 0), dr = sr;
+	CFTypeRef aperture = NULL;
+	int r = 0;
+
+	if (src != NULL && dst != NULL) {
+		sr = CGRectMake(0, 0, CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src));
+		dr = CGRectMake(0, 0, CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst));
+		aperture = CVBufferCopyAttachment(src, kCVImageBufferCleanApertureKey, NULL);
+	}
+	if (aperture != NULL || !ours(session, src, sr, dst, dr)) {
+		r = original_whole(session, src, dst);
+		say_theirs(src, sr, dst, dr, r, t);
+	}
+	if (aperture != NULL) {
+		CFRelease(aperture);
+	}
+	return r;
+}
+
+/* the code that a stub (adrp x16; add x16, x16; br x16; brk) at AT goes to, or 0 */
+static uint64_t
+stub_target(uint64_t at)
+{
+	const uint32_t *w = (const uint32_t *)(uintptr_t)at;
+	int64_t pages;
+
+	if ((w[0] & 0x9f00001f) != 0x90000010 || (w[1] & 0xffc003ff) != 0x91000210 || w[2] != 0xd61f0200) {
+		return 0;
+	}
+	pages = (int64_t)((uint64_t)((w[0] >> 5 & 0x7ffff) << 2 | (w[0] >> 29 & 3)) << 43) >> 31;
+	return (at & ~0xfffull) + (uint64_t)pages + (w[1] >> 10 & 0xfff);
+}
+
+/*
+ * CMCapture is bound to VideoToolbox inside the shared cache, where __interpose does not reach: the stub its call goes
+ * through is made to branch here (its 16 bytes are just what that takes, as components/island/inject_island.c does to a
+ * function), and VideoToolbox's function stays whole, to be called. At the library's load: no other thread runs yet.
+ */
+static bool
+take(uint64_t code, void *theirs, void *mine)
+{
+	enum { WORDS = 0x2c00 / 4 };    /* the method and what follows it: 24B119's calls are 0x12e8, 0x1410 and 0x1660 in */
+	uint64_t want = (uint64_t)(uintptr_t)ptrauth_strip(theirs, ptrauth_key_function_pointer), stub = 0;
+	uint64_t to = (uint64_t)(uintptr_t)ptrauth_strip(mine, ptrauth_key_function_pointer);
+	uint32_t words[4] = { 0x58000050, 0xd61f0200, (uint32_t)to, (uint32_t)(to >> 32) };        /* ldr x16, #8; br x16 */
+
+	for (unsigned i = 0; i < WORDS && stub == 0; i++) {
+		uint32_t w = ((const uint32_t *)(uintptr_t)code)[i];
+
+		if (w >> 26 == 0x25) {          /* bl */
+			uint64_t at = code + 4 * i + (uint64_t)((int64_t)((uint64_t)w << 38) >> 36);
+
+			stub = stub_target(at) == want ? at : 0;
+		}
+	}
+	vm_address_t page = (vm_address_t)(stub & ~(uint64_t)(vm_page_size - 1));
+
+	if (stub == 0 || (stub & (vm_page_size - 1)) > vm_page_size - sizeof(words) ||
+	    vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)(uintptr_t)stub, words, sizeof(words));
+	vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)stub, sizeof(words));
+	return true;
 }
 
 void
 hakios_camera_rotate_init(void)
 {
-	Class cls = objc_getClass("BWPixelBufferTransferRenderer");
-	Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("doPixelRotationTransferWithSession:sourceBuffer:sourceRect:"
-	    "destinationBuffer:destinationRect:blackFillUnalignedEdges:")) : NULL;
+	Class cls = objc_getClass("BWPixelTransferNode");
+	Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("renderSampleBuffer:forInput:")) : NULL;
+	bool part = false, whole = false;
 
-	if (m == NULL || method_getNumberOfArguments(m) != 8) {
-		say("no rotation of CMCapture's to replace: the preview's turn stays VideoToolbox's");
-		return;
+	original_rotate = (rotate_fn)dlsym(RTLD_DEFAULT, "VTPixelRotationSessionRotateSubImage");
+	original_whole = (rotate_whole_fn)dlsym(RTLD_DEFAULT, "VTPixelRotationSessionRotateImage");
+	if (m != NULL && original_rotate != NULL && original_whole != NULL) {
+		uint64_t code = (uint64_t)(uintptr_t)ptrauth_strip((void *)method_getImplementation(m), ptrauth_key_function_pointer);
+
+		part = take(code, (void *)original_rotate, (void *)rotate);
+		whole = take(code, (void *)original_whole, (void *)rotate_whole);
 	}
-	original_rotate = (rotate_fn)method_getImplementation(m);
-	method_setImplementation(m, (IMP)rotate);
+	say("the preview's turn: whole pictures %s, parts %s", whole ? "come here" : "stay VideoToolbox's", part ? "come here" : "stay VideoToolbox's");
 }

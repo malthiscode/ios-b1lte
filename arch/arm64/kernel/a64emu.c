@@ -6,7 +6,8 @@
  * shared cache and of the programs we ship so that pointer authentication is the identity: a
  * signature is never made and never checked (RETAB -> RET, BLRAA -> BLR, PACIA/AUTIA -> NOP,
  * PACGA -> EOR, ...). What it could not rewrite, or does not know about (code outside the sections
- * it walks, code generated at run time), arrives here, and gets the same meaning:
+ * it walks, code generated at run time), arrives here, and gets the same meaning (or, with jit_rewrite=1, is rewritten the
+ * same way when its cache lines are made ready to run: rewrite_line()):
  *
  *   RETAA/RETAB                        return through x30
  *   BRAA/BRAB/BRAAZ/BRABZ              branch to Xn
@@ -33,12 +34,15 @@
 #include <mach/arm/thread_status.h>
 #include <kern/task.h>
 #include <kern/misc_protos.h>
+#include <kern/startup.h>
 #include <arm64/proc_reg.h>
 #include <machine/atomic.h>
 
 bool hakios_a64emu(arm_context_t *context);
 bool hakios_user_cache_op(arm_saved_state_t *state, uint64_t esr);
 int hakios_user_cache_line(user_addr_t line, bool instruction);        /* machine_routines_asm.s */
+int hakios_user_swap32(user_addr_t address, uint32_t from, uint32_t to);       /* the same file */
+void hakios_a64emu_say(void (*out)(const char *, ...), uint64_t span_ns);
 
 enum {
 	EMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_KINDS
@@ -46,7 +50,9 @@ enum {
 static const char *const emu_names[EMU_KINDS] = {
 	"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPR/LDAPUR/STLUR", "FJCVTZS", "SB"
 };
-static uint64_t emu_count[EMU_KINDS], cache_ops;
+static uint64_t emu_count[EMU_KINDS], cache_ops, rewritten;
+/* boot-arg jit_rewrite=1: the code a program has just written is made free of what would trap (rewrite_line()) */
+static TUNABLE(bool, jit_rewrite, "jit_rewrite", false);
 
 static uint64_t
 xreg(arm_saved_state_t *ss, unsigned n, bool sp)
@@ -290,6 +296,91 @@ hakios_a64emu(arm_context_t *context)
 	return true;
 }
 
+/* The console's "top": the instructions done here since the last one, a second, and the words of JIT code rewritten (span 0: the first top, nothing to compare with). */
+void
+hakios_a64emu_say(void (*out)(const char *, ...), uint64_t span_ns)
+{
+	static uint64_t before[EMU_KINDS], cache_before;
+	uint64_t ms = span_ns / 1000000 + 1, now;
+
+	for (unsigned kind = 0; kind < EMU_KINDS; kind++) {
+		now = os_atomic_load(&emu_count[kind], relaxed);
+		if (span_ns != 0 && now != before[kind]) {
+			out("usb: emulated %-20s %llu a second\n", emu_names[kind], (now - before[kind]) * 1000 / ms);
+		}
+		before[kind] = now;
+	}
+	now = os_atomic_load(&cache_ops, relaxed);
+	if (span_ns != 0) {
+		out("usb: cache lines for programs %llu a second; %llu words of JIT code rewritten since the start\n",
+		    (now - cache_before) * 1000 / ms, os_atomic_load(&rewritten, relaxed));
+	}
+	cache_before = now;
+}
+
+/* The instruction every ARMv8.2 core has that does what emulate() does for this one, as pacstrip has it; 0: none in one word. */
+static uint32_t
+plain_form(uint32_t instr)
+{
+	unsigned rn = (instr >> 5) & 31;
+
+	if ((instr & 0xfffffbffU) == 0xd65f0bffU) {                     /* RETAA, RETAB */
+		return 0xd65f03c0U;
+	}
+	if ((instr & 0xfffff800U) == 0xd71f0800U || (instr & 0xfffff81fU) == 0xd61f081fU) {     /* BRAA*, BRAB* */
+		return 0xd61f0000U | rn << 5;
+	}
+	if ((instr & 0xfffff800U) == 0xd73f0800U || (instr & 0xfffff81fU) == 0xd63f081fU) {     /* BLRAA*, BLRAB* */
+		return 0xd63f0000U | rn << 5;
+	}
+	if (((instr & 0xffffc000U) == 0xdac10000U && ((instr & (1U << 13)) == 0 || rn == 31)) ||
+	    (instr & 0xfffffbe0U) == 0xdac143e0U) {                     /* PAC*, AUT*, XPAC*: NOP */
+		return 0xd503201fU;
+	}
+	if ((instr & 0xffe0fc00U) == 0x9ac03000U) {                     /* PACGA: EOR */
+		return 0xca000000U | (instr & 0x001f03ffU);
+	}
+	if ((instr & 0x3ffffc00U) == 0x38bfc000U) {                     /* LDAPR*: LDAR*, which orders more */
+		return (instr & 0xc00003ffU) | 0x08dffc00U;
+	}
+	return 0;
+}
+
+/*
+ * A line of code a program is about to run, out of what would trap at every pass: WebKit writes a RETAB or a BLRAB for each
+ * return and call of its JIT code. Written with the program's own rights (code of a file is not writable, and stays), and
+ * only over the word that was read: another thread may be writing a neighbouring function in the same line.
+ * A constant that looks like one of these would be changed too, as pacstrip would.
+ */
+static void
+rewrite_line(user_addr_t line)
+{
+	uint32_t words[16];
+
+	if (copyin(line, words, sizeof(words)) != 0) {
+		return;
+	}
+	for (unsigned i = 0; i < 16; i++) {
+		uint32_t plain = plain_form(words[i]);
+		int error;
+
+		if (plain == 0) {
+			continue;
+		}
+#if __ARM_PAN_AVAILABLE__
+		__builtin_arm_wsr("pan", 0);
+#endif
+		error = hakios_user_swap32(line + i * 4, words[i], plain);
+#if __ARM_PAN_AVAILABLE__
+		__builtin_arm_wsr("pan", 1);
+#endif
+		if (error != 0) {
+			return;                                         /* (not the program's to write: nor is the rest) */
+		}
+		os_atomic_inc(&rewritten, relaxed);
+	}
+}
+
 /*
  * EL0's cache maintenance by address, trapped (SCTLR_EL1.UCI clear) on cores whose instruction fetches do not see the
  * D-cache: cpu.c's hakios_user_cache_init() says which and why. IC IVAU cleans the D-cache's line first; DC CVAC, CVAU,
@@ -309,6 +400,9 @@ hakios_user_cache_op(arm_saved_state_t *ss, uint64_t esr)
 	if ((line >> 47) == 0) {
 		uint64_t n = os_atomic_inc_orig(&cache_ops, relaxed);
 
+		if (crm == 5 && jit_rewrite) {
+			rewrite_line((user_addr_t)line);
+		}
 		(void)hakios_user_cache_line((user_addr_t)line, crm == 5);
 		if (n == 0) {
 			printf("a64emu: pid %d: first cache operation of user space done here (CRm %u)\n", task_pid(current_task()), crm);

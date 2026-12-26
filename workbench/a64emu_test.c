@@ -17,6 +17,9 @@ typedef struct fake_task *task_t;
 static task_t current_task(void) { return NULL; }
 static int task_pid(task_t task) { (void)task; return 42; }
 #define os_atomic_inc_orig(pointer, order)      __atomic_fetch_add((pointer), 1, __ATOMIC_RELAXED)
+#define os_atomic_inc(pointer, order)           __atomic_add_fetch((pointer), 1, __ATOMIC_RELAXED)
+#define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_RELAXED)
+#define TUNABLE(type, name, arg, value)         type name = true
 #define __builtin_arm_dmb(what)                 ((void)(what), __sync_synchronize())
 
 /* ---- the program's memory ---------------------------------------------------------------------------------------- */
@@ -437,6 +440,66 @@ hakios_user_cache_line(user_addr_t line, bool instruction)
 	return 0;
 }
 
+/* the word another thread changes between the look and the write (0: none), and a page the program may not write */
+static user_addr_t swap_race_at;
+static bool swap_refused;
+
+int
+hakios_user_swap32(user_addr_t address, uint32_t from, uint32_t to)
+{
+	uint32_t now;
+
+	if (swap_refused || !in_user(address, 4)) {
+		return EFAULT;
+	}
+	if (address == swap_race_at) {
+		poke32(address, 0x12345678);
+	}
+	memcpy(&now, &user_mem[address - USER_BASE], 4);
+	if (now == from) {
+		poke32(address, to);
+	}
+	return 0;
+}
+
+/* code just written: what would trap is made its plain form (words from LLVM's assembler), the rest is left as it is */
+static void
+jit_line_rewritten(void)
+{
+	static const uint32_t line[16][2] = {
+		{ 0xd65f0bff, 0xd65f03c0 }, { 0xd65f0fff, 0xd65f03c0 },         /* retaa, retab -> ret */
+		{ 0xd71f0d10, 0xd61f0100 }, { 0xd61f081f, 0xd61f0000 },         /* brab x8, x16; braaz x0 -> br */
+		{ 0xd73f0cbe, 0xd63f00a0 }, { 0xd63f0c3f, 0xd63f0020 },         /* blrab x5, x30; blrabz x1 -> blr */
+		{ 0xdac117fe, 0xd503201f }, { 0xdac143e3, 0xd503201f },         /* autib x30, sp; xpaci x3 -> nop */
+		{ 0x9ac23020, 0xca020020 }, { 0xf8bfc108, 0xc8dffd08 },         /* pacga -> eor; ldapr x8, [x8] -> ldar */
+		{ 0x38bfc041, 0x08dffc41 }, { 0xdac12000, 0xdac12000 },         /* ldaprb -> ldarb; unallocated: left */
+		{ 0x1e7e0108, 0x1e7e0108 }, { 0xd65f03c0, 0xd65f03c0 },         /* fjcvtzs, ret: left */
+		{ 0xd503237f, 0xd503237f }, { 0xd65f0fff, 0xd65f0fff },         /* pacibsp: left; retab: see below */
+	};
+	const uint64_t ic_ivau_x9 = 0x6212dc00 | 9 << 5 | 5 << 1, dc_civac_x9 = 0x6212dc00 | 9 << 5 | 14 << 1;
+	const user_addr_t at = USER_BASE + 0x400;
+
+	for (unsigned pass = 0; pass < 4; pass++) {             /* 0 a DC, 1 not the program's to write, 2 a race, 3 the plain case */
+		for (unsigned i = 0; i < 16; i++) {
+			poke32(at + i * 4, line[i][0]);
+		}
+		poke32(at + 64, 0xd65f0fff);                    /* the next line is not looked at */
+		swap_refused = pass == 1;
+		swap_race_at = pass == 2 ? at + 60 : 0;
+		thread_at(0xd50b7529);
+		X(9) = at + 20;
+		CHECK(hakios_user_cache_op(&context.ss, pass == 0 ? dc_civac_x9 : ic_ivau_x9) && cache_line_at == at, "pass %u: the line", pass);
+		for (unsigned i = 0; i < 16; i++) {
+			uint32_t is, want = line[i][pass >= 2];
+
+			memcpy(&is, &user_mem[at + i * 4 - USER_BASE], 4);
+			want = i == 15 && pass == 2 ? 0x12345678 : i == 15 && pass == 3 ? 0xd65f03c0 : want;
+			CHECK(is == want, "pass %u, word %u: %#x, not %#x", pass, i, is, want);
+		}
+		CHECK((uint32_t)peek64(at + 64) == 0xd65f0fff, "pass %u: the next line was changed", pass);
+	}
+}
+
 static void
 user_cache_ops(void)
 {
@@ -465,7 +528,7 @@ main(int argc, char **argv)
 		{ "acquire_load_whole", acquire_load_whole }, { "ldraa_load_whole", ldraa_load_whole },
 		{ "release_store_whole", release_store_whole }, { "unaligned_and_bad", unaligned_and_bad },
 		{ "pac_unallocated_left", pac_unallocated_left }, { "each_instruction", each_instruction },
-		{ "user_cache_ops", user_cache_ops },
+		{ "user_cache_ops", user_cache_ops }, { "jit_line_rewritten", jit_line_rewritten },
 #if defined(__aarch64__)
 		{ "against_the_processor", against_the_processor },
 #endif

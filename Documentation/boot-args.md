@@ -742,6 +742,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `hakios_prof` | A sampling profiler for one process (boot-arg hakios_prof=NAME, e.g. backboardd): about 1000 times a second each other CPU running a thread of that process is interrupted (cpu_xcall) and the PC it was at is counted -- the user PC, or the kernel PC when the thread was in the kernel. |
 | `hakios_prof_main` | hakios_prof_main=1: the process's main thread alone (its first: the task's oldest thread) -- SpringBoard's turn of 200 ms when an application opens, without its other threads' samples beside it |
 | `hakios_prof_secs` | Every hakios_prof_secs (default 10) the log gets the 60 commonest PCs ("dprof: PC count", user ones first marked u, kernel ones k) and the process's images outside the shared cache with their load addresses and the cache's slide, so the PCs can be named on the host (ipsw dyld a2s for the cache, nm f… |
+| `jit_rewrite` | jit_rewrite=1: on a core without pointer authentication and without a D-cache its instruction fetches see (CTR_EL0.IDC), the lines of code a program has just written -- WebKit's JIT -- have their RETAB, BLRAB, BRAB, PAC*, AUT*, PACGA and LDAPR made the plain instruction before they run, instead of an exception at every pass. Off by default. The USB console's `top` says how many instructions a second are still emulated |
 
 ### `osfmk/arm64/user_exception_trace.c`
 

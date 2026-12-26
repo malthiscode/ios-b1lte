@@ -2176,6 +2176,8 @@ console_top(void)
 	}
 	extern void b2l_ktop(void (*out)(const char *, ...), uint64_t span_ns);   /* B1L-0490: osfmk/arm64/b2l_prof.c */
 	b2l_ktop(con, top_prev_at ? span_ns : 0);
+	extern void hakios_a64emu_say(void (*out)(const char *, ...), uint64_t span_ns);  /* arch/arm64/kernel/a64emu.c */
+	hakios_a64emu_say(con, top_prev_at ? span_ns : 0);
 	memcpy(top_prev, top_now, sizeof(top_now[0]) * top_now_n);
 	top_prev_n = top_now_n;
 	top_prev_at = now;

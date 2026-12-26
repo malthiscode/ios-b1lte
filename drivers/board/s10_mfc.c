@@ -843,6 +843,8 @@ instance_decode(uint32_t offset, uint32_t bytes, uint32_t tag, bool last, uint32
 			hakios_mfc_surface_written(I.slot[at].surface);
 		}
 	}
+	/* (this firmware never says COMPLETE_SEQ, as the S9's does: a drain that shows nothing has nothing left. boot-hw40) */
+	r->finished = last && r->shown < 0;
 	return 0;
 }
 

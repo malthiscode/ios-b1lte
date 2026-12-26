@@ -9,12 +9,12 @@ Android's data. No file of Apple's or Samsung's is in this repository: you need 
 
 ## What works
 
-State of 24 December 2026, image `boot-hw38`. "Works" means seen on a real S10.
+State of 26 December 2026, image `boot-hw48`. "Works" means seen on a real S10.
 
 | Part | State |
 | --- | --- |
 | Start to the home screen, data kept after a restart | works |
-| Screen, touch, brightness, buttons, vibration | works |
+| Screen, touch, brightness (by hand and automatic), buttons, vibration | works |
 | Wi-Fi (joins again by itself after a restart) | works; WPA3-only networks are refused |
 | Bluetooth sound | works; pairing is lost at each restart |
 | Speaker, microphone, battery level, clock | works |
@@ -23,7 +23,10 @@ State of 24 December 2026, image `boot-hw38`. "Works" means seen on a real S10.
 | Interface drawn by the GPU | works, not smooth enough yet: see below |
 | Torch | partly |
 | Processor | 6 of 8 cores |
-| Camera, hardware video decoding | drivers written, not tried on the phone |
+| Hardware video decoding (H.264) | works, seen in Safari |
+| Rear camera | 30 frames a second, photographs, 1x and 2x; wrong proportions up to `boot-hw48`, colours still off, made by the processor (no ISP) |
+| Front, wide and tele cameras | not there |
+| Metal games | partly: 4x smoothing of `rgba16Float` pictures is refused |
 | Mobile data, calls, SMS, GPS, NFC, fingerprint, rotation, SD card, real sleep | not there |
 
 Measured on the phone: a scrolling list runs at 59 frames a second, Control Center at about 48, a screen full of Liquid

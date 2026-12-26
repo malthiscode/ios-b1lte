@@ -2519,7 +2519,7 @@ test_ycbcr_shader(void)
    static uint8_t luma[PW * PH * 2], chroma[PW * PH * 4];
    mo_ycc_tables_make();
    unsigned n = 0, same = 0, failed = 0, cases = 0, twin = 0;
-   for (uint64_t format = 500; format <= 527; format++) {
+   for (uint64_t format = 500; format <= 545; format++) {
       struct mo_ycc y;
       if (!mo_ycc_format(format, &y) || y.packed)
          continue;
@@ -2538,7 +2538,7 @@ test_ycbcr_shader(void)
                chroma[i] = (i / (PW * 2)) % 3 ? (uint8_t)n13_rand() : (y.unit == 1 || (i & 1) ? 0x80 : 0);
             const struct ycc_planes p = {&y, luma, chroma, PW, PH, (int)mo_ycc_cw(&y, PW), (int)mo_ycc_ch(&y, PH)};
             struct mm_ycc_shader s = {.bits = y.bits, .sx = y.sx, .sy = y.sy, .video = video,
-                                      .srgb = y.out == MO_YCC_SRGB};
+                                      .srgb = y.out == MO_YCC_SRGB, .codes = y.out == MO_YCC_CODES};
             memcpy(s.k, mo_ycc_k[video][m], sizeof(s.k));
             for (unsigned i = 0; i < PW * PH; i++) {
                unsigned cb, cr, rgb[3];
@@ -2552,7 +2552,7 @@ test_ycbcr_shader(void)
                   eq &= n11_half_even(got[c], rgb[c], mo_ycc_den(&y));
                same += eq;
                n++;
-               if (i < PW) {
+               if (i < PW && !s.codes) {
                   s.video = !video;
                   (void)mm_ycc_shader_eval(&s, i, 0, ycc_texel, (void *)&p, got);
                   s.video = video;
@@ -2561,9 +2561,9 @@ test_ycbcr_shader(void)
             }
          }
    }
-   CHECK(cases == 72 && !failed && same == n, "the GPU's conversion is the processors', bit for bit: %u of %u texels of %u "
+   CHECK(cases == 108 && !failed && same == n, "the GPU's conversion is the processors', bit for bit: %u of %u texels of %u "
          "layouts, ranges and matrices (%u not computed)", same, n, cases, failed);
-   CHECK(twin < cases * PW / 2, "twin: the other range is another colour (%u of %u the same)", twin, cases * PW);
+   CHECK(twin < 72 * PW / 2, "twin: the other range is another colour (%u of %u the same)", twin, 72 * PW);
 }
 
 /* A backend that takes a command buffer's chains in one call, as the phone's: whatever it gets, the last pass has jobs,
@@ -2581,13 +2581,15 @@ ycc_submit_many(void *impl, const uint64_t (*jcs)[2], unsigned n, uint64_t *seqn
    return n;
 }
 
-/* 500 and 505 over a surface, read only: a pass of the GPU converts the planes before the one that samples them, only when
- * they changed since that queue's last one; the processors convert nothing. A texture that may be drawn into stays theirs. */
+/* 500, 505 and 540 over a surface, read only: a pass of the GPU converts the planes before the one that samples them, only
+ * when they changed since that queue's last one; the processors convert nothing. A texture that may be drawn into stays
+ * theirs. */
 static void
 test_ycbcr_gpu(void)
 {
    for (unsigned many = 0; many < 2; many++)
-      for (unsigned ten = 0; ten < 2; ten++) {
+      for (unsigned kind = 0; kind < 3; kind++) { /* 500, 505, and 540, whose colours are the codes */
+         const bool ten = kind == 1;
          struct n11_frame fr;
          uint8_t *mem = NULL;
          if (!n11_open(&fr) || posix_memalign((void **)&mem, 16384, YMEM)) {
@@ -2602,7 +2604,7 @@ test_ycbcr_gpu(void)
          if (many)
             fr.f->gpu.ops = &ops;
          ycc_many_calls = ycc_many_empty_last = 0;
-         const struct n13_case *c = &n13_cases[ten ? 3 : 0];
+         const struct n13_case *c = &n13_cases[kind == 2 ? 18 : ten ? 3 : 0];
          struct n13_planes p;
          n13_fill(c, &p, mem, 5);
          NmbBuffer *sbuf = mmd_buffer_new_no_copy(fr.dev, mem, YMEM, 0);
@@ -2614,10 +2616,10 @@ test_ycbcr_gpu(void)
          const struct NmbTextureDescriptor od = {.type = 2, .format = 80, .width = W, .height = H, .levels = 1,
                                                  .samples = 1, .usage = 0x5};
          NmbTexture *t = sbuf ? mmd_texture_new_iosurface(sbuf, &td, &sp) : NULL, *out = mmd_texture_new(fr.dev, &od);
-         NmbTexture *v = t ? mmd_texture_new_view(t, c->format + 20, 0, NULL, NULL, true) : NULL;
+         NmbTexture *v = t && kind < 2 ? mmd_texture_new_view(t, c->format + 20, 0, NULL, NULL, true) : NULL;
          NmbRenderPipeline *rp = n11_pipeline(&fr, 80);
          NmbQueue *first = fr.q, *second = mmd_queue_new(fr.dev);
-         CHECK(t && v && out && rp && second, "format %llu, read only: %s", (unsigned long long)c->format,
+         CHECK(t && !v == (kind == 2) && out && rp && second, "format %llu, read only: %s", (unsigned long long)c->format,
                mmd_last_error());
          static const struct { unsigned change, queue, chains; bool view; const char *what; } f[] = {
             {0, 0, 2, false, "the first frame converts"},
@@ -2631,9 +2633,11 @@ test_ycbcr_gpu(void)
             {0, 0, 2, true, "the _sRGB view, another conversion"},
             {0, 0, 1, true, "still"},
          };
-         for (unsigned i = 0; t && v && out && rp && second && i < sizeof(f) / sizeof(f[0]); i++) {
+         for (unsigned i = 0; t && out && rp && second && i < sizeof(f) / sizeof(f[0]); i++) {
             struct mm_cpu_stats a, b;
             unsigned sub = 0;
+            if (f[i].view && !v)
+               break;
             if (f[i].change)
                mem[f[i].change == 1 ? YLUMA + (YH - 1) * p.lpitch + (ten ? 2 * YW - 1 : YW - 1)
                                     : p.coff + (p.ch - 1) * p.cpitch + (ten ? 4 * p.cw - 1 : 2 * p.cw - 1)] ^= 0x40;

@@ -226,6 +226,11 @@ build_ycc_colour(nir_builder *b, const struct mm_ycc_shader *s, nir_def *x, nir_
          sum = nir_iadd(b, sum, nir_imul_imm(b, code, weight));
       }
    nir_def *chroma = nir_ushr_imm(b, nir_iadd_imm(b, sum, 8), 4);
+   if (s->codes) {
+      nir_def *c = nir_vec3(b, nir_channel(b, chroma, 1), luma, nir_channel(b, chroma, 0));
+      c = nir_f2f16_rtne(b, nir_fmul_imm(b, nir_i2f32(b, c), 1.0 / ((1u << s->bits) - 1)));
+      return nir_vec4(b, nir_channel(b, c, 0), nir_channel(b, c, 1), nir_channel(b, c, 2), nir_imm_float16(b, 1.0));
+   }
    chroma = nir_iadd_imm(b, nir_ishl_imm(b, chroma, 10 - s->bits), -512);
    nir_def *l;
    if (s->video)

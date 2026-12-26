@@ -324,6 +324,7 @@ struct mm_ycc_shader {
    uint8_t bits;   /* 8 or 10 */
    uint8_t sx, sy; /* the chroma halved across, down */
    bool video, srgb;
+   bool codes;     /* the codes themselves: red Cr, green Y, blue Cb, each / (2^bits - 1); video, srgb and k unused */
    int32_t k[3][2]; /* mo_ycc_k's of the range and matrix */
 };
 /* Tests: that shader's texel (x, y) as half floats, its instructions computed by the compiler; what it samples comes from

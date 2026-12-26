@@ -3277,14 +3277,13 @@ mo_ycc_store(NmbTexture *t)
 }
 
 /* The planes as textures and the shadow the GPU converts them into (mo_ycc_pass). False: the processors do it -- for the
- * code formats (small, often still, and drawn into), the packed ones, a texture a pass may write, and planes at an
- * address or of rows the GPU cannot read. */
+ * packed formats, a texture a pass may write, and planes at an address or of rows the GPU cannot read. */
 static bool
 mo_ycc_gpu(NmbBuffer *b, const struct NmbTextureDescriptor *desc, const struct mo_ycc *y,
            const struct NmbSurfacePlane *sp, struct mo_xr *xr)
 {
    NmbDevice *d = b->device;
-   if (y->out == MO_YCC_CODES || y->packed || !desc->usage || (desc->usage & 6) || mm_switch_ycc_cpu() ||
+   if (y->packed || !desc->usage || (desc->usage & 6) || mm_switch_ycc_cpu() ||
        mm_gpu_blit_mutation == 1 || (d->fake && !mm_gpu_blit_on_fake))
       return false;
    struct NmbTextureDescriptor plane = {.type = 2, .format = y->unit == 1 ? 13 : 23 /* R8Uint, R16Uint */,
@@ -4300,13 +4299,13 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
          continue;
       struct mmt_pixel_format_info fi;
       struct mmt_blend_result br;
+      const uint64_t format = mo_pipeline_format(c->format);
       if (c->format == 540 || c->format == 541 || c->format == 543 || c->format == 544) {
          /* no pass renders into them (src/ycbcr.h): said here, where the program can still do without */
          MO_REFUSE("render_pipeline_new", "mali-metal: not supported: colour format %llu on attachment %u (rendering into "
                    "subsampled YCbCr codes)", (unsigned long long)c->format, i);
          return NULL;
       }
-      const uint64_t format = mo_pipeline_format(c->format);
       if (format > UINT32_MAX || !mmt_pixel_format((uint32_t)format, &fi) || !fi.supported || !fi.render_target) {
          MO_REFUSE("render_pipeline_new", "mali-metal: not supported: colour format %llu on attachment %u (%s)",
                     (unsigned long long)c->format, i, fi.reason ? fi.reason : "not a colour render target");
@@ -8054,7 +8053,7 @@ struct mo_gpu_blit {
    struct {
       struct mm_ycc_shader s;
       NmbRenderPipeline *rp;
-   } ycc[72]; /* every one there is: 2 widths of code, 3 subsamplings, 2 ranges, 3 matrices, 2 curves */
+   } ycc[78]; /* every one there is: 2 widths of code, 3 subsamplings, and 2 ranges, 3 matrices, 2 curves or the codes */
    unsigned nr_ycc;
    NmbSampler *texel;
    NmbTexture *knots;
@@ -8167,9 +8166,12 @@ mo_ycc_state(NmbDevice *d, const struct mo_ycc *y, struct mo_gpu_blit **out)
    s.bits = y->bits;
    s.sx = y->sx;
    s.sy = y->sy;
-   s.video = y->video;
-   s.srgb = y->out == MO_YCC_SRGB;
-   memcpy(s.k, mo_ycc_k[y->video][y->matrix], sizeof(s.k));
+   s.codes = y->out == MO_YCC_CODES;
+   if (!s.codes) {
+      s.video = y->video;
+      s.srgb = y->out == MO_YCC_SRGB;
+      memcpy(s.k, mo_ycc_k[y->video][y->matrix], sizeof(s.k));
+   }
    NmbRenderPipeline *rp = NULL;
    pthread_mutex_lock(&g->lock);
    if (!g->texel) {
@@ -8191,7 +8193,7 @@ mo_ycc_state(NmbDevice *d, const struct mo_ycc *y, struct mo_gpu_blit **out)
    for (unsigned i = 0; i < g->nr_ycc; i++)
       if (!memcmp(&g->ycc[i].s, &s, sizeof(s)))
          rp = g->ycc[i].rp;
-   if (!rp && g->texel && g->knots && g->nr_ycc < 72) {
+   if (!rp && g->texel && g->knots && g->nr_ycc < sizeof(g->ycc) / sizeof(g->ycc[0])) {
       NmbFunction fs = {.kind = MM_FS_YCC, .type = 2, .ycc = s};
       if ((rp = mo_quad_pipeline(d, g, &fs, 115))) {
          memcpy(&g->ycc[g->nr_ycc].s, &s, sizeof(s));

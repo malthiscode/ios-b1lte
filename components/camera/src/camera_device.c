@@ -1481,8 +1481,9 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	af->measured = 0;
 	switch (af->state) {
 	case AF_WATCH:
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
-		    level < af->level * 1.4f)) {
+		/* (locked before anything was focused, as iOS 27's Camera begins: the first search all the same) */
+		if (af->sharpness > 0 && (locked || (sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
+		    level < af->level * 1.4f))) {
 			af->unlike = 0;
 			return;
 		}

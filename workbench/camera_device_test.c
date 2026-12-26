@@ -720,6 +720,8 @@ test_read(int fd, void *buffer, size_t bytes)
 	return (ssize_t)n;
 }
 
+static uint32_t lens_at;               /* where the last focus command sent the lens */
+
 static ssize_t
 test_write(int fd, const void *buffer, size_t bytes)
 {
@@ -733,6 +735,9 @@ test_write(int fd, const void *buffer, size_t bytes)
 		kernel.sensor_commands++;
 		kernel.sensor = c->a;
 		pthread_mutex_unlock(&kernel.lock);
+	}
+	if (bytes >= sizeof(*c) && c->command == HAKIOS_CAMERA_FOCUS) {
+		lens_at = c->a;
 	}
 	return (ssize_t)bytes;
 }
@@ -1138,6 +1143,52 @@ scenario_floats_from_the_graph(void)
 	device_end();
 }
 
+/* frames of stripes, the plainer the nearer the lens is to `sharp'; the frames until the lens rests on it, 0 if never */
+static unsigned
+focus_on(struct af *af, uint32_t sharp, bool locked)
+{
+	static uint8_t raw[STRIDE * HEIGHT];
+	static const float window[4] = { 0.3f, 0.3f, 0.7f, 0.7f };
+	struct hakios_camera_frame f = { .width = WIDTH, .height = HEIGHT, .stride = STRIDE, .format = 1, .bayer = 1, .gain = 32,
+		.gain_unity = 32 };
+
+	for (unsigned n = 1; n < 600; n++) {
+		uint32_t off = lens_at > sharp ? lens_at - sharp : sharp - lens_at;
+		uint8_t stripe = (uint8_t)(0x50 + 6000 / (off + 60));
+
+		for (size_t i = 0; i < sizeof(raw); i++) {
+			raw[i] = i % STRIDE / 10 % 2 != 0 ? stripe : 0x50;      /* (10 bytes: eight pixels, a block) */
+		}
+		f.focus = lens_at;
+		af_frame(CAMERA_FD, af, &f, raw, window, locked);
+		CHECK(lens_at >= AF_NEAR && lens_at <= AF_FAR, "the lens within its travel: %u", lens_at);
+		if (af->state == AF_WATCH && af->sharpness > 0 && !af->now) {
+			return abs((int)lens_at - (int)sharp) <= AF_FINE ? n : 0;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The lens: found at the start though iOS 27's Camera locks the focus before it has asked for any, left where it is by a
+ * lock after that, and by a tap found again from the other end of its travel.
+ */
+static void
+scenario_focus(void)
+{
+	struct af af = { 0 };
+
+	lens_at = 240;                                          /* (the Galaxy S10's first position) */
+	CHECK(focus_on(&af, 420, true) != 0, "the first focus, though locked: the lens at %u", lens_at);
+	for (int i = 0; i < 200; i++) {
+		focus_on(&af, 100, true);
+	}
+	CHECK(lens_at > 400 && lens_at < 440, "locked: the lens stays, at %u", lens_at);
+	af.state = AF_STEADY;                                   /* (what the frames' thread does with FocusNow) */
+	af.now = af.sweep = true;
+	CHECK(focus_on(&af, 700, false) != 0, "a focus asked for: the lens at %u", lens_at);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1147,6 +1198,7 @@ static const struct {
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
+	{ "focus", scenario_focus },
 };
 
 int

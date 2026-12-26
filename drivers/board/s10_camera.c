@@ -332,6 +332,8 @@ sensor_table(const struct cam_table *t)
 #define LENS_MODE       0x02            /* 0x00 active, 0x20 asleep */
 #define LENS_FIRST      120u            /* the device tree's vendor_first_pos, of 511 */
 #define LENS_STEP       24u             /* the walk back to rest: never thrown */
+#define LENS_ROM        0x50            /* the module's EEPROM, on the lens's bus: the device tree's rear_eeprom@50 */
+#define LENS_ROM_PAN    0x7424          /* rom_af_cal_pan_addr; 4 further is d50's, 12 further macro's */
 
 static uint32_t focus_asked;            /* boot-arg s10_cam_focus */
 static bool lens_up;
@@ -359,6 +361,8 @@ static void
 lens_start(void)
 {
 	uint8_t reg = LENS_PRODUCT, id = 0;
+	const uint8_t pan[2] = { LENS_ROM_PAN >> 8, LENS_ROM_PAN & 0xff };
+	uint32_t cal[4] = { 0 };
 	int e;
 
 	if (focus_asked == 0) {
@@ -371,6 +375,9 @@ lens_start(void)
 	}
 	hakios_say("s10_camera: the lens: %s, product %02x (an AK7374 is 0e): %s\n", s10_i2c_error(e), id,
 	    lens_up ? "active" : "no focus");
+	/* (said only: whether they count 511 or 1023 to the travel is not in Samsung's sources) */
+	e = s10_i2c_transfer(&lens, LENS_ROM, pan, 2, (uint8_t *)cal, sizeof(cal));
+	hakios_say("s10_camera: the lens as calibrated: far %u, 50 cm %u, near %u (%s)\n", cal[0], cal[1], cal[3], s10_i2c_error(e));
 }
 
 /* before its supply goes: walked to 0, then asleep */

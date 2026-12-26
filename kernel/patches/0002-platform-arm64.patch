@@ -1521,7 +1521,7 @@ diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_a
  #endif /* HAS_PARAVIRTUALIZED_PAC */
  
  #endif /* defined(HAS_APPLE_PAC) */
-@@ -765,6 +802,56 @@ LEXT(_copyin_atomic32)
+@@ -765,6 +802,32 @@ LEXT(_copyin_atomic32)
  	POP_FRAME
  	ARM64_STACK_EPILOG EXT(_copyin_atomic32)
  
@@ -1550,30 +1550,6 @@ diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_a
 +	mov		x0, #0
 +	POP_FRAME
 +	ARM64_STACK_EPILOG EXT(hakios_user_cache_line)
-+
-+/*
-+ * hakios: int hakios_user_swap32(user_addr_t address, uint32_t from, uint32_t to)
-+ * A word of user memory made `to' in one access if it is `from', else left; 0, or an error where the program could not
-+ * write. The caller has PAN off.
-+ */
-+	.text
-+	.align 2
-+	.globl EXT(hakios_user_swap32)
-+LEXT(hakios_user_swap32)
-+	COPYIO_STACK_PROLOG
-+	PUSH_FRAME
-+	COPYIO_RECOVER_RANGE 1f
-+3:
-+	ldxr	w8, [x0]
-+	cmp		w8, w1
-+	b.ne	1f
-+	stxr	w9, w2, [x0]
-+	cbnz	w9, 3b
-+1:
-+	clrex
-+	mov		x0, #0
-+	POP_FRAME
-+	ARM64_STACK_EPILOG EXT(hakios_user_swap32)
 +
  /*
   * int _copyin_atomic32_wait_if_equals(const user_addr_t src, uint32_t value)

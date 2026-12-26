@@ -19,6 +19,16 @@ static int task_pid(task_t task) { (void)task; return 42; }
 #define os_atomic_inc_orig(pointer, order)      __atomic_fetch_add((pointer), 1, __ATOMIC_RELAXED)
 #define os_atomic_inc(pointer, order)           __atomic_add_fetch((pointer), 1, __ATOMIC_RELAXED)
 #define os_atomic_load(pointer, order)          __atomic_load_n((pointer), __ATOMIC_RELAXED)
+static uint32_t *swap_race_at;                 /* a word another thread writes between the look and the swap */
+static bool
+swap32(uint32_t *at, uint32_t from, uint32_t to)
+{
+	if (at == swap_race_at) {
+		*at = 0x12345678;
+	}
+	return __atomic_compare_exchange_n(at, &from, to, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+#define os_atomic_cmpxchg(pointer, from, to, order)     swap32((pointer), (from), (to))
 #define TUNABLE(type, name, arg, value)         type name = true
 #define __builtin_arm_dmb(what)                 ((void)(what), __sync_synchronize())
 
@@ -440,26 +450,26 @@ hakios_user_cache_line(user_addr_t line, bool instruction)
 	return 0;
 }
 
-/* the word another thread changes between the look and the write (0: none), and a page the program may not write */
-static user_addr_t swap_race_at;
-static bool swap_refused;
+/* MAP_JIT memory is the test's program memory, unless not_jit_page says otherwise */
+static bool not_jit_page;
+static unsigned lines_held;
 
-int
-hakios_user_swap32(user_addr_t address, uint32_t from, uint32_t to)
+uint32_t *
+hakios_jit_line_hold(user_addr_t line, void **held)
 {
-	uint32_t now;
+	if (not_jit_page || !in_user(line, 64)) {
+		return NULL;
+	}
+	*held = &lines_held;
+	lines_held++;
+	return (uint32_t *)(void *)&user_mem[line - USER_BASE];
+}
 
-	if (swap_refused || !in_user(address, 4)) {
-		return EFAULT;
-	}
-	if (address == swap_race_at) {
-		poke32(address, 0x12345678);
-	}
-	memcpy(&now, &user_mem[address - USER_BASE], 4);
-	if (now == from) {
-		poke32(address, to);
-	}
-	return 0;
+void
+hakios_jit_line_release(void *held)
+{
+	CHECK(held == &lines_held && lines_held == 1, "released what was not held");
+	lines_held--;
 }
 
 /* code just written: what would trap is made its plain form (words from LLVM's assembler), the rest is left as it is */
@@ -479,13 +489,13 @@ jit_line_rewritten(void)
 	const uint64_t ic_ivau_x9 = 0x6212dc00 | 9 << 5 | 5 << 1, dc_civac_x9 = 0x6212dc00 | 9 << 5 | 14 << 1;
 	const user_addr_t at = USER_BASE + 0x400;
 
-	for (unsigned pass = 0; pass < 4; pass++) {             /* 0 a DC, 1 not the program's to write, 2 a race, 3 the plain case */
+	for (unsigned pass = 0; pass < 4; pass++) {             /* 0 a DC, 1 not JIT memory, 2 a race, 3 the plain case */
 		for (unsigned i = 0; i < 16; i++) {
 			poke32(at + i * 4, line[i][0]);
 		}
 		poke32(at + 64, 0xd65f0fff);                    /* the next line is not looked at */
-		swap_refused = pass == 1;
-		swap_race_at = pass == 2 ? at + 60 : 0;
+		not_jit_page = pass == 1;
+		swap_race_at = pass == 2 ? (uint32_t *)(void *)&user_mem[at + 60 - USER_BASE] : NULL;
 		thread_at(0xd50b7529);
 		X(9) = at + 20;
 		CHECK(hakios_user_cache_op(&context.ss, pass == 0 ? dc_civac_x9 : ic_ivau_x9) && cache_line_at == at, "pass %u: the line", pass);
@@ -497,7 +507,35 @@ jit_line_rewritten(void)
 			CHECK(is == want, "pass %u, word %u: %#x, not %#x", pass, i, is, want);
 		}
 		CHECK((uint32_t)peek64(at + 64) == 0xd65f0fff, "pass %u: the next line was changed", pass);
+		CHECK(lines_held == 0, "pass %u: a line is still held", pass);
 	}
+	swap_race_at = NULL;
+	CHECK(jit_lines == 2 && jit_not == 1 && jit_matched == 24 && jit_refused == 1, "counted %llu lines, %llu not, %llu words, %llu refused",
+	    (unsigned long long)jit_lines, (unsigned long long)jit_not, (unsigned long long)jit_matched, (unsigned long long)jit_refused);
+}
+
+/* an instruction that came through trapped: done this once and rewritten with its line; LDAPR alone is only done */
+static void
+jit_trap_rewritten(void)
+{
+	thread_at(0xd65f0fff);
+	uint64_t pc = get_saved_state_pc(&context.ss);
+	uint32_t is;
+
+	set_saved_state_reg(&context.ss, 30, 0x100000040);
+	cache_line_at = 0;
+	CHECK(trap() && get_saved_state_pc(&context.ss) == 0x100000040, "the return was not made");
+	memcpy(&is, &user_mem[pc - USER_BASE], 4);
+	CHECK(is == 0xd65f03c0 && cache_line_at == (pc & ~63ull) && cache_line_kind == 1, "%#x at the return, line %#llx", is,
+	    (unsigned long long)cache_line_at);
+	thread_at(0xf8bfc108);
+	X(8) = DATA;
+	jit_lines = 0;
+	CHECK(trap() && jit_lines == 0, "a line looked at for an LDAPR");
+	not_jit_page = true;
+	thread_at(0xd65f0fff);
+	cache_line_at = 0;
+	CHECK(trap() && cache_line_at == 0, "the cache was maintained though nothing changed");
 }
 
 static void
@@ -529,6 +567,7 @@ main(int argc, char **argv)
 		{ "release_store_whole", release_store_whole }, { "unaligned_and_bad", unaligned_and_bad },
 		{ "pac_unallocated_left", pac_unallocated_left }, { "each_instruction", each_instruction },
 		{ "user_cache_ops", user_cache_ops }, { "jit_line_rewritten", jit_line_rewritten },
+		{ "jit_trap_rewritten", jit_trap_rewritten },
 #if defined(__aarch64__)
 		{ "against_the_processor", against_the_processor },
 #endif

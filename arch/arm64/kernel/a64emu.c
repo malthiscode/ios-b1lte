@@ -41,7 +41,8 @@
 bool hakios_a64emu(arm_context_t *context);
 bool hakios_user_cache_op(arm_saved_state_t *state, uint64_t esr);
 int hakios_user_cache_line(user_addr_t line, bool instruction);        /* machine_routines_asm.s */
-int hakios_user_swap32(user_addr_t address, uint32_t from, uint32_t to);       /* the same file */
+uint32_t *hakios_jit_line_hold(user_addr_t line, void **held);         /* vm_bsd.c */
+void hakios_jit_line_release(void *held);
 void hakios_a64emu_say(void (*out)(const char *, ...), uint64_t span_ns);
 
 enum {
@@ -50,7 +51,8 @@ enum {
 static const char *const emu_names[EMU_KINDS] = {
 	"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPR/LDAPUR/STLUR", "FJCVTZS", "SB"
 };
-static uint64_t emu_count[EMU_KINDS], cache_ops, rewritten;
+static uint64_t emu_count[EMU_KINDS], cache_ops;
+static uint64_t jit_lines, jit_not, jit_matched, jit_refused;           /* rewrite_line()'s, for the console's top */
 /* boot-arg jit_rewrite=1: the code a program has just written is made free of what would trap (rewrite_line()) */
 static TUNABLE(bool, jit_rewrite, "jit_rewrite", false);
 
@@ -270,33 +272,8 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
 	return false;
 }
 
-bool
-hakios_a64emu(arm_context_t *context)
-{
-	arm_saved_state_t *ss = &context->ss;
-	uint64_t pc;
-	uint32_t instr;
-	unsigned kind = EMU_KINDS;
-
-	if (!PSR64_IS_USER64(get_saved_state_cpsr(ss))) {
-		return false;
-	}
-	pc = get_saved_state_pc(ss);
-	if (copyin((user_addr_t)pc, &instr, sizeof(instr)) != 0 || !emulate(context, instr, &kind)) {
-		return false;
-	}
-	if (kind < EMU_KINDS) {
-		uint64_t n = os_atomic_inc_orig(&emu_count[kind], relaxed);
-
-		if (n < 3 || n == 1000 || n == 1000000) {
-			printf("a64emu: pid %d: %s (%#x) at %#llx, %llu so far\n", task_pid(current_task()), emu_names[kind], instr,
-			    (unsigned long long)pc, (unsigned long long)n + 1);
-		}
-	}
-	return true;
-}
-
-/* The console's "top": the instructions done here since the last one, a second, and the words of JIT code rewritten (span 0: the first top, nothing to compare with). */
+/* The console's "top": the instructions done here since the last one, a second, and what rewrite_line() did.
+ * (Span 0: the first top, nothing to compare with.) */
 void
 hakios_a64emu_say(void (*out)(const char *, ...), uint64_t span_ns)
 {
@@ -312,8 +289,9 @@ hakios_a64emu_say(void (*out)(const char *, ...), uint64_t span_ns)
 	}
 	now = os_atomic_load(&cache_ops, relaxed);
 	if (span_ns != 0) {
-		out("usb: cache lines for programs %llu a second; %llu words of JIT code rewritten since the start\n",
-		    (now - cache_before) * 1000 / ms, os_atomic_load(&rewritten, relaxed));
+		out("usb: cache lines for programs %llu a second; since the start: %llu lines of JIT code looked at, %llu not JIT or not there, "
+		    "%llu words to rewrite, %llu of them refused\n", (now - cache_before) * 1000 / ms, os_atomic_load(&jit_lines, relaxed),
+		    os_atomic_load(&jit_not, relaxed), os_atomic_load(&jit_matched, relaxed), os_atomic_load(&jit_refused, relaxed));
 	}
 	cache_before = now;
 }
@@ -347,38 +325,72 @@ plain_form(uint32_t instr)
 }
 
 /*
- * A line of code a program is about to run, out of what would trap at every pass: WebKit writes a RETAB or a BLRAB for each
- * return and call of its JIT code. Written with the program's own rights (code of a file is not writable, and stays), and
- * only over the word that was read: another thread may be writing a neighbouring function in the same line.
+ * A line of JIT code, out of what would trap at every pass: WebKit writes a RETAB or a BLRAB for each return and call. Only
+ * memory mapped with MAP_JIT, by the kernel's own address (the code's is not writable: vm_bsd.c), and only over the word that
+ * was read: another thread may be writing a neighbouring function in the same line. True if a word was changed.
  * A constant that looks like one of these would be changed too, as pacstrip would.
  */
-static void
+static bool
 rewrite_line(user_addr_t line)
 {
-	uint32_t words[16];
+	void *held;
+	uint32_t *words = hakios_jit_line_hold(line, &held);
+	bool changed = false;
 
-	if (copyin(line, words, sizeof(words)) != 0) {
-		return;
+	if (words == NULL) {
+		os_atomic_inc(&jit_not, relaxed);
+		return false;
 	}
 	for (unsigned i = 0; i < 16; i++) {
-		uint32_t plain = plain_form(words[i]);
-		int error;
+		uint32_t word = os_atomic_load(&words[i], relaxed), plain = plain_form(word);
 
 		if (plain == 0) {
 			continue;
 		}
-#if __ARM_PAN_AVAILABLE__
-		__builtin_arm_wsr("pan", 0);
-#endif
-		error = hakios_user_swap32(line + i * 4, words[i], plain);
-#if __ARM_PAN_AVAILABLE__
-		__builtin_arm_wsr("pan", 1);
-#endif
-		if (error != 0) {
-			return;                                         /* (not the program's to write: nor is the rest) */
+		os_atomic_inc(&jit_matched, relaxed);
+		if (os_atomic_cmpxchg(&words[i], word, plain, relaxed)) {
+			changed = true;
+		} else {
+			os_atomic_inc(&jit_refused, relaxed);
 		}
-		os_atomic_inc(&rewritten, relaxed);
 	}
+	hakios_jit_line_release(held);
+	os_atomic_inc(&jit_lines, relaxed);
+	return changed;
+}
+
+bool
+hakios_a64emu(arm_context_t *context)
+{
+	arm_saved_state_t *ss = &context->ss;
+	uint64_t pc;
+	uint32_t instr;
+	unsigned kind = EMU_KINDS;
+
+	if (!PSR64_IS_USER64(get_saved_state_cpsr(ss))) {
+		return false;
+	}
+	pc = get_saved_state_pc(ss);
+	if (copyin((user_addr_t)pc, &instr, sizeof(instr)) != 0 || !emulate(context, instr, &kind)) {
+		return false;
+	}
+	if (kind < EMU_KINDS) {
+		uint64_t n = os_atomic_inc_orig(&emu_count[kind], relaxed);
+
+		if (n < 3 || n == 1000 || n == 1000000) {
+			printf("a64emu: pid %d: %s (%#x) at %#llx, %llu so far\n", task_pid(current_task()), emu_names[kind], instr,
+			    (unsigned long long)pc, (unsigned long long)n + 1);
+		}
+	}
+	/* pointer authentication left in JIT code (pacstrip took it out of files): this once, and not at the next pass */
+	if (jit_rewrite && kind <= EMU_PACGA) {
+		user_addr_t line = pc & ~63ULL;
+
+		if (rewrite_line(line)) {
+			(void)hakios_user_cache_line(line, true);
+		}
+	}
+	return true;
 }
 
 /*
@@ -401,7 +413,7 @@ hakios_user_cache_op(arm_saved_state_t *ss, uint64_t esr)
 		uint64_t n = os_atomic_inc_orig(&cache_ops, relaxed);
 
 		if (crm == 5 && jit_rewrite) {
-			rewrite_line((user_addr_t)line);
+			(void)rewrite_line((user_addr_t)line);
 		}
 		(void)hakios_user_cache_line((user_addr_t)line, crm == 5);
 		if (n == 0) {

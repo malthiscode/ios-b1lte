@@ -73,6 +73,11 @@ brightness off resets it.
 Light readings: until a sensor driver reports through `hakios_als_report(millilux, "name")`, the light comes from
 `hw.backlight.lux` (default 300 lux). On the phones so far the ambient light sensor sits behind the sensor DSP
 (SSC, QMI), so it needs a QMI sensor client. That driver feeds this path when it lands, and nothing else changes.
+The Galaxy S10's sensor (`s10_ssp=3`) reports this way.
+
+Where iOS 27 shows the switch: only at the bottom of Settings > Accessibility > Display & Text Size, never in Display &
+Brightness (its bundle does not name it). `-[AXDisplayController specifiers]` of 24B119 adds the row when MobileGestalt's
+`ambient-light-sensor` is true, and MobileGestalt says so when the registry has a service of usage page 0xff00, usage 4.
 
 ## Device data
 

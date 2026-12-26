@@ -1664,6 +1664,9 @@ restore_var(void)
 		 */
 		if (unlink(MG_CACHE) == 0) {
 			printf("  MobileGestalt's cache of answers dropped, to be made anew from this boot's device tree\n");
+		} else {
+			/* (two boots of the S10 had none, or could not drop it: with an old one iOS shows no switch for a new sensor) */
+			printf("  MobileGestalt's cache of answers not dropped: %s\n", strerror(errno));
 		}
 		launchservices_for_this_image();
 		return;

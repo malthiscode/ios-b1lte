@@ -475,11 +475,10 @@ static const struct camera {
 	 */
 	uint32_t        module_sensor_id;
 	/*
-	 * The zoom the camera's own picture is at, in the units the graph asks in (ZoomFactor). With the identity an
-	 * iPhone 11, Camera.app sees a dual wide camera: 1.0 is the ultra-wide's picture, and its "1x" asks the wide
-	 * camera for 2.0 -- which was taken as a digital zoom of 2 on the wide sensor: every picture, the photograph too,
-	 * the middle quarter of the sensor, and the preview made the slow way, bilinearly between cells, at 9 a second
-	 * (28.11). 0: 1.
+	 * The zoom the camera's own picture is at, in the units the graph asks in (ZoomFactor): 1, the app's "1x", for a
+	 * camera alone. It was 2 for the back one, from when Camera.app saw a dual wide camera, whose 1.0 is the ultra-wide's
+	 * picture and whose "1x" asks for 2.0 (28.11). iOS 27.2 on a Galaxy S10 shows no 0.5x and asks for 1.0 at "1x" and
+	 * 2.0 at "2x" (hw47): over 2, both were the whole sensor. 0: 1.
 	 */
 	double          base_zoom;
 } cameras[2] = {
@@ -491,7 +490,7 @@ static const struct camera {
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 1.0 },  /* N104's DefaultSensorIDs */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },

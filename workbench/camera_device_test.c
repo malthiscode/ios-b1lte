@@ -1148,6 +1148,13 @@ scenario_floats_from_the_graph(void)
 	CFRelease(zoom);
 	CHECK(z >= 1 && z <= MAX_ZOOM, "a zoom of NaN is no zoom: %g", z);
 	CHECK(s->zoom >= 1 && s->zoom <= MAX_ZOOM, "the pictures' zoom: %g", s->zoom);
+	for (double asked = 1; asked <= 4; asked *= 2) {        /* the app's 1x is the whole sensor, its 2x half of it each way */
+		CFNumberRef number = CFNumberCreate(NULL, kCFNumberDoubleType, &asked);
+
+		stream_set_property(stream_back, CFSTR("ZoomFactor"), number);
+		CFRelease(number);
+		CHECK(s->zoom == (float)asked, "a zoom of %g asked, %g given", asked, s->zoom);
+	}
 
 	static const double windows[][4] = {
 		{ NAN, NAN, 200, 200 }, { 100, 100, 5000, 5000 }, { -1e9, 1e9, 3000, 50 }, { INFINITY, -INFINITY, 1e30, 1e30 },

@@ -202,6 +202,136 @@ build_fs_solid(const nir_shader_compiler_options *options, const float c[4])
    return b.shader;
 }
 
+/* What MM_FS_YCC samples: texel (x, y) of a plane, two unsigned integers; one outside is the nearest inside */
+typedef nir_def *(*mm_ycc_texel)(nir_builder *b, void *ctx, unsigned plane, nir_def *x, nir_def *y);
+
+/* src/ycbcr.h's mo_ycc_chroma and mo_ycc_texel in integers, step for step; four half floats */
+static nir_def *
+build_ycc_colour(nir_builder *b, const struct mm_ycc_shader *s, nir_def *x, nir_def *y, mm_ycc_texel texel, void *ctx)
+{
+   const unsigned low = s->bits == 10 ? 6 : 0; /* a 10-bit code is the high bits of its 16 */
+   nir_def *luma = nir_ushr_imm(b, nir_channel(b, texel(b, ctx, 0, x, y), 0), low);
+   nir_def *at[2] = {x, y}, *near[2], *far[2];
+   const bool halved[2] = {s->sx, s->sy};
+   for (unsigned i = 0; i < 2; i++) {
+      near[i] = halved[i] ? nir_ushr_imm(b, at[i], 1) : at[i];
+      /* the pair before an even texel, after an odd one */
+      far[i] = halved[i] ? nir_iadd(b, near[i], nir_iadd_imm(b, nir_ishl_imm(b, nir_iand_imm(b, at[i], 1), 1), -1)) : NULL;
+   }
+   nir_def *sum = nir_imm_ivec2(b, 0, 0);
+   for (unsigned j = 0; j <= s->sy; j++)
+      for (unsigned i = 0; i <= s->sx; i++) {
+         const unsigned weight = (s->sx ? (i ? 1 : 3) : 4) * (s->sy ? (j ? 1 : 3) : 4);
+         nir_def *code = nir_ushr_imm(b, texel(b, ctx, 1, i ? far[0] : near[0], j ? far[1] : near[1]), low);
+         sum = nir_iadd(b, sum, nir_imul_imm(b, code, weight));
+      }
+   nir_def *chroma = nir_ushr_imm(b, nir_iadd_imm(b, sum, 8), 4);
+   chroma = nir_iadd_imm(b, nir_ishl_imm(b, chroma, 10 - s->bits), -512);
+   nir_def *l;
+   if (s->video)
+      l = nir_imul_imm(b, nir_iadd_imm(b, nir_ishl_imm(b, luma, 10 - s->bits), -64), 9576);
+   else { /* 256 floor((32768 Y + floor(m / 2)) / m), m = 2^b - 1: 32768 = m 2^(15 - b) + 2^(15 - b), and a division by m */
+      const unsigned bits = s->bits;
+      nir_def *n = nir_iadd_imm(b, nir_ishl_imm(b, luma, 15 - bits), ((1u << bits) - 1) / 2);
+      nir_def *q = nir_ushr_imm(b, nir_iadd_imm(b, nir_iadd(b, n, nir_ushr_imm(b, n, bits)), 1), bits);
+      l = nir_ishl_imm(b, nir_iadd(b, nir_ishl_imm(b, luma, 15 - bits), q), 8);
+   }
+   nir_def *out[4];
+   for (unsigned c = 0; c < 3; c++) {
+      nir_def *t = nir_iadd(b, l, nir_iadd(b, nir_imul_imm(b, nir_channel(b, chroma, 0), s->k[c][0]),
+                                           nir_imul_imm(b, nir_channel(b, chroma, 1), s->k[c][1])));
+      nir_def *zero = nir_imm_int(b, 0);
+      if (!s->srgb) {
+         nir_def *v = nir_ishr_imm(b, nir_iadd_imm(b, t, 2048), 12);
+         v = nir_imin(b, nir_imax(b, v, zero), nir_imm_int(b, 2048));
+         out[c] = nir_fmul_imm(b, nir_i2f32(b, v), 1.0 / 2048);
+      } else {
+         nir_def *q = nir_ishr_imm(b, nir_iadd_imm(b, t, 512), 10);
+         q = nir_imin(b, nir_imax(b, q, zero), nir_imm_int(b, 8192));
+         nir_def *i = nir_imin(b, nir_ushr_imm(b, q, 4), nir_imm_int(b, 511));
+         nir_def *f = nir_isub(b, q, nir_ishl_imm(b, i, 4));
+         nir_def *k0 = nir_channel(b, texel(b, ctx, 2, i, zero), 0);
+         nir_def *k1 = nir_channel(b, texel(b, ctx, 2, nir_iadd_imm(b, i, 1), zero), 0);
+         nir_def *n = nir_iadd(b, nir_ishl_imm(b, k0, 4), nir_imul(b, nir_isub(b, k1, k0), f));
+         nir_def *odd = nir_iand_imm(b, nir_ushr_imm(b, n, 4), 1);
+         n = nir_ushr_imm(b, nir_iadd_imm(b, nir_iadd(b, n, odd), 7), 4);
+         out[c] = nir_fmul_imm(b, nir_i2f32(b, n), 1.0 / 8192);
+      }
+      out[c] = nir_f2f16_rtne(b, out[c]);
+   }
+   out[3] = nir_imm_float16(b, 1.0);
+   return nir_vec(b, out, 4);
+}
+
+/* Texture PLANE at a texel's centre, unnormalized, through a sampler of nearest texels clamped to the edge */
+static nir_def *
+ycc_sample(nir_builder *b, void *ctx, unsigned plane, nir_def *x, nir_def *y)
+{
+   (void)ctx;
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+   tex->op = nir_texop_tex;
+   tex->dest_type = nir_type_uint32;
+   tex->texture_index = plane;
+   tex->sampler_index = plane;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_fadd_imm(b, nir_i2f32(b, nir_vec2(b, x, y)), 0.5));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   BITSET_SET(b->shader->info.textures_used, plane);
+   BITSET_SET(b->shader->info.samplers_used, plane);
+   return nir_channels(b, &tex->def, 0x3);
+}
+
+static nir_shader *
+build_fs_ycc(const nir_shader_compiler_options *options, const struct mm_ycc_shader *s)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "mm_fs_ycc");
+   nir_def *bary = nir_load_barycentric(&b, nir_intrinsic_load_barycentric_pixel, INTERP_MODE_SMOOTH);
+   nir_def *at = nir_load_interpolated_input(&b, 2, 32, bary, nir_imm_int(&b, 0), .base = 0, /* in texels */
+                                             .dest_type = nir_type_float32,
+                                             .io_semantics.location = VARYING_SLOT_VAR0, .io_semantics.num_slots = 1);
+   at = nir_f2i32(&b, at);
+   nir_store_output(&b, build_ycc_colour(&b, s, nir_channel(&b, at, 0), nir_channel(&b, at, 1), ycc_sample, NULL),
+                    nir_imm_int(&b, 0), .base = 0, .src_type = nir_type_float16,
+                    .io_semantics.location = FRAG_RESULT_DATA0, .io_semantics.num_slots = 1, .write_mask = 0xf);
+   return b.shader;
+}
+
+struct ycc_eval {
+   void (*texel)(void *ctx, unsigned plane, int x, int y, uint32_t out[2]);
+   void *ctx;
+   bool ok;
+};
+
+static nir_def *
+ycc_eval_texel(nir_builder *b, void *ctx, unsigned plane, nir_def *x, nir_def *y)
+{
+   struct ycc_eval *e = ctx;
+   uint32_t v[2] = {0, 0};
+   if (nir_def_is_const(x) && nir_def_is_const(y))
+      e->texel(e->ctx, plane, (int)nir_scalar_as_int(nir_get_scalar(x, 0)), (int)nir_scalar_as_int(nir_get_scalar(y, 0)), v);
+   else
+      e->ok = false;
+   return nir_imm_ivec2(b, (int)v[0], (int)v[1]);
+}
+
+bool
+mm_ycc_shader_eval(const struct mm_ycc_shader *s, unsigned x, unsigned y,
+                   void (*texel)(void *ctx, unsigned plane, int x, int y, uint32_t out[2]), void *ctx, uint16_t out[4])
+{
+   const nir_shader_compiler_options *options = pan_get_nir_shader_compiler_options(7, MESA_SHADER_FRAGMENT, false);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "mm_ycc_eval");
+   b.constant_fold_alu = true;
+   struct ycc_eval e = {texel, ctx, true};
+   nir_def *rgba = build_ycc_colour(&b, s, nir_imm_int(&b, (int)x), nir_imm_int(&b, (int)y), ycc_eval_texel, &e);
+   const bool ok = e.ok && nir_def_is_const(rgba);
+   for (unsigned c = 0; ok && c < 4; c++)
+      out[c] = (uint16_t)nir_scalar_as_uint(nir_get_scalar(rgba, c));
+   ralloc_free(b.shader);
+   return ok;
+}
+
 /* Bifrost has no clip distances: the vertex function's go to the fragment function as inputs, which drops the pixels
  * where one is negative (nir_lower_clip_fs's way; it wants every plane, this one what the vertex function wrote). The
  * edge falls on pixel centres: with several samples a pixel it is not smoothed. NIR with its I/O lowered. */
@@ -244,7 +374,7 @@ mm_clip_fragment(nir_shader *nir, const struct pan_varying_layout *vs_layout)
 
 bool
 mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const struct pan_varying_layout *vs_layout,
-                   struct pan_varying_layout *vs_layout_out, const float solid[4], struct mm_shader *out)
+                   struct pan_varying_layout *vs_layout_out, const struct mm_pipeline_desc *desc, struct mm_shader *out)
 {
    const uint64_t gpu_id = dev->gpu->gpu_id;
    const unsigned arch = pan_arch(gpu_id);
@@ -260,7 +390,10 @@ mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const st
       nir = build_fs_textured(options);
       break;
    case MM_FS_SOLID:
-      nir = build_fs_solid(options, solid);
+      nir = build_fs_solid(options, desc->solid_color);
+      break;
+   case MM_FS_YCC:
+      nir = build_fs_ycc(options, &desc->ycc);
       break;
    default:
       mm_set_error("mali-metal: no builtin shader %d", (int)which);

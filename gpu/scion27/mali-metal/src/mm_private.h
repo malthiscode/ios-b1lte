@@ -222,6 +222,7 @@ struct mm_switches {
     * process's. What a pass reads must then be written before the pass ends, not only before the commit as Metal asks. */
    unsigned eager;
    unsigned pass_times; /* MM_PASS_TIMES=S: every S seconds, what the GPU's time went to (mm_pass_time) */
+   unsigned ycc_cpu;   /* MM_YCC_CPU=1: YCbCr textures converted by the processors (mo_texture_new_ycc) */
    unsigned full_area; /* MM_FULL_AREA=1: every fragment job over its whole target (mm_pass_end) */
    bool any;
 };
@@ -323,7 +324,8 @@ struct nir_shader;
 void mm_clip_fragment(struct nir_shader *, const struct pan_varying_layout *vs_layout);
 bool mm_nir_join_ubo_loads(struct nir_shader *);
 bool mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const struct pan_varying_layout *vs_layout,
-                        struct pan_varying_layout *vs_layout_out, const float solid[4], struct mm_shader *out);
+                        struct pan_varying_layout *vs_layout_out, const struct mm_pipeline_desc *desc,
+                        struct mm_shader *out);
 /* src/air.c: a vertex function (vs_fn: its fragment function, or NULL -- what it reads without perspective), or a
  * fragment function against its vertex function's layout and names */
 bool mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,

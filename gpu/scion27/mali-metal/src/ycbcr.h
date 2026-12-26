@@ -7,7 +7,9 @@
  * are drawn into). No Mali-G72 format reads two planes, so such a texture is held like the extended-range ones
  * (src/objects.c, mo_texture_new_xr): an RGBA16Float shadow in the driver's memory that the completion thread fills
  * from the planes before a pass that reads it (only the rows whose bytes changed) and writes back into the planes
- * after a pass that stores it. This file is the arithmetic, included by src/objects.c.
+ * after a pass that stores it. This file is the arithmetic, included by src/objects.c. The unpacked converted formats
+ * and their _sRGB twins, read only, are converted by a pass of the GPU instead (mo_ycc_pass): the same arithmetic in
+ * src/shaders.c, build_ycc_colour, which test_ycbcr_shader holds to this one.
  *
  * What a texel reads (Metal's behaviour as measured on Apple GPUs and written down by metal2vulkan's YCbCr module,
  * which the bridge runs; the arithmetic here is this driver's own):

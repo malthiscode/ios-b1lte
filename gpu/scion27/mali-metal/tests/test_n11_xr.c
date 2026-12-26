@@ -15,6 +15,7 @@
 #include "mm_test.h"
 #include "mmd_abi.h"
 #include "mm_tri_air.h"
+#include "../src/ycbcr.h"
 
 /* the test's own half decoder (not the driver's) */
 static float
@@ -34,6 +35,16 @@ n11_half_is(uint16_t h, float v)
    int e;
    frexpf(fabsf(v), &e);
    return fabsf(n11_half(h) - v) <= ldexpf(1.0f, e - 12) * 1.0001f;
+}
+
+/* a half that is step / den rounded to nearest, ties to even */
+static bool
+n11_half_even(uint16_t h, unsigned step, unsigned den)
+{
+   int e = 0;
+   const double v = (double)step / den;
+   frexp(v, &e); /* (every step's half is a normal one, or 0) */
+   return !(h & 0x8000) && (double)n11_half(h) == ldexp(nearbyint(ldexp(v, 11 - e)), e - 11);
 }
 
 static uint32_t
@@ -2473,9 +2484,211 @@ test_iosurface_format_audit(void)
    n11_close(&fr);
 }
 
+/* The conversion on the GPU (src/shaders.c, build_ycc_colour), its instructions computed by the compiler, against the
+ * processors' (src/ycbcr.h): the same half floats, to the bit, for every layout it serves, range and matrix. A picture
+ * whose sides are odd where the format allows, so every edge of the chroma plane; its luma runs through every code. */
+struct ycc_planes {
+   const struct mo_ycc *y;
+   const uint8_t *luma, *chroma;
+   int w, h, cw, ch;
+};
+
+static void
+ycc_texel(void *ctx, unsigned plane, int x, int y, uint32_t out[2])
+{
+   const struct ycc_planes *p = ctx;
+   const int w = plane == 0 ? p->w : plane == 1 ? p->cw : 513, h = plane == 0 ? p->h : plane == 1 ? p->ch : 1;
+   x = x < 0 ? 0 : x >= w ? w - 1 : x;
+   y = y < 0 ? 0 : y >= h ? h - 1 : y;
+   const unsigned n = plane == 1 ? 2 : 1, u = p->y->unit;
+   const uint8_t *row = plane == 0 ? p->luma + y * w * u : p->chroma + y * w * 2 * u;
+   for (unsigned c = 0; c < n; c++) {
+      const uint8_t *at = row + (x * n + c) * u;
+      out[c] = plane == 2 ? mo_ycc_srgb_knot[x] : u == 1 ? at[0] : (uint32_t)(at[0] | at[1] << 8);
+   }
+}
+
+static void
+test_ycbcr_shader(void)
+{
+   enum { PW = 33, PH = 33 };
+   static uint8_t luma[PW * PH * 2], chroma[PW * PH * 4];
+   mo_ycc_tables_make();
+   unsigned n = 0, same = 0, failed = 0, cases = 0, twin = 0;
+   for (uint64_t format = 500; format <= 527; format++) {
+      struct mo_ycc y;
+      if (!mo_ycc_format(format, &y) || y.packed)
+         continue;
+      for (unsigned video = 0; video < 2; video++)
+         for (unsigned m = 0; m < 3; m++, cases++) {
+            y.video = video;
+            y.matrix = (uint8_t)m;
+            n13_seed = (uint32_t)(format * 8 + video * 4 + m);
+            for (unsigned i = 0; i < PW * PH; i++) {
+               const unsigned code = i & ((1u << y.bits) - 1), v = y.bits == 8 ? code : code << 6 | (n13_rand() & 63);
+               luma[i * y.unit] = (uint8_t)v;
+               if (y.unit == 2)
+                  luma[2 * i + 1] = (uint8_t)(v >> 8);
+            }
+            for (unsigned i = 0; i < sizeof(chroma); i++) /* every third row neutral, whatever the luma */
+               chroma[i] = (i / (PW * 2)) % 3 ? (uint8_t)n13_rand() : (y.unit == 1 || (i & 1) ? 0x80 : 0);
+            const struct ycc_planes p = {&y, luma, chroma, PW, PH, (int)mo_ycc_cw(&y, PW), (int)mo_ycc_ch(&y, PH)};
+            struct mm_ycc_shader s = {.bits = y.bits, .sx = y.sx, .sy = y.sy, .video = video,
+                                      .srgb = y.out == MO_YCC_SRGB};
+            memcpy(s.k, mo_ycc_k[video][m], sizeof(s.k));
+            for (unsigned i = 0; i < PW * PH; i++) {
+               unsigned cb, cr, rgb[3];
+               uint16_t got[4] = {0};
+               mo_ycc_chroma(&y, chroma, (uint64_t)p.cw * 2 * y.unit, (uint64_t)p.cw, (uint64_t)p.ch, i % PW, i / PW,
+                             &cb, &cr);
+               mo_ycc_texel(&y, mo_ycc_code(&y, luma + i / PW * PW * y.unit, i % PW), cb, cr, rgb);
+               failed += !mm_ycc_shader_eval(&s, i % PW, i / PW, ycc_texel, (void *)&p, got);
+               bool eq = got[3] == 0x3c00;
+               for (unsigned c = 0; c < 3; c++)
+                  eq &= n11_half_even(got[c], rgb[c], mo_ycc_den(&y));
+               same += eq;
+               n++;
+               if (i < PW) {
+                  s.video = !video;
+                  (void)mm_ycc_shader_eval(&s, i, 0, ycc_texel, (void *)&p, got);
+                  s.video = video;
+                  twin += n11_half_even(got[1], rgb[1], mo_ycc_den(&y));
+               }
+            }
+         }
+   }
+   CHECK(cases == 72 && !failed && same == n, "the GPU's conversion is the processors', bit for bit: %u of %u texels of %u "
+         "layouts, ranges and matrices (%u not computed)", same, n, cases, failed);
+   CHECK(twin < cases * PW / 2, "twin: the other range is another colour (%u of %u the same)", twin, cases * PW);
+}
+
+/* A backend that takes a command buffer's chains in one call, as the phone's: whatever it gets, the last pass has jobs,
+ * for that is the one waited for */
+static unsigned ycc_many_calls, ycc_many_empty_last;
+static unsigned
+ycc_submit_many(void *impl, const uint64_t (*jcs)[2], unsigned n, uint64_t *seqno)
+{
+   struct mm_fake_gpu *f = impl;
+   ycc_many_calls++;
+   ycc_many_empty_last += !n || (!jcs[n - 1][0] && !jcs[n - 1][1]);
+   for (unsigned i = 0; i < n; i++)
+      if ((jcs[i][0] || jcs[i][1]) && !f->gpu.ops->submit(impl, jcs[i][0] & ~MM_CHAIN_EARLY, jcs[i][1], seqno))
+         return i;
+   return n;
+}
+
+/* 500 and 505 over a surface, read only: a pass of the GPU converts the planes before the one that samples them, only when
+ * they changed since that queue's last one; the processors convert nothing. A texture that may be drawn into stays theirs. */
+static void
+test_ycbcr_gpu(void)
+{
+   for (unsigned many = 0; many < 2; many++)
+      for (unsigned ten = 0; ten < 2; ten++) {
+         struct n11_frame fr;
+         uint8_t *mem = NULL;
+         if (!n11_open(&fr) || posix_memalign((void **)&mem, 16384, YMEM)) {
+            CHECK(false, "the frame: %s", mmd_last_error());
+            n11_close(&fr);
+            return;
+         }
+         mm_gpu_blit_on_fake = 1; /* the passes are what is checked; test_ycbcr_shader has their pixels */
+         const struct mm_gpu_ops *was = fr.f->gpu.ops;
+         struct mm_gpu_ops ops = *was;
+         ops.submit_many = ycc_submit_many;
+         if (many)
+            fr.f->gpu.ops = &ops;
+         ycc_many_calls = ycc_many_empty_last = 0;
+         const struct n13_case *c = &n13_cases[ten ? 3 : 0];
+         struct n13_planes p;
+         n13_fill(c, &p, mem, 5);
+         NmbBuffer *sbuf = mmd_buffer_new_no_copy(fr.dev, mem, YMEM, 0);
+         const struct NmbSurfacePlane sp = {.offset = YLUMA, .bytes_per_row = p.lpitch, .planar = true,
+                                            .has_ycbcr = true, .pixel_format = n13_ostype(c, true), .width = YW,
+                                            .height = YH, .chroma_offset = p.coff, .chroma_bytes_per_row = p.cpitch};
+         struct NmbTextureDescriptor td = {.type = 2, .format = c->format, .width = YW, .height = YH, .levels = 1,
+                                           .samples = 1, .usage = 1};
+         const struct NmbTextureDescriptor od = {.type = 2, .format = 80, .width = W, .height = H, .levels = 1,
+                                                 .samples = 1, .usage = 0x5};
+         NmbTexture *t = sbuf ? mmd_texture_new_iosurface(sbuf, &td, &sp) : NULL, *out = mmd_texture_new(fr.dev, &od);
+         NmbTexture *v = t ? mmd_texture_new_view(t, c->format + 20, 0, NULL, NULL, true) : NULL;
+         NmbRenderPipeline *rp = n11_pipeline(&fr, 80);
+         NmbQueue *first = fr.q, *second = mmd_queue_new(fr.dev);
+         CHECK(t && v && out && rp && second, "format %llu, read only: %s", (unsigned long long)c->format,
+               mmd_last_error());
+         static const struct { unsigned change, queue, chains; bool view; const char *what; } f[] = {
+            {0, 0, 2, false, "the first frame converts"},
+            {0, 0, 1, false, "a still picture does not"},
+            {1, 0, 2, false, "a luma byte changed"},
+            {2, 0, 2, false, "a chroma byte changed"},
+            {0, 0, 1, false, "still again"},
+            {0, 1, 2, false, "another queue's first"},
+            {0, 1, 1, false, "its second"},
+            {0, 0, 2, false, "the first queue, after the other"},
+            {0, 0, 2, true, "the _sRGB view, another conversion"},
+            {0, 0, 1, true, "still"},
+         };
+         for (unsigned i = 0; t && v && out && rp && second && i < sizeof(f) / sizeof(f[0]); i++) {
+            struct mm_cpu_stats a, b;
+            unsigned sub = 0;
+            if (f[i].change)
+               mem[f[i].change == 1 ? YLUMA + (YH - 1) * p.lpitch + (ten ? 2 * YW - 1 : YW - 1)
+                                    : p.coff + (p.ch - 1) * p.cpitch + (ten ? 4 * p.cw - 1 : 2 * p.cw - 1)] ^= 0x40;
+            fr.q = f[i].queue ? second : first;
+            mm_objects_cpu_stats(&a);
+            const bool ok = n11_pass(&fr, rp, out, 2, 1, f[i].view ? v : t, &sub);
+            mm_objects_cpu_stats(&b);
+            CHECK(ok && fr.f->nr_submits - sub == f[i].chains && a.synced == b.synced,
+                  "format %llu%s: %s: %u passes of %u, no wait: %s", (unsigned long long)c->format,
+                  many ? ", in one call" : "", f[i].what, fr.f->nr_submits - sub, f[i].chains, mmd_last_error());
+            if (i)
+               continue;
+            /* what the pass reads and writes */
+            char *text = NULL;
+            const struct mm_fake_submit *s = &fr.f->submits[sub % MM_FAKE_MAX_SUBMITS];
+            const uint64_t at = mmd_buffer_gpu_address(sbuf);
+            CHECK(mm_test_decode(fr.f, s->vtc_jc, &text) && n11_text_has_address(text, at + YLUMA) &&
+                     n11_text_has_address(text, at + p.coff) && strstr(text, ten ? "R16UI" : "R8UI") &&
+                     strstr(text, "Normalized Coordinates: false"),
+                  "it samples both planes, as integers, at whole texels");
+            free(text);
+            text = NULL;
+            void *shadow;
+            uint64_t sgpu = 0, spitch;
+            struct mm_xr_stats st = {0};
+            mm_objects_texture_xr(t, &shadow, &sgpu, &spitch, &st);
+            CHECK(mm_test_decode(fr.f, s->frag_jc, &text) && n11_text_has_address(text, sgpu) && st.gpu_loads == 1 &&
+                     !st.rows_converted, "it writes the texture the next pass samples; no row by the processors");
+            free(text);
+         }
+         fr.q = first;
+         CHECK(!ycc_many_empty_last && !many == !ycc_many_calls, "the last pass sent always has jobs (%u calls, %u not)",
+               ycc_many_calls, ycc_many_empty_last);
+         td.usage = 5;
+         NmbTexture *w = sbuf ? mmd_texture_new_iosurface(sbuf, &td, &sp) : NULL;
+         unsigned sub = 0;
+         CHECK(w && n11_pass(&fr, rp, out, 2, 1, w, &sub) && fr.f->nr_submits - sub == 1,
+               "twin: one that may be drawn into is converted without a pass: %s", mmd_last_error());
+         CHECK(t && !n11_pass(&fr, NULL, t, 2, 1, NULL, &sub) && strstr(mmd_last_error(), "rendering into"),
+               "drawing into the read-only one is refused by name: %s", mmd_last_error());
+         mmd_texture_release(w);
+         mmd_queue_release(second);
+         mmd_render_pipeline_release(rp);
+         mmd_texture_release(v);
+         mmd_texture_release(out);
+         mmd_texture_release(t);
+         mmd_buffer_release(sbuf);
+         fr.f->gpu.ops = was;
+         n11_close(&fr);
+         free(mem);
+         mm_gpu_blit_on_fake = 0;
+      }
+}
+
 void
 mm_test_n13_ycbcr(void)
 {
+   test_ycbcr_shader();
+   test_ycbcr_gpu();
    test_x6_formats();
    test_iosurface_format_audit();
    test_recycled_zero();

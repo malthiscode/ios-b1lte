@@ -975,6 +975,12 @@ mm_switch_eager(void)
    return mm_sw.eager && mm_sw.pass_limit == UINT32_MAX;
 }
 
+bool
+mm_switch_ycc_cpu(void)
+{
+   return mm_sw.ycc_cpu;
+}
+
 unsigned
 mm_switch_pass_times(void)
 {
@@ -1059,6 +1065,7 @@ mm_switches_init(void)
    mm_sw.eager = mm_env_uint("MM_EAGER", 0, 2);
    mm_sw.pass_times = mm_env_uint("MM_PASS_TIMES", 0, 600);
    mm_sw.full_area = mm_env_uint("MM_FULL_AREA", 0, 1);
+   mm_sw.ycc_cpu = mm_env_uint("MM_YCC_CPU", 0, 1);
    mm_sw.any = mm_sw.skip_pipelines[0] || mm_sw.draw_limit != UINT32_MAX || mm_sw.pass_limit != UINT32_MAX ||
                mm_sw.skip_instanced || mm_sw.skip_indexed || mm_sw.skip_blend_shaders || mm_sw.skip_textured ||
                mm_sw.no_tiler;
@@ -2376,7 +2383,7 @@ mm_pipeline_new(struct mm_device *dev, const struct mm_pipeline_desc *desc)
    }
 
    if (!(desc->vs_air ? mm_compile_air(dev, desc->vs_air, desc->fs_air, NULL, &p->vs_layout, NULL, &p->vs)
-                      : mm_compile_builtin(dev, desc->vs, NULL, &p->vs_layout, NULL, &p->vs)))
+                      : mm_compile_builtin(dev, desc->vs, NULL, &p->vs_layout, desc, &p->vs)))
       goto fail;
    if (desc->fs_air && !desc->vs_air) {
       mm_set_error("mali-metal: not supported: an AIR fragment function after a built-in vertex function");
@@ -2384,7 +2391,7 @@ mm_pipeline_new(struct mm_device *dev, const struct mm_pipeline_desc *desc)
    }
    if (!(desc->fs_air ? mm_compile_air_ms(dev, desc->fs_air, desc->vs_air, &p->vs_layout, NULL, p->rt_formats,
                                         p->samples, &p->fs)
-                      : mm_compile_builtin(dev, desc->fs, &p->vs_layout, NULL, desc->solid_color, &p->fs)))
+                      : mm_compile_builtin(dev, desc->fs, &p->vs_layout, NULL, desc, &p->fs)))
       goto fail;
    if (p->vs.info.stage != MESA_SHADER_VERTEX || p->fs.info.stage != MESA_SHADER_FRAGMENT) {
       mm_set_error("mali-metal: a pipeline needs a vertex and a fragment function");

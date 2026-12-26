@@ -249,6 +249,7 @@ struct NmbLibrary {
 struct NmbFunction {
    enum mm_builtin_shader kind;
    uint64_t type;
+   struct mm_ycc_shader ycc;    /* MM_FS_YCC's */
    struct mm_air_function *air; /* NULL: a built-in function */
    unsigned refs;               /* holders past the frontend's (the archive-miss warmer's jobs) */
    char *specialized_name;      /* MTLFunctionDescriptor.specializedName, what a linked function is called by; or NULL */
@@ -360,6 +361,9 @@ struct mmd_xr_use {
    NmbTexture *t;
    bool load, store;
    bool discard; /* a colour attachment not stored: the GPU leaves the shadow other than the buffer */
+   /* the pass itself is the conversion of a YCbCr texture's planes into its shadow (mo_ycc_pass): not sent where the
+    * planes hold what they did at the last one. Decided once, as it is to be sent. */
+   enum { MO_NOT_YCC, MO_YCC_ASK, MO_YCC_SEND, MO_YCC_SKIP } ycc;
 };
 
 /* Metal's MTLDrawPrimitivesIndirectArguments, MTLDrawIndexedPrimitivesIndirectArguments and
@@ -2450,6 +2454,10 @@ struct mo_xr {
    /* BGR10_XR over a surface that is plain BGRA (mo_texture_new_bgra), NULL for the others: the surface's own pixels,
     * the shadow (the texture is a view of it, which holds it), and what the passes between the two sample, alpha 1 */
    NmbTexture *bgra, *shadow, *bgra_read, *shadow_read;
+   /* a YCbCr texture the GPU converts (mo_ycc_gpu): its planes as the integers they hold, NULL for the others, and the
+    * queue of the last conversion: the mirror tells the passes of that queue only that the shadow is right */
+   NmbTexture *luma, *chroma;
+   const NmbQueue *converted_on;
 };
 
 /* Bytes a pixel of an extended-range format the driver converts over a buffer; 0 for any other format. */
@@ -2744,6 +2752,8 @@ mm_objects_texture_xr_ranges(struct NmbTexture *t, struct mm_range out[2])
 static void mo_ycc_load(NmbTexture *t);
 static void mo_ycc_store(NmbTexture *t);
 
+static bool mo_ycc_changed(NmbTexture *t, const NmbQueue *q);
+
 static void
 mo_xr_load(NmbTexture *t)
 {
@@ -2817,10 +2827,15 @@ mo_xr_store(NmbTexture *t)
  * attachment the pass does not store leaves the shadow as the tile buffer left it, which is not the buffer: the
  * mirror is forgotten, and the next pass that reads the texture converts every row again. */
 static void
-mo_xr_pass(const struct mmd_pass *rec, bool after)
+mo_xr_pass(const struct mmd_pass *rec, const NmbQueue *q, bool after)
 {
    for (unsigned i = 0; i < rec->nr_xr; i++) {
       struct mo_xr *xr = rec->xr[i].t->xr;
+      if (rec->xr[i].ycc) {
+         if (rec->xr[i].ycc == MO_YCC_ASK)
+            rec->xr[i].ycc = mo_ycc_changed(rec->xr[i].t, q) ? MO_YCC_SEND : MO_YCC_SKIP;
+         continue;
+      }
       if (!after && rec->xr[i].load)
          mo_xr_load(rec->xr[i].t);
       if (after && rec->xr[i].store)
@@ -2859,7 +2874,7 @@ mo_xr_note(NmbEncoder *e, NmbTexture *t, bool load, bool store, bool discard)
    }
    e->xr = n;
    MO_REF(root);
-   e->xr[e->nr_xr++] = (struct mmd_xr_use){root, load, store, discard};
+   e->xr[e->nr_xr++] = (struct mmd_xr_use){root, load, store, discard, MO_NOT_YCC};
    return true;
 }
 
@@ -2884,6 +2899,8 @@ mo_xr_free(struct mo_xr *xr)
    mmd_texture_release(xr->shadow_read);
    mmd_texture_release(xr->bgra_read);
    mmd_texture_release(xr->bgra);
+   mmd_texture_release(xr->luma);
+   mmd_texture_release(xr->chroma);
    free(xr->mirror);
    free(xr->dirty);
    free(xr->to_half);
@@ -3079,6 +3096,37 @@ mo_ycc_load(NmbTexture *t)
               (unsigned long long)w, (unsigned long long)h, (unsigned long long)t->desc.format, rows);
 }
 
+/* Before a conversion on the GPU is sent: whether the planes differ from what they held at the last one, which the
+ * mirror keeps. A still picture (a wallpaper, a paused video) costs this compare, not a pass every frame. */
+static bool
+mo_ycc_changed(NmbTexture *t, const NmbQueue *q)
+{
+   struct mo_xr *xr = t->xr;
+   const double t0 = mo_now();
+   const uint64_t h = t->desc.height, row = xr->row_bytes, crow = xr->alpha_row_bytes;
+   uint8_t *mc = xr->mirror + h * row;
+   pthread_mutex_lock(&xr->lock);
+   mo_xr_sync(t->device, xr, h);
+   bool same = xr->mirror_valid && xr->converted_on == q;
+   for (uint64_t r = 0; same && r < h; r++)
+      same = !memcmp(xr->mirror + r * row, xr->cpu + r * xr->pitch, row);
+   for (uint64_t r = 0; same && r < xr->alpha_rows; r++)
+      same = !memcmp(mc + r * crow, xr->alpha_cpu + r * xr->alpha_pitch, crow);
+   if (!same) {
+      for (uint64_t r = 0; r < h; r++)
+         memcpy(xr->mirror + r * row, xr->cpu + r * xr->pitch, row);
+      for (uint64_t r = 0; r < xr->alpha_rows; r++)
+         memcpy(mc + r * crow, xr->alpha_cpu + r * xr->alpha_pitch, crow);
+   }
+   xr->mirror_valid = true;
+   xr->converted_on = q;
+   xr->stats.gpu_loads += !same;
+   pthread_mutex_unlock(&xr->lock);
+   mo_cpu_note(MO_CPU_LOAD, t0, same ? 0 : h * row + xr->alpha_rows * crow, "YCbCr compare", t->desc.width, h,
+               t->desc.format);
+   return !same;
+}
+
 /* The rows flagged in dirty[0, n) of a plane at gpu, pitch apart, row bytes each: as few ranges as the runs of them,
  * at most cap (past that one range from the first flagged row to the last) */
 static unsigned
@@ -3228,6 +3276,39 @@ mo_ycc_store(NmbTexture *t)
       __atomic_fetch_add(&mo_cpu.wc_stores, 1, __ATOMIC_RELAXED);
 }
 
+/* The planes as textures and the shadow the GPU converts them into (mo_ycc_pass). False: the processors do it -- for the
+ * code formats (small, often still, and drawn into), the packed ones, a texture a pass may write, and planes at an
+ * address or of rows the GPU cannot read. */
+static bool
+mo_ycc_gpu(NmbBuffer *b, const struct NmbTextureDescriptor *desc, const struct mo_ycc *y,
+           const struct NmbSurfacePlane *sp, struct mo_xr *xr)
+{
+   NmbDevice *d = b->device;
+   if (y->out == MO_YCC_CODES || y->packed || !desc->usage || (desc->usage & 6) || mm_switch_ycc_cpu() ||
+       mm_gpu_blit_mutation == 1 || (d->fake && !mm_gpu_blit_on_fake))
+      return false;
+   struct NmbTextureDescriptor plane = {.type = 2, .format = y->unit == 1 ? 13 : 23 /* R8Uint, R16Uint */,
+                                        .width = desc->width, .height = desc->height, .levels = 1, .samples = 1,
+                                        .usage = 1};
+   xr->luma = mmd_texture_new_on_buffer(b, &plane, sp->offset, sp->bytes_per_row, true);
+   plane.format = y->unit == 1 ? 33 : 63; /* RG8Uint, RG16Uint */
+   plane.width = mo_ycc_cw(y, desc->width);
+   plane.height = mo_ycc_ch(y, desc->height);
+   xr->chroma = xr->luma ? mmd_texture_new_on_buffer(b, &plane, sp->chroma_offset, sp->chroma_bytes_per_row, true) : NULL;
+   struct NmbTextureDescriptor held = *desc;
+   held.format = 115;
+   held.options = 2 << 4; /* private */
+   held.usage = 0x5;
+   xr->shadow = xr->chroma ? mo_texture_new_held(d, &held) : NULL;
+   if (xr->shadow)
+      return true;
+   mmd_texture_release(xr->luma);
+   mmd_texture_release(xr->chroma);
+   xr->luma = xr->chroma = NULL;
+   mm_set_error("%s", "");
+   return false;
+}
+
 /* A two-plane YCbCr texture of desc over a plane of the surface sp names (the frontend's import of its pages, b), the
  * matrix resolved (mo_ycc_matrix; -1: one Metal does not read): held in an RGBA16Float shadow (src/ycbcr.h). Plane 0
  * reads both planes. Plane 1, as the bridge reads it, of an unpacked surface whose chroma is not halved vertically
@@ -3292,7 +3373,16 @@ mo_texture_new_ycc(NmbBuffer *b, const struct NmbTextureDescriptor *desc, const 
       xr->zero = plane1 ? calloc(1, crow) : NULL;
    }
    const bool mem = xr && xr->mirror && xr->dirty && xr->to_half && xr->scratch && (!plane1 || xr->zero);
-   NmbTexture *t = mem ? mo_shadow_new(b->device, &held, xr) : NULL;
+   NmbTexture *t = NULL;
+   if (mem && !plane1 && mo_ycc_gpu(b, desc, &y, sp, xr)) {
+      t = mmd_texture_new_view(xr->shadow, 115, 0, NULL, NULL, true);
+      mmd_texture_release(xr->shadow); /* its view holds it */
+      if (t) {
+         t->desc.usage = desc->usage;
+         t->desc.options = desc->options;
+      }
+   } else if (mem)
+      t = mo_shadow_new(b->device, &held, xr);
    if (!t) {
       if (!mem)
          MMD_REFUSE("mali-metal: out of memory");
@@ -3339,11 +3429,12 @@ mo_ycc_target_ok(NmbTexture *t, unsigned i)
 {
    NmbTexture *root = mo_xr_root(t);
    if (!root || !root->xr->is_ycc ||
-       (!root->xr->ycc_plane1 && mo_ycc_renders(&root->xr->ycc, root->desc.width, root->desc.height)))
+       (!root->xr->ycc_plane1 && !root->xr->luma && mo_ycc_renders(&root->xr->ycc, root->desc.width, root->desc.height)))
       return true;
    MMD_REFUSE("mali-metal: not supported: rendering into a %llux%llu two-plane YCbCr texture of format %llu%s on colour "
               "attachment %u (N13: the unpacked YCBCR8/10 formats at sizes their chroma blocks tile, and RGB8/10_444_2P; "
-              "not the _sRGB twins, the packed or the subsampled code formats, nor a texture over plane 1)", (unsigned long long)root->desc.width,
+              "not the _sRGB twins, the packed or the subsampled code formats, nor a texture over plane 1 or one made to "
+              "be read only)", (unsigned long long)root->desc.width,
               (unsigned long long)root->desc.height, (unsigned long long)root->desc.format,
               root->xr->ycc_plane1 ? " over plane 1" : "", i);
    return false;
@@ -4195,6 +4286,7 @@ mo_render_pipeline_linked(NmbDevice *d, const struct NmbRenderPipelineDescriptor
       .vs_air = vs_air,
       .fs_air = fs_air,
       .solid_color = {1, 1, 1, 1},
+      .ycc = desc->fragment ? desc->fragment->ycc : (struct mm_ycc_shader){0},
       .samples = (uint32_t)mo_samples(desc->samples),
       .two_samples = desc->samples == 2,
       .alpha_to_coverage = desc->alpha_to_coverage,
@@ -5184,6 +5276,26 @@ mo_pass_encode(NmbCommandBuffer *cb, struct mmd_pass *rec)
    return ok;
 }
 
+/* A conversion there is nothing to convert for: the GPU does not get it, and its jobs do not run */
+static bool
+mo_pass_skipped(const struct mmd_pass *rec)
+{
+   return rec->nr_xr && rec->xr[0].ycc == MO_YCC_SKIP;
+}
+
+/* The command buffer failed, or lost a job: its conversions may not have run, so the next ones do */
+static void
+mo_ycc_forget(const NmbCommandBuffer *cb)
+{
+   for (unsigned i = 0; i < cb->nr_passes; i++)
+      if (cb->passes[i].nr_xr && cb->passes[i].xr[0].ycc) {
+         struct mo_xr *xr = cb->passes[i].xr[0].t->xr;
+         pthread_mutex_lock(&xr->lock);
+         xr->mirror_valid = false;
+         pthread_mutex_unlock(&xr->lock);
+      }
+}
+
 /* Submits pass `i` into the kernel's queue after any XR shadow load. */
 /* P3: passes whose job headers read differently from what the encoder wrote: before the submit, after the wait */
 static uint64_t mo_changed_before_submit, mo_changed_while_queued;
@@ -5219,7 +5331,9 @@ mo_submit_pass(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned i, uint64_t *s
       mo_report_chain(cb->passes[i].pass, "before the submit: vertex/tiler", cb->passes[i].vtc_jc);
       mo_report_chain(cb->passes[i].pass, "before the submit: fragment", cb->passes[i].frag_jc);
    }
-   mo_xr_pass(&cb->passes[i], false);
+   mo_xr_pass(&cb->passes[i], cb->queue, false);
+   if (mo_pass_skipped(&cb->passes[i]))
+      return true; /* *seqno as it was: nothing to wait for */
    mo_pass_changed(&cb->passes[i], i, cb, false);
    if (!gpu->ops->submit(gpu->impl, cb->passes[i].vtc_jc, cb->passes[i].frag_jc, seqno)) {
       snprintf(cb->error, sizeof(cb->error), "%s", mm_last_error());
@@ -5231,7 +5345,7 @@ mo_submit_pass(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned i, uint64_t *s
 }
 
 /* Passes [first, end) with nothing for the CPU between them: how many went, as many as the backend takes in one call
- * (MO_SUBMIT_MANY at most); 0 with cb->error set when the first one failed. */
+ * (MO_SUBMIT_MANY at most); 0 with cb->error set when the first one failed. *seqno stays where none had anything to do. */
 #define MO_SUBMIT_MANY 128
 static unsigned
 mo_submit_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned first, unsigned end, uint64_t *seqno)
@@ -5240,14 +5354,25 @@ mo_submit_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned first, unsig
       return mo_submit_pass(cb, gpu, first, seqno) ? 1 : 0;
    uint64_t jcs[MO_SUBMIT_MANY][2];
    const unsigned n = end - first < MO_SUBMIT_MANY ? end - first : MO_SUBMIT_MANY;
+   unsigned some = 0; /* past the last one with jobs: the backend waits for the last it gets */
    for (unsigned i = 0; i < n; i++) {
       const struct mmd_pass *rec = &cb->passes[first + i];
-      mo_xr_pass(rec, false);
+      mo_xr_pass(rec, cb->queue, false);
+      if (mo_pass_skipped(rec)) {
+         jcs[i][0] = jcs[i][1] = 0;
+         continue;
+      }
+      some = i + 1;
       mo_pass_changed(rec, first + i, cb, false);
-      jcs[i][0] = rec->vtc_jc | (i && rec->vtc_jc && mm_pass_early(rec[-1].pass, rec->pass) ? MM_CHAIN_EARLY : 0);
+      jcs[i][0] = rec->vtc_jc | (i && !mo_pass_skipped(rec - 1) && rec->vtc_jc &&
+                                 mm_pass_early(rec[-1].pass, rec->pass) ? MM_CHAIN_EARLY : 0);
       jcs[i][1] = rec->frag_jc;
    }
-   const unsigned went = gpu->ops->submit_many(gpu->impl, jcs, n, seqno);
+   if (!some)
+      return n;
+   unsigned went = gpu->ops->submit_many(gpu->impl, jcs, some, seqno);
+   if (went == some)
+      went = n;
    if (!went) /* (some went: the caller comes back for the rest) */
       snprintf(cb->error, sizeof(cb->error), "%s", mm_last_error());
    return went;
@@ -5314,10 +5439,10 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
          mm_pass_resolve_queries(cb->passes[i].pass);
       mo_pass_changed(&cb->passes[i], i, cb, true);
       if (has_seqno && waited == 0 && status == 4)
-         mo_xr_pass(&cb->passes[i], true);
+         mo_xr_pass(&cb->passes[i], cb->queue, true);
       if (mm_verbose)
          mo_report_pass(i, &cb->passes[i], true, i + 1 == end ? last_seqno : 0, i + 1 == end ? waited : 0);
-      if (status == 4 && mo_pass_faulted(&cb->passes[i], fake)) {
+      if (status == 4 && !mo_pass_skipped(&cb->passes[i]) && mo_pass_faulted(&cb->passes[i], fake)) {
          snprintf(cb->error, sizeof(cb->error), "mali-metal: a job of pass %u did not complete (the hang report says which)",
                   i);
          status = 5;
@@ -5333,6 +5458,8 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
          mm_pass_hang_report(cb->passes[i].pass, what, cb->passes[i].vtc_jc, cb->passes[i].frag_jc);
       }
    }
+   if (status != 4)
+      mo_ycc_forget(cb);
    if (faulted && mo_frame_lost(cb)) {
       cb->error[0] = 0;
       status = 4;
@@ -5622,8 +5749,10 @@ mo_run_synced_cb(NmbCommandBuffer *cb)
             status = 5;
             break;
          }
-         last_seqno = seqno;
-         has_seqno = true;
+         if (seqno) {
+            last_seqno = seqno;
+            has_seqno = true;
+         }
          i++;
       }
       if (status == 4 && i == cb->nr_passes) {
@@ -5655,8 +5784,10 @@ mo_submit_to(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned end)
          cb->submit_failed = true;
          break;
       }
-      cb->last_seqno = seqno;
-      cb->has_gpu_wait = true;
+      if (seqno) {
+         cb->last_seqno = seqno;
+         cb->has_gpu_wait = true;
+      }
       cb->submitted_passes += n;
       mo_state(cb->queue, MO_ROLE_SUBMIT, MO_SUBMITTING, cb->ticket);
    }
@@ -6602,14 +6733,22 @@ static bool mo_gpu_blit_pass(NmbCommandBuffer *cb, NmbTexture *dst, unsigned dl,
                              uint64_t h, NmbTexture *src, unsigned sl, uint64_t sx, uint64_t sy, uint64_t sw_region,
                              uint64_t sh_region, bool linear);
 
+static bool mo_ycc_pass(NmbCommandBuffer *cb, NmbTexture *t);
+
 /* The passes that copy an encoder's BGR10_XR textures over BGRA surfaces: the surface into the shadow before the
- * encoder's own pass, the shadow into the surface after it. What they do is off the uses' list: the CPU does the rest. */
+ * encoder's own pass, the shadow into the surface after it; and the ones that convert the planes of the YCbCr textures
+ * it reads. What they do is off the uses' list: the CPU does the rest. */
 static bool
 mo_bgra_passes(NmbCommandBuffer *cb, struct mmd_xr_use *uses, unsigned n, bool after)
 {
    for (unsigned i = 0; i < n; i++) {
       struct mmd_xr_use *u = &uses[i];
       const struct mo_xr *xr = u->t->xr;
+      if (xr->luma && !u->ycc && !after && u->load) {
+         if (!mo_ycc_pass(cb, u->t))
+            return false;
+         u->load = false;
+      }
       if (!xr->bgra)
          continue;
       const uint64_t w = u->t->desc.width, h = u->t->desc.height;
@@ -7905,6 +8044,14 @@ struct mo_gpu_blit {
       NmbRenderPipeline *rp;
    } rp[32];
    unsigned nr_rp;
+   /* mo_ycc_pass's: a program for each kind of planes met, the sampler of whole texels, the sRGB curve's knots */
+   struct {
+      struct mm_ycc_shader s;
+      NmbRenderPipeline *rp;
+   } ycc[72]; /* every one there is: 2 widths of code, 3 subsamplings, 2 ranges, 3 matrices, 2 curves */
+   unsigned nr_ycc;
+   NmbSampler *texel;
+   NmbTexture *knots;
 };
 
 static void
@@ -7915,6 +8062,10 @@ mo_gpu_blit_destroy(NmbDevice *d)
       return;
    for (unsigned i = 0; i < g->nr_rp; i++)
       mmd_render_pipeline_release(g->rp[i].rp);
+   for (unsigned i = 0; i < g->nr_ycc; i++)
+      mmd_render_pipeline_release(g->ycc[i].rp);
+   mmd_sampler_release(g->texel);
+   mmd_texture_release(g->knots);
    for (unsigned i = 0; i < 16; i++) {
       mmd_sampler_release(g->nearest[i]);
       mmd_sampler_release(g->linear[i]);
@@ -7927,11 +8078,8 @@ mo_gpu_blit_destroy(NmbDevice *d)
    d->gpu_blit = NULL;
 }
 
-/* The pipeline for FORMAT and the sampler for LEVEL (linear or nearest), made at first use; false when the GPU
- * cannot (the caller keeps the blit on the CPU). Refusals made here are not the caller's: the last error is kept. */
-static bool
-mo_gpu_blit_state(NmbDevice *d, uint64_t format, unsigned level, bool linear, NmbRenderPipeline **rp,
-                  NmbSampler **smp)
+static struct mo_gpu_blit *
+mo_gpu_blit_get(NmbDevice *d)
 {
    static pthread_mutex_t make_lock = PTHREAD_MUTEX_INITIALIZER;
    pthread_mutex_lock(&make_lock);
@@ -7947,8 +8095,36 @@ mo_gpu_blit_state(NmbDevice *d, uint64_t format, unsigned level, bool linear, Nm
       d->gpu_blit = g;
    }
    pthread_mutex_unlock(&make_lock);
-   struct mo_gpu_blit *g = d->gpu_blit;
-   if (!g || g->failed || level >= 16)
+   return d->gpu_blit && !d->gpu_blit->failed ? d->gpu_blit : NULL;
+}
+
+/* The built-in quad drawn with the fragment function FS into FORMAT */
+static NmbRenderPipeline *
+mo_quad_pipeline(NmbDevice *d, struct mo_gpu_blit *g, NmbFunction *fs, uint64_t format)
+{
+   struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
+   if (!rpd)
+      return NULL;
+   rpd->vertex = g->vs;
+   rpd->fragment = fs;
+   rpd->colors[0] = (struct NmbColorAttachment){.format = format, .write_mask = 0xf};
+   rpd->vertex_inputs = 1;
+   rpd->attributes[0] = (struct NmbVertexAttribute){29, 0, 30}; /* float2 position */
+   rpd->attributes[1] = (struct NmbVertexAttribute){29, 8, 30}; /* float2 texture coordinate */
+   rpd->layouts[30] = (struct NmbVertexLayout){16, 1, 1};
+   NmbRenderPipeline *rp = mmd_render_pipeline_new(d, rpd);
+   free(rpd);
+   return rp;
+}
+
+/* The pipeline for FORMAT and the sampler for LEVEL (linear or nearest), made at first use; false when the GPU
+ * cannot (the caller keeps the blit on the CPU). Refusals made here are not the caller's: the last error is kept. */
+static bool
+mo_gpu_blit_state(NmbDevice *d, uint64_t format, unsigned level, bool linear, NmbRenderPipeline **rp,
+                  NmbSampler **smp)
+{
+   struct mo_gpu_blit *g = mo_gpu_blit_get(d);
+   if (!g || level >= 16)
       return false;
    pthread_mutex_lock(&g->lock);
    *rp = NULL;
@@ -7956,19 +8132,7 @@ mo_gpu_blit_state(NmbDevice *d, uint64_t format, unsigned level, bool linear, Nm
       if (g->rp[i].format == format)
          *rp = g->rp[i].rp;
    if (!*rp && g->nr_rp < 32) {
-      struct NmbRenderPipelineDescriptor *rpd = calloc(1, sizeof(*rpd));
-      if (rpd) {
-         rpd->vertex = g->vs;
-         rpd->fragment = g->fs;
-         rpd->colors[0] = (struct NmbColorAttachment){.format = format, .write_mask = 0xf};
-         rpd->vertex_inputs = 1;
-         rpd->attributes[0] = (struct NmbVertexAttribute){29, 0, 30}; /* float2 position */
-         rpd->attributes[1] = (struct NmbVertexAttribute){29, 8, 30}; /* float2 texture coordinate */
-         rpd->layouts[30] = (struct NmbVertexLayout){16, 1, 1};
-         *rp = mmd_render_pipeline_new(d, rpd);
-         free(rpd);
-      }
-      if (*rp) {
+      if ((*rp = mo_quad_pipeline(d, g, g->fs, format))) {
          g->rp[g->nr_rp].format = format;
          g->rp[g->nr_rp++].rp = *rp;
       }
@@ -7983,6 +8147,87 @@ mo_gpu_blit_state(NmbDevice *d, uint64_t format, unsigned level, bool linear, Nm
    const bool ok = *rp && *smp;
    pthread_mutex_unlock(&g->lock);
    return ok;
+}
+
+/* The program, sampler and knots mo_ycc_pass draws with for planes laid out as Y, made at first use */
+static NmbRenderPipeline *
+mo_ycc_state(NmbDevice *d, const struct mo_ycc *y, struct mo_gpu_blit **out)
+{
+   struct mo_gpu_blit *g = *out = mo_gpu_blit_get(d);
+   if (!g)
+      return NULL;
+   struct mm_ycc_shader s;
+   memset(&s, 0, sizeof(s)); /* compared as bytes */
+   s.bits = y->bits;
+   s.sx = y->sx;
+   s.sy = y->sy;
+   s.video = y->video;
+   s.srgb = y->out == MO_YCC_SRGB;
+   memcpy(s.k, mo_ycc_k[y->video][y->matrix], sizeof(s.k));
+   NmbRenderPipeline *rp = NULL;
+   pthread_mutex_lock(&g->lock);
+   if (!g->texel) {
+      const struct NmbSamplerDescriptor sd = {.normalized = 0}; /* nearest, clamped to the edge, in texels */
+      g->texel = mmd_sampler_new(d, &sd);
+   }
+   if (!g->knots) {
+      const struct NmbTextureDescriptor kd = {.type = 2, .format = 23 /* R16Uint */, .width = 513, .height = 1,
+                                              .levels = 1, .samples = 1, .usage = 1};
+      const uint64_t all[6] = {0, 0, 0, 513, 1, 1};
+      pthread_once(&mo_ycc_tables_once, mo_ycc_tables_make);
+      g->knots = mmd_texture_new(d, &kd);
+      if (g->knots && !mmd_texture_replace(g->knots, all, 0, 0, mo_ycc_srgb_knot, sizeof(mo_ycc_srgb_knot), 0,
+                                           sizeof(mo_ycc_srgb_knot))) {
+         mmd_texture_release(g->knots);
+         g->knots = NULL;
+      }
+   }
+   for (unsigned i = 0; i < g->nr_ycc; i++)
+      if (!memcmp(&g->ycc[i].s, &s, sizeof(s)))
+         rp = g->ycc[i].rp;
+   if (!rp && g->texel && g->knots && g->nr_ycc < 72) {
+      NmbFunction fs = {.kind = MM_FS_YCC, .type = 2, .ycc = s};
+      if ((rp = mo_quad_pipeline(d, g, &fs, 115))) {
+         memcpy(&g->ycc[g->nr_ycc].s, &s, sizeof(s));
+         g->ycc[g->nr_ycc++].rp = rp;
+      }
+   }
+   pthread_mutex_unlock(&g->lock);
+   return rp;
+}
+
+/* The pass that converts a YCbCr texture's planes into its shadow, as mo_ycc_load does on the processors */
+static bool
+mo_ycc_pass(NmbCommandBuffer *cb, NmbTexture *t)
+{
+   const struct mo_xr *xr = t->xr;
+   struct mo_gpu_blit *g;
+   NmbRenderPipeline *rp = mo_ycc_state(cb->queue->device, &xr->ycc, &g);
+   struct NmbRenderPassDescriptor *pd = rp ? calloc(1, sizeof(*pd)) : NULL;
+   if (!pd)
+      return false;
+   const float w = (float)t->desc.width, h = (float)t->desc.height;
+   pd->colors[0] = (struct NmbPassAttachment){.texture = xr->shadow, .store = 1};
+   pd->width = t->desc.width;
+   pd->height = t->desc.height;
+   NmbEncoder *e = mmd_render_encoder_new(cb, pd);
+   free(pd);
+   if (!e)
+      return false;
+   const float quad[16] = {-1, -1, 0, h, 1, -1, w, h, -1, 1, 0, 0, 1, 1, w, 0};
+   const double vp[6] = {0.0, 0.0, (double)w, (double)h, 0.0, 1.0};
+   bool ok = mmd_render_set_pipeline(e, rp) && mmd_encoder_set_bytes(e, 1, quad, sizeof(quad), 30) &&
+             mmd_encoder_set_texture(e, 2, xr->luma, 0) && mmd_encoder_set_texture(e, 2, xr->chroma, 1) &&
+             mmd_encoder_set_texture(e, 2, g->knots, 2);
+   for (unsigned i = 0; ok && i < 3; i++)
+      ok = mmd_encoder_set_sampler(e, 2, g->texel, i);
+   if (!ok || !mmd_render_set_viewport(e, vp) || !mmd_render_draw(e, 4 /* triangle strip */, 0, 4, 1, 0) ||
+       !mo_xr_note(e, t, true, false, false)) {
+      mmd_encoder_discard(e);
+      return false;
+   }
+   e->xr[0].ycc = MO_YCC_ASK;
+   return mmd_encoder_end(e);
 }
 
 /* A colour format the GPU renders into and filters, one plane, uncompressed, not held as another */

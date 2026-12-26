@@ -318,7 +318,18 @@ struct mm_sampler *mm_sampler_new(struct mm_device *, uint32_t min_filter, uint3
 void mm_sampler_destroy(struct mm_sampler *);
 
 /* Shaders: M0 builds its two test programs with nir_builder (src/shaders.c); M0.5 brings AIR -> NIR. */
-enum mm_builtin_shader { MM_VS_POS_UV = 1, MM_FS_TEXTURED = 2, MM_FS_SOLID = 3 };
+enum mm_builtin_shader { MM_VS_POS_UV = 1, MM_FS_TEXTURED = 2, MM_FS_SOLID = 3, MM_FS_YCC = 4 };
+/* MM_FS_YCC: the colour of a two-plane YCbCr texture's texel, src/ycbcr.h's mo_ycc_chroma and mo_ycc_texel to the bit */
+struct mm_ycc_shader {
+   uint8_t bits;   /* 8 or 10 */
+   uint8_t sx, sy; /* the chroma halved across, down */
+   bool video, srgb;
+   int32_t k[3][2]; /* mo_ycc_k's of the range and matrix */
+};
+/* Tests: that shader's texel (x, y) as half floats, its instructions computed by the compiler; what it samples comes from
+ * TEXEL: plane 0 the luma, 1 the chroma, 2 the sRGB curve's knots, at whole texels that may lie one outside the plane */
+bool mm_ycc_shader_eval(const struct mm_ycc_shader *s, unsigned x, unsigned y,
+                        void (*texel)(void *ctx, unsigned plane, int x, int y, uint32_t out[2]), void *ctx, uint16_t out[4]);
 
 struct mm_vertex_attribute {
    uint32_t format; /* MTLVertexFormat: 29 float2, 30 float3, 31 float4 */
@@ -397,6 +408,7 @@ struct mm_pipeline_desc {
    struct mm_vertex_attribute attributes[8];
    uint32_t buffer_stride[4];
    float solid_color[4]; /* MM_FS_SOLID only */
+   struct mm_ycc_shader ycc; /* MM_FS_YCC only */
    uint32_t samples; /* a pixel: 1 (or 0), or 4 */
    bool alpha_to_coverage; /* attachment 0's alpha chooses the samples covered: several samples a pixel only */
    bool alpha_to_one;      /* each attachment's alpha is 1 for its blending and its writes */
@@ -581,6 +593,8 @@ struct mm_cpu_stats {
    uint64_t cpu_blits, gpu_blits, gpu_passes, synced;
 };
 void mm_objects_cpu_stats(struct mm_cpu_stats *out);
+/* MM_YCC_CPU=1: YCbCr textures are converted by the processors, as before the pass that does it */
+bool mm_switch_ycc_cpu(void);
 /* Tests: a texture's GPU address (its memory's first byte; a view's, its texture's level 0) */
 struct NmbTexture;
 uint64_t mm_objects_texture_base(const struct NmbTexture *);
@@ -746,6 +760,7 @@ struct mm_xr_stats {
    /* P7: the shadow's memory is cached (the process's own pages, imported), and the bytes of it a load cleaned */
    bool shadow_cached;
    uint64_t shadow_cleaned;
+   uint64_t gpu_loads; /* conversions a pass of the GPU made: a YCbCr texture's planes had changed */
 };
 struct NmbTexture;
 bool mm_objects_texture_xr(struct NmbTexture *, void **shadow, uint64_t *shadow_gpu, uint64_t *shadow_pitch,

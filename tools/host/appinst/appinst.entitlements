@@ -9,6 +9,8 @@
 		<string>InstallForLaunchServices</string>
 		<string>InstallLocalProvisioned</string>
 		<string>Lookup</string>
+		<string>Uninstall</string>
+		<string>UninstallForLaunchServices</string>
 	</array>
 	<key>com.apple.springboard.launchapplications</key>
 	<true/>

@@ -9,6 +9,9 @@
  *
  * Mode INTERSECT: only the tiles a draw touches are loaded. A tile no draw touches is neither loaded nor written
  * back, so the target keeps what it had, which is what Metal's load and store mean.
+ *
+ * And the resolves the tile writeback cannot do (MTLStoreActionMultisampleResolve of a float target), as PanVK's
+ * cmd_resolve_attachments: a post-frame shader reads a pixel's samples from the tile and writes their mean to the first.
  */
 #include <string.h>
 
@@ -166,17 +169,17 @@ mm_reg_fmt(enum pan_fb_shader_data_type data_type)
    }
 }
 
-/* One pre-frame shader (ZS: the depth and stencil's, else the colours'), its DRAW written at DCD; *always: a target it
- * loads is stored in every tile. False with mm_set_error. */
+/* One frame shader (a pre-frame one of the depth and stencil or of the colours, or POST: the resolves'), its DRAW written
+ * at DCD; *always: a target it loads is stored in every tile. False with mm_set_error. */
 static bool
-mm_frame_emit(struct mm_pass *pass, const struct pan_fb_shader_key key, void *dcd, bool *always)
+mm_frame_emit(struct mm_pass *pass, const struct pan_fb_shader_key key, bool post, void *dcd, bool *always)
 {
    const struct mm_frame_shader *fs = mm_frame_shader(pass->dev, &key);
    if (!fs)
       return false;
 
    const uint32_t locations = mm_key_locations(&key);
-   const unsigned tex_count = util_bitcount(locations);
+   const unsigned tex_count = post ? 0 : util_bitcount(locations); /* a resolve reads the tile */
    const unsigned rt_count = pass->layout.rt_count;
    struct pan_pool *pool = &pass->pool.base;
 
@@ -184,7 +187,7 @@ mm_frame_emit(struct mm_pass *pass, const struct pan_fb_shader_key key, void *dc
    struct pan_ptr rsd = pan_pool_alloc_desc_aggregate(pool, PAN_DESC(RENDERER_STATE), PAN_DESC_ARRAY(rt_count, BLEND));
    struct pan_ptr vpd = pan_pool_alloc_desc(pool, VIEWPORT);
    struct pan_ptr sampler = pan_pool_alloc_desc(pool, SAMPLER);
-   struct pan_ptr textures = pan_pool_alloc_desc_array(pool, tex_count, TEXTURE);
+   struct pan_ptr textures = pan_pool_alloc_desc_array(pool, MAX2(tex_count, 1), TEXTURE);
    struct pan_ptr faus = pan_pool_alloc_aligned(pool, sizeof(struct mm_fb_sysvals), 16);
    if (!rsd.cpu || !vpd.cpu || !sampler.cpu || !textures.cpu || !faus.cpu)
       return false;
@@ -209,11 +212,11 @@ mm_frame_emit(struct mm_pass *pass, const struct pan_fb_shader_key key, void *dc
       cfg.stencil_front.mask = 0xFF;
       cfg.stencil_back = cfg.stencil_front;
       /* Writing Z/S takes a late update; skipping ATEST requires forcing it early. A colour load may be killed by the
-       * draws over it (v6), a Z/S one not. */
+       * draws over it (v6), a Z/S one not, nor a resolve: it reads what it would kill. */
       cfg.properties.zs_update_operation = z || s ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
       cfg.properties.pixel_kill_operation = cfg.properties.zs_update_operation;
-      cfg.properties.allow_forward_pixel_to_kill = !z && !s;
-      cfg.properties.allow_forward_pixel_to_be_killed = !z && !s;
+      cfg.properties.allow_forward_pixel_to_kill = !z && !s && !post;
+      cfg.properties.allow_forward_pixel_to_be_killed = !z && !s && !post;
    }
    struct mali_blend_packed *bds = (void *)((char *)rsd.cpu + pan_size(RENDERER_STATE));
    for (unsigned i = 0; i < rt_count; i++) {
@@ -259,7 +262,7 @@ mm_frame_emit(struct mm_pass *pass, const struct pan_fb_shader_key key, void *dc
 
    /* One texture per loaded target, in location order: each target's own descriptor, packed with its image. */
    unsigned idx = 0;
-   u_foreach_bit(loc, locations) {
+   u_foreach_bit(loc, post ? 0 : locations) {
       const struct mm_image *img = loc == FRAG_RESULT_DEPTH     ? pass->load_z
                                    : loc == FRAG_RESULT_STENCIL ? pass->load_s
                                                                 : pass->load_images[loc - FRAG_RESULT_DATA0];
@@ -283,6 +286,8 @@ mm_frame_emit(struct mm_pass *pass, const struct pan_fb_shader_key key, void *dc
       cfg.clean_fragment_write = true; /* untouched tiles are never written back */
    }
 
+   if (post)
+      return true;
    *always = false;
    for (unsigned rt = 0; rt < PAN_MAX_RTS; rt++)
       *always |= pan_fb_shader_key_target_written(&key.rts[rt]) && pass->load.rts[rt].always;
@@ -295,11 +300,12 @@ mm_pass_frame_shaders(struct mm_pass *pass, struct pan_fb_frame_shaders *out)
 {
    *out = (struct pan_fb_frame_shaders){.dcd_pointer = 0};
 
-   struct pan_fb_shader_key color, zs;
+   struct pan_fb_shader_key color, zs, resolve;
    const bool has_color = GENX(pan_fb_load_shader_key_fill)(&color, &pass->layout, &pass->load, false);
    const bool has_zs = GENX(pan_fb_load_shader_key_fill)(&zs, &pass->layout, &pass->load, true);
-   if (!has_color && !has_zs)
-      return true; /* nothing to load */
+   const bool has_resolve = GENX(pan_fb_resolve_shader_key_fill)(&resolve, &pass->layout, &pass->resolve);
+   if (!has_color && !has_zs && !has_resolve)
+      return true;
 
    /* pre-frame 0 (colour), 1 (Z/S), post-frame */
    struct pan_ptr dcds = pan_pool_alloc_desc_array(&pass->pool.base, 3, DRAW);
@@ -309,16 +315,21 @@ mm_pass_frame_shaders(struct mm_pass *pass, struct pan_fb_frame_shaders *out)
    out->dcd_pointer = dcds.gpu;
    bool always;
    if (has_zs) {
-      if (!mm_frame_emit(pass, zs, (char *)dcds.cpu + pan_size(DRAW), &always))
+      if (!mm_frame_emit(pass, zs, false, (char *)dcds.cpu + pan_size(DRAW), &always))
          return false;
       /* as PanVK: loaded some tiles ahead, ready for any early test (v7.2 and later; the G76 is 7.2) */
       out->modes[1] = PAN_ARCH_MINOR(pass->dev->gpu->gpu_id) >= 2 ? MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS
                                                                   : MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
    }
    if (has_color) {
-      if (!mm_frame_emit(pass, color, dcds.cpu, &always))
+      if (!mm_frame_emit(pass, color, false, dcds.cpu, &always))
          return false;
       out->modes[0] = always ? MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS : MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
+   }
+   if (has_resolve) {
+      if (!mm_frame_emit(pass, resolve, true, (char *)dcds.cpu + 2 * pan_size(DRAW), &always))
+         return false;
+      out->modes[2] = MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS;
    }
    return true;
 }

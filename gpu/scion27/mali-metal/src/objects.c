@@ -1819,7 +1819,7 @@ static const struct {
    {1001, "Apple1"}, {1002, "Apple2"}, {1003, "Apple3"}, {3001, "Common1"}, {3002, "Common2"},
 };
 static const char mo_waived[] =
-   "depth and stencil resolved; MSAA other than 2 (drawn as 4) or 4 samples, or resolved from float; 1D texture arrays; "
+   "depth and stencil resolved; MSAA other than 2 (drawn as 4) or 4 samples; 1D texture arrays; "
    "compressed formats (PVRTC, ETC2); SIMD-group functions; YCbCr planes; argument buffers; indirect draws and dispatches";
 
 const char *
@@ -6661,10 +6661,12 @@ mmd_render_encoder_new(NmbCommandBuffer *cb, const struct NmbRenderPassDescripto
       const struct NmbPassAttachment *r = &desc->resolves[i];
       struct mm_image *resolve = NULL;
       if (c->store == 2 /* MTLStoreActionMultisampleResolve */) {
-         if (!r->texture || r->slice || r->depth_plane || r->texture->desc.type != 2 ||
-             !(resolve = mo_texture_level_image(r->texture, r->level, 0)) || !mo_ycc_target_ok(r->texture, i)) {
+         const bool volume = r->texture && r->texture->desc.type == 7;
+         if (!r->texture || r->texture->desc.type == 0 || (volume ? r->slice : r->depth_plane) ||
+             !(resolve = mo_texture_level_image(r->texture, r->level, volume ? r->depth_plane : r->slice)) ||
+             !mo_ycc_target_ok(r->texture, i)) {
             MMD_REFUSE("mali-metal: not supported: colour attachment %u resolved into %s (level/slice/plane "
-                       "%llu/%llu/%llu; a 2D texture's level)", i, r->texture ? "this texture" : "no texture",
+                       "%llu/%llu/%llu; a level and a slice it has)", i, r->texture ? "this texture" : "no texture",
                        (unsigned long long)r->level, (unsigned long long)r->slice, (unsigned long long)r->depth_plane);
             return NULL;
          }

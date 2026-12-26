@@ -25,6 +25,8 @@
 #include "lib/pan_encoder.h"
 #include "lib/pan_earlyzs.h"
 #include "lib/pan_blend.h"
+#include "compiler/pan_nir.h"
+#include "nir_builder.h"
 
 #define W 256
 #define H 128
@@ -1585,6 +1587,154 @@ out:
 }
 
 
+/* ---- the post-frame resolve, computed: its reads of the tile given by the test, what it writes read back ---- */
+
+struct resolve_eval {
+   const float (*samples)[4][4]; /* a target's, a sample's, a channel's */
+   uint32_t read;                /* bit 4 rt + s: sample s of target rt was read */
+   unsigned bad;
+};
+
+static bool
+resolve_eval_tile(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct resolve_eval *e = data;
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_blend_descriptor_pan) {
+      nir_def_replace(&intr->def, nir_imm_int64(b, 0));
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_load_tile_pan)
+      return false;
+   const unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0;
+   unsigned s = 4;
+   for (unsigned i = 0; i < 4; i++) { /* the message's pixel index word names the target and the sample */
+      nir_builder t = *b;
+      t.constant_fold_alu = true;
+      nir_def *want = pan_nir_tile_location_sample(&t, FRAG_RESULT_DATA0 + rt, nir_imm_int(&t, i));
+      if (nir_src_is_const(intr->src[0]) && nir_def_is_const(want) &&
+          nir_src_as_uint(intr->src[0]) == nir_scalar_as_uint(nir_get_scalar(want, 0)))
+         s = i;
+   }
+   if (rt >= MM_MAX_COLORS || s == 4) {
+      e->bad++;
+      return false;
+   }
+   e->read |= 1u << (4 * rt + s);
+   const float *v = e->samples[rt][s];
+   nir_def_replace(&intr->def, nir_imm_vec4(b, v[0], v[1], v[2], v[3]));
+   return true;
+}
+
+/* The pass's resolve shader over SAMPLES: OUT[rt] is what target rt's first sample gets; the bits of the targets written,
+ * to their first sample and no other. */
+static uint32_t
+resolve_eval(const struct mm_pass *pass, struct resolve_eval *e, float out[MM_MAX_COLORS][4])
+{
+   struct pan_fb_shader_key key;
+   if (!GENX(pan_fb_resolve_shader_key_fill)(&key, &pass->layout, &pass->resolve))
+      return 0;
+   nir_shader *nir = GENX(pan_get_fb_shader)(&key, pan_get_nir_shader_compiler_options(7, MESA_SHADER_FRAGMENT, false));
+   nir_opt_constant_folding(nir);
+   nir_shader_intrinsics_pass(nir, resolve_eval_tile, nir_metadata_control_flow, e);
+   for (bool more = true; more;) {
+      more = nir_opt_constant_folding(nir);
+      more |= nir_opt_copy_prop(nir);
+      more |= nir_opt_dead_cf(nir);
+      more |= nir_opt_dce(nir);
+      more |= nir_opt_remove_phis(nir);
+   }
+   uint32_t written = 0;
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            nir_intrinsic_instr *w = instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
+            if (!w || w->intrinsic != nir_intrinsic_blend_pan)
+               continue;
+            const unsigned rt = nir_intrinsic_io_semantics(w).location - FRAG_RESULT_DATA0;
+            bool ok = nir_src_is_const(w->src[0]) && nir_src_as_uint(w->src[0]) == 1; /* sample 0's coverage */
+            for (unsigned c = 0; c < 4; c++) {
+               const nir_scalar v = nir_scalar_resolved(w->src[2].ssa, c);
+               ok = ok && nir_scalar_is_const(v);
+               out[rt][c] = ok ? (float)nir_scalar_as_float(v) : NAN;
+            }
+            e->bad += !ok;
+            written |= 1u << rt;
+         }
+   ralloc_free(nir);
+   return written;
+}
+
+/* A resolve the writeback cannot do (S10 Arcade's rgba16Float): the mean of a pixel's samples as the processor has it,
+ * of every target that needs it and of no other, the first sample written back. */
+static void
+test_resolve_shader(void)
+{
+   struct fixture x;
+   if (!fixture_init(&x))
+      return;
+   struct mm_gpu *g = x.f ? &x.f->gpu : NULL;
+   struct mm_bo bo;
+   CHECK(g->ops->bo_new(g->impl, 1 << 20, false, "resolved", &bo), "bo");
+   /* rg11b10Float, r16Float, rg16Float, rgba16Float, r32Float, rgba32Float, rgba16Unorm, and what the writeback averages */
+   static const struct { uint32_t format; bool shader; } formats[] = {
+      {92, true}, {25, true}, {65, true}, {115, true}, {55, true}, {125, true}, {110, true}, {MM_FMT_BGRA8_UNORM, false}, {71, false}, {90, false}};
+   for (unsigned i = 0; i <= ARRAY_SIZE(formats); i++) { /* the last: three targets at once */
+      const bool many = i == ARRAY_SIZE(formats);
+      const uint32_t f[3] = {many ? 115 : formats[i].format, MM_FMT_BGRA8_UNORM, 65};
+      const uint32_t want = many ? 5 : formats[i].shader;
+      struct mm_image *ms[3] = {0}, *to[3] = {0};
+      struct mm_pass_desc pd = {.samples = 4};
+      const unsigned nr = many ? 3 : 1;
+      for (unsigned k = 0; k < nr; k++) {
+         ms[k] = mm_image_new_ms(x.dev, f[k], W, H, 4, 0);
+         to[k] = mm_image_new(x.dev, f[k], W, H, bo.gpu + k * (256 << 10), W * 16);
+         CHECK(ms[k] && to[k], "format %u: %s", f[k], mm_last_error());
+         pd.colors[k] = (struct mm_pass_color){.image = ms[k], .resolve = to[k], .load = MM_LOAD_CLEAR, .store = MM_STORE_RESOLVE};
+      }
+      struct mm_pass *pass = mm_pass_begin(x.dev, &pd);
+      uint64_t vtc = 0, frag = 0;
+      CHECK(pass && mm_pass_end(pass, &vtc, &frag), "format %u resolved: %s", f[0], mm_last_error());
+      if (pass && pass->ended) {
+         const uint8_t *fbd = mm_fake_gpu_cpu(x.f, pass->fbd.gpu, pan_size(FRAMEBUFFER));
+         pan_unpack(pan_section_ptr((struct mali_framebuffer_packed *)fbd, FRAMEBUFFER, PARAMETERS), FRAMEBUFFER_PARAMETERS, fp);
+         CHECK(fp.post_frame == (want ? MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS : MALI_PRE_POST_FRAME_SHADER_MODE_NEVER) &&
+                  !want == !fp.frame_shader_dcds, "format %u: post-frame mode %u", f[0], fp.post_frame);
+         for (unsigned k = 0; k < nr; k++) {
+            pan_cast_and_unpack(fbd + ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET)) + k * pan_size(RENDER_TARGET),
+                                RGB_RENDER_TARGET, rt);
+            CHECK(rt.write_enable && rt.clean_tile_write_enable &&
+                     rt.writeback_msaa == ((want >> k) & 1 ? MALI_MSAA_SINGLE : MALI_MSAA_AVERAGE),
+                  "format %u: written %d, mode %u", f[k], rt.write_enable, rt.writeback_msaa);
+         }
+         char *text = NULL;
+         CHECK(mm_test_decode(x.f, frag, &text), "pandecode:\n%s", text);
+         free(text);
+         float in[MM_MAX_COLORS][4][4] = {0}, got[MM_MAX_COLORS][4] = {0};
+         unsigned wrong = 0;
+         for (unsigned px = 0; px < 64; px++) {
+            for (unsigned k = 0; k < 4 * 4 * MM_MAX_COLORS; k++)
+               ((float *)in)[k] = (float)((k * 7919 + px * 104729) % 4096) / 64.0f - (px & 1 ? 32.0f : 0.0f); /* past 1, and below 0 */
+            struct resolve_eval e = {.samples = in};
+            const uint32_t written = resolve_eval(pass, &e, got);
+            wrong += written != want || e.bad;
+            for (unsigned k = 0; k < nr; k++) {
+               wrong += ((e.read >> (4 * k)) & 15) != ((want >> k) & 1 ? 15u : 0u);
+               for (unsigned c = 0; c < 4 && (want >> k) & 1; c++)
+                  wrong += got[k][c] != (in[k][0][c] + in[k][1][c] + in[k][2][c] + in[k][3][c]) / 4;
+            }
+         }
+         CHECK(!wrong, "format %u: the shader's mean is the processor's (%u wrong)", f[0], wrong);
+      }
+      mm_pass_destroy(pass);
+      for (unsigned k = 0; k < nr; k++) {
+         mm_image_destroy(ms[k]);
+         mm_image_destroy(to[k]);
+      }
+   }
+   fixture_finish(&x);
+}
+
 /* Four samples a pixel: SiriUICore's chip (memoryless samples, their mean into the drawable), VectorKit's snapshots
  * (samples in memory, depth and stencil), and samples stored then loaded by the next pass. */
 static void
@@ -1601,7 +1751,7 @@ test_samples(void)
    CHECK(g->ops->bo_new(g->impl, (size + 4095) & ~4095ull, false, "samples", &bo), "samples bo");
    struct mm_image *tile = mm_image_new_ms(x.dev, MM_FMT_BGRA8_UNORM, W, H, 4, 0);
    struct mm_image *kept = mm_image_new_ms(x.dev, MM_FMT_BGRA8_UNORM, W, H, 4, bo.gpu);
-   struct mm_image *half = mm_image_new_ms(x.dev, 115, W, H, 4, 0), *half1 = mm_image_new(x.dev, 115, W, H, x.target.gpu, W * 8);
+   struct mm_image *half = mm_image_new_ms(x.dev, 53 /* R32Uint */, W, H, 4, 0), *half1 = mm_image_new(x.dev, 53, W, H, x.target.gpu, W * 4);
    CHECK(tile && tile->memoryless && kept && !kept->memoryless && half, "images of 4 samples: %s", mm_last_error());
    /* MAX is no fixed-function equation: a blend shader */
    struct mm_pipeline_desc pdesc = {
@@ -1691,6 +1841,7 @@ test_samples(void)
                (cases[i].msaa != MALI_MSAA_LAYERED || rt.writeback_buffer.surface_stride * 4 == size),
             "%s: writes %d, mode %u, at 0x%llx, planes %llu bytes apart", cases[i].what, rt.write_enable, rt.writeback_msaa,
             (unsigned long long)rt.writeback_buffer.base, (unsigned long long)rt.writeback_buffer.surface_stride);
+      CHECK(rt.clean_tile_write_enable, "%s: written in the tiles no draw touches too", cases[i].what);
       CHECK(!!pass->frame_shader_code == (cases[i].c.load == MM_LOAD_LOAD), "%s: the samples read back", cases[i].what);
       mm_pass_destroy(pass);
    }
@@ -2370,6 +2521,7 @@ mm_test_encoder(void)
    test_load();
    test_mrt();
    test_samples();
+   test_resolve_shader();
    test_shared_scratch();
    test_targets();
    test_kept_targets();

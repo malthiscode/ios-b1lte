@@ -328,6 +328,51 @@ mm_test_frame(const char *loader, struct mm_fake_gpu *(*memory)(NmbDevice *))
          mmd_texture_release(zt);
          mmd_texture_release(st);
       }
+      /* A float target (S10 Arcade's rgba16Float): its samples averaged by a post-frame shader, into a level of a 2D
+       * texture, a slice of an array, a face of a cube, a plane of a volume; each into its own memory */
+      static const struct { uint32_t type, level, slice, plane; } into[] = {
+         {2, 0, 0, 0}, {2, 1, 0, 0}, {3, 0, 0, 0}, {3, 0, 2, 0}, {3, 1, 2, 0}, {5, 0, 5, 0}, {7, 0, 0, 3}};
+      const unsigned ni = sizeof(into) / sizeof(into[0]);
+      for (unsigned i = 0; f && !strcmp(loader, "fake") && i < ni; i++) {
+         const uint32_t side = 128 >> into[i].level;
+         struct NmbTextureDescriptor sd = {.type = 4, .format = 115, .width = side, .height = side, .levels = 1, .samples = 4,
+                                           .usage = 4, .options = 2 << 4};
+         struct NmbTextureDescriptor rd = {.type = into[i].type, .format = 115, .width = 128, .height = 128, .levels = 2,
+                                           .samples = 1, .usage = 5, .options = 2 << 4};
+         rd.array_length = into[i].type == 3 ? 4 : 1;
+         rd.depth = into[i].type == 7 ? 8 : 1;
+         NmbTexture *st = mmd_texture_new(dev, &sd), *rt = mmd_texture_new(dev, &rd);
+         CHECK(st && rt, "float targets of type %u: %s", into[i].type, mmd_last_error());
+         uint64_t written = 0;
+         for (unsigned how = 1; how <= 3 && st && rt; how++) { /* drawn into; MultisampleResolve; StoreAndMultisampleResolve */
+            const struct NmbPassAttachment to = {.texture = rt, .level = into[i].level, .slice = into[i].slice,
+                                                 .depth_plane = into[i].plane, .load = 2, .store = 1};
+            sp->colors[0] = how == 1 ? to : (struct NmbPassAttachment){.texture = st, .load = 2, .store = how};
+            sp->resolves[0] = how == 1 ? (struct NmbPassAttachment){0} : to;
+            NmbCommandBuffer *b = mmd_command_buffer_new(q);
+            const unsigned before = f->nr_submits;
+            NmbEncoder *e = mmd_render_encoder_new(b, sp);
+            CHECK(e && mmd_encoder_end(e) && mmd_command_buffer_commit(b) && mmd_command_buffer_wait(b, 1000) == 0 &&
+                     f->nr_submits == before + 1 + (how == 3), "a float resolved into type %u: %s", into[i].type, mmd_last_error());
+            char *fb = NULL, *at;
+            CHECK(mm_test_decode(f, f->submits[f->nr_submits - 1].frag_jc, &fb) && strstr(fb, "Writeback MSAA: Single") &&
+                     !strstr(fb, "Post Frame: Always") == (how == 1), "one sample written, after the shader:\n%s", fb);
+            if (fb && (at = strstr(fb, "Writeback buffer:")) && (at = strstr(at, "Base: "))) {
+               const uint64_t base = strtoull(at + 6, NULL, 0);
+               CHECK(base && (how == 1 || base == written), "resolved where a pass of one sample draws");
+               written = base;
+            }
+            CHECK(written, "the target's address:\n%s", fb);
+            free(fb);
+            mmd_command_buffer_release(b);
+         }
+         sp->colors[0].store = 2;
+         sp->resolves[0].slice = 9;
+         CHECK(!mmd_render_encoder_new(cb2, sp), "a slice it has not, refused");
+         memset(sp, 0, sizeof(*sp));
+         mmd_texture_release(rt);
+         mmd_texture_release(st);
+      }
       free(sp);
       mmd_texture_release(m1);
       mmd_texture_release(m2);

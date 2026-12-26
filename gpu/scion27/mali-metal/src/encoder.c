@@ -2690,8 +2690,8 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
                          c->resolve ? util_format_short_name(c->resolve->view.format) : "no image", rw, rh);
             return NULL;
          }
-         if (!GENX(pan_format_supports_msaa_average)(c->image->view.format)) {
-            mm_set_error("mali-metal: not supported: resolving %s (attachment %u): the GPU's writeback does not average it",
+         if (util_format_is_pure_integer(c->image->view.format)) {
+            mm_set_error("mali-metal: not supported: resolving %s (attachment %u): Metal does not average integers either",
                          util_format_short_name(c->image->view.format), rt);
             return NULL;
          }
@@ -2775,6 +2775,15 @@ mm_pass_begin(struct mm_device *dev, const struct mm_pass_desc *desc)
       if (c->store == MM_STORE_RESOLVE) {
          pass->store.rts[rt] = pan_fb_store_iview(&c->resolve->view);
          pass->store.rts[rt].msaa = PAN_FB_MSAA_COPY_AVERAGE;
+         if (!GENX(pan_format_supports_msaa_average)(c->image->view.format)) {
+            /* A float's samples the writeback does not average: a post-frame shader puts their mean in the first one,
+             * inside the tile, and that one is written (src/frame.c). */
+            pass->store.rts[rt].msaa = PAN_FB_MSAA_COPY_SAMPLE_0;
+            pass->resolve.rts[rt].in_bounds = pass->resolve.rts[rt].border = (struct pan_fb_resolve_op_msaa){
+               .resolve = PAN_FB_RESOLVE_RT(rt), .msaa = PAN_FB_MSAA_COPY_AVERAGE};
+         }
+         if (c->load == MM_LOAD_LOAD) /* the resolved image is another one: written in the tiles no draw touches too */
+            pass->load.rts[rt].always = true;
          mm_pass_use_image(pass, c->resolve, true, MM_USE_TARGET, rt);
       }
       if (c->load == MM_LOAD_LOAD || c->store == MM_STORE_STORE)
@@ -3731,7 +3740,7 @@ mm_pass_end(struct mm_pass *pass, uint64_t *vtc_jc, uint64_t *frag_jc)
             continue;
          const bool written = (pass->rt_written_mask & BITFIELD_BIT(rt)) != 0;
          const bool read = (pass->rt_read_mask & BITFIELD_BIT(rt)) != 0;
-         if (!written && !read && pass->store.rts[rt].msaa != PAN_FB_MSAA_COPY_AVERAGE) { /* a resolve writes another image */
+         if (!written && !read && pass->store.rts[rt].msaa == PAN_FB_MSAA_COPY_ALL) { /* a resolve writes another image */
             pass->load.rts[rt] = (struct pan_fb_load_target){0};
             pass->load_images[rt] = NULL;
             pass->store.rts[rt] = (struct pan_fb_store_target){0};

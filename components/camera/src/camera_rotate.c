@@ -67,9 +67,9 @@ piece(void *context, size_t i)
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
-/* a part of a picture turned into the whole of another */
+/* a part of a picture turned into a part of another (even numbers) */
 static bool
-turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, int way)
+turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr, int way)
 {
 	struct job j = { .failed = 0 };
 
@@ -81,10 +81,12 @@ turn(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, int way)
 		return false;
 	}
 	for (int n = 0; n < 2; n++) {
+		size_t stride = CVPixelBufferGetBytesPerRowOfPlane(dst, n);
+		uint8_t *to = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, n) + ((size_t)dr.origin.y >> n) * stride + (size_t)dr.origin.x;
+
 		j.p[n] = (struct r_plane){ CVPixelBufferGetBaseAddressOfPlane(src, n), CVPixelBufferGetBytesPerRowOfPlane(src, n),
 			(uint32_t)CVPixelBufferGetWidth(src) >> n, (uint32_t)CVPixelBufferGetHeight(src) >> n,
-			CVPixelBufferGetBaseAddressOfPlane(dst, n), CVPixelBufferGetBytesPerRowOfPlane(dst, n),
-			(uint32_t)CVPixelBufferGetWidth(dst) >> n, (uint32_t)CVPixelBufferGetHeight(dst) >> n,
+			to, stride, (uint32_t)dr.size.width >> n, (uint32_t)dr.size.height >> n,
 			n + 1, way, (float)sr.origin.x / (n + 1), (float)sr.origin.y / (n + 1), (float)sr.size.width / (n + 1),
 			(float)sr.size.height / (n + 1) };
 	}
@@ -181,7 +183,7 @@ find_way(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
 			double e[2];
 
 			t = mach_absolute_time();
-			if (!turn(s, sr, m, way)) {
+			if (!turn(s, sr, m, dr, way)) {
 				continue;
 			}
 			ours = ms_since(t);
@@ -222,7 +224,7 @@ property(void *session, CFStringRef key)
 	return r;
 }
 
-/* whether camera_turn.h can do it: a part of a picture onto the whole of another, not much smaller */
+/* whether camera_turn.h can do it: a part of a picture onto one of another, not much smaller */
 static bool
 plain(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr)
 {
@@ -232,10 +234,12 @@ plain(CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr)
 
 	/* (first the comparisons a NaN fails: BWPixelTransferNode's crop rect was one) */
 	return sr.origin.x >= 0 && sr.origin.y >= 0 && sw >= 64 && sh >= 64 && sr.origin.x + sw <= w0 && sr.origin.y + sh <= h0 &&
-	    dr.origin.x == 0 && dr.origin.y == 0 && dr.size.width == w && dr.size.height == h && w >= 64 && h >= 64 &&
+	    dr.origin.x >= 0 && dr.origin.y >= 0 && dr.size.width >= 64 && dr.size.height >= 64 && dr.origin.x + dr.size.width <= w &&
+	    dr.origin.y + dr.size.height <= h && fmod(dr.origin.x, 2) == 0 && fmod(dr.origin.y, 2) == 0 && fmod(dr.size.width, 2) == 0 &&
+	    fmod(dr.size.height, 2) == 0 &&
 	    (f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) &&
 	    CVPixelBufferGetPixelFormatType(dst) == f && ((w0 | h0 | w | h) & 1) == 0 && w0 <= MOST && h0 <= MOST && w <= R_LINE && h <= MOST_ROWS &&
-	    fmax(sw, sh) < TURN_SMALLER * fmin(w, h);
+	    fmax(sw, sh) < TURN_SMALLER * fmin(dr.size.width, dr.size.height);
 }
 
 struct kind {
@@ -288,7 +292,7 @@ ours(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRec
 		way = i < have ? known[i].way : -1;
 		pthread_mutex_unlock(&lock);
 		t = mach_absolute_time();
-		if (way >= 0 && turn(src, sr, dst, way)) {
+		if (way >= 0 && turn(src, sr, dst, dr, way)) {
 			CFTypeRef taken = CVBufferCopyAttachment(src, CFSTR("HakiosTaken"), NULL);
 			int64_t when = 0;
 
@@ -336,6 +340,66 @@ rotate(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGR
 	return r;
 }
 
+static volatile double frame_aspect, frame_x, frame_y;
+
+/* the preview's frame on its surface (CMCapture's primary capture rect), as the preview stitcher was told it */
+void
+hakios_camera_preview_frame(double aspect, double x, double y)
+{
+	frame_x = x;
+	frame_y = y;
+	frame_aspect = aspect;
+}
+
+/*
+ * A picture for a surface of another shape: its place there, the rest of the surface made black. The preview's surface is
+ * the whole screen's, and the stitcher, which is passed by, put the picture in the frame the app shows in it: turned onto
+ * the whole surface, a 4:3 picture was 1.6 times too tall on a Galaxy S10 (hw47). False: the whole surface is its.
+ */
+static bool
+placed(void *session, CVPixelBufferRef src, CGRect *sr, CVPixelBufferRef dst, CGRect *dr)
+{
+	static int (*copy)(void *, CFStringRef, CFAllocatorRef, void *);
+	static volatile uint64_t told;
+	uint32_t f = CVPixelBufferGetPixelFormatType(dst), w = (uint32_t)CVPixelBufferGetWidth(dst), h = (uint32_t)CVPixelBufferGetHeight(dst);
+	uint32_t sw = (uint32_t)CVPixelBufferGetWidth(src), sh = (uint32_t)CVPixelBufferGetHeight(src);
+	struct r_rect from, to;
+	CFStringRef rotation = NULL;
+	bool quarter;
+
+	if ((f != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange && f != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) || session == NULL ||
+	    sw < 64 || sh < 64 || w < 64 || h < 64 || ((sw | sh | w | h) & 1) != 0) {
+		return false;
+	}
+	if (copy == NULL) {
+		copy = (int (*)(void *, CFStringRef, CFAllocatorRef, void *))dlsym(RTLD_DEFAULT, "VTSessionCopyProperty");
+	}
+	if (copy == NULL || copy(session, CFSTR("Rotation"), NULL, &rotation) != 0 || rotation == NULL) {
+		return false;
+	}
+	quarter = CFEqual(rotation, CFSTR("CW90")) || CFEqual(rotation, CFSTR("CCW90"));
+	CFRelease(rotation);
+	if (!r_place(sw, sh, quarter, w, h, frame_aspect, frame_x, frame_y, &from, &to) ||
+	    CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
+		return false;
+	}
+	for (int n = 0; n < 2; n++) {
+		r_around(CVPixelBufferGetBaseAddressOfPlane(dst, n), CVPixelBufferGetBytesPerRowOfPlane(dst, n), w >> n, h >> n, n + 1,
+		    (struct r_rect){ to.x >> n, to.y >> n, to.w >> n, to.h >> n },
+		    n == 1 ? 128 : f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? 16 : 0);
+	}
+	CVPixelBufferUnlockBaseAddress(dst, 0);
+	uint64_t now = (uint64_t)sw << 48 ^ (uint64_t)from.w << 36 ^ (uint64_t)to.w << 24 ^ (uint64_t)to.h << 12 ^ to.y;
+
+	if (__atomic_exchange_n(&told, now, __ATOMIC_RELAXED) != now) {
+		say("the preview's place: %ux%u of %ux%u to %ux%u at %u,%u of %ux%u (the app's frame %.3f about %.3f, %.3f)", from.w, from.h, sw, sh,
+		    to.w, to.h, to.x, to.y, w, h, frame_aspect, frame_x, frame_y);
+	}
+	*sr = CGRectMake(from.x, from.y, from.w, from.h);
+	*dr = CGRectMake(to.x, to.y, to.w, to.h);
+	return true;
+}
+
 /* the whole of a picture onto the whole of another (VideoToolbox makes a clean aperture anew: one that has it is its) */
 static int
 rotate_whole(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
@@ -343,15 +407,17 @@ rotate_whole(void *session, CVPixelBufferRef src, CVPixelBufferRef dst)
 	uint64_t t = mach_absolute_time();
 	CGRect sr = CGRectMake(0, 0, 0, 0), dr = sr;
 	CFTypeRef aperture = NULL;
+	bool part = false;
 	int r = 0;
 
 	if (src != NULL && dst != NULL) {
 		sr = CGRectMake(0, 0, CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src));
 		dr = CGRectMake(0, 0, CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst));
 		aperture = CVBufferCopyAttachment(src, kCVImageBufferCleanApertureKey, NULL);
+		part = aperture == NULL && original_rotate != NULL && placed(session, src, &sr, dst, &dr);
 	}
 	if (aperture != NULL || !ours(session, src, sr, dst, dr)) {
-		r = original_whole(session, src, dst);
+		r = part ? original_rotate(session, src, sr, dst, dr) : original_whole(session, src, dst);
 		say_theirs(src, sr, dst, dr, r, t);
 	}
 	if (aperture != NULL) {

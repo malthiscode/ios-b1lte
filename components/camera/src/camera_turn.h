@@ -184,4 +184,78 @@ r_rows(const struct r_plane *p, uint32_t from, uint32_t to)
 	free(t), free(block), free(line);
 	return true;
 }
+
+struct r_rect {
+	uint32_t x, y, w, h;
+};
+
+/* one axis: a picture LENGTH long about AT of a surface of SIZE, moved inside, or its middle when it is longer; even numbers */
+static void
+r_axis(double length, double at, uint32_t size, uint32_t in, uint32_t *to, uint32_t *to_len, uint32_t *from, uint32_t *from_len)
+{
+	uint32_t whole = (uint32_t)(length / 2 + 0.5) * 2;
+
+	if (whole >= size) {
+		*to = 0;
+		*to_len = size;
+		*from_len = (uint32_t)(in * (size / length) / 2 + 0.5) * 2;
+		*from_len = *from_len > in ? in : *from_len;
+		*from = (in - *from_len) / 4 * 2;
+	} else {
+		double start = at * size - whole / 2.0, most = size - whole;
+
+		*to = (uint32_t)((start < 0 ? 0 : start > most ? most : start) / 2) * 2;
+		*to_len = whole;
+		*from = 0;
+		*from_len = in;
+	}
+}
+
+/*
+ * Where a picture of SW x SH (even), a quarter turned or not, goes on a surface of W x H of another shape, its own shape
+ * kept: it fills the frame that ASPECT and the centre (CX, CY) give, and goes on around it as far as it reaches. They
+ * are CMCapture's primary capture rect: the longer side over the shorter one, the centre along the longer and the
+ * shorter side, 0 to 1; anything else is the picture's own shape in the middle. False: the shapes are the same.
+ */
+static bool
+r_place(uint32_t sw, uint32_t sh, bool quarter, uint32_t w, uint32_t h, double aspect, double cx, double cy, struct r_rect *from,
+    struct r_rect *to)
+{
+	double pw = quarter ? sh : sw, ph = quarter ? sw : sh, same = pw * h / (ph * w), fw = w, fh, scale;
+
+	if (same > 0.99 && same < 1.01) {
+		return false;
+	}
+	if (!(aspect >= 0.2 && aspect <= 5 && cx >= 0 && cx <= 1 && cy >= 0 && cy <= 1)) {
+		aspect = pw > ph ? pw / ph : ph / pw;
+		cx = cy = 0.5;
+	} else if (aspect < 1) {        /* (told in the upright picture's terms) */
+		double c = cx;
+
+		aspect = 1 / aspect, cx = cy, cy = c;
+	}
+	fh = h > w ? fw * aspect : fw / aspect;
+	if (fh > h) {
+		fw *= h / fh;
+		fh = h;
+	}
+	scale = fw / pw > fh / ph ? fw / pw : fh / ph;
+	r_axis(pw * scale, h > w ? cy : cx, w, (uint32_t)pw, &to->x, &to->w, quarter ? &from->y : &from->x, quarter ? &from->h : &from->w);
+	r_axis(ph * scale, h > w ? cx : cy, h, (uint32_t)ph, &to->y, &to->h, quarter ? &from->x : &from->y, quarter ? &from->w : &from->h);
+	return true;
+}
+
+/* what of a plane of W x H, N bytes a pixel, is outside of the rectangle: VALUE */
+static void
+r_around(uint8_t *plane, size_t stride, uint32_t w, uint32_t h, int n, struct r_rect in, uint8_t value)
+{
+	for (uint32_t y = 0; y < h; y++, plane += stride) {
+		if (y < in.y || y >= in.y + in.h) {
+			memset(plane, value, (size_t)w * n);
+		} else {
+			memset(plane, value, (size_t)in.x * n);
+			memset(plane + (size_t)(in.x + in.w) * n, value, (size_t)(w - in.x - in.w) * n);
+		}
+	}
+}
 #endif

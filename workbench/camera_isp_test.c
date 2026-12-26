@@ -595,6 +595,42 @@ scenario_turn(void)
 	free(src);
 }
 
+/* a picture on a surface of another shape: never stretched, inside of it, its frame filled, nothing left of the last one */
+static void
+scenario_place(void)
+{
+	static const struct { uint32_t sw, sh; bool quarter; uint32_t w, h; double aspect, cx, cy; struct r_rect to; uint32_t fw, fh; } cases[] = {
+		{ 1654, 1240, true, 1242, 2688, 4 / 3.0, 0.45, 0.5, { 0, 380, 1242, 1656 }, 1654, 1240 },       /* Photo */
+		{ 1654, 1240, true, 1242, 2688, 0, NAN, 0, { 0, 516, 1242, 1656 }, 1654, 1240 },                /* told nothing */
+		{ 1654, 1240, true, 1242, 2688, 0.75, 0.5, 0.45, { 0, 380, 1242, 1656 }, 1654, 1240 },
+		{ 1654, 1240, true, 1242, 2688, 1, 0.45, 0.5, { 0, 380, 1242, 1656 }, 1654, 1240 },             /* square */
+		{ 1654, 1240, true, 1242, 2688, 16 / 9.0, 0.5, 0.5, { 0, 240, 1242, 2208 }, 1654, 930 },
+		{ 1920, 1080, true, 1242, 2688, 16 / 9.0, 0.5, 0.5, { 0, 240, 1242, 2208 }, 1920, 1080 },       /* Video */
+		{ 1920, 1080, true, 1242, 2688, 16 / 9.0, 0.1, 0.5, { 0, 0, 1242, 2208 }, 1920, 1080 },
+		{ 1654, 1240, false, 2688, 1242, 4 / 3.0, 0.5, 0.5, { 516, 0, 1656, 1242 }, 1654, 1240 },
+	};
+	struct r_rect from, to;
+	uint8_t plane[12 * 20], *p = plane;
+
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		typeof(&cases[0]) c = &cases[i];
+
+		CHECK(r_place(c->sw, c->sh, c->quarter, c->w, c->h, c->aspect, c->cx, c->cy, &from, &to), "place %u: the whole surface", i);
+		CHECK(memcmp(&to, &c->to, sizeof(to)) == 0, "place %u: to %ux%u at %u,%u", i, to.w, to.h, to.x, to.y);
+		CHECK(from.w == c->fw && from.h == c->fh && from.x == (c->sw - from.w) / 4 * 2 && from.y == (c->sh - from.h) / 4 * 2,
+		    "place %u: from %ux%u at %u,%u", i, from.w, from.h, from.x, from.y);
+		double across = (double)to.w / (c->quarter ? from.h : from.w), down = (double)to.h / (c->quarter ? from.w : from.h);
+		CHECK(fabs(across / down - 1) < 0.003, "place %u: stretched %.4f by %.4f", i, across, down);
+	}
+	CHECK(!r_place(1656, 1242, true, 1242, 1656, 4 / 3.0, 0.5, 0.5, &from, &to), "a surface of the picture's shape is all its");
+	memset(plane, 7, sizeof(plane));
+	r_around(p, 20, 9, 12, 2, (struct r_rect){ 2, 3, 5, 6 }, 128);
+	for (uint32_t i = 0; i < sizeof(plane); i++) {
+		uint32_t x = i % 20 / 2, y = i / 20;
+		CHECK(plane[i] == (x >= 9 || (x >= 2 && x < 7 && y >= 3 && y < 9) ? 7 : 128), "around: %u,%u is %u", x, y, plane[i]);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -606,6 +642,7 @@ main(int argc, char **argv)
 		{ "merge", scenario_merge },
 		{ "quick", scenario_quick },
 		{ "turn", scenario_turn },
+		{ "place", scenario_place },
 	};
 
 	if (argc < 2) {

@@ -8,6 +8,7 @@
 OSStatus hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out) { return 0; }
 void FigCapturePreloadShaders(void) {}
 void hakios_camera_rotate_init(void) {}
+void hakios_camera_preview_frame(double aspect, double x, double y) {}
 bool hakios_register_h264_encoder(void) { return false; }
 
 static long failure;            /* what the node's start gives: 0 it starts, -1 it fails without an error */

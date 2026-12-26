@@ -665,6 +665,24 @@ stitcher_set_rotation(id self, SEL sel, int degrees)
 	original_stitcher_rotation(self, sel, degrees);
 }
 
+/*
+ * And the frame the app shows the picture in (the primary capture rect: 4:3, 16:9 or square, on a surface of the whole
+ * screen), which the stitcher put the picture in: the turn does (camera_rotate.c). Taken at the setter, for a change that
+ * comes with an animation is only queued there, for the stitcher's next picture.
+ */
+typedef struct { double x, y; } point;
+typedef void (*capture_rect_fn)(id, SEL, double, point, double, void *, double, int, id);
+static capture_rect_fn original_capture_rect;
+void hakios_camera_preview_frame(double aspect, double x, double y);
+
+static void
+stitcher_set_capture_rect(id self, SEL sel, double aspect, point centre, double percent, void *reference, double framing, int field,
+    id fence)
+{
+	hakios_camera_preview_frame(aspect, centre.x, centre.y);
+	original_capture_rect(self, sel, aspect, centre, percent, reference, framing, field, fence);
+}
+
 static void
 set_crop_mode(id self, SEL sel, int mode)
 {
@@ -692,12 +710,17 @@ set_crop_mode(id self, SEL sel, int mode)
 static void
 preview_path(void)
 {
-	IMP crop, rotation;
+	IMP crop, rotation, rect;
 
 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
 		original_stitcher_rotation = (rotation_fn)rotation;
 	}
 
+	if (replace("BWPreviewStitcherNode", "setPrimaryCaptureRectAspectRatio:center:trueVideoTransitionPercentComplete:"
+	    "trueVideoTransitionReferenceSampleBuffer:smartFramingTransitionPercentComplete:smartFramingTransitionTargetFieldOfView:"
+	    "fencePortSendRight:", "v@:d{}d^{}di@", (IMP)stitcher_set_capture_rect, &rect)) {
+		original_capture_rect = (capture_rect_fn)rect;
+	}
 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
 		original_set_crop_mode = (crop_mode_fn)crop;
 	}

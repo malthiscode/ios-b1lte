@@ -286,10 +286,12 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
  * Boot-arg fb_gpu=1 (off by default), with DECON's flipping: the S10's Mali stretches the window server's 828x1792 frame
  * into the panel's back buffer (HakiosMaliScale, BoardMali.cpp), where four processors took some 20 ms a frame. A frame
  * the GPU cannot take, or has not done in SCALE_MS, is drawn by the processors as before; after one not done in time so
- * are the next SCALE_REST frames, and after SCALE_FAULTS failed jobs every one.
+ * are the next SCALE_REST frames, and after SCALE_FAULTS failed jobs every one. The stretch goes before all that is
+ * queued, so it waits for the one job on the GPU at most: a program's long one (the camera's kernel, 800 ms) keeps the
+ * last frame on the panel, where giving up after 100 ms had four processors draw up to 126 frames in five seconds.
  */
 static TUNABLE(uint32_t, gScaleByGPU, "fb_gpu", 0);
-#define SCALE_MS        100
+#define SCALE_MS        1000
 #define SCALE_REST      5
 #define SCALE_FAULTS    3
 #define FLIP_BUFFERS            3

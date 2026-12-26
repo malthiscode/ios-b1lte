@@ -411,6 +411,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `s10_cam` | s10_cam=N 0 (default) nothing read or written; 1 at the start, the rear wide sensor powered, its ID read, powered down; 2 /dev/hakios-camera, which needs fw/camera-s5k2l4.s10 (components/camera/tools/s10_camtables.py). The loader's cam=5 goes with it: the loader then says that there is a camera |
 | `s10_cam_focus` | s10_cam_focus=1 the lens (AK7374) too (default 0: never addressed); never tried on a phone |
+| `cam_turn` | cam_turn=0 the camera's preview turned by VideoToolbox, not by the processor (default 1); also the sysctl hw.camera_cpu_turn, while it runs |
 
 ### `bsd/dev/board/s10_mfc.c`
 

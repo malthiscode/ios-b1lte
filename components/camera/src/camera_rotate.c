@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include <ptrauth.h>
 #include <stdio.h>
+#include <sys/sysctl.h>
 #include "camera_turn.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -241,6 +242,23 @@ struct kind {
 	uint32_t rotation, flip_x, flip_y;
 };
 
+/* the kernel's hw.camera_cpu_turn (boot-arg cam_turn), looked at for each picture: 0 leaves them all to VideoToolbox */
+static bool
+wanted(void)
+{
+	static volatile int before = -1;
+	int on = 1;
+	size_t size = sizeof(on);
+
+	if (sysctlbyname("hw.camera_cpu_turn", &on, &size, NULL, 0) != 0) {
+		on = 1;
+	}
+	if (__atomic_exchange_n(&before, on, __ATOMIC_RELAXED) != on) {
+		say("the preview's turn: hw.camera_cpu_turn is %d", on);
+	}
+	return on != 0;
+}
+
 /* true: turned here; false: it is VideoToolbox's to do */
 static bool
 ours(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRect dr)
@@ -252,7 +270,7 @@ ours(void *session, CVPixelBufferRef src, CGRect sr, CVPixelBufferRef dst, CGRec
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	uint64_t t;
 
-	if (session != NULL && src != NULL && dst != NULL && plain(src, sr, dst, dr)) {
+	if (wanted() && session != NULL && src != NULL && dst != NULL && plain(src, sr, dst, dr)) {
 		struct kind k = { property(session, CFSTR("Rotation")), property(session, CFSTR("FlipHorizontalOrientation")),
 			property(session, CFSTR("FlipVerticalOrientation")) };
 		unsigned i = 0;

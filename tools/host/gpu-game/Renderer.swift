@@ -30,7 +30,8 @@ struct Trouble: Error { let text: String }
 
 final class Renderer {
     static let rocksMost = 12800, sparksMost = 40000, flights = 3
-    let device: MTLDevice, queue: MTLCommandQueue
+    let device: MTLDevice, queue: MTLCommandQueue, samples: Int
+    private(set) var refused = false       // the driver gave no encoder for a pass
     private let library: MTLLibrary, solid, clear, backdrop, spark, shadow, bright, blur, final: MTLRenderPipelineState
     private let particles: MTLComputePipelineState, nearest, look, always: MTLDepthStencilState
     private let meshes: [Shape: (MTLBuffer, Int)], rocks: MTLBuffer, sparkBuffer: MTLBuffer, room, checker, shadowMap: MTLTexture
@@ -38,7 +39,8 @@ final class Renderer {
     private let free = DispatchSemaphore(value: flights)
     private var wide, depth, sharp, soft, soft2: MTLTexture?
 
-    init() throws {
+    init(samples: Int = 4) throws {
+        self.samples = samples
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(), let library = device.makeDefaultLibrary()
         else { throw Trouble(text: "Metal ne donne pas de GPU à cette app") }
         (self.device, self.queue, self.library) = (device, queue, library)
@@ -58,10 +60,10 @@ final class Renderer {
             do { return try device.makeRenderPipelineState(descriptor: d) } catch { throw Trouble(text: "\(d.label!) refusé : \(error.localizedDescription)") }
         }
         let hdr = MTLPixelFormat.rgba16Float
-        solid = try pipeline("mesh_vertex", "mesh_fragment", hdr, samples: 4, depth: true)
-        clear = try pipeline("mesh_vertex", "mesh_fragment", hdr, samples: 4, depth: true, blend: (.sourceAlpha, .oneMinusSourceAlpha))
-        backdrop = try pipeline("full_vertex", "backdrop_fragment", hdr, samples: 4, depth: true)
-        spark = try pipeline("spark_vertex", "spark_fragment", hdr, samples: 4, depth: true, blend: (.one, .one))
+        solid = try pipeline("mesh_vertex", "mesh_fragment", hdr, samples: samples, depth: true)
+        clear = try pipeline("mesh_vertex", "mesh_fragment", hdr, samples: samples, depth: true, blend: (.sourceAlpha, .oneMinusSourceAlpha))
+        backdrop = try pipeline("full_vertex", "backdrop_fragment", hdr, samples: samples, depth: true)
+        spark = try pipeline("spark_vertex", "spark_fragment", hdr, samples: samples, depth: true, blend: (.one, .one))
         shadow = try pipeline("shadow_vertex", nil, .invalid, depth: true)
         bright = try pipeline("full_vertex", "bright_fragment", hdr)
         blur = try pipeline("full_vertex", "blur_fragment", hdr)
@@ -125,7 +127,7 @@ final class Renderer {
             (d.usage, d.storageMode) = (samples > 1 ? .renderTarget : [.renderTarget, .shaderRead], .private)
             return device.makeTexture(descriptor: d)
         }
-        wide = make(w, h, samples: 4); depth = make(w, h, .depth32Float, samples: 4); sharp = make(w, h)
+        wide = make(w, h, samples: samples); depth = make(w, h, .depth32Float, samples: samples); sharp = make(w, h)
         soft = make(w / 4, h / 4); soft2 = make(w / 4, h / 4)
         return wide != nil && depth != nil && sharp != nil && soft != nil && soft2 != nil
     }
@@ -179,8 +181,8 @@ final class Renderer {
             }
         }
         let d = MTLRenderPassDescriptor()
-        (d.colorAttachments[0].texture, d.colorAttachments[0].resolveTexture) = (wide, sharp)
-        (d.colorAttachments[0].loadAction, d.colorAttachments[0].storeAction) = (.dontCare, .multisampleResolve)
+        (d.colorAttachments[0].texture, d.colorAttachments[0].resolveTexture) = samples > 1 ? (wide, sharp) : (sharp, nil)
+        (d.colorAttachments[0].loadAction, d.colorAttachments[0].storeAction) = (.dontCare, samples > 1 ? .multisampleResolve : .store)
         (d.depthAttachment.texture, d.depthAttachment.loadAction, d.depthAttachment.storeAction, d.depthAttachment.clearDepth) = (depth, .clear, .dontCare, 1)
         if let e = commands.makeRenderCommandEncoder(descriptor: d) {
             e.setVertexBytes(&s, length: size, index: 1); e.setFragmentBytes(&s, length: size, index: 1)
@@ -197,11 +199,11 @@ final class Renderer {
                 e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: min(p.sparks, Self.sparksMost))
             }
             e.endEncoding()
-        }
+        } else { refused = true }
         func full(_ to: MTLTexture, _ state: MTLRenderPipelineState, _ from: [MTLTexture], step: SIMD2<Float>? = nil) {
             let d = MTLRenderPassDescriptor()
             (d.colorAttachments[0].texture, d.colorAttachments[0].loadAction, d.colorAttachments[0].storeAction) = (to, .dontCare, .store)
-            guard let e = commands.makeRenderCommandEncoder(descriptor: d) else { return }
+            guard let e = commands.makeRenderCommandEncoder(descriptor: d) else { refused = true; return }
             e.setRenderPipelineState(state)
             e.setFragmentTextures(from, range: 0..<from.count); e.setFragmentBytes(&s, length: size, index: 1)
             if var step { e.setFragmentBytes(&step, length: 8, index: 0) }

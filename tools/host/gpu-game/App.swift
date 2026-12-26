@@ -71,18 +71,28 @@ final class Stage: NSObject, ObservableObject, MTKViewDelegate {
         if mode == .menu, run.time > 25 { run = Run(auto: true) }      // the menu's background stays light
         let picture = mode == .look ? tests[index].make(Float(now - began)) : run.picture
         guard let renderer, let drawable = view.currentDrawable, let commands = renderer.draw(picture, into: drawable.texture) else { return }
+        let samples = renderer.samples
         commands.present(drawable)
         commands.addCompletedHandler { [weak self] done in
             let at = CACurrentMediaTime(), ms = (done.gpuEndTime - done.gpuStartTime) * 1000, ok = done.status == .completed
-            Task { @MainActor in self?.finished(at, ms, ok) }
+            Task { @MainActor in self?.finished(at, ms, ok, samples: samples) }
         }
         commands.commit()
         if now - second >= 1 { second = now; everySecond() }
     }
 
-    private func finished(_ at: Double, _ ms: Double, _ ok: Bool) {
+    private func finished(_ at: Double, _ ms: Double, _ ok: Bool, samples: Int) {
         meter.finished(at: at, gpu: ms)
-        if !ok { failed += 1; tell("a picture failed on the GPU (\(failed))") }
+        guard let renderer, samples == renderer.samples, !ok || renderer.refused else { return }
+        failed += 1
+        if failed < 4 || failed % 100 == 0 { tell("a picture failed on the GPU (\(failed))") }
+        // the driver of boot-hw48 cannot smooth edges in rgba16Float: without that, so that the rest can be seen
+        if samples > 1, let plain = try? Renderer(samples: 1) {
+            self.renderer = plain
+            failed = 0
+            trouble = "Le pilote refuse le lissage des bords (MSAA 4x) : images dessinées sans."
+            tell("MSAA 4x refused: without it from here on")
+        } else { trouble = "Le GPU a raté \(failed) images." }
     }
 
     private func everySecond() {
@@ -128,6 +138,7 @@ struct Page: View {
                     stage.steer(g.translation, from: from!)
                 }.onEnded { _ in from = nil })
             VStack {
+                if let trouble = stage.trouble { Text(trouble).font(.footnote).foregroundStyle(.orange) }
                 if stage.mode != .menu {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading) {
@@ -159,7 +170,6 @@ struct Page: View {
     private var menu: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("S10 Arcade").font(.largeTitle.bold())
-            if let trouble = stage.trouble { Text(trouble).foregroundStyle(.red) }
             Button { stage.go(.play) } label: { Text("Jouer").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
             Button { stage.go(.look) } label: { Text("Test visuel du GPU").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
             Button { stage.go(.load) } label: { Text("Charge automatique (90 s)").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
@@ -186,7 +196,7 @@ struct Page: View {
 
 /// `-shot DIR`: every test and three moments of the game, each at a fixed time, as PNG files.
 func shots(_ directory: String) throws {
-    let renderer = try Renderer(), w = 621, h = 1344
+    let renderer = try Renderer(samples: CommandLine.arguments.contains("-plain") ? 1 : 4), w = 621, h = 1344
     var all = tests.map { ($0.id, $0.make(2)) }
     for seconds in [5, 45, 85] {
         var run = Run(auto: true)
@@ -201,6 +211,7 @@ func shots(_ directory: String) throws {
         e.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: MTLSize(width: w, height: h, depth: 1),
                to: out, destinationOffset: 0, destinationBytesPerRow: w * 4, destinationBytesPerImage: w * h * 4)
         e.endEncoding(); c.commit(); c.waitUntilCompleted()
+        if renderer.refused { throw Trouble(text: "\(name) : passe refusée") }
         if let error = c.error { throw Trouble(text: "\(name) : \(error.localizedDescription)") }
         let info = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         guard let image = CGContext(data: out.contents(), width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info)?.makeImage(),

@@ -1,6 +1,6 @@
 #!/bin/bash
 # build.sh OUT.ipa   S10 Arcade for the phone (dev.s10.arcade, arm64, ad-hoc signed): a 3D game, a sight test of the GPU, a growing load. Then: b2l-usb.py install OUT.ipa
-# build.sh OUT.app   the same for this Mac (Catalyst): OUT.app/Contents/MacOS/S10Arcade -selftest, or -shot DIR for a PNG of every picture
+# build.sh OUT.app   the same for this Mac (Catalyst): OUT.app/Contents/MacOS/S10Arcade -selftest, or -shot DIR [-plain] for a PNG of every picture (-plain: no MSAA)
 # OUT must stay out of the repository. Needs Xcode with its Metal toolchain.
 set -euo pipefail
 cd "$(dirname "$0")"

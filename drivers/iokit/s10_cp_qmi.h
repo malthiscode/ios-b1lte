@@ -277,14 +277,14 @@ qmi_sim_changed(const struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
 }
 
 /*
- * The activation indication (0xe2 0xb00c): "provisioned". Sent once after the BSP client registers and the SIM is ready.
- * TLVs from ios-redfin's abp-policy.voice.conf (the same QMI BSP service, same CommCenter QMIMav13ActivationCommandDriver):
- *   0x01 ActivationProvisioningStatus = 0 (provisioned)
- *   0x4F ActivationServiceProvisioned = 2
- *   0x50 ActivationCardProvisioned    = 2
- *   0x56 ActivationType               = 1
- *   0x57 ActivationMode               = 1
- * ICCID and IMSI are not included (the S10 does not read the SIM's EF files); CommCenter already has them from UIM.
+ * The activation indication (0xe2 0xb00c): "activated and provisioned". Sent once after the BSP client registers and the SIM is ready.
+ * TLVs as UniXNU/QcomBaseband's coachz_bb_data.h (same QMI BSP service, same CommCenter QMIMav13ActivationCommandDriver):
+ *   0x01 ActivationState                = 0 (kActivated)
+ *   0x4F ActivationServiceProvisioned   = 2 (kProvisioned)
+ *   0x50 ActivationCardProvisionedSlot1 = 3 (kProvisioned; lut 0x0402010300: 2 is kNotProvisioned, 3 is kProvisioned)
+ *   0x56 ActivationSlot1IsAccepted      = 1
+ *   0x57 ActivationSlot2IsAccepted      = 1
+ * No ICCID/IMSI yet: the S10 does not read those EF files, and UIM Read Transparent is not answered.
  */
 static uint32_t
 qmi_activation(struct qmi_talk *t, uint8_t b[QMI_ROOM])
@@ -297,7 +297,7 @@ qmi_activation(struct qmi_talk *t, uint8_t b[QMI_ROOM])
 	t->bsp_sent = true;
 	qmi_value(&o, 0x01, (const uint8_t[1]){ 0 }, 1);
 	qmi_value(&o, 0x4F, (const uint8_t[1]){ 2 }, 1);
-	qmi_value(&o, 0x50, (const uint8_t[1]){ 2 }, 1);
+	qmi_value(&o, 0x50, (const uint8_t[1]){ 3 }, 1);
 	qmi_value(&o, 0x56, (const uint8_t[1]){ 1 }, 1);
 	qmi_value(&o, 0x57, (const uint8_t[1]){ 1 }, 1);
 	return qmi_close(&o, QMI_BSP, t->bsp_client, 4, 0, 0xB00C);
@@ -511,22 +511,10 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		return true;
 	case QMI_NAS << 16 | 0x4F:
 		return qmi_signal(o, p->net);
-	case QMI_BSP << 16 | 0xB001:            /* activation status query: chip info + provisioning state */
+	case QMI_BSP << 16 | 0xB001:            /* activation status query: chip info only, the state comes in 0xb00c */
 		if (p->sim == QMI_NO_MODEM)
 			return false;
 		qmi_value(o, 0x01, (const uint8_t[8]){ 0xe1, 0x40, 0x95, 0x00, 0x78, 0x56, 0x34, 0x12 }, 8);
-		qmi_value(o, 0x4F, (const uint8_t[1]){ 2 }, 1);        /* already provisioned */
-		qmi_value(o, 0x50, (const uint8_t[1]){ 2 }, 1);
-		return true;
-	case QMI_BSP << 16 | 0xB004:            /* query activation lock state */
-		if (p->sim == QMI_NO_MODEM)
-			return false;
-		qmi_value(o, 0x01, (const uint8_t[1]){ 0 }, 1);        /* not locked */
-		return true;
-	case QMI_BSP << 16 | 0xB008:            /* query activation challenge: none needed */
-		if (p->sim == QMI_NO_MODEM)
-			return false;
-		qmi_value(o, 0x01, (const uint8_t[1]){ 0 }, 1);
 		return true;
 	case QMI_BSP << 16 | 0xB00C:            /* register for activation indications: OK, the indication follows */
 		t->bsp_client = client;

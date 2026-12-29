@@ -283,6 +283,10 @@ public:
 };
 OSDefineMetaClassAndStructors(B2LWifi, IOService);
 
+/* Shared with bsd/dev/board/s10_ssp.c: both modify PERIC0 GPG0 (GPG0-2 = NSTDBY, GPG0-5 = WL_EN). */
+extern "C" void hakios_s10_gpg0_lock(void);
+extern "C" void hakios_s10_gpg0_unlock(void);
+
 bool
 B2LWifi::start(IOService *provider)
 {
@@ -438,15 +442,18 @@ B2LWifi::start(IOService *provider)
 		return true;
 	}
 
-	/* DT cfg_wlanen: pull 0, drive 3 (4-bit fields). */
-	pud &= ~(0xfu << (B2L_WIFI_EN_PIN * 4));
+	/* DT cfg_wlanen: pull 0, drive 3 (4-bit fields). Re-read GPG0 under lock so we never clobber
+	 * GPG0-2 (sensor hub NSTDBY) if s10_ssp raised it while PCIe setup was running. */
+	hakios_s10_gpg0_lock();
+	pud = rd(peri, reg + B2L_WIFI_REG_PUD) & ~(0xfu << (B2L_WIFI_EN_PIN * 4));
 	wr(peri, reg + B2L_WIFI_REG_PUD, pud);
-	drv = (drv & ~(0xfu << (B2L_WIFI_EN_PIN * 4))) | (3u << (B2L_WIFI_EN_PIN * 4));
+	drv = (rd(peri, reg + B2L_WIFI_REG_DRV) & ~(0xfu << (B2L_WIFI_EN_PIN * 4))) | (3u << (B2L_WIFI_EN_PIN * 4));
 	wr(peri, reg + B2L_WIFI_REG_DRV, drv);
-	dat |= (1u << B2L_WIFI_EN_PIN);
+	dat = rd(peri, reg + B2L_WIFI_REG_DAT) | (1u << B2L_WIFI_EN_PIN);
 	wr(peri, reg + B2L_WIFI_REG_DAT, dat);
-	con = (con & ~(0xfu << (B2L_WIFI_EN_PIN * 4))) | (1u << (B2L_WIFI_EN_PIN * 4));
+	con = (rd(peri, reg + B2L_WIFI_REG_CON) & ~(0xfu << (B2L_WIFI_EN_PIN * 4))) | (1u << (B2L_WIFI_EN_PIN * 4));
 	wr(peri, reg + B2L_WIFI_REG_CON, con);
+	hakios_s10_gpg0_unlock();
 	IODelay(1000);
 
 	uint32_t conAfter = rd(peri, reg + B2L_WIFI_REG_CON);

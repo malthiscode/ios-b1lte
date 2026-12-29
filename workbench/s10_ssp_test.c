@@ -307,8 +307,12 @@ frames(void)
 	memset(f + n, 0, 21 + 8);
 	n += 21 + 8;
 	f[n++] = SSP_REC_META; f[n++] = 1; f[n++] = SSP_ACCEL;
+	f[n++] = SSP_REC_COLLECT_BIGDATA;
+	f[n++] = 1; f[n++] = SSP_GYRO;
+	memset(f + n, 0, 17);
+	n += 17;
 	CHECK(shub_ssp_frame(f, n, &c, NULL, on_sample, NULL) == SSP_FRAME_OK);
-	CHECK(c.init_done == 1 && c.samples == 2 && c.debug == 1 && c.meta == 1 && seen_samples == 2 && seen_x == 0x1234);
+	CHECK(c.init_done == 1 && c.samples == 2 && c.debug == 1 && c.meta == 1 && c.other == 1 && seen_samples == 2 && seen_x == 0x1234);
 	for (size_t cut = 0; cut < n; cut++) {
 		struct shub_frame_counts c2 = { 0 };
 
@@ -376,8 +380,8 @@ numbers(void)
 	/* the motion sensors' counts: 1 g at the 8 g range, a turn of the gyroscope, the ends of a count's range */
 	static const struct { int32_t v; uint32_t num; uint64_t den; } scaled[] = {
 		{ 4096, 8 * 980665, 32768ull * 100000 }, { -4076, 8 * 980665, 32768ull * 100000 }, { 1, 2 * 980665, 32768ull * 100000 },
-		{ -32768, 16 * 980665, 32768ull * 100000 }, { 32800000, 10642, 10000000000ull }, { -1, 10642, 10000000000ull },
-		{ INT32_MIN, 10642, 10000000000ull }, { 3404, 15, 1000 }, { 0, 15, 1000 },
+		{ -32768, 16 * 980665, 32768ull * 100000 }, { 32800000, 12217, 10000000000ull }, { -1, 12217, 10000000000ull },
+		{ INT32_MIN, 12217, 10000000000ull }, { 3404, 15, 1000 }, { 0, 15, 1000 },
 	};
 	for (unsigned i = 0; i < sizeof(scaled) / sizeof(scaled[0]); i++) {
 		uint32_t bits = shub_float_scaled(scaled[i].v, scaled[i].num, scaled[i].den);

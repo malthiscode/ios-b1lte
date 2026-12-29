@@ -1398,6 +1398,8 @@ struct b2l_wifi_dongle {
 	uint16_t eapolLen;
 	uint8_t eapol[640];          /* MESSAGE_MOST in b2l_wpa.c */
 	struct hakios_sta_bss joined;
+	int16_t noise;               /* dBm from WLC_GET_PHY_NOISE; 0 unknown */
+	uint32_t txKbps;             /* kbit/s from WLC_GET_RATE; 0 unknown */
 	struct s10_wpa *wpa;
 	uint8_t rsn[22];             /* the RSN element asked with: message 2 of every handshake carries it */
 	uint8_t pairwise[32];        /* the pairwise key in the radio */
@@ -2151,6 +2153,8 @@ b2l_unjoin(b2l_wifi_dongle *d, bool disassoc)
 	bool was = d->joinedUp || d->flowReady;
 	d->joinedUp = false;
 	d->wantEapol = false;
+	d->noise = 0;
+	d->txKbps = 0;
 	if (was) {
 		hakios_net_link_state(false);
 	}
@@ -2341,6 +2345,8 @@ b2l_sta_join(const struct hakios_sta_join *what)
 		wpa->descriptor_version = 2;
 	}
 	d->joined = best;
+	d->noise = 0;
+	d->txKbps = 0;
 	d->joining = true;
 	d->eapolHave = false;
 	d->wantEapol = psk;
@@ -2511,7 +2517,46 @@ b2l_sta_state(struct hakios_sta_state *state)
 	    d->scanning ? HAKIOS_STA_SCANNING : HAKIOS_STA_IDLE;
 	if (d && (d->joinedUp || d->joining)) {
 		state->bss = d->joined;
+		state->noise = d->noise;
+		state->tx_kbps = d->txKbps;
 	}
+}
+
+/* Query live RSSI, PHY noise floor, and TX rate from BCM4375 so sta.c sends periodic LQM events to wifid. */
+static bool
+b2l_sta_quality(void)
+{
+	b2l_wifi_dongle *d = g_wifi;
+	if (!d || !d->up || !d->joinedUp) {
+		return false;
+	}
+	int16_t prevRssi = d->joined.rssi, prevNoise = d->noise;
+	uint32_t prevRate = d->txKbps;
+	uint8_t scb[12] = { 0 }; /* scb_val_t: int32 val, uint8 ea[6], pad[2]; zero ea for STA */
+	int32_t noise = 0, rate = 0;
+
+	IOLockLock(g_wifi_lock);
+	if (d->up && d->joinedUp) {
+		if (b2l_wifi_ioctl(d, 127, scb, sizeof(scb), scb, sizeof(scb), nullptr) == 0) { /* WLC_GET_RSSI */
+			int32_t rssi = 0;
+			memcpy(&rssi, scb, sizeof(rssi));
+			if (rssi < 0 && rssi > -128) {
+				d->joined.rssi = (int16_t)rssi;
+			}
+		}
+		if (b2l_wifi_ioctl(d, 135, nullptr, 0, &noise, sizeof(noise), nullptr) == 0) { /* WLC_GET_PHY_NOISE */
+			if (noise < 0 && noise > -128) {
+				d->noise = (int16_t)noise;
+			}
+		}
+		if (b2l_wifi_ioctl(d, 12, nullptr, 0, &rate, sizeof(rate), nullptr) == 0) { /* WLC_GET_RATE (500 kbit/s) */
+			if (rate > 0) {
+				d->txKbps = (uint32_t)rate * 500u;
+			}
+		}
+	}
+	IOLockUnlock(g_wifi_lock);
+	return d->joined.rssi != prevRssi || d->noise != prevNoise || d->txKbps != prevRate;
 }
 
 /* shortcut: a fixed list for country FR (2.4 GHz 1-13, 5 GHz 36-64 and 100-140); the
@@ -2533,7 +2578,8 @@ b2l_sta_channels(struct hakios_sta_channel *channels, unsigned most)
 }
 
 static struct hakios_sta_ops b2l_wifi_sta_ops = {
-	b2l_sta_power, b2l_sta_scan, b2l_sta_heard, b2l_sta_join, b2l_sta_leave, b2l_sta_state, b2l_sta_channels, { 0 },
+	b2l_sta_power, b2l_sta_scan, b2l_sta_heard, b2l_sta_join, b2l_sta_leave, b2l_sta_state, b2l_sta_channels,
+	b2l_sta_quality, { 0 },
 };
 
 /* build 163: frames go out on the flowring once a network is joined (and the keys are in) */
@@ -2548,10 +2594,13 @@ b2l_link_transmit(mbuf_t packet, size_t length)
 	IOLockLock(g_data_lock);
 	int i = b2l_data_send_locked(d, nullptr, length, packet);
 	IOLockUnlock(g_data_lock);
-	b2l_step("sent", i, 0);
 	if (i < 0) {
-		b2l_data_poll(d, true);       /* all TX buffers out: this frame is lost, take back what is done for the next */
+		b2l_data_poll(d, true);       /* all TX buffers out: drain completed slots and retry once */
+		IOLockLock(g_data_lock);
+		i = b2l_data_send_locked(d, nullptr, length, packet);
+		IOLockUnlock(g_data_lock);
 	}
+	b2l_step("sent", i, 0);
 	return i >= 0;
 }
 

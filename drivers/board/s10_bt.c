@@ -20,8 +20,8 @@
  *
  * Boot-args:
  *   s10_bt=1          on (default off: nothing read or written)
- *   s10_bt_delay=S    seconds after the drivers start before the chip is touched (default 20; s10_wifi brings WLAN up
- *                     first, as the old port waited for it)
+ *   s10_bt_delay=S    explicit seconds to sleep before touching the chip (default: wait for hakios_sta_present() when
+ *                     s10_wifi=1, up to 10 s + 500 ms settle, instead of sleeping blindly)
  *   s10_bt_fw=NAME    the patch's name in fw/ (default bcm4375B1_semco.hcd)
  */
 #include <kern/clock.h>
@@ -32,6 +32,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <sys/board/bt.h>
+#include <sys/board/sta.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include "kernel.h"
@@ -374,6 +375,13 @@ bring_up(void)
 		return false;
 	}
 	hakios_say("s10_bt: THE CHIP ANSWERS (HCI_Reset at 115200)\n");
+	/*
+	 * Publish the "bluetooth" IORegistry service now (while board_bt_state == 1) so bluetoothd finds
+	 * local-mac-address on its very first launch and blocks cleanly in BlueTool("boot") until patchram
+	 * and board_bt_start() complete, instead of exiting with "No bluetooth on this device." and leaving
+	 * SpringBoard's BluetoothManager permanently stuck in BluetoothUnavailable (grayed-out Control Center toggle).
+	 */
+	(void)board_bt_publish();
 	rom = local_version("rom");
 	if (!patchram(fw, fw_len)) {
 		return false;
@@ -393,12 +401,23 @@ bring_up(void)
 static void
 s10_bt_thread(__unused void *arg, __unused wait_result_t w)
 {
-	uint32_t delay = 20;
+	uint32_t delay = 0;
 	int error;
 
-	PE_parse_boot_argn("s10_bt_delay", &delay, sizeof(delay));
-	sleep_ms(delay * 1000);
+	if (PE_parse_boot_argn("s10_bt_delay", &delay, sizeof(delay))) {
+		sleep_ms(delay * 1000);
+	} else {
+		uint32_t wifi = 0;
+		if (PE_parse_boot_argn("s10_wifi", &wifi, sizeof(wifi)) && wifi != 0) {
+			/* Wait for BCM4375 WLAN bring-up to attach (~2 s) instead of sleeping 20 s blindly. */
+			for (unsigned waited = 0; waited < 100 && !hakios_sta_present(); waited++) {
+				sleep_ms(100);
+			}
+			sleep_ms(500);
+		}
+	}
 	if (!bring_up()) {
+		board_bt_unpublish();
 		power_off();
 		board_bt_state = -1;
 		thread_terminate(current_thread());
@@ -406,6 +425,7 @@ s10_bt_thread(__unused void *arg, __unused wait_result_t w)
 	}
 	if ((error = board_bt_start(&s10_bcm4375)) != 0) {
 		hakios_say("s10_bt: not handed to Darwin (errno %d): chip off\n", error);
+		board_bt_unpublish();
 		power_off();
 		board_bt_state = -1;
 	}

@@ -287,19 +287,28 @@ qmi_sim_changed(const struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
  * No ICCID/IMSI yet: the S10 does not read those EF files, and UIM Read Transparent is not answered.
  */
 static uint32_t
-qmi_activation(struct qmi_talk *t, uint8_t b[QMI_ROOM])
+qmi_activation(struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
 {
 	struct qmi_out o = { b, 13 };
+	const uint8_t lk = (uint8_t)(sim >> 8);
+	const bool open = sim != QMI_NO_MODEM && (lk == 0 || lk == 0x82 || lk == 0x83);
 
 	if (t->bsp_client == 0 || t->bsp_sent) {
 		return 0;
 	}
 	t->bsp_sent = true;
 	qmi_value(&o, 0x01, (const uint8_t[1]){ 0 }, 1);
-	qmi_value(&o, 0x4F, (const uint8_t[1]){ 2 }, 1);
-	qmi_value(&o, 0x50, (const uint8_t[1]){ 3 }, 1);
-	qmi_value(&o, 0x56, (const uint8_t[1]){ 1 }, 1);
-	qmi_value(&o, 0x57, (const uint8_t[1]){ 1 }, 1);
+	if (open) {
+		qmi_value(&o, 0x4F, (const uint8_t[1]){ 2 }, 1);           /* kProvisioned */
+		qmi_value(&o, 0x50, (const uint8_t[1]){ 3 }, 1);           /* kProvisioned */
+		qmi_value(&o, 0x56, (const uint8_t[1]){ 1 }, 1);
+		qmi_value(&o, 0x57, (const uint8_t[1]){ 1 }, 1);
+	} else {
+		qmi_value(&o, 0x4F, (const uint8_t[1]){ 0 }, 1);           /* kNotProvisioned */
+		qmi_value(&o, 0x50, (const uint8_t[1]){ 2 }, 1);           /* kNotProvisioned */
+		qmi_value(&o, 0x56, (const uint8_t[1]){ 0 }, 1);
+		qmi_value(&o, 0x57, (const uint8_t[1]){ 0 }, 1);
+	}
 	return qmi_close(&o, QMI_BSP, t->bsp_client, 4, 0, 0xB00C);
 }
 

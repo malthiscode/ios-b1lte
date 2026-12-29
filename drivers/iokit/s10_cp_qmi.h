@@ -172,7 +172,7 @@ qmi_radio(uint8_t kind)
 static void
 qmi_network(struct qmi_out *o, const struct hakios_cp_service *s)
 {
-	static const uint8_t bytes[3] = { 0x1E, 0x21, 0x1D };   /* of GSM, UMTS, LTE */
+	static const uint8_t bytes[3] = { 0x1E, 0x21, 0x21 };   /* of GSM, UMTS, LTE (33 octets pour remplir tous les champs ServingSystemInfo) */
 	const uint8_t calls = s != NULL ? qmi_status(s->state[0]) : 0, data = s != NULL ? qmi_status(s->state[1]) : 0;
 	const unsigned which = data >= calls ? 1 : 0;
 	const uint8_t status = which == 1 ? data : calls, radio = status != 0 ? qmi_radio(s->kind[which]) : 0;

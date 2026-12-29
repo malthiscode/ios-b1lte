@@ -1148,6 +1148,7 @@ extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uin
 						   detection takes: a call) and the crude one (0x400, what a passive one takes: a pocket) */
 #define ORIENTATION_USAGE_BASE          0x64
 #define STANDARD_GRAVITY                9.80665
+#define RAD_TO_DEG                      (180.0 / 3.14159265358979323846)
 
 static struct {
 	IOHIDServiceClientRef orientation, sensor[3], light, proximity, wake;
@@ -1167,6 +1168,7 @@ static struct {
 	uint32_t changes, sent[3], ticks;
 	uint32_t second;                /* ticks in a second */
 	int wanted;                     /* what kern.hakios.sensors_wanted was last set to (-1: not yet) */
+	bool proximity_active_only;     /* S10 under-display TMD4910 flashes visibly: keep emitter off in passive mode 1 */
 } motion = { .wanted = -1, .near = -1, .second = 50 };
 
 static float
@@ -1278,12 +1280,14 @@ motion_proximity(const struct hakios_motion_ring *r)
 		if (motion.proximity_ours->detection_mode <= 0) {
 			return;
 		}
-		near = near < 0 ? 0 : near;
+		near = (motion.proximity_active_only && motion.proximity_ours->detection_mode < 2) ? 0 : (near < 0 ? 0 : near);
 		motion.near = -2;               /* (sent again below, whatever it was) */
 	}
 	if (count != motion.proximity_seen) {
 		motion.proximity_seen = count;
-		near = r->sample[4][(count - 1) % MOTION_RING].v[0] != 0;
+		if (!motion.proximity_active_only || motion.proximity_ours->detection_mode >= 2) {
+			near = r->sample[4][(count - 1) % MOTION_RING].v[0] != 0;
+		}
 	}
 	if (near < 0 || near == motion.near || motion.proximity_ours->detection_mode <= 0) {
 		return;
@@ -1399,8 +1403,10 @@ motion_tick(void)
 				want |= 1 << s;
 			}
 		}
-		if (motion.proximity_ours != NULL && motion.proximity_ours->detection_mode > 0) {
-			want |= 1 << 4;         /* (the proximity sensor's light is on only while somebody detects) */
+		int prox_min = motion.proximity_active_only ? 2 : 1;
+
+		if (motion.proximity_ours != NULL && motion.proximity_ours->detection_mode >= prox_min) {
+			want |= 1 << 4;         /* (the proximity sensor's light is on only while somebody actively detects) */
 		}
 		if (want != motion.wanted && sysctlbyname("kern.hakios.sensors_wanted", NULL, NULL, &want, sizeof(want)) == 0) {
 			motion.wanted = want;
@@ -1427,6 +1433,11 @@ motion_tick(void)
 				a[1] = y;
 				a[2] = z;
 				have_accel = true;
+			} else if (s == 1) {
+				/* IOHIDEventCreateGyroEvent takes deg/s; CoreMotion converts back to rad/s */
+				x *= RAD_TO_DEG;
+				y *= RAD_TO_DEG;
+				z *= RAD_TO_DEG;
 			}
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
@@ -1541,6 +1552,7 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 		motion.forced = atoi(strstr(arguments, "motion_force=") + strlen("motion_force="));
 		motion.forced = motion.forced >= 1 && motion.forced <= 6 ? motion.forced : 0;
 	}
+	motion.proximity_active_only = strstr(arguments, "s10_ssp=5") != NULL;
 	for (int s = 0; s < 3; s++) {
 		motion.sensor[s] = make_service_ours(client, products[s], HID_PAGE_APPLE_MOTION, usages[s], false, NULL, &motion.sensor_ours[s]);
 	}
@@ -3238,6 +3250,7 @@ hakios_init(void)
 		size_t size = sizeof(arguments) - 1;
 
 		coremotion_orientation_fix(slide, say);
+		coremotion_fusion_fix(slide, say);
 
 		/*
 		 * Boot-arg ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh

@@ -278,6 +278,9 @@ sensor_power_down(void)
 	for (unsigned i = 0; i < STEPS(power_off); i++) {
 		clean = power(&power_off[i], false) && clean;
 	}
+	/* power_off[] ends 10 us after VDDIO / 100 us after VDDD_RET: wait for the LDO rails to discharge before an
+	 * immediate reopen (e.g. cameracaptured probing Back then Front < 1 ms apart) so the sensor gets a clean POR */
+	sleep_ms(25);
 	sensor_up = false;
 	hakios_say("s10_camera: the sensor is powered down%s\n", clean ? "" : ", A SUPPLY MAY BE LEFT ON");
 }
@@ -763,7 +766,7 @@ stream_start(void)
 	}
 	hakios_say("s10_camera: started, the sensor's frame count %02x%s\n", count, count == 0xff ? ": IT DOES NOT STREAM" : "");
 	show("started");
-	return true;
+	return count != 0xff;
 }
 
 /* the slots no longer as filled at the start, a bit each */
@@ -866,8 +869,11 @@ s10_camera_read_locked(struct uio *uio)
 	}
 	lck_mtx_lock(&cam_lock);
 	if (!running && !stream_start()) {
-		stream_stop("it did not start");
-		faulty = true;
+		stream_stop("retrying start");
+		if (!stream_start()) {
+			stream_stop("it did not start");
+			faulty = true;
+		}
 	}
 	lck_mtx_unlock(&cam_lock);
 	if (faulty) {

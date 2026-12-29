@@ -308,6 +308,7 @@ public:
 	bool simChanged(uint32_t sim);
 	bool started(void);
 	void look(uint32_t sim, uint32_t pin, const struct hakios_cp_service *net);
+	void reset_bsp_sent(void);
 	bool initWithTask(task_t task, void *security, UInt32 type) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -773,6 +774,12 @@ AppleBasebandPCIUserClient::look(uint32_t sim, uint32_t pin, const struct hakios
 	}
 }
 
+void
+AppleBasebandPCIUserClient::reset_bsp_sent(void)
+{
+	talk.bsp_sent = false;
+}
+
 /* every second: whoever wants to hear of the SIM is told when its state is another, and who asked for the IMEI too early, when it is known */
 static void
 look_at_sim(__unused thread_call_param_t p, __unused thread_call_param_t q)
@@ -790,9 +797,14 @@ look_at_sim(__unused thread_call_param_t p, __unused thread_call_param_t q)
 	uint64_t deadline;
 
 	(void)memset_s(imei, sizeof(imei), 0, sizeof(imei));
+	/* SIM goes from locked (key != 0) to open (key == 0): re-send BSP so
+	 * CommCenter sees "provisioned" instead of "not provisioned". */
+	const bool sim_just_opened = was != QMI_NO_MODEM && (was & 0xFF) != 0 && (sim & 0xFF) == 0;
 	IOLockLock(lock);
 	for (uint32_t i = 0; i < PIPE_CLIENTS; i++) {
 		if (pipes[i] != NULL) {
+			if (sim_just_opened)
+				pipes[i]->reset_bsp_sent();
 			pipes[i]->look(sim, pin, there ? &net : NULL);
 		}
 	}

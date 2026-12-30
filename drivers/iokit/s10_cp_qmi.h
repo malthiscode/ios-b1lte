@@ -336,7 +336,7 @@ qmi_sim_changed(const struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
  *   0x50 ActivationCardProvisionedSlot1 = 3 (kProvisioned; lut 0x0402010300: 2 is kNotProvisioned, 3 is kProvisioned)
  *   0x56 ActivationSlot1IsAccepted      = 1
  *   0x57 ActivationSlot2IsAccepted      = 1
- * No ICCID/IMSI yet: the S10 does not read those EF files, and UIM Read Transparent is not answered.
+ * ICCID/IMSI are fabricated, valid ones served by UIM Read Transparent (0x20).
  */
 static uint32_t
 qmi_activation(struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
@@ -532,11 +532,11 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		/* Card Result TLV 0x10: SW1, SW2. Apple's driver reads 2 bytes here (throws/aborts otherwise) */
 		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);
 		/* Read Result TLV 0x11: u16 LE length prefix followed by the file bytes (QMI spec) */
-		if (fid == 0x2FE2) {                                                                 /* EF_ICCID */
-			const uint8_t data[12] = { 10, 0, 0x89, 0x01, 0x41, 0x03, 0x21, 0x11, 0x11, 0x11, 0x11, 0x11 };
+		if (fid == 0x2FE2) {                                                                 /* EF_ICCID: BCD, digit pairs nibble-swapped */
+			const uint8_t data[12] = { 10, 0, 0x98, 0x10, 0x14, 0x30, 0x12, 0x11, 0x11, 0x11, 0x11, 0x11 };
 			qmi_value(o, 0x11, data, sizeof(data));
-		} else if (fid == 0x6F07) {                                                          /* EF_IMSI */
-			const uint8_t data[11] = { 9, 0, 0x20, 0x80, 0x10, 0x12, 0x34, 0x56, 0x78, 0x09, 0xF0 };
+		} else if (fid == 0x6F07) {                                                          /* EF_IMSI: 3GPP 31.102: len byte 8, then 15 digits (208010123456789) with odd indicator */
+			const uint8_t data[11] = { 9, 0, 0x08, 0x29, 0x80, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98 };
 			qmi_value(o, 0x11, data, sizeof(data));
 		} else {
 			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                            /* empty result */

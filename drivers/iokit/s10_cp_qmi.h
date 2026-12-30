@@ -441,34 +441,6 @@ qmi_control(struct qmi_talk *t, struct qmi_out *o, uint16_t what, const uint8_t 
 			qmi_value(o, 0x10, asked, 2);
 		}
 		return true;
-	case 0x20:                              /* UIM Read Transparent: read an EF file */
-	{
-		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
-		const uint16_t fid = fid_tlv ? ((uint16_t)fid_tlv[0] << 8 | fid_tlv[1]) : 0;
-		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)(fid >> 8), (uint8_t)fid }, 2);   /* file ID echo */
-		qmi_value(o, 0x10, (const uint8_t[1]){ 0 }, 1);                                   /* card status: OK */
-		if (fid == 0x2FE2) {                                                                 /* EF_ICCID */
-			const uint8_t iccid[10] = { 0x89, 0x01, 0x41, 0x03, 0x21, 0x11, 0x11, 0x11, 0x11, 0x11 };
-			uint8_t body[12] = { 0, sizeof(iccid) };
-			memcpy(body + 2, iccid, sizeof(iccid));
-			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
-		} else if (fid == 0x6F07) {                                                          /* EF_IMSI */
-			const uint8_t imsi[9] = { 0x20, 0x80, 0x10, 0x12, 0x34, 0x56, 0x78, 0x09, 0xF0 };
-			uint8_t body[11] = { 0, sizeof(imsi) };
-			memcpy(body + 2, imsi, sizeof(imsi));
-			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
-		} else {
-			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                            /* empty result */
-		}
-		return true;
-	}
-	case 0x24:                              /* UIM card status / slot status */
-	{
-		qmi_value(o, 0x01, (const uint8_t[1]){ 1 }, 1);                                   /* card present */
-		qmi_value(o, 0x10, (const uint8_t[1]){ 1 }, 1);                                   /* card state: ready */
-		qmi_value(o, 0x11, (const uint8_t[1]){ 0 }, 1);                                   /* pin state: not locked */
-		return true;
-	}
 	default:
 		return true;
 	}
@@ -504,6 +476,34 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 	case QMI_UIM << 16 | 0x2F:
 		qmi_card(o, p->sim);
 		return true;
+	case QMI_UIM << 16 | 0x20:              /* UIM Read Transparent: read an EF file */
+	{
+		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
+		const uint16_t fid = fid_tlv ? ((uint16_t)fid_tlv[0] << 8 | fid_tlv[1]) : 0;
+		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)(fid >> 8), (uint8_t)fid }, 2);   /* file ID echo */
+		qmi_value(o, 0x10, (const uint8_t[1]){ 0 }, 1);                                   /* card status: OK */
+		if (fid == 0x2FE2) {                                                                 /* EF_ICCID */
+			const uint8_t iccid[10] = { 0x89, 0x01, 0x41, 0x03, 0x21, 0x11, 0x11, 0x11, 0x11, 0x11 };
+			uint8_t body[12] = { 0, sizeof(iccid) };
+			memcpy(body + 2, iccid, sizeof(iccid));
+			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
+		} else if (fid == 0x6F07) {                                                          /* EF_IMSI */
+			const uint8_t imsi[9] = { 0x20, 0x80, 0x10, 0x12, 0x34, 0x56, 0x78, 0x09, 0xF0 };
+			uint8_t body[11] = { 0, sizeof(imsi) };
+			memcpy(body + 2, imsi, sizeof(imsi));
+			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
+		} else {
+			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                            /* empty result */
+		}
+		return true;
+	}
+	case QMI_UIM << 16 | 0x24:                              /* UIM card status / slot status */
+	{
+		qmi_value(o, 0x01, (const uint8_t[1]){ 1 }, 1);                                   /* card present */
+		qmi_value(o, 0x10, (const uint8_t[1]){ 1 }, 1);                                   /* card state: ready */
+		qmi_value(o, 0x11, (const uint8_t[1]){ 0 }, 1);                                   /* pin state: not locked */
+		return true;
+	}
 	case QMI_DMS << 16 | 0x23:              /* the modem's version: ours, there is no other to give */
 		qmi_value(o, 0x01, "HAKIOS-S10", 10);
 		return true;

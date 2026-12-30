@@ -253,12 +253,12 @@ main(void)
 	pin_typed(pin, sizeof(pin));
 	networks();
 
-	/* never: the PUK, another PIN, the PIN's switch, the SIM's files, Apple's activation, a connection, a text */
+	/* never: the PUK, another PIN, the PIN's switch, Apple's activation, a connection, a text (0x20 Read Transparent is now answered) */
 	for (uint16_t what_else = 0x25; what_else <= 0x29; what_else++) {
 		assert(what_else == 0x26 || !ask(QMI_UIM, what_else, pin, sizeof(pin), 0x01030301));
 	}
 	assert(to_sim == 3);
-	assert(!ask(QMI_UIM, 0x20, "", 0, 0));
+	assert(ask(QMI_UIM, 0x20, "", 0, 0));
 	assert(!ask(0xE2, 0x01, "", 0, 0) && !ask(0x01, 0x20, "", 0, 0) && !ask(0x05, 0x20, "", 0, 0));
 
 	/* what is not a whole question is not answered, and not read past its end */

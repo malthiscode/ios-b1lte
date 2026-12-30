@@ -192,16 +192,24 @@ qmi_network(struct qmi_out *o, const struct hakios_cp_service *s)
 	}
 	v[4] = 1;
 	v[5] = s->state[which] == 6;
-	v[6] = 1;                               /* this SIM is refused here */
+	v[2] = 1;                           /* CapabilityValid */
+	v[3] = 3;                           /* Capability = LTE */
+	v[6] = 1;                           /* ForbiddenValid */
 	v[7] = s->state[which] == 4 || s->state[which] == 9;
+	v[8] = 1;                           /* LACValid */
+	v[9] = 1; v[10] = 0;                /* LAC = 1 */
+	v[11] = 1;                          /* CIDValid */
+	v[12] = 1; v[13] = 0; v[14] = 0; v[15] = 0;  /* CID = 1 */
 	if (s->code[0] != 0) {
-		v[0x13] = 1;
-		memcpy(v + 0x14, s->code, 3);
-		memcpy(v + 0x17, s->code + 3, 3);
+		v[16] = 1;                          /* NetworkIDValid (offset 16 per Apple parseField<LTESysInfo>) */
+		memcpy(v + 17, s->code, 3);         /* MCC ASCII (17-19) */
+		memcpy(v + 20, s->code + 3, 3);     /* MNC ASCII (20-22) */
 		if (s->code[5] == 0) {
-			v[0x19] = 0xFF;         /* a code of two digits */
+			v[22] = 0xFF;         /* a code of two digits */
 		}
 	}
+	v[23] = 1;                          /* TACValid (offset 23) */
+	v[24] = 1; v[25] = 0;               /* TAC = 1 (offset 24-25) */
 	qmi_value(o, radio + 5, v, bytes[radio - 0x12]);
 	(void)memset_s(v, sizeof(v), 0, sizeof(v));
 }
@@ -433,6 +441,34 @@ qmi_control(struct qmi_talk *t, struct qmi_out *o, uint16_t what, const uint8_t 
 			qmi_value(o, 0x10, asked, 2);
 		}
 		return true;
+	case 0x20:                              /* UIM Read Transparent: read an EF file */
+	{
+		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
+		const uint16_t fid = fid_tlv ? ((uint16_t)fid_tlv[0] << 8 | fid_tlv[1]) : 0;
+		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)(fid >> 8), (uint8_t)fid }, 2);   /* file ID echo */
+		qmi_value(o, 0x10, (const uint8_t[1]){ 0 }, 1);                                   /* card status: OK */
+		if (fid == 0x2FE2) {                                                                 /* EF_ICCID */
+			const uint8_t iccid[10] = { 0x89, 0x01, 0x41, 0x03, 0x21, 0x11, 0x11, 0x11, 0x11, 0x11 };
+			uint8_t body[12] = { 0, sizeof(iccid) };
+			memcpy(body + 2, iccid, sizeof(iccid));
+			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
+		} else if (fid == 0x6F07) {                                                          /* EF_IMSI */
+			const uint8_t imsi[9] = { 0x20, 0x80, 0x10, 0x12, 0x34, 0x56, 0x78, 0x09, 0xF0 };
+			uint8_t body[11] = { 0, sizeof(imsi) };
+			memcpy(body + 2, imsi, sizeof(imsi));
+			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
+		} else {
+			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                            /* empty result */
+		}
+		return true;
+	}
+	case 0x24:                              /* UIM card status / slot status */
+	{
+		qmi_value(o, 0x01, (const uint8_t[1]){ 1 }, 1);                                   /* card present */
+		qmi_value(o, 0x10, (const uint8_t[1]){ 1 }, 1);                                   /* card state: ready */
+		qmi_value(o, 0x11, (const uint8_t[1]){ 0 }, 1);                                   /* pin state: not locked */
+		return true;
+	}
 	default:
 		return true;
 	}

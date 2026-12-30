@@ -154,7 +154,7 @@ networks(void)
 	out_n = qmi_net_changed(&t, out, &s);
 	assert(out[4] == QMI_NAS && out[5] == 7 && out[6] == 4 && out[9] == 0x4E);
 	v = network(13, 0x14, 1);
-	assert(v[0] == 1 && v[1] == 0 && v[5] == 0 && v[7] == 0 && v[8] == 0 && v[0xB] == 0 && v[0x1A] == 0 && memcmp(v + 0x13, "\x01" "99902\xFF", 7) == 0);
+	assert(v[0] == 1 && v[1] == 0 && v[2] == 1 && v[3] == 3 && v[4] == 1 && v[5] == 0 && v[6] == 1 && v[7] == 0 && v[8] == 1 && v[9] == 1 && v[10] == 0 && v[11] == 1 && v[12] == 1 && v[13] == 0 && v[14] == 0 && v[15] == 0 && v[16] == 1 && memcmp(v + 17, "99902\xFF", 6) == 0 && v[23] == 1 && v[24] == 1 && v[25] == 0);
 	assert(qmi_net_changed(&t, out, &s) == 0);
 	/* a refusal; at home, with a code of six digits; abroad, for data alone; on UMTS and GSM; nothing */
 	s.state[1] = 4;
@@ -164,7 +164,7 @@ networks(void)
 	memcpy(s.code, "999023", 7);
 	out_n = qmi_net_changed(&t, out, &s);
 	v = network(13, 0x14, 2);
-	assert(v[1] == 3 && v[5] == 0 && v[7] == 0 && memcmp(v + 0x13, "\x01" "999023", 7) == 0);
+	assert(v[1] == 3 && v[5] == 0 && v[7] == 0 && v[16] == 1 && memcmp(v + 17, "999023", 6) == 0);
 	s.state[0] = 1, s.state[1] = 6;
 	out_n = qmi_net_changed(&t, out, &s);
 	v = network(13, 0x14, 2);

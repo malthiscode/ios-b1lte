@@ -216,7 +216,7 @@ qmi_radio(uint8_t kind)
 static void
 qmi_network(struct qmi_out *o, const struct hakios_cp_service *s)
 {
-	static const uint8_t bytes[3] = { 0x1E, 0x21, 0x1D };   /* GSM: 30, UMTS: 33, LTE: 29 octets (d'après les parseurs Apple désassemblés) */
+	static const uint8_t bytes[3] = { 0x1E, 0x21, 0x21 };   /* GSM: 30, UMTS: 33, LTE: 33 octets (les parseurs Apple lisent jusqu'à 33) */
 	const uint8_t calls = s != NULL ? qmi_status(s->state[0]) : 0, data = s != NULL ? qmi_status(s->state[1]) : 0;
 	const unsigned which = data >= calls ? 1 : 0;
 	const uint8_t status = which == 1 ? data : calls, radio = status != 0 ? qmi_radio(s->kind[which]) : 0;
@@ -529,15 +529,17 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 			qmi_value(o, 0x01, session_tlv, 1);                                   /* session ID echo */
 		}
 		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)(fid >> 8), (uint8_t)fid }, 2);   /* file ID echo */
-		qmi_value(o, 0x10, (const uint8_t[1]){ 0 }, 1);                                   /* card status: OK */
+		/* Card Result TLV 0x10: SW1, SW2. Apple's driver reads 2 bytes here (throws/aborts otherwise) */
+		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);
+		/* Read Result TLV 0x11: u16 LE length prefix followed by the file bytes (QMI spec) */
 		if (fid == 0x2FE2) {                                                                 /* EF_ICCID */
-			const uint8_t iccid[10] = { 0x89, 0x01, 0x41, 0x03, 0x21, 0x11, 0x11, 0x11, 0x11, 0x11 };
-			qmi_value(o, 0x11, iccid, sizeof(iccid));                                     /* raw file data */
+			const uint8_t data[12] = { 10, 0, 0x89, 0x01, 0x41, 0x03, 0x21, 0x11, 0x11, 0x11, 0x11, 0x11 };
+			qmi_value(o, 0x11, data, sizeof(data));
 		} else if (fid == 0x6F07) {                                                          /* EF_IMSI */
-			const uint8_t imsi[9] = { 0x20, 0x80, 0x10, 0x12, 0x34, 0x56, 0x78, 0x09, 0xF0 };
-			qmi_value(o, 0x11, imsi, sizeof(imsi));                                       /* raw file data */
+			const uint8_t data[11] = { 9, 0, 0x20, 0x80, 0x10, 0x12, 0x34, 0x56, 0x78, 0x09, 0xF0 };
+			qmi_value(o, 0x11, data, sizeof(data));
 		} else {
-			qmi_value(o, 0x11, (const uint8_t[0]){ }, 0);                                 /* empty result */
+			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                            /* empty result */
 		}
 		return true;
 	}

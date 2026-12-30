@@ -172,7 +172,7 @@ qmi_radio(uint8_t kind)
 static void
 qmi_network(struct qmi_out *o, const struct hakios_cp_service *s)
 {
-	static const uint8_t bytes[3] = { 0x1E, 0x21, 0x21 };   /* of GSM, UMTS, LTE (33 octets pour remplir tous les champs ServingSystemInfo) */
+	static const uint8_t bytes[3] = { 0x1E, 0x21, 0x1D };   /* GSM: 30, UMTS: 33, LTE: 29 octets (d'après les parseurs Apple désassemblés) */
 	const uint8_t calls = s != NULL ? qmi_status(s->state[0]) : 0, data = s != NULL ? qmi_status(s->state[1]) : 0;
 	const unsigned which = data >= calls ? 1 : 0;
 	const uint8_t status = which == 1 ? data : calls, radio = status != 0 ? qmi_radio(s->kind[which]) : 0;
@@ -478,8 +478,12 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		return true;
 	case QMI_UIM << 16 | 0x20:              /* UIM Read Transparent: read an EF file */
 	{
+		const uint8_t *session_tlv = qmi_find(v, n, 0x01, 1);
 		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
 		const uint16_t fid = fid_tlv ? ((uint16_t)fid_tlv[0] << 8 | fid_tlv[1]) : 0;
+		if (session_tlv != NULL) {
+			qmi_value(o, 0x01, session_tlv, 1);                                   /* session ID echo */
+		}
 		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)(fid >> 8), (uint8_t)fid }, 2);   /* file ID echo */
 		qmi_value(o, 0x10, (const uint8_t[1]){ 0 }, 1);                                   /* card status: OK */
 		if (fid == 0x2FE2) {                                                                 /* EF_ICCID */

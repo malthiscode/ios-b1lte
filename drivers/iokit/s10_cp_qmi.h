@@ -484,16 +484,12 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		qmi_value(o, 0x10, (const uint8_t[1]){ 0 }, 1);                                   /* card status: OK */
 		if (fid == 0x2FE2) {                                                                 /* EF_ICCID */
 			const uint8_t iccid[10] = { 0x89, 0x01, 0x41, 0x03, 0x21, 0x11, 0x11, 0x11, 0x11, 0x11 };
-			uint8_t body[12] = { 0, sizeof(iccid) };
-			memcpy(body + 2, iccid, sizeof(iccid));
-			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
+			qmi_value(o, 0x11, iccid, sizeof(iccid));                                     /* raw file data */
 		} else if (fid == 0x6F07) {                                                          /* EF_IMSI */
 			const uint8_t imsi[9] = { 0x20, 0x80, 0x10, 0x12, 0x34, 0x56, 0x78, 0x09, 0xF0 };
-			uint8_t body[11] = { 0, sizeof(imsi) };
-			memcpy(body + 2, imsi, sizeof(imsi));
-			qmi_value(o, 0x11, body, sizeof(body));                                       /* u16 length + data */
+			qmi_value(o, 0x11, imsi, sizeof(imsi));                                       /* raw file data */
 		} else {
-			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                            /* empty result */
+			qmi_value(o, 0x11, (const uint8_t[0]){ }, 0);                                 /* empty result */
 		}
 		return true;
 	}

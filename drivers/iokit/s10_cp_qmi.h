@@ -524,11 +524,11 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 	{
 		const uint8_t *session_tlv = qmi_find(v, n, 0x01, 1);
 		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
-		const uint16_t fid = fid_tlv ? ((uint16_t)fid_tlv[0] << 8 | fid_tlv[1]) : 0;
+		const uint16_t fid = fid_tlv ? (uint16_t)(fid_tlv[0] | fid_tlv[1] << 8) : 0;   /* QMI: little-endian u16 */
 		if (session_tlv != NULL) {
 			qmi_value(o, 0x01, session_tlv, 1);                                   /* session ID echo */
 		}
-		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)(fid >> 8), (uint8_t)fid }, 2);   /* file ID echo */
+		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)fid, (uint8_t)(fid >> 8) }, 2);   /* file ID echo */
 		/* Card Result TLV 0x10: SW1, SW2. Apple's driver reads 2 bytes here (throws/aborts otherwise) */
 		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);
 		/* Read Result TLV 0x11: u16 LE length prefix followed by the file bytes (QMI spec) */
@@ -543,11 +543,25 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		}
 		return true;
 	}
-	case QMI_UIM << 16 | 0x24:                              /* UIM card status / slot status */
+	case QMI_UIM << 16 | 0x24:                              /* UIM Get File Attributes */
 	{
-		qmi_value(o, 0x01, (const uint8_t[1]){ 1 }, 1);                                   /* card present */
-		qmi_value(o, 0x10, (const uint8_t[1]){ 1 }, 1);                                   /* card state: ready */
-		qmi_value(o, 0x11, (const uint8_t[1]){ 0 }, 1);                                   /* pin state: not locked */
+		const uint8_t *session_tlv = qmi_find(v, n, 0x01, 1);
+		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
+		const uint16_t fid = fid_tlv ? (uint16_t)(fid_tlv[0] | fid_tlv[1] << 8) : 0;
+		uint8_t attr[26] = { 0 };
+		const uint16_t size = fid == 0x2FE2 ? 10 : fid == 0x6F07 ? 9 : 0;
+
+		if (session_tlv != NULL) {
+			qmi_value(o, 0x01, session_tlv, 1);                                   /* session ID echo */
+		}
+		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)fid, (uint8_t)(fid >> 8) }, 2);   /* file ID echo */
+		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);                     /* Card Result: SW1=0x90 SW2=0x00 */
+		/* File Attributes TLV 0x11 (full QMI sequence, little-endian):
+		 * file size u16, file id u16, file type u8 (0 transparent), record size u16, record count u16,
+		 * 5 x (security logic u8 + security u16), raw data array u16 length prefix (0). */
+		attr[0] = (uint8_t)size; attr[1] = (uint8_t)(size >> 8);
+		attr[2] = (uint8_t)fid;  attr[3] = (uint8_t)(fid >> 8);
+		qmi_value(o, 0x11, attr, sizeof(attr));
 		return true;
 	}
 	case QMI_DMS << 16 | 0x23:              /* the modem's version: ours, there is no other to give */

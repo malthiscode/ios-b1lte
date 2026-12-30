@@ -5,7 +5,8 @@
  * speaks Samsung's, so what iOS asks is answered here from what the modem last said. Now: the SIM's state, this phone's own IMEI once
  * the modem said it and with s10_cell=2 only ("not ready" before that), the registration, the network's code and the signal, never the
  * cell nor its area.
- *
+ */
+/*
  * The PIN typed in iOS' own window goes to the one door that the app SIM PIN has too (s10_cp_sim.h): one try for each start of the phone,
  * and only with 3 left. Its question is answered once the SIM said what became of it. Any other try is refused at once, without the SIM
  * hearing of it. iOS keeps a PIN that was right and gives it again by itself, but only to a SIM whose card number (ICCID) it knows: it
@@ -44,7 +45,7 @@
 #define QMI_DENIED              0x52u           /* iOS shows that the PIN was not taken, and does not ask again by itself */
 #define QMI_NO_MODEM            0xFFFFFFFFu     /* in place of the SIM's word: the modem is off, or said nothing of a SIM */
 
-enum { QMI_CTL = 0x00, QMI_DMS = 0x02, QMI_NAS = 0x03, QMI_UIM = 0x0B, QMI_BSP = 0xE2 };
+enum { QMI_CTL = 0x00, QMI_WDS = 0x01, QMI_DMS = 0x02, QMI_NAS = 0x03, QMI_UIM = 0x0B, QMI_BSP = 0xE2 };
 
 /* one of CommCenter's connections */
 struct qmi_talk {
@@ -85,6 +86,49 @@ qmi_value(struct qmi_out *o, uint8_t kind, const void *v, uint32_t n)
 	o->b[o->n + 2] = (uint8_t)(n >> 8);
 	memcpy(o->b + o->n + 3, v, n);
 	o->n += 3 + n;
+}
+
+/*
+ * WDS (Wireless Data Service) initialization: CommCenter crashes without these.
+ * Handles the 4 critical WDS messages for iOS CommCenter startup.
+ */
+static bool
+qmi_wds(struct qmi_talk *t, struct qmi_out *o, uint16_t what,
+        const uint8_t *v, uint32_t n, const struct qmi_phone *p)
+{
+	switch (what) {
+	case 0x0001:                              /* SET_EVENT_REPORT: network change notifications */
+		/* Accept the registration; CommCenter will get indications later */
+		/* Empty response: success */
+		return true;
+
+	case 0x0030:                              /* GET_DORMANCY_STATUS: modem dormancy state */
+		/* Report: not dormant (active) */
+		/* TLV 0x01: Dormancy Status = 0 (not dormant) */
+		qmi_value(o, 0x01, (const uint8_t[1]){ 0 }, 1);
+		return true;
+
+	case 0x00A2:                              /* BIND_MUX_DATA_PORT: bind to data call's mux port */
+		/* Accept the binding; no actual mux port in our virtual modem */
+		/* Echo back the request as success */
+		if (n >= 1) {
+			/* TLV 0x01: Endpoint Info (echo back what was sent) */
+			qmi_value(o, 0x01, v, n < 4 ? n : 4);
+		}
+		return true;
+
+	case 0x00AF:                              /* BIND_SUBSCRIPTION: bind to subscription */
+		/* Accept the binding */
+		if (n >= 1) {
+			/* TLV 0x01: Subscription (echo back what was sent) */
+			qmi_value(o, 0x01, v, n < 2 ? n : 2);
+		}
+		return true;
+
+	default:
+		/* All other WDS messages: not supported */
+		return false;
+	}
 }
 
 /* the value KIND of a question, of WANT bytes or more; NULL: none */
@@ -572,6 +616,14 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		return true;
 	case QMI_BSP << 16 | 0xE00D:            /* MFSE: ok */
 		return true;
+
+	/* WDS (Wireless Data Service) initialization: CommCenter crashes without these */
+	case QMI_WDS << 16 | 0x0001:            /* SET_EVENT_REPORT: network change notifications */
+	case QMI_WDS << 16 | 0x0030:            /* GET_DORMANCY_STATUS: modem dormancy state */
+	case QMI_WDS << 16 | 0x00A2:            /* BIND_MUX_DATA_PORT: bind to data call's mux port */
+	case QMI_WDS << 16 | 0x00AF:            /* BIND_SUBSCRIPTION: bind to subscription */
+		return qmi_wds(t, o, what, v, n, p);
+
 	default:
 		return false;
 	}

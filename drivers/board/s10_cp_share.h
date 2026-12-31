@@ -12,6 +12,8 @@ struct hakios_cp_service {
 	uint8_t kind[2], state[2];      /* the radio and the registration, for calls and for data; state 0: not said */
 	char code[7];                   /* the network heard, 5 or 6 digits; empty: not said */
 	uint8_t signal[8];              /* its message 07 06: -dBm, -, -, LTE there (not 99), -rsrp, -rsrq, noise ratio */
+	uint16_t lac;                   /* its area, from 08 03; real */
+	bool lac_known;                 /* true only when the modem said a non-zero one */
 };
 
 /* Of the PIN that iOS' own window gave: what became of it */

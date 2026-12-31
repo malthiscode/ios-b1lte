@@ -820,6 +820,22 @@ hakios_s10_service(struct hakios_cp_service *to)
 	return cp_service_give(to) && cp_talking;
 }
 
+/* The SIM's real values and the bytes of its files as it gave them, for iOS' telephony alone; false: not ready yet. The caller wipes TO */
+bool
+hakios_s10_card(struct hakios_cp_card *to)
+{
+	if (!cp_talking || !__atomic_load_n(&cp_card.ready, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	*to = cp_card.give;
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if (!__atomic_load_n(&cp_card.ready, __ATOMIC_ACQUIRE)) {
+		cp_wipe(to, sizeof(*to));               /* the modem went off while it was copied */
+		return false;
+	}
+	return true;
+}
+
 /* What the app that asks for the PIN shows: cp_sim_state(); nothing of the PIN */
 static int
 cp_sim_sysctl SYSCTL_HANDLER_ARGS

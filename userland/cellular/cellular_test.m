@@ -27,7 +27,7 @@ apn(NSString *name, int mask)
 static NSString *
 pick(const char *code, int digits, const char *iccid, int gid_n, const char *gid)
 {
-	struct hakios_cp_card card = { .version = 1, .code_digits = (uint8_t)digits, .gid_n = { (uint8_t)gid_n, 0 } };
+	struct hakios_cp_card card = { .version = CP_GIVE_VERSION, .code_digits = (uint8_t)digits, .gid_n = { (uint8_t)gid_n, 0 } };
 	NSString *why = nil, *got;
 
 	strlcpy(card.code, code, sizeof(card.code));
@@ -45,7 +45,7 @@ real(NSString *folder)
 	NSCountedSet *ends = [NSCountedSet set];
 
 	for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil]) {
-		struct hakios_cp_card card = { .version = 1 };
+		struct hakios_cp_card card = { .version = CP_GIVE_VERSION };
 		NSArray<NSString *> *parts = [name componentsSeparatedByString:@"_"];
 		NSString *why = nil;
 
@@ -114,7 +114,7 @@ main(int argc, char **argv)
 
 		/* a text: whole, only ours to read, the same one once */
 		NSString *texts = [@(argv[1]) stringByAppendingPathComponent:@"texts"];
-		struct hakios_cp_text text = { .version = 1, .number = 1, .kind = 2, .reference = 9, .n = 255 };
+		struct hakios_cp_text text = { .version = CP_GIVE_VERSION, .number = 1, .kind = 2, .reference = 9, .n = 255 };
 		struct stat about;
 
 		text.bytes[254] = 7;

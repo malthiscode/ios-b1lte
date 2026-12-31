@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../drivers/board/s10_cp_share.h"
+#include "../drivers/board/s10_cp_give.h"
 #include "../drivers/iokit/s10_cp_qmi.h"
 
 static struct qmi_talk t;
@@ -13,6 +14,8 @@ static uint8_t out[QMI_ROOM];
 static uint32_t out_n;
 static const char *imei;
 static const struct hakios_cp_service *net;
+static const struct hakios_cp_card *sim_card;
+static uint8_t err_out;
 static bool door;                       /* the PIN's, as s10_cp_sim.h has it: once */
 static uint32_t to_sim, asked_n;
 
@@ -45,7 +48,7 @@ ask(uint8_t service, uint16_t what, const void *v, uint32_t n, uint32_t sim)
 	f[head - 3] = (uint8_t)(what >> 8);
 	f[head - 2] = (uint8_t)n;
 	memcpy(f + head, v, n);
-	out_n = qmi_answer(&t, f, head + n, out, &(const struct qmi_phone){ sim, imei, net, take }, &seen, &about, &good);
+	out_n = qmi_answer(&t, f, head + n, out, &(const struct qmi_phone){ sim, imei, net, take, sim_card }, &seen, &about, &good);
 	if (service == QMI_UIM && what == 0x26 && good) {      /* answered later */
 		assert(out_n == 0);
 		free(f);
@@ -53,7 +56,8 @@ ask(uint8_t service, uint16_t what, const void *v, uint32_t n, uint32_t sim)
 	}
 	assert(out_n >= head + 7 && seen == service && about == what);
 	assert(out[1] == out_n - 1 && out[4] == service && out[5] == f[5] && out[7] == 0x42);
-	assert(out[head - 2] == out_n - head && out[head] == 2 && out[head + 3] == !good && out[head + 5] == (good ? 0 : service == QMI_DMS && what == 0x25 ? 0x34 : service == QMI_UIM && what == 0x26 ? 0x52 : 0x5E));
+	assert(out[head - 2] == out_n - head && out[head] == 2 && out[head + 3] == !good && out[head + 4] == 0);
+	err_out = out[head + 5];
 	free(f);
 	return good;
 }
@@ -128,7 +132,7 @@ pin_typed(const uint8_t *q, uint32_t n)
 static const uint8_t *
 network(uint32_t at, uint8_t radio, unsigned status)
 {
-	static const uint8_t bytes[] = { 30, 33, 29 };
+	static const uint8_t bytes[] = { 30, 33, 33 };
 
 	for (uint8_t r = 0x12; r <= 0x14; r++) {
 		const uint8_t *v = qmi_find(out + at, out_n - at, r, 3);
@@ -142,7 +146,7 @@ network(uint32_t at, uint8_t radio, unsigned status)
 static void
 networks(void)
 {
-	struct hakios_cp_service s = { { 0x21, 0x21 }, { 1, 7 }, "99902", { 0x50, 99, 99, 20, 105, 11, 0xFA, 0 } };
+	struct hakios_cp_service s = { { 0x21, 0x21 }, { 1, 7 }, "99902", { 0x50, 99, 99, 20, 105, 11, 0xFA, 0 }, 0x1234, true };
 	const uint8_t *v;
 
 	/* the second SIM's client is refused, and hears nothing */
@@ -154,7 +158,7 @@ networks(void)
 	out_n = qmi_net_changed(&t, out, &s);
 	assert(out[4] == QMI_NAS && out[5] == 7 && out[6] == 4 && out[9] == 0x4E);
 	v = network(13, 0x14, 1);
-	assert(v[0] == 1 && v[1] == 0 && v[2] == 1 && v[3] == 3 && v[4] == 1 && v[5] == 0 && v[6] == 1 && v[7] == 0 && v[8] == 1 && v[9] == 1 && v[10] == 0 && v[11] == 1 && v[12] == 1 && v[13] == 0 && v[14] == 0 && v[15] == 0 && v[16] == 1 && memcmp(v + 17, "99902\xFF", 6) == 0 && v[23] == 1 && v[24] == 1 && v[25] == 0);
+	assert(v[0] == 1 && v[1] == 0 && v[2] == 1 && v[3] == 3 && v[4] == 1 && v[5] == 0 && v[6] == 1 && v[7] == 0 && v[8] == 1 && v[9] == 0x34 && v[10] == 0x12 && v[11] == 0 && v[12] == 0 && v[13] == 0 && v[14] == 0 && v[15] == 0 && v[16] == 0 && v[17] == 0 && v[18] == 0 && v[19] == 1 && memcmp(v + 20, "99902\xFF", 6) == 0 && v[26] == 0 && v[27] == 0 && v[28] == 0);
 	assert(qmi_net_changed(&t, out, &s) == 0);
 	/* a refusal; at home, with a code of six digits; abroad, for data alone; on UMTS and GSM; nothing */
 	s.state[1] = 4;
@@ -164,7 +168,7 @@ networks(void)
 	memcpy(s.code, "999023", 7);
 	out_n = qmi_net_changed(&t, out, &s);
 	v = network(13, 0x14, 2);
-	assert(v[1] == 3 && v[5] == 0 && v[7] == 0 && v[16] == 1 && memcmp(v + 17, "999023", 6) == 0);
+	assert(v[1] == 3 && v[5] == 0 && v[7] == 0 && v[19] == 1 && memcmp(v + 20, "999023", 6) == 0);
 	s.state[0] = 1, s.state[1] = 6;
 	out_n = qmi_net_changed(&t, out, &s);
 	v = network(13, 0x14, 2);
@@ -204,6 +208,7 @@ main(void)
 	uint16_t what;
 	bool good;
 
+	(void)qmi_activation;
 	/* the SIM: the modem off, none, wants its PIN, its PUK, blocked, open, not known */
 	assert(ask(QMI_UIM, 0x2F, "", 0, QMI_NO_MODEM));
 	card(20, 0, 0, 0, 0);
@@ -253,12 +258,71 @@ main(void)
 	pin_typed(pin, sizeof(pin));
 	networks();
 
-	/* never: the PUK, another PIN, the PIN's switch, Apple's activation, a connection, a text (0x20 Read Transparent is now answered) */
+	/* the real SIM's bytes: served only when read, never made up */
+	{
+		struct hakios_cp_card c = { .version = 2 };
+		struct hakios_cp_service svc = { { 0x21, 0x21 }, { 2, 2 }, "99902", { 0 }, 0x1234, true };
+		static const uint8_t iccid[10] = { 0x98, 0x33, 0x01, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0xF4 };
+		static const uint8_t imsi[9] = { 0x08, 0x29, 0x80, 0x10, 0x32, 0x54, 0x76, 0x98, 0x15 };
+		static const uint8_t spn[10] = { 0x01, 'F', 'r', 'e', 'e', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+		const uint8_t *v;
+		uint8_t q[32];
+
+		c.ef[0] = (struct hakios_cp_ef){ .fid = 0x2FE2, .known = 1, .size = 10, .n = 10 };
+		memcpy(c.ef[0].bytes, iccid, 10);
+		c.ef[1] = (struct hakios_cp_ef){ .fid = 0x6F07, .known = 1, .size = 9, .n = 9 };
+		memcpy(c.ef[1].bytes, imsi, 9);
+		c.ef[5] = (struct hakios_cp_ef){ .fid = 0x6F46, .known = 1, .size = 10, .n = 10 };
+		memcpy(c.ef[5].bytes, spn, 10);
+		sim_card = &c;
+		q[0] = 0x02; q[1] = 2; q[2] = 0; q[3] = 0xE2; q[4] = 0x2F;      /* file 2FE2 */
+		assert(ask(QMI_UIM, 0x20, q, 5, 0));
+		v = qmi_find(out + 20, out_n - 20, 0x11, 2);
+		assert(v != NULL && v[0] == 10 && v[1] == 0 && memcmp(v + 2, iccid, 10) == 0);
+		q[0] = 0x02; q[1] = 2; q[2] = 0; q[3] = 0xAD; q[4] = 0x6F;      /* 6FAD: not read yet */
+		assert(!ask(QMI_UIM, 0x20, q, 5, 0) && err_out == 0x34);
+		q[3] = 0x40; q[4] = 0x6F;                                       /* 6F40: not one of ours */
+		assert(!ask(QMI_UIM, 0x20, q, 5, 0) && err_out == 0x5E);
+		q[0] = 0x02; q[1] = 2; q[2] = 0; q[3] = 0x46; q[4] = 0x6F; q[5] = 0x03; q[6] = 4; q[7] = 0; q[8] = 1; q[9] = 0; q[10] = 2; q[11] = 0;
+		assert(ask(QMI_UIM, 0x20, q, 12, 0));
+		v = qmi_find(out + 20, out_n - 20, 0x11, 2);
+		assert(v != NULL && v[0] == 2 && v[1] == 0 && memcmp(v + 2, spn + 1, 2) == 0);
+		q[0] = 0x02; q[1] = 2; q[2] = 0; q[3] = 0xE2; q[4] = 0x2F;
+		assert(ask(QMI_UIM, 0x24, q, 5, 0));
+		v = qmi_find(out + 20, out_n - 20, 0x11, 26);
+		assert(v != NULL && v[0] == 10 && v[1] == 0 && v[2] == 0xE2 && v[3] == 0x2F && v[4] == 0);
+		q[3] = 0xAD; q[4] = 0x6F;
+		assert(!ask(QMI_UIM, 0x24, q, 5, 0) && err_out == 0x34);
+		/* Get Serving System: registered, LTE, real LAC */
+		net = &svc;
+		assert(ask(QMI_NAS, 0x24, "", 0, 0));
+		v = qmi_find(out + 20, out_n - 20, 0x01, 5);
+		assert(v != NULL && v[0] == 1);
+		v = qmi_find(out + 20, out_n - 20, 0x12, 4);
+		assert(v != NULL && (v[0] | v[1] << 8) == 999 && (v[2] | v[3] << 8) == 2);
+		v = qmi_find(out + 20, out_n - 20, 0x1C, 2);
+		assert(v != NULL && (v[0] | v[1] << 8) == 0x1234);
+		/* Get PLMN Name: the SIM's own SPN, else no name */
+		assert(ask(QMI_NAS, 0x44, "", 0, 0));
+		v = qmi_find(out + 20, out_n - 20, 0x10, 1);
+		assert(v != NULL && v[0] == 1 && v[1] == 4 && memcmp(v + 2, "Free", 4) == 0);
+		v = qmi_find(out + 20, out_n - 20, 0x15, 4);
+		assert(v != NULL && v[0] == 6);
+		c.ef[5].known = 0;
+		assert(ask(QMI_NAS, 0x44, "", 0, 0));
+		assert(qmi_find(out + 20, out_n - 20, 0x10, 1) == NULL);
+		v = qmi_find(out + 20, out_n - 20, 0x15, 4);
+		assert(v != NULL && v[0] == 0);
+		sim_card = NULL;
+		net = NULL;
+	}
+
+	/* never: the PUK, another PIN, the PIN's switch, Apple's activation, a connection, a text */
 	for (uint16_t what_else = 0x25; what_else <= 0x29; what_else++) {
 		assert(what_else == 0x26 || !ask(QMI_UIM, what_else, pin, sizeof(pin), 0x01030301));
 	}
 	assert(to_sim == 3);
-	assert(ask(QMI_UIM, 0x20, "", 0, 0));
+	assert(!ask(QMI_UIM, 0x20, "", 0, 0) && err_out == 0x34);
 	assert(!ask(0xE2, 0x01, "", 0, 0) && !ask(0x01, 0x20, "", 0, 0) && !ask(0x05, 0x20, "", 0, 0));
 
 	/* what is not a whole question is not answered, and not read past its end */
@@ -273,7 +337,7 @@ main(void)
 			uint8_t *exact = malloc(n == 0 ? 1 : n);
 
 			memcpy(exact, f, n);
-			assert(qmi_answer(&t, exact, n, out, &(const struct qmi_phone){ 0, NULL, NULL, take }, &service, &what, &good) == 0);
+			assert(qmi_answer(&t, exact, n, out, &(const struct qmi_phone){ 0, NULL, NULL, take, NULL }, &service, &what, &good) == 0);
 			free(exact);
 		}
 		free(f);

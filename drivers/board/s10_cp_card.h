@@ -1,12 +1,13 @@
 /*
- * Whose SIM it is on the Galaxy S10, for the choice of an APN: the operator's code, how the card's number begins, its two groups.
- * Included by s10_cp_ipc.h. Asked once, when the SIM is open; questions and reads, which change nothing on it.
+ * Whose SIM it is on the Galaxy S10, for the choice of an APN and for iOS' own reading of the card: the operator's code, its
+ * card's number (ICCID), its subscriber's number (IMSI), its groups, and the real bytes of the card's files. Included by
+ * s10_cp_ipc.h. Asked once, when the SIM is open; questions and reads, which change nothing on it.
  *
  * The messages, from this phone's libsec-ril.so (read as data, nothing copied): IpcTxGetImsi, IpcRxMiscImsi, IpcRxNotiICCID,
  * IpcTxGetSimAppsInfo, IpcRxSecSimAppInfo, IpcTxGetRsimWithAid, IpcRxSecRSIM; the files, their folder and the two commands for each,
  * its size and then its bytes: SimManager::StartInternalSimIo and OnInternalSimIoDone.
  *
- * Of the subscriber's number only the operator's code is kept, of the card's number the first digits. Never logged.
+ * Every value kept here is the one the SIM gave; a file not read is left unknown. Never logged.
  */
 #ifndef HAKIOS_S10_CP_CARD_H
 #define HAKIOS_S10_CP_CARD_H
@@ -15,16 +16,17 @@
 #define CP_CARD_TIMES   6u              /* the first question, right after the PIN: the SIM may not be ready yet */
 
 /* CARD_SIZE and CARD_BYTES: for each of cp_card_files */
-enum cp_card_step { CARD_CODE, CARD_APPS, CARD_FILES, CARD_DONE = CARD_FILES + 6 };
+enum cp_card_step { CARD_CODE, CARD_APPS, CARD_FILES, CARD_DONE = CARD_FILES + 2 * CP_EF_COUNT };
 
-static const uint16_t cp_card_files[3] = { 0x6FAD, 0x6F3E, 0x6F3F };   /* EF_AD: how long the network's code is; EF_GID1; EF_GID2 */
+static const uint16_t cp_card_files[CP_EF_COUNT] = { 0x2FE2, 0x6F07, 0x6FAD, 0x6F3E, 0x6F3F, 0x6F46 };
+/* EF_ICCID; EF_IMSI; EF_AD (how long the network's code is); EF_GID1; EF_GID2; EF_SPN (the carrier's own name) */
 
 static struct cp_card {
 	struct hakios_cp_card give;
 	uint32_t step, since, times;
 	bool waits, ready;
 	uint8_t app, aid_n, aid[16];            /* the card's own phone application; app 0 USIM, 3 the old SIM */
-	uint8_t size;
+	uint16_t size;                          /* bytes of the file being read, from its FCP */
 } cp_card = { .give = { .gid_n = { CP_GID_UNKNOWN, CP_GID_UNKNOWN } } };
 
 static void
@@ -62,15 +64,36 @@ cp_card_size(const uint8_t *d, uint32_t n)
 	return 0;
 }
 
+/* the bytes of ICCID (BCD, two digits a byte, the low one first) into give.iccid, the whole number */
+static void
+cp_card_iccid_digits(void)
+{
+	uint32_t at = 0;
+
+	memset(cp_card.give.iccid, 0, sizeof(cp_card.give.iccid));
+	for (uint32_t i = 0; i < cp_card.give.iccid_raw_n && at < CP_ICCID_DIGITS; i++) {
+		for (unsigned half = 0; half < 2 && at < CP_ICCID_DIGITS; half++) {
+			const uint8_t digit = cp_card.give.iccid_raw[i] >> (half * 4) & 0xF;
+
+			if (digit > 9) {
+				return;
+			}
+			cp_card.give.iccid[at++] = (char)('0' + digit);
+		}
+	}
+}
+
 static void
 cp_card_file(const uint8_t *d, uint32_t n)
 {
-	const uint32_t file = (cp_card.step - CARD_FILES) / 2;
+	const uint32_t index = (cp_card.step - CARD_FILES) / 2;
+	const uint16_t fid = cp_card_files[index];
 	const bool bytes = (cp_card.step - CARD_FILES) % 2 != 0;
+	struct hakios_cp_ef *ef = &cp_card.give.ef[index];
 
 	if (n < 3 || d[2] > n - 3 || (d[0] != 0x90 && d[0] != 0x91 && d[0] != 0x9F)) {
-		if (n >= 2 && file > 0 && ((d[0] == 0x6A && d[1] == 0x82) || (d[0] == 0x94 && d[1] == 4))) {
-			cp_card.give.gid_n[file - 1] = 0;       /* "file not found": a SIM without groups */
+		if (n >= 2 && (fid == 0x6F3E || fid == 0x6F3F) && ((d[0] == 0x6A && d[1] == 0x82) || (d[0] == 0x94 && d[1] == 4))) {
+			cp_card.give.gid_n[index - 3] = 0;      /* "file not found": a SIM without groups */
 		}
 		cp_card_none();
 		return;
@@ -84,14 +107,40 @@ cp_card_file(const uint8_t *d, uint32_t n)
 			cp_card_none();
 			return;
 		}
-		cp_card.size = size < CP_GID_BYTES ? (uint8_t)size : CP_GID_BYTES;
-	} else if (file == 0) {
-		if (n >= 4 && ((d[3] & 0xF) == 2 || (d[3] & 0xF) == 3)) {
-			cp_card.give.code_digits = 3 + (d[3] & 0xF);
+		ef->fid = fid;
+		ef->known = 0;
+		ef->type = 0;                           /* all six are transparent EFs on a USIM (3GPP TS 31.102) */
+		ef->size = size > 0xFFFF ? 0xFFFF : (uint16_t)size;
+		ef->record_size = 0;
+		ef->record_count = 0;
+		ef->n = 0;
+		cp_card.size = size < CP_EF_BYTES ? (uint16_t)size : CP_EF_BYTES;
+	} else {
+		const uint32_t want = ef->size < CP_EF_BYTES ? ef->size : CP_EF_BYTES;
+
+		if (n == 0 || n > CP_EF_BYTES || n > want) {
+			cp_card_none();
+			return;
 		}
-	} else if (n <= CP_GID_BYTES) {
-		memcpy(cp_card.give.gid[file - 1], d, n);
-		cp_card.give.gid_n[file - 1] = (uint8_t)n;
+		memcpy(ef->bytes, d, n);
+		ef->n = (uint8_t)n;
+		ef->known = n == want ? 1 : 0;          /* partial: not served as the whole file */
+		if (fid == 0x2FE2 && ef->known) {
+			const uint32_t take = n < CP_ICCID_BYTES ? n : CP_ICCID_BYTES;
+
+			memcpy(cp_card.give.iccid_raw, d, take);
+			cp_card.give.iccid_raw_n = (uint8_t)take;
+			cp_card_iccid_digits();
+		} else if (fid == 0x6FAD && ef->known) {
+			if (n >= 4 && ((d[3] & 0xF) == 2 || (d[3] & 0xF) == 3)) {
+				cp_card.give.code_digits = (uint8_t)(3 + (d[3] & 0xF));
+			}
+		} else if ((fid == 0x6F3E || fid == 0x6F3F) && ef->known) {
+			const uint32_t take = n < CP_GID_BYTES ? n : CP_GID_BYTES;
+
+			memcpy(cp_card.give.gid[index - 3], d, take);
+			cp_card.give.gid_n[index - 3] = (uint8_t)take;
+		}
 	}
 	cp_card_next(cp_card.step + 1);
 }
@@ -102,14 +151,11 @@ cp_card_told(const struct cp_ipc *m)
 	const uint8_t *d = m->data;
 
 	if (m->group == 5 && m->index == 0x0C && m->type == 3 && m->n >= 1 && d[0] <= m->n - 1) {     /* two digits a byte, the low one first */
-		for (uint32_t i = 0; i < CP_ICCID_DIGITS && i / 2 < d[0]; i++) {
-			const uint8_t digit = d[1 + i / 2] >> (i % 2 * 4) & 0xF;
+		const uint32_t take = d[0] < CP_ICCID_BYTES ? d[0] : CP_ICCID_BYTES;
 
-			if (digit > 9) {
-				break;
-			}
-			cp_card.give.iccid[i] = (char)('0' + digit);
-		}
+		memcpy(cp_card.give.iccid_raw, d + 1, take);
+		cp_card.give.iccid_raw_n = (uint8_t)take;
+		cp_card_iccid_digits();
 	}
 	if (!cp_card.waits) {
 		return;
@@ -120,13 +166,17 @@ cp_card_told(const struct cp_ipc *m)
 			cp_card_none();
 		}
 	} else if (cp_card.step == CARD_CODE && m->group == 0x0A && m->index == 2 && m->type == 2) {
-		bool good = m->n >= 7 && d[0] >= 6 && d[0] <= 15;
+		bool good = m->n >= 2 && d[0] >= 5 && d[0] <= CP_IMSI_DIGITS && m->n >= 1 + d[0];
 
-		for (uint32_t i = 0; good && i < 6; i++) {
+		for (uint32_t i = 0; good && i < d[0]; i++) {
 			good = d[1 + i] >= '0' && d[1 + i] <= '9';
 		}
 		if (good) {
-			memcpy(cp_card.give.code, d + 1, 6);
+			memset(cp_card.give.code, 0, sizeof(cp_card.give.code));
+			memset(cp_card.give.imsi, 0, sizeof(cp_card.give.imsi));
+			cp_card.give.imsi_n = d[0];
+			memcpy(cp_card.give.imsi, d + 1, d[0]);
+			memcpy(cp_card.give.code, d + 1, d[0] < 6 ? d[0] : 6);
 			cp_card_next(CARD_APPS);
 		}
 	} else if (cp_card.step == CARD_APPS && m->group == 5 && m->index == 0x0F && m->type == 2 && m->n >= 1) {
@@ -148,7 +198,7 @@ cp_card_told(const struct cp_ipc *m)
 		cp_card.aid_n = app[1];
 		memcpy(cp_card.aid, app + 2, app[1]);
 		cp_card_next(CARD_FILES);
-	} else if (cp_card.step >= CARD_FILES && m->group == 5 && m->index == 5 && m->type == 2) {
+	} else if (cp_card.step >= CARD_FILES && cp_card.step < CARD_FILES + 2 * CP_EF_COUNT && m->group == 5 && m->index == 5 && m->type == 2) {
 		cp_card_file(d, m->n);
 	}
 }
@@ -157,7 +207,8 @@ cp_card_told(const struct cp_ipc *m)
 static bool
 cp_card_ask_file(struct cp_link *l)
 {
-	const uint16_t file = cp_card_files[(cp_card.step - CARD_FILES) / 2];
+	const uint32_t index = (cp_card.step - CARD_FILES) / 2;
+	const uint16_t file = cp_card_files[index];
 	const bool bytes = (cp_card.step - CARD_FILES) % 2 != 0;
 	uint8_t m[0x2C] = { sizeof(m), 0, ++l->number, 0, 5, 5, 2, bytes ? 0xB0 : 0xC0, cp_card.app, cp_card.aid_n };
 
@@ -168,7 +219,7 @@ cp_card_ask_file(struct cp_link *l)
 	m[0x1E] = 0x3F;
 	m[0x1F] = cp_card.app == 0 ? 0xFF : 0x20;
 	m[0x20] = 0x7F;
-	m[0x2B] = bytes ? cp_card.size : 0xF;
+	m[0x2B] = bytes ? (uint8_t)(cp_card.size > CP_EF_BYTES ? CP_EF_BYTES : cp_card.size) : 0xF;
 	return cp_send(l, CH_IPC0, m, sizeof(m));
 }
 
@@ -186,8 +237,15 @@ cp_card_step(struct cp_link *l, uint32_t t)
 		return;
 	}
 	if (cp_card.step >= CARD_DONE) {
-		cp_say("s10_cp: SIM: %u ms: its operator's code is %s, for the choice of an APN (not shown)\n", t,
-		    cp_card.give.code[0] != 0 ? "read" : "NOT read");
+		unsigned read = 0;
+
+		for (unsigned i = 0; i < CP_EF_COUNT; i++) {
+			read += cp_card.give.ef[i].known != 0;
+		}
+		cp_say("s10_cp: SIM: %u ms: its operator's code is %s, IMSI %s, %u/%u files read (ICCID %s, IMSI file %s, SPN %s)\n", t,
+		    cp_card.give.code[0] != 0 ? "read" : "NOT read", cp_card.give.imsi_n != 0 ? "read" : "NOT read", read, CP_EF_COUNT,
+		    cp_card.give.iccid_raw_n != 0 ? "read" : "NOT read", cp_card.give.ef[1].known ? "read" : "NOT read",
+		    cp_card.give.ef[5].known ? "read" : "NOT read");
 		cp_card.give.version = CP_GIVE_VERSION;
 		if (cp_card.give.code_digits == 5) {
 			cp_card.give.code[5] = 0;               /* it is the subscriber's */
@@ -209,6 +267,13 @@ cp_card_end(void)
 {
 	__atomic_store_n(&cp_card.ready, false, __ATOMIC_RELEASE);
 	cp_wipe(&cp_card.give, sizeof(cp_card.give));
+	cp_card.step = CARD_CODE;
+	cp_card.since = cp_card.times = 0;
+	cp_card.waits = false;
+	cp_card.app = cp_card.aid_n = 0;
+	cp_card.size = 0;
+	cp_wipe(cp_card.aid, sizeof(cp_card.aid));
+	cp_card.give.gid_n[0] = cp_card.give.gid_n[1] = CP_GID_UNKNOWN;
 }
 
 #endif /* HAKIOS_S10_CP_CARD_H */

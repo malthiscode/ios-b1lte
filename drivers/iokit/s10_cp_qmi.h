@@ -68,11 +68,13 @@ struct qmi_phone {
 	const char *imei;               /* 15 digits; NULL: not known */
 	const struct hakios_cp_service *net;    /* NULL: the modem is off */
 	bool (*pin)(const uint8_t *digits, uint32_t n);         /* true: on its way to the SIM */
+	const struct hakios_cp_card *card;      /* the SIM's real bytes as read; NULL: not ready yet */
 };
 
 struct qmi_out {
 	uint8_t *b;
 	uint32_t n;
+	uint8_t error;                  /* refused with this QMI error instead of QMI_NOT_SUPPORTED */
 };
 
 static void
@@ -96,6 +98,8 @@ static bool
 qmi_wds(struct qmi_talk *t, struct qmi_out *o, uint16_t what,
         const uint8_t *v, uint32_t n, const struct qmi_phone *p)
 {
+	(void)t;
+	(void)p;
 	switch (what) {
 	case 0x0001:                              /* SET_EVENT_REPORT: network change notifications */
 		/* Accept the registration; CommCenter will get indications later */
@@ -212,7 +216,36 @@ qmi_radio(uint8_t kind)
 	return kind >= 1 && kind <= 3 ? 0x12 : kind == 4 || kind == 5 || (kind >= 0x11 && kind <= 0x15) ? 0x13 : kind == 0x21 ? 0x14 : 0;
 }
 
-/* The network: for each radio its status, and for the one in use what it is. No area, no cell. The better of calls and data counts */
+static bool
+qmi_plmn(const char *code, uint16_t *mcc, uint16_t *mnc)
+{
+	uint32_t n = 0;
+	uint16_t a = 0, b = 0;
+
+	while (n < 6 && code[n] >= '0' && code[n] <= '9') {
+		n++;
+	}
+	if (n < 5) {
+		return false;
+	}
+	for (uint32_t i = 0; i < 3; i++) {
+		a = (uint16_t)(a * 10 + (code[i] - '0'));
+	}
+	for (uint32_t i = 3; i < n; i++) {
+		b = (uint16_t)(b * 10 + (code[i] - '0'));
+	}
+	*mcc = a;
+	*mnc = b;
+	return true;
+}
+
+static uint8_t
+qmi_radio_iface(uint8_t radio)
+{
+	return radio == 0x12 ? 4 : radio == 0x13 ? 5 : radio == 0x14 ? 8 : 0;   /* GSM, UMTS, LTE */
+}
+
+/* The network: for each radio its status, and for the one in use what it is. Only what the modem said (LAC; no cell/TAC yet) */
 static void
 qmi_network(struct qmi_out *o, const struct hakios_cp_service *s)
 {
@@ -221,6 +254,7 @@ qmi_network(struct qmi_out *o, const struct hakios_cp_service *s)
 	const unsigned which = data >= calls ? 1 : 0;
 	const uint8_t status = which == 1 ? data : calls, radio = status != 0 ? qmi_radio(s->kind[which]) : 0;
 	uint8_t v[0x21] = { 0 };
+	uint16_t mcc, mnc;
 
 	for (uint8_t r = 0x12; r <= 0x14; r++) {
 		const uint8_t here = r == radio ? status : (uint8_t)0;
@@ -230,32 +264,78 @@ qmi_network(struct qmi_out *o, const struct hakios_cp_service *s)
 	if (radio == 0) {
 		return;
 	}
-	v[0] = 1;
-	if (status == 2) {                      /* limited: neither calls nor data */
-		v[1] = (calls == 2 && qmi_radio(s->kind[0]) == radio ? 1 : 0) | (data == 2 && qmi_radio(s->kind[1]) == radio ? 2 : 0);
+	v[0] = 1;                           /* DomainValid */
+	if (status == 2) {                      /* available: what each domain has on this radio */
+		v[1] = (uint8_t)((calls == 2 && qmi_radio(s->kind[0]) == radio ? 1 : 0) | (data == 2 && qmi_radio(s->kind[1]) == radio ? 2 : 0));
 	}
-	v[4] = 1;
-	v[5] = s->state[which] == 6;
 	v[2] = 1;                           /* CapabilityValid */
-	v[3] = 3;                           /* Capability = LTE */
+	v[3] = 3;                           /* Capability = CS_PS */
+	v[4] = 1;                           /* RoamingStatusValid */
+	v[5] = s->state[which] == 6 ? 1 : 0;
 	v[6] = 1;                           /* ForbiddenValid */
 	v[7] = s->state[which] == 4 || s->state[which] == 9;
-	v[8] = 1;                           /* LACValid */
-	v[9] = 1; v[10] = 0;                /* LAC = 1 */
-	v[11] = 1;                          /* CIDValid */
-	v[12] = 1; v[13] = 0; v[14] = 0; v[15] = 0;  /* CID = 1 */
-	if (s->code[0] != 0) {
-		v[16] = 1;                          /* NetworkIDValid (offset 16 per Apple parseField<LTESysInfo>) */
-		memcpy(v + 17, s->code, 3);         /* MCC ASCII (17-19) */
-		memcpy(v + 20, s->code + 3, 3);     /* MNC ASCII (20-22) */
-		if (s->code[5] == 0) {
-			v[22] = 0xFF;         /* a code of two digits */
-		}
+	v[8] = s->lac_known ? 1 : 0;        /* LACValid: only when the modem gave a real one */
+	if (s->lac_known) {
+		v[9] = (uint8_t)s->lac;
+		v[10] = (uint8_t)(s->lac >> 8);
 	}
-	v[23] = 1;                          /* TACValid (offset 23) */
-	v[24] = 1; v[25] = 0;               /* TAC = 1 (offset 24-25) */
+	v[11] = 0;                          /* CIDValid: no real CID read yet */
+	if (s->code[0] != 0 && qmi_plmn(s->code, &mcc, &mnc)) {
+		uint32_t n = 0;
+
+		while (n < 6 && s->code[n] >= '0' && s->code[n] <= '9') {
+			n++;
+		}
+		v[19] = 1;                      /* NetworkIDValid */
+		memcpy(v + 20, s->code, 3);     /* MCC ASCII (20-22) */
+		v[23] = (uint8_t)s->code[3];    /* MNC ASCII (23-25) */
+		v[24] = (uint8_t)s->code[4];
+		v[25] = n >= 6 ? (uint8_t)s->code[5] : 0xFF;    /* a code of two digits */
+	}
+	v[26] = 0;                          /* TACValid: no real TAC read yet */
 	qmi_value(o, radio + 5, v, bytes[radio - 0x12]);
-	(void)memset_s(v, sizeof(v), 0, sizeof(v));
+	(void)memset(v, 0, sizeof(v));
+}
+
+/* Get Serving System 0x24: registration, attach, radio in use, the network code and the real area */
+static void
+qmi_serving(struct qmi_out *o, const struct hakios_cp_service *s)
+{
+	const uint8_t calls = s != NULL ? qmi_status(s->state[0]) : 0, data = s != NULL ? qmi_status(s->state[1]) : 0;
+	const unsigned which = data >= calls ? 1 : 0;
+	const uint8_t status = which == 1 ? data : calls;
+	const uint8_t radio = status != 0 ? qmi_radio(s->kind[which]) : 0;
+	const bool roaming = s != NULL && (s->state[which] == 6 || s->state[which] == 32 || s->state[which] == 34);
+	uint8_t reg, ss[6];
+	uint16_t mcc, mnc;
+
+	if (s == NULL) {
+		reg = 0;
+	} else if (status == 2) {
+		reg = 1;                        /* registered */
+	} else if (status == 1) {
+		reg = 3;                        /* denied / limited service */
+	} else {
+		reg = 2;                        /* searching */
+	}
+	ss[0] = reg;
+	ss[1] = s != NULL && calls >= 1 ? 1 : 2;        /* CS attach: attached or detached */
+	ss[2] = s != NULL && data >= 1 ? 1 : 2;         /* PS attach */
+	ss[3] = radio != 0 ? 2 : 0;                     /* selected network: 3GPP */
+	ss[4] = radio != 0 ? 1 : 0;                     /* radio interfaces count */
+	ss[5] = qmi_radio_iface(radio);
+	qmi_value(o, 0x01, ss, radio != 0 ? 6 : 5);
+	if (s != NULL && status != 0) {
+		qmi_value(o, 0x10, (const uint8_t[1]){ (uint8_t)(roaming ? 0 : 1) }, 1);     /* roaming indicator: 0 on, 1 off */
+	}
+	if (s != NULL && qmi_plmn(s->code, &mcc, &mnc)) {
+		const uint8_t plmn[4] = { (uint8_t)mcc, (uint8_t)(mcc >> 8), (uint8_t)mnc, (uint8_t)(mnc >> 8) };
+
+		qmi_value(o, 0x12, plmn, sizeof(plmn));      /* Current PLMN; no invented description */
+	}
+	if (s != NULL && s->lac_known) {
+		qmi_value(o, 0x1C, (const uint8_t[2]){ (uint8_t)s->lac, (uint8_t)(s->lac >> 8) }, 2);
+	}
 }
 
 /* The signal of the radio in use, in dBm and dB; false: the modem gave none. shortcut: UMTS has none, its Ec/N0 is not settled */
@@ -319,7 +399,7 @@ qmi_close(struct qmi_out *o, uint8_t service, uint8_t client, uint8_t flags, uin
 static uint32_t
 qmi_sim_changed(const struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
 {
-	struct qmi_out o = { b, 13 };
+	struct qmi_out o = { b, 13, 0 };
 
 	if (t->sim_client == 0) {
 		return 0;
@@ -341,7 +421,7 @@ qmi_sim_changed(const struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
 static uint32_t
 qmi_activation(struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
 {
-	struct qmi_out o = { b, 13 };
+	struct qmi_out o = { b, 13, 0 };
 	const uint8_t lk = (uint8_t)(sim >> 8);
 	const bool open = sim != QMI_NO_MODEM && (lk == 0 || lk == 0x82 || lk == 0x83);
 
@@ -368,7 +448,7 @@ qmi_activation(struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim)
 static uint32_t
 qmi_pin_told(struct qmi_talk *t, uint8_t b[QMI_ROOM], uint32_t sim, uint32_t result)
 {
-	struct qmi_out o = { b, 13 };
+	struct qmi_out o = { b, 13, 0 };
 	const uint8_t client = t->pin_client, error = result == CP_PIN_RIGHT ? 0 : result == CP_PIN_WRONG ? QMI_WRONG_PIN : QMI_DENIED;
 
 	if (client == 0 || (result == CP_PIN_WAITS && sim != QMI_NO_MODEM)) {
@@ -385,7 +465,7 @@ static uint32_t
 qmi_net_changed(struct qmi_talk *t, uint8_t b[QMI_ROOM], const struct hakios_cp_service *s)
 {
 	struct hakios_cp_service now = { 0 };
-	struct qmi_out o = { b, 13 };
+	struct qmi_out o = { b, 13, 0 };
 
 	if (s != NULL) {
 		now = *s;
@@ -402,7 +482,7 @@ qmi_net_changed(struct qmi_talk *t, uint8_t b[QMI_ROOM], const struct hakios_cp_
 static uint32_t
 qmi_signal_changed(struct qmi_talk *t, uint8_t b[QMI_ROOM], const struct hakios_cp_service *s)
 {
-	struct qmi_out o = { b, 13 };
+	struct qmi_out o = { b, 13, 0 };
 
 	if (t->signal_client == 0 || s == NULL || memcmp(s, &t->signal_told, sizeof(*s)) == 0) {
 		return 0;
@@ -427,7 +507,7 @@ qmi_net_forget(struct qmi_talk *t, uint8_t client)
 static uint32_t
 qmi_started(struct qmi_talk *t, uint8_t b[QMI_ROOM])
 {
-	struct qmi_out o = { b, 12 };
+	struct qmi_out o = { b, 12, 0 };
 
 	if (!t->imei_wanted) {
 		return 0;
@@ -490,10 +570,77 @@ qmi_control(struct qmi_talk *t, struct qmi_out *o, uint16_t what, const uint8_t 
 	}
 }
 
+/* one of the SIM's files as it was really read; NULL: not read (or not one of the six) */
+static const struct hakios_cp_ef *
+qmi_card_ef(const struct hakios_cp_card *c, uint16_t fid, uint8_t *error)
+{
+	if (c == NULL) {
+		*error = QMI_NOT_READY;
+		return NULL;
+	}
+	static const uint16_t files[CP_EF_COUNT] = { 0x2FE2, 0x6F07, 0x6FAD, 0x6F3E, 0x6F3F, 0x6F46 };
+
+	for (uint32_t i = 0; i < CP_EF_COUNT; i++) {
+		if (files[i] == fid) {
+			const struct hakios_cp_ef *ef = &c->ef[i];
+
+			if (!ef->known || ef->n == 0) {
+				*error = QMI_NOT_READY;
+				return NULL;
+			}
+			return ef;
+		}
+	}
+	*error = QMI_NOT_SUPPORTED;
+	return NULL;
+}
+
+/* the real bytes of EF_ICCID: its own file if read, else the card number the SIM sent on its own */
+static bool
+qmi_iccid(const struct hakios_cp_card *c, const uint8_t **bytes, uint8_t *n, uint16_t *size)
+{
+	uint8_t e = 0;
+	const struct hakios_cp_ef *ef = qmi_card_ef(c, 0x2FE2, &e);
+
+	if (ef != NULL) {
+		*bytes = ef->bytes;
+		*n = ef->n;
+		*size = ef->size;
+		return true;
+	}
+	if (c != NULL && c->iccid_raw_n != 0 && c->iccid_raw_n <= CP_ICCID_BYTES) {
+		*bytes = c->iccid_raw;
+		*n = c->iccid_raw_n;
+		*size = c->iccid_raw_n;
+		return true;
+	}
+	return false;
+}
+
+/* EF_SPN's real text: its first printable run, as the SIM gave it. false: not read, or no printable name */
+static bool
+qmi_spn(const struct hakios_cp_card *c, char *to, uint8_t *to_n)
+{
+	uint8_t e = 0;
+	const struct hakios_cp_ef *ef = qmi_card_ef(c, 0x6F46, &e);
+	uint32_t i = 1, n = 0;
+
+	if (ef == NULL || ef->n <= 1) {
+		return false;
+	}
+	while (i < ef->n && ef->bytes[i] >= 0x20 && ef->bytes[i] <= 0x7E && n < 32) {
+		to[n++] = (char)ef->bytes[i++];
+	}
+	if (n == 0 || (i < ef->n && ef->bytes[i] != 0xFF)) {
+		return false;
+	}
+	*to_n = (uint8_t)n;
+	return true;
+}
+
 static bool
 qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t client, uint16_t what, const uint8_t *v, uint32_t n, const struct qmi_phone *p)
 {
-	static const uint8_t nowhere[5] = { 0, 2, 2, 0, 0 };    /* not registered, calls and data detached, no radio in use */
 	const uint8_t *asked;
 
 	if (what == 0) {                        /* start afresh */
@@ -520,48 +667,100 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 	case QMI_UIM << 16 | 0x2F:
 		qmi_card(o, p->sim);
 		return true;
-	case QMI_UIM << 16 | 0x20:              /* UIM Read Transparent: read an EF file */
+	case QMI_UIM << 16 | 0x20:              /* UIM Read Transparent: the SIM's own bytes */
 	{
 		const uint8_t *session_tlv = qmi_find(v, n, 0x01, 1);
-		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
-		const uint16_t fid = fid_tlv ? (uint16_t)(fid_tlv[0] | fid_tlv[1] << 8) : 0;   /* QMI: little-endian u16 */
+		const uint8_t *file_tlv = qmi_find(v, n, 0x02, 2);
+		const uint8_t *info_tlv = qmi_find(v, n, 0x03, 4);
+		const uint16_t fid = file_tlv ? (uint16_t)(file_tlv[0] | file_tlv[1] << 8) : 0;  /* QMI: little-endian u16 */
+		const uint8_t *bytes = NULL;
+		uint8_t have = 0, err = QMI_NOT_SUPPORTED, data[2 + CP_EF_BYTES];
+		uint16_t size = 0;
+		uint32_t off = info_tlv ? (uint32_t)(info_tlv[0] | info_tlv[1] << 8) : 0;
+		uint32_t len = info_tlv ? (uint32_t)(info_tlv[2] | info_tlv[3] << 8) : 0;
+
+		if (fid == 0x2FE2) {
+			if (!qmi_iccid(p->card, &bytes, &have, &size)) {
+				o->error = QMI_NOT_READY;
+				return false;
+			}
+		} else {
+			const struct hakios_cp_ef *ef = qmi_card_ef(p->card, fid, &err);
+
+			if (ef == NULL) {
+				o->error = err;
+				return false;
+			}
+			bytes = ef->bytes;
+			have = ef->n;
+			size = ef->size != 0 ? ef->size : ef->n;
+		}
+		if (size > have) {
+			size = have;                    /* only what was really read can be served */
+		}
+		if (len == 0) {
+			len = off < size ? size - off : 0;
+		}
 		if (session_tlv != NULL) {
 			qmi_value(o, 0x01, session_tlv, 1);                                   /* session ID echo */
 		}
 		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)fid, (uint8_t)(fid >> 8) }, 2);   /* file ID echo */
-		/* Card Result TLV 0x10: SW1, SW2. Apple's driver reads 2 bytes here (throws/aborts otherwise) */
-		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);
-		/* Read Result TLV 0x11: u16 LE length prefix followed by the file bytes (QMI spec) */
-		if (fid == 0x2FE2) {                                                                 /* EF_ICCID: BCD, digit pairs nibble-swapped */
-			const uint8_t data[12] = { 10, 0, 0x98, 0x10, 0x14, 0x30, 0x12, 0x11, 0x11, 0x11, 0x11, 0x11 };
-			qmi_value(o, 0x11, data, sizeof(data));
-		} else if (fid == 0x6F07) {                                                          /* EF_IMSI: 3GPP 31.102: len byte 8, then 15 digits (208010123456789) with odd indicator */
-			const uint8_t data[11] = { 9, 0, 0x08, 0x29, 0x80, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98 };
-			qmi_value(o, 0x11, data, sizeof(data));
-		} else {
-			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                            /* empty result */
+		if (off > size || len > size - off) {
+			/* wrong offset or length: a card's own refusal, no bytes */
+			qmi_value(o, 0x10, (const uint8_t[2]){ 0x67, 0x00 }, 2);
+			qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);
+			return true;
 		}
+		data[0] = (uint8_t)len;
+		data[1] = (uint8_t)(len >> 8);
+		memcpy(data + 2, bytes + off, len);
+		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);                     /* Card Result */
+		qmi_value(o, 0x11, data, 2 + len);                                           /* Read Result: u16 length + bytes */
+		(void)memset(data, 0, sizeof(data));
 		return true;
 	}
-	case QMI_UIM << 16 | 0x24:                              /* UIM Get File Attributes */
+	case QMI_UIM << 16 | 0x24:                              /* UIM Get File Attributes: the real FCP values */
 	{
 		const uint8_t *session_tlv = qmi_find(v, n, 0x01, 1);
-		const uint8_t *fid_tlv = qmi_find(v, n, 0x02, 2);
-		const uint16_t fid = fid_tlv ? (uint16_t)(fid_tlv[0] | fid_tlv[1] << 8) : 0;
-		uint8_t attr[26] = { 0 };
-		const uint16_t size = fid == 0x2FE2 ? 10 : fid == 0x6F07 ? 9 : 0;
+		const uint8_t *file_tlv = qmi_find(v, n, 0x02, 2);
+		const uint8_t *token_tlv = qmi_find(v, n, 0x10, 1);
+		const uint16_t fid = file_tlv ? (uint16_t)(file_tlv[0] | file_tlv[1] << 8) : 0;
+		uint8_t attr[26] = { 0 }, err = QMI_NOT_SUPPORTED;
+		const uint8_t *bytes = NULL;
+		uint8_t have = 0;
+		uint16_t size = 0;
+		const struct hakios_cp_ef *ef = NULL;
 
+		if (fid == 0x2FE2) {
+			if (!qmi_iccid(p->card, &bytes, &have, &size)) {
+				o->error = QMI_NOT_READY;
+				return false;
+			}
+		} else {
+			ef = qmi_card_ef(p->card, fid, &err);
+			if (ef == NULL) {
+				o->error = err;
+				return false;
+			}
+			size = ef->size != 0 ? ef->size : ef->n;
+		}
 		if (session_tlv != NULL) {
 			qmi_value(o, 0x01, session_tlv, 1);                                   /* session ID echo */
 		}
 		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)fid, (uint8_t)(fid >> 8) }, 2);   /* file ID echo */
-		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);                     /* Card Result: SW1=0x90 SW2=0x00 */
-		/* File Attributes TLV 0x11 (full QMI sequence, little-endian):
-		 * file size u16, file id u16, file type u8 (0 transparent), record size u16, record count u16,
-		 * 5 x (security logic u8 + security u16), raw data array u16 length prefix (0). */
+		qmi_value(o, 0x10, (const uint8_t[2]){ 0x90, 0x00 }, 2);                     /* Card Result */
 		attr[0] = (uint8_t)size; attr[1] = (uint8_t)(size >> 8);
 		attr[2] = (uint8_t)fid;  attr[3] = (uint8_t)(fid >> 8);
+		attr[4] = ef != NULL ? ef->type : 0;                                         /* transparent */
+		attr[5] = ef != NULL ? (uint8_t)ef->record_size : 0;
+		attr[6] = ef != NULL ? (uint8_t)(ef->record_size >> 8) : 0;
+		attr[7] = ef != NULL ? (uint8_t)ef->record_count : 0;
+		attr[8] = ef != NULL ? (uint8_t)(ef->record_count >> 8) : 0;
+		/* security attributes are unknown: left zero; raw data: none */
 		qmi_value(o, 0x11, attr, sizeof(attr));
+		if (token_tlv != NULL) {
+			qmi_value(o, 0x12, token_tlv, 1);                                     /* response token echo */
+		}
 		return true;
 	}
 	case QMI_DMS << 16 | 0x23:              /* the modem's version: ours, there is no other to give */
@@ -586,9 +785,50 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		}
 		t->mode = asked[0];
 		return true;
-	case QMI_NAS << 16 | 0x24:
-		qmi_value(o, 0x01, nowhere, sizeof(nowhere));
+	case QMI_NAS << 16 | 0x24:              /* Get Serving System: the modem's real registration and area */
+		if (p->sim == QMI_NO_MODEM) {
+			o->error = QMI_NOT_READY;
+			return false;
+		}
+		qmi_serving(o, p->net);
 		return true;
+	case QMI_NAS << 16 | 0x44:              /* Get PLMN Name: only the SIM's own SPN, never an invented name */
+	{
+		char name[33];
+		uint8_t name_n = 0;
+		const bool spn = qmi_spn(p->card, name, &name_n);
+
+		if (p->sim == QMI_NO_MODEM) {
+			o->error = QMI_NOT_READY;
+			return false;
+		}
+		if (spn) {
+			uint8_t eons[1 + 1 + 32 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 32];
+			uint32_t at = 0;
+
+			eons[at++] = 1;                     /* SPN encoding: ASCII-7 */
+			eons[at++] = name_n;
+			memcpy(eons + at, name, name_n);
+			at += name_n;
+			eons[at++] = 0;                     /* short name encoding: unspecified */
+			eons[at++] = 0;                     /* country initials: do not add */
+			eons[at++] = 0;                     /* spare bits: unknown */
+			eons[at++] = 0;                     /* short name: empty */
+			eons[at++] = 1;                     /* long name encoding: ASCII-7 */
+			eons[at++] = 0;
+			eons[at++] = 0;
+			eons[at++] = name_n;
+			memcpy(eons + at, name, name_n);
+			at += name_n;
+			qmi_value(o, 0x10, eons, at);
+			qmi_value(o, 0x11, (const uint8_t[8]){ 1, 0, 0, 0, 0, 0, 0, 0 }, 8);   /* SPN set, PLMN name not set */
+			qmi_value(o, 0x15, (const uint8_t[4]){ 6, 0, 0, 0 }, 4);              /* network name source: SPN */
+		} else {
+			qmi_value(o, 0x11, (const uint8_t[8]){ 0, 0, 0, 0, 0, 0, 0, 0 }, 8);
+			qmi_value(o, 0x15, (const uint8_t[4]){ 0, 0, 0, 0 }, 4);              /* source unknown */
+		}
+		return true;
+	}
 	case QMI_DMS << 16 | 0x01:              /* "tell me when": taken, nothing comes */
 	case QMI_NAS << 16 | 0x02:
 		return true;
@@ -670,7 +910,7 @@ qmi_answer(struct qmi_talk *t, const uint8_t *f, uint32_t n, uint8_t b[QMI_ROOM]
 	const uint8_t result[4] = { 0 };
 	uint8_t refused[4] = { 1, 0, QMI_NOT_SUPPORTED, 0 };
 	const uint32_t head = n > 4 && f[4] == QMI_CTL ? 12 : 13;
-	struct qmi_out o = { b, head + 7 };     /* the values after the result, which comes first */
+	struct qmi_out o = { b, head + 7, 0 };     /* the values after the result, which comes first */
 	uint32_t bytes;
 
 	if (n < head || f[0] != 1 || (f[6] & (head == 12 ? 3 : 6)) != 0) {       /* short, not a frame, not a question */
@@ -690,7 +930,8 @@ qmi_answer(struct qmi_talk *t, const uint8_t *f, uint32_t n, uint8_t b[QMI_ROOM]
 	    qmi_service(t, &o, *service, f[5], *what, f + head, bytes, p);
 	if (!*good) {
 		o.n = head + 7;
-		refused[2] = *service == QMI_DMS && *what == 0x25 ? QMI_NOT_READY : *service == QMI_UIM && *what == 0x26 ? QMI_DENIED : QMI_NOT_SUPPORTED;
+		refused[2] = o.error != 0 ? o.error :
+		    *service == QMI_DMS && *what == 0x25 ? QMI_NOT_READY : *service == QMI_UIM && *what == 0x26 ? QMI_DENIED : QMI_NOT_SUPPORTED;
 		if (*service == QMI_UIM && *what == 0x26) {
 			qmi_tries(&o, p->sim);
 		}

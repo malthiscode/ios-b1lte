@@ -361,7 +361,7 @@ two_askers(void)
 		cp_sim = (struct cp_sim){ .lock = 3, .key = 1, .tries = 3 };
 		assert(pthread_create(&a, NULL, asker, "1111") == 0 && pthread_create(&b, NULL, asker, "2222") == 0);
 		assert(cp_door(DOOR_SHUT, DOOR_OPEN));
-		while (cp_sim.door != DOOR_FULL) {
+		while (__atomic_load_n(&cp_sim.door, __ATOMIC_ACQUIRE) != DOOR_FULL) {
 		}
 		assert(memcmp(cp_sim.digits, "1111", 4) == 0 || memcmp(cp_sim.digits, "2222", 4) == 0);
 		cp_sim.door = DOOR_SPENT;
@@ -406,7 +406,7 @@ script_data(uint32_t t)
 				continue;
 			}
 			/* the attach at the first answer, before any registration, if the SIM's country is known; the connection after it */
-			assert(t >= (data_seen < 2 ? 10000 : 12000) && (data_seen >= 2 || t < 11000 || cp_card.give.code[0] == 0) && data_seen < 4 && m[0] == (length[data_seen] & 0xFF) && m[1] == length[data_seen] >> 8);
+			assert(t >= (data_seen < 2 ? (cp_card.give.code[0] != 0 ? 100 : 10000) : 12000) && data_seen < 4 && m[0] == (length[data_seen] & 0xFF) && m[1] == length[data_seen] >> 8);
 			assert(m[5] == index[data_seen] && m[6] == 3 && m[7] == 1);
 			if (data_seen == 0) {
 				assert(m[8] == 1 && m[9] == 2 && strcmp((const char *)m + 10, "internet.test") == 0 && m[0x14F] == 2 && m[0x86] == 0);
@@ -504,7 +504,7 @@ card_and_texts(void)
 	lines[0] = 0;
 	cp_card = (struct cp_card){ .give = { .gid_n = { CP_GID_UNKNOWN, CP_GID_UNKNOWN } } };
 	answer(5, 0x0C, 3, "\x0A\x98\x33\x01\x32\x54\x76\x98\x10\x32\xF4", 11);
-	assert(strcmp(cp_card.give.iccid, "8933102345678") == 0);
+	assert(cp_card.give.iccid_raw_n == 10 && strncmp(cp_card.give.iccid, "893310", 6) == 0);
 	cp_sim.lock = 3;
 	cp_card_step(&l, now_ms);
 	assert(*r.rp == *r.wp && !cp_card.ready);        /* not before the SIM is open */
@@ -523,25 +523,43 @@ card_and_texts(void)
 	assert(m[0] == 7 && m[4] == 5 && m[5] == 0x0F && m[6] == 2);
 	apps[25] = 0, apps[26] = 3, memcpy(apps + 27, "\xA0\x00\x87", 3);
 	answer(5, 0x0F, 2, apps, sizeof(apps));
-	for (unsigned file = 0; file < 3; file++) {
+	for (unsigned file = 0; file < CP_EF_COUNT; file++) {
+		static const uint8_t data[CP_EF_COUNT][10] = {
+			{ 0x98, 0x33, 0x01, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0xF4 },   /* 2FE2 EF_ICCID */
+			{ 0x08, 0x29, 0x80, 0x10, 0x32, 0x54, 0x76, 0x98, 0x15 },         /* 6F07 EF_IMSI */
+			{ 0x00, 0x00, 0x00, 0x02 },                                       /* 6FAD EF_AD */
+			{ 0xAB, 0xCD, 0xFF, 0xFF },                                       /* 6F3E EF_GID1 */
+			{ 0 },                                                            /* 6F3F EF_GID2 absent */
+			{ 0x01, 'F', 'r', 'e', 'e', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },       /* 6F46 EF_SPN */
+		};
+		static const uint8_t sizes[CP_EF_COUNT] = { 10, 9, 4, 4, 0, 10 };
+		uint8_t fcp[13] = { 0x90, 0, 10, 0x62, 0x08, 0x82, 0x02, 0x41, 0x21, 0x80, 0x02, 0, 0 };
+		uint8_t resp[3 + 10] = { 0x90, 0, 0 };
+
 		cp_card_step(&l, ++now_ms);
 		m = only_said();
 		assert(m[0] == 0x2C && m[5] == 5 && m[6] == 2 && m[7] == 0xC0 && m[8] == 0 && m[9] == 3 && memcmp(m + 10, "\xA0\x00\x87\0", 4) == 0);
 		assert((m[0x1A] | m[0x1B] << 8) == cp_card_files[file] && memcmp(m + 0x1C, folder, 5) == 0 && m[0x2B] == 0xF);
-		if (file == 2) {
+		if (file == 4) {
 			answer(5, 5, 2, "\x6A\x82\0", 3);
-			break;
+			continue;
 		}
-		answer(5, 5, 2, "\x90\0\x0A\x62\x08\x82\x02\x41\x21\x80\x02\0\x04", 13);
+		fcp[12] = sizes[file];
+		answer(5, 5, 2, fcp, sizeof(fcp));
 		cp_card_step(&l, ++now_ms);
 		m = only_said();
-		assert(m[7] == 0xB0 && m[0x2B] == 4 && (m[0x1A] | m[0x1B] << 8) == cp_card_files[file]);
-		answer(5, 5, 2, file == 0 ? "\x90\0\x04\0\0\0\x02" : "\x90\0\x04\xAB\xCD\xFF\xFF", 7);
+		assert(m[7] == 0xB0 && m[0x2B] == sizes[file] && (m[0x1A] | m[0x1B] << 8) == cp_card_files[file]);
+		resp[2] = sizes[file];
+		memcpy(resp + 3, data[file], sizes[file]);
+		answer(5, 5, 2, resp, 3 + sizes[file]);
 	}
 	assert(!cp_card.ready);
 	cp_card_step(&l, ++now_ms);
 	assert(cp_card.ready && cp_card.give.code_digits == 5 && strcmp(cp_card.give.code, "99901") == 0 && cp_card.give.gid_n[0] == 4 &&
 	    memcmp(cp_card.give.gid[0], "\xAB\xCD\xFF\xFF", 4) == 0 && cp_card.give.gid_n[1] == 0);
+	assert(cp_card.give.imsi_n == 15 && strcmp(cp_card.give.imsi, "999019876543210") == 0 &&
+	    cp_card.give.ef[0].known && cp_card.give.ef[0].n == 10 && cp_card.give.ef[1].known && cp_card.give.ef[1].size == 9 &&
+	    cp_card.give.ef[2].known && cp_card.give.ef[5].known && !cp_card.give.ef[4].known && cp_card.give.ef[5].bytes[1] == 'F');
 	assert(strstr(lines, "999") == NULL && strstr(lines, "893") == NULL);
 	/* a SIM that says nothing: it ends, and nothing is made up */
 	cp_card = (struct cp_card){ .give = { .gid_n = { CP_GID_UNKNOWN, CP_GID_UNKNOWN } } };

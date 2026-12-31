@@ -47,12 +47,31 @@ extern "C" {
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include "../../bsd/dev/board/s10_cp_share.h"
+#include "../../bsd/dev/board/s10_cp_give.h"
 #include "s10_cp_qmi.h"
 uint32_t hakios_s10_sim(void);          /* bsd/dev/board/s10_cp.c */
 bool hakios_s10_imei(char to[16]);
 bool hakios_s10_service(struct hakios_cp_service *to);
+bool hakios_s10_card(struct hakios_cp_card *to);
 bool hakios_s10_pin(const uint8_t *digits, uint32_t n);
 uint32_t hakios_s10_pin_result(void);
+extern void loader_log_line(const char *line);   /* osfmk/arm64/loader_return.c */
+}
+
+/* The same line to the loader's log and the kernel's (board/log.h's way). IOLog's own console path has been
+ * seen to carry nothing any more once the USB serial's port had been closed and opened again, while this one
+ * goes on (the s10_cp: lines of the same capture); what this driver says belongs here */
+static void __printflike(1, 2)
+cell_say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	loader_log_line(line);
+	printf("%s", line);
 }
 
 #define FRAME_ROOM      16384u          /* the longest frame taken from CommCenter */
@@ -174,7 +193,7 @@ HakiosBasebandClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	r = asks(selector, a);
 	if ((told & bit) == 0) {
 		told |= bit;
-		IOLog("s10_cell: %s: selector %u: 0x%x\n", getProvider() != NULL ? getProvider()->getName() : "?", selector, r);
+		cell_say("s10_cell: %s: selector %u: 0x%x\n", getProvider() != NULL ? getProvider()->getName() : "?", selector, r);
 	}
 	return r;
 }
@@ -373,7 +392,7 @@ AppleBasebandPCIUserClient::queue(const uint8_t *b, uint32_t n)
 		return;
 	}
 	if (frames_n == FRAMES) {
-		IOLog("s10_cell: an answer is lost: CommCenter does not read\n");
+		cell_say("s10_cell: an answer is lost: CommCenter does not read\n");
 		return;
 	}
 	memcpy(f->b, b, n);
@@ -505,7 +524,7 @@ log_once(uint8_t service, uint16_t what, bool good)
 	}
 	IOLockUnlock(lock);
 	if (first) {
-		IOLog("s10_cell: iOS asks %02x %04x: %s\n", service, what, good ? "answered" : "not supported");
+		cell_say("s10_cell: iOS asks %02x %04x: %s\n", service, what, good ? "answered" : "not supported");
 	}
 }
 
@@ -519,7 +538,7 @@ log_counts(bool was_on)
 	for (uint32_t i = 0; i < asked_n; i++) {
 		n += scnprintf(line + n, sizeof(line) - (size_t)n, " %02x %04x x%u,", asked[i].service, asked[i].what, asked[i].times);
 		if (i % 8 == 7 || i + 1 == asked_n) {
-			IOLog("s10_cell: asked while the modem was %s:%s\n", was_on ? "on" : "off", line);
+			cell_say("s10_cell: asked while the modem was %s:%s\n", was_on ? "on" : "off", line);
 			n = 0;
 		}
 	}
@@ -571,7 +590,10 @@ AppleBasebandPCIUserClient::writes(IOExternalMethodArguments *a)
 		char imei[16] = "";
 		const bool known = with_imei && hakios_s10_imei(imei);
 		struct hakios_cp_service net = {};
-		const struct qmi_phone phone = { hakios_s10_sim(), known ? imei : NULL, hakios_s10_service(&net) ? &net : NULL, hakios_s10_pin };
+		struct hakios_cp_card card = {};
+		const bool card_ok = hakios_s10_card(&card);
+		const struct qmi_phone phone = { hakios_s10_sim(), known ? imei : NULL, hakios_s10_service(&net) ? &net : NULL,
+		    hakios_s10_pin, card_ok ? &card : NULL };
 
 		IOLockLock(own);
 		out = qmi_answer(&talk, f, n, answer, &phone, &service, &what, &good);
@@ -580,6 +602,7 @@ AppleBasebandPCIUserClient::writes(IOExternalMethodArguments *a)
 		(void)memset_s(imei, sizeof(imei), 0, sizeof(imei));
 		(void)memset_s(answer, sizeof(answer), 0, sizeof(answer));
 		(void)memset_s(&net, sizeof(net), 0, sizeof(net));
+		(void)memset_s(&card, sizeof(card), 0, sizeof(card));
 		if (out != 0 || good) {         /* good alone: a PIN, answered once the SIM said what became of it */
 			log_once(service, what, good);
 			giveLater();
@@ -759,13 +782,13 @@ AppleBasebandPCIUserClient::look(uint32_t sim, uint32_t pin, const struct hakios
 	IOLockUnlock(own);
 	(void)memset_s(b, sizeof(b), 0, sizeof(b));
 	if ((told & 8) != 0) {
-		IOLog("s10_cell: iOS is told the SIM is provisioned (BSP 0xb00c, %s)\n", (uint8_t)(sim >> 8) == 0 || (uint8_t)(sim >> 8) == 0x82 || (uint8_t)(sim >> 8) == 0x83 ? "open" : "locked");
+		cell_say("s10_cell: iOS is told the SIM is provisioned (BSP 0xb00c, %s)\n", (uint8_t)(sim >> 8) == 0 || (uint8_t)(sim >> 8) == 0x82 || (uint8_t)(sim >> 8) == 0x83 ? "open" : "locked");
 	}
 	if ((told & 1) != 0) {
-		IOLog("s10_cell: iOS is told what became of the PIN: %s\n", pin == CP_PIN_RIGHT ? "right" : pin == CP_PIN_WRONG ? "wrong" : "not known, or not sent");
+		cell_say("s10_cell: iOS is told what became of the PIN: %s\n", pin == CP_PIN_RIGHT ? "right" : pin == CP_PIN_WRONG ? "wrong" : "not known, or not sent");
 	}
 	if ((told & 2) != 0) {                  /* the modem's states; not which network */
-		IOLog("s10_cell: iOS is told the registration: radio %x %x, state %u %u, a network's code: %s\n", net != NULL ? net->kind[0] : 0,
+		cell_say("s10_cell: iOS is told the registration: radio %x %x, state %u %u, a network's code: %s\n", net != NULL ? net->kind[0] : 0,
 		    net != NULL ? net->kind[1] : 0, net != NULL ? net->state[0] : 0, net != NULL ? net->state[1] : 0,
 		    net != NULL && net->code[0] != 0 ? "yes" : "no");
 	}
@@ -832,17 +855,48 @@ look_at_sim(__unused thread_call_param_t p, __unused thread_call_param_t q)
 		}
 		IOLockUnlock(lock);
 		if (sim == QMI_NO_MODEM) {
-			IOLog("s10_cell: the modem is off: told to %u of %u connections\n", told, open);
+			cell_say("s10_cell: the modem is off: told to %u of %u connections\n", told, open);
 		} else if (sim != was || pipes_new) {
-			IOLog("s10_cell: SIM state %x %x: told to %u of %u connections%s\n", sim >> 8 & 0xFF, sim & 0xFF, told, open, pipes_new ? " (resent: pipes just opened)" : "");
+			cell_say("s10_cell: SIM state %x %x: told to %u of %u connections%s\n", sim >> 8 & 0xFF, sim & 0xFF, told, open, pipes_new ? " (resent: pipes just opened)" : "");
 		}
 		if (known && (!last_known || pipes_new)) {
-			IOLog("s10_cell: IMEI known: %u of %u connections start afresh to ask for it\n", afresh, open);
+			cell_say("s10_cell: IMEI known: %u of %u connections start afresh to ask for it\n", afresh, open);
 		}
 		last = sim;
 		last_known = known;
 	}
 	last_open = open;
+	{
+		static uint32_t looks;
+		static bool last_card;
+		struct hakios_cp_card card = {};
+		const bool card_ok = hakios_s10_card(&card);
+
+		if (card_ok != last_card) {
+			unsigned read = 0;
+
+			for (unsigned i = 0; i < CP_EF_COUNT; i++) {
+				read += card.ef[i].known != 0;
+			}
+			if (card_ok) {
+				cell_say("s10_cell: SIM's real files read: %u/%u, operator %s, IMSI %s, ICCID %s\n", read, CP_EF_COUNT,
+				    card.code[0] != 0 ? "read" : "NOT read", card.imsi_n != 0 ? "read" : "NOT read",
+				    card.iccid_raw_n != 0 ? "read" : "NOT read");
+			} else {
+				cell_say("s10_cell: SIM's real files not ready\n");
+			}
+			(void)memset_s(&card, sizeof(card), 0, sizeof(card));
+			last_card = card_ok;
+		}
+		if ((looks++ % 30) == 0) {
+			struct hakios_cp_service hb = {};
+			const bool hb_net = hakios_s10_service(&hb);
+
+			cell_say("s10_cell: heartbeat: sim %s, net %s, card %s, looked %u\n", sim == QMI_NO_MODEM ? "off" : "on",
+			    hb_net && hb.code[0] != 0 ? "code read" : hb_net ? "no code" : "off", card_ok ? "ready" : "not ready", looks);
+			(void)memset_s(&hb, sizeof(hb), 0, sizeof(hb));
+		}
+	}
 	clock_interval_to_deadline(SIM_EVERY, kMillisecondScale, &deadline);
 	thread_call_enter_delayed(sim_call, deadline);
 }
@@ -857,7 +911,7 @@ publish(IOService *parent, const char *name, const char *client, const char *pro
 
 	if (s == NULL || !s->init()) {
 		OSSafeReleaseNULL(made);
-		IOLog("s10_cell: no %s\n", name);
+		cell_say("s10_cell: no %s\n", name);
 		return NULL;
 	}
 	if (client != NULL) {
@@ -926,7 +980,7 @@ BoardBasebandStart(IOService *platform)
 	if (baseband == NULL) {
 		OSSafeReleaseNULL(root);
 		OSSafeReleaseNULL(product);
-		IOLog("s10_cell: not started: iOS sees no modem\n");
+		cell_say("s10_cell: not started: iOS sees no modem\n");
 		return;
 	}
 	nub->setName("baseband");
@@ -951,5 +1005,5 @@ BoardBasebandStart(IOService *platform)
 		publish(control, "AppleBasebandPCIPDPManagerBase", "HakiosBasebandClient");
 	}
 	thread_call_enter(sim_call);
-	IOLog("s10_cell: iOS is shown a modem; of it, the SIM's state, the network and its signal%s\n", with_imei ? ", and its IMEI" : "");
+	cell_say("s10_cell: iOS is shown a modem; of it, the SIM's state, the network and its signal%s\n", with_imei ? ", and its IMEI" : "");
 }

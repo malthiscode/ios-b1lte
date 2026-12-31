@@ -45,6 +45,15 @@ cp_service_told(const struct cp_ipc *m)
 		if (n >= 5) {
 			memcpy(s.code, d + 3, n);
 		}
+		if (m->n >= 11) {               /* data[9..10]: the area, low byte first; 0: the modem did not give one */
+			const uint16_t lac = (uint16_t)(d[9] | (uint16_t)d[10] << 8);
+
+			s.lac = lac;
+			s.lac_known = lac != 0;
+		} else {
+			s.lac = 0;
+			s.lac_known = false;
+		}
 	} else if (m->group == 7 && m->index == 6 && m->n >= sizeof(s.signal)) {
 		memcpy(s.signal, d, sizeof(s.signal));
 	} else {

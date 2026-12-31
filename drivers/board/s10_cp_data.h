@@ -43,7 +43,7 @@ static struct cp_data {
 	uint32_t given;                         /* enum cp_given; the sysctl's thread and the talk's both change it, by compare and swap */
 	bool looked, attached, asked;           /* once each: cp_data_ask()'s settings, the attach, the connection */
 	bool home, abroad, up;
-	bool attach_only;                       /* iOS' own telephony is there (s10_cell): it asks for its connection itself, none is made beside it */
+	bool attach_only;                       /* iOS' own telephony is there (s10_cell): the modem registers by itself, nothing is asked of it */
 	char network[5];                        /* the operator's code of the network heard, its first digits; never logged */
 	struct cp_session session;
 } cp_data;
@@ -222,7 +222,12 @@ cp_data_ask(struct cp_link *l)
 static void
 cp_data_step(struct cp_link *l, uint32_t t)
 {
-	if (!cp_data.attached && !cp_data.abroad && (cp_data.home || cp_data_country()) &&
+	/*
+	 * The modem registers by itself once the SIM is open (boot-hw99: home, both domains, before any attach of ours was
+	 * asked for); the Samsung attach profile, asked for only beside iOS' own telephony (en1), DETACHED it again when it
+	 * came late, after the registration, and the re-attach never succeeded: with s10_cell, nothing is asked of it.
+	 */
+	if (!cp_data.attach_only && !cp_data.attached && !cp_data.abroad && (cp_data.home || cp_data_country()) &&
 	    __sync_bool_compare_and_swap(&cp_data.given, APN_SET, APN_USED)) {
 		cp_data.attached = true;
 		if (!cp_data_send(l, 0, 2)) {

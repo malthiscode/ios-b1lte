@@ -545,6 +545,23 @@ log_counts(bool was_on)
 	asked_n = 0;
 }
 
+/* how often iOS asked this one since the modem came on (log_counts() begins the count again) */
+static uint32_t
+ask_times(uint8_t service, uint16_t what)
+{
+	uint32_t times = 0;
+
+	IOLockLock(lock);
+	for (uint32_t i = 0; i < asked_n; i++) {
+		if (asked[i].service == service && asked[i].what == what) {
+			times = asked[i].times;
+			break;
+		}
+	}
+	IOLockUnlock(lock);
+	return times;
+}
+
 IOReturn
 AppleBasebandPCIUserClient::writes(IOExternalMethodArguments *a)
 {
@@ -810,16 +827,35 @@ look_at_sim(__unused thread_call_param_t p, __unused thread_call_param_t q)
 	static uint32_t last = QMI_NO_MODEM;
 	static bool last_known;
 	static uint32_t last_open;
-	const uint32_t sim = hakios_s10_sim(), was = last;
+	static uint32_t hold_n;             /* looks in a row the open state was held while the card was being read */
+	const uint32_t was = last;
+	uint32_t sim = hakios_s10_sim();
 	char imei[16] = "";
 	const bool known = with_imei && hakios_s10_imei(imei);
-	const uint32_t pin = hakios_s10_pin_result();
+	uint32_t pin = hakios_s10_pin_result();
 	struct hakios_cp_service net = {};
 	const bool there = hakios_s10_service(&net);
+	struct hakios_cp_card card = {};
+	const bool card_ok = hakios_s10_card(&card);
 	uint32_t told = 0, afresh = 0, open = 0;
 	uint64_t deadline;
 
 	(void)memset_s(imei, sizeof(imei), 0, sizeof(imei));
+	/*
+	 * The card's files take a moment to be read after the SIM opens, and CommCenter reads them at once, as soon as it is
+	 * told the SIM is open (boot-hw99: it asked before the read was over, was told "not ready", and never again): hold
+	 * the state of the moment before for a few looks, so the open state, the PIN's result and the BSP all arrive together
+	 * with the card's own bytes.
+	 */
+	if (!card_ok && sim != QMI_NO_MODEM && (sim & 0xFF) == 0 && was != QMI_NO_MODEM && (was & 0xFF) != 0) {
+		if (hold_n < 5) {
+			hold_n++;
+			sim = was;
+			pin = CP_PIN_NONE;
+		}
+	} else {
+		hold_n = 0;
+	}
 	/* SIM goes from locked (key != 0) to open (key == 0): re-send BSP so
 	 * CommCenter sees "provisioned" instead of "not provisioned". */
 	const bool sim_just_opened = was != QMI_NO_MODEM && (was & 0xFF) != 0 && (sim & 0xFF) == 0;
@@ -869,8 +905,6 @@ look_at_sim(__unused thread_call_param_t p, __unused thread_call_param_t q)
 	{
 		static uint32_t looks;
 		static bool last_card;
-		struct hakios_cp_card card = {};
-		const bool card_ok = hakios_s10_card(&card);
 
 		if (card_ok != last_card) {
 			unsigned read = 0;
@@ -885,15 +919,17 @@ look_at_sim(__unused thread_call_param_t p, __unused thread_call_param_t q)
 			} else {
 				cell_say("s10_cell: SIM's real files not ready\n");
 			}
-			(void)memset_s(&card, sizeof(card), 0, sizeof(card));
 			last_card = card_ok;
 		}
+		(void)memset_s(&card, sizeof(card), 0, sizeof(card));
 		if ((looks++ % 30) == 0) {
 			struct hakios_cp_service hb = {};
 			const bool hb_net = hakios_s10_service(&hb);
 
-			cell_say("s10_cell: heartbeat: sim %s, net %s, card %s, looked %u\n", sim == QMI_NO_MODEM ? "off" : "on",
-			    hb_net && hb.code[0] != 0 ? "code read" : hb_net ? "no code" : "off", card_ok ? "ready" : "not ready", looks);
+			cell_say("s10_cell: heartbeat: sim %s, reg %u %u code %s, card %s, uim reads x%u attrs x%u records x%u, looked %u\n",
+			    sim == QMI_NO_MODEM ? "off" : "on", hb_net ? hb.state[0] : 0, hb_net ? hb.state[1] : 0,
+			    hb_net && hb.code[0] != 0 ? "yes" : "no", card_ok ? "ready" : "not ready",
+			    ask_times(QMI_UIM, 0x20), ask_times(QMI_UIM, 0x24), ask_times(QMI_UIM, 0x21), looks);
 			(void)memset_s(&hb, sizeof(hb), 0, sizeof(hb));
 		}
 	}

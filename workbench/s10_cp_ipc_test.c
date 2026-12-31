@@ -894,11 +894,11 @@ main(void)
 	cp_data_told(&l, 1, &(struct cp_ipc){ 0x0D, 0x10, 3, 3, (const uint8_t *)"\2\3\0" });
 	assert(!cp_data.up && strstr(lines, "the connection has ended") != NULL);
 
-	/* beside iOS' own telephony: the attach, no connection, nothing carried */
+	/* beside iOS' own telephony: no attach either (the modem registers by itself), no connection, nothing carried */
 	memset(ipc, 0, 0x300000);
 	data_play = true, data_seen = 0, cp_data.given = APN_SET, cp_data.home = cp_data.attached = cp_data.asked = false, cp_data.attach_only = true;
 	tells = now = carries = 0;
-	assert(cp_talk(&l, &files, 30000, CP_DATA, &state) && data_seen == 2 && cp_data.attached && !cp_data.asked && !cp_data.up && carries == 0);
+	assert(cp_talk(&l, &files, 30000, CP_DATA, &state) && data_seen == 0 && !cp_data.attached && !cp_data.asked && !cp_data.up && carries == 0);
 	cp_data.attach_only = false, carries = 1;
 
 	/* it stays on until it is told: here at the 400th second, in fewer looks */

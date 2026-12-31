@@ -719,6 +719,28 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		(void)memset(data, 0, sizeof(data));
 		return true;
 	}
+	case QMI_UIM << 16 | 0x21:              /* UIM Read Record: no record file was ever read; the card's own refusal, no bytes made up */
+	{
+		const uint8_t *session_tlv = qmi_find(v, n, 0x01, 1);
+		const uint8_t *file_tlv = qmi_find(v, n, 0x02, 2);
+		const uint8_t *token_tlv = qmi_find(v, n, 0x11, 1);
+		const uint16_t fid = file_tlv ? (uint16_t)(file_tlv[0] | file_tlv[1] << 8) : 0;
+
+		if (p->sim == QMI_NO_MODEM) {
+			o->error = QMI_NOT_READY;
+			return false;
+		}
+		if (session_tlv != NULL) {
+			qmi_value(o, 0x01, session_tlv, 1);                                   /* session ID echo */
+		}
+		qmi_value(o, 0x02, (const uint8_t[2]){ (uint8_t)fid, (uint8_t)(fid >> 8) }, 2);   /* file ID echo */
+		qmi_value(o, 0x10, (const uint8_t[2]){ 0x6A, 0x82 }, 2);                     /* Card Result: the record file, as it was asked, not found */
+		qmi_value(o, 0x11, (const uint8_t[2]){ 0, 0 }, 2);                          /* Read Result: u16 length 0, no bytes */
+		if (token_tlv != NULL) {
+			qmi_value(o, 0x13, token_tlv, 1);                                     /* response token echo */
+		}
+		return true;
+	}
 	case QMI_UIM << 16 | 0x24:                              /* UIM Get File Attributes: the real FCP values */
 	{
 		const uint8_t *session_tlv = qmi_find(v, n, 0x01, 1);

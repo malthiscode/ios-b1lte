@@ -293,6 +293,15 @@ main(void)
 		assert(v != NULL && v[0] == 10 && v[1] == 0 && v[2] == 0xE2 && v[3] == 0x2F && v[4] == 0);
 		q[3] = 0xAD; q[4] = 0x6F;
 		assert(!ask(QMI_UIM, 0x24, q, 5, 0) && err_out == 0x34);
+		/* Read Record: never read a record file; the card's own refusal, and no bytes made up */
+		q[0] = 0x02; q[1] = 2; q[2] = 0; q[3] = 0x40; q[4] = 0x6F; q[5] = 0x11; q[6] = 1; q[7] = 0; q[8] = 0x22;
+		assert(ask(QMI_UIM, 0x21, q, 9, 0));
+		v = qmi_find(out + 20, out_n - 20, 0x10, 2);
+		assert(v != NULL && v[0] == 0x6A && v[1] == 0x82);
+		v = qmi_find(out + 20, out_n - 20, 0x11, 2);
+		assert(v != NULL && v[0] == 0 && v[1] == 0);
+		v = qmi_find(out + 20, out_n - 20, 0x13, 1);
+		assert(v != NULL && v[0] == 0x22);
 		/* Get Serving System: registered, LTE, real LAC */
 		net = &svc;
 		assert(ask(QMI_NAS, 0x24, "", 0, 0));

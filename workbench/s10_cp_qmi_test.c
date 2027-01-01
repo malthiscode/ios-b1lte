@@ -332,6 +332,7 @@ main(void)
 	}
 	assert(to_sim == 3);
 	assert(!ask(QMI_UIM, 0x20, "", 0, 0) && err_out == 0x34);
+	assert(!ask(0xE2, 0xB008, "", 0, 0) && err_out == 0x5E);        /* GetPKHash: no hash to give */
 	assert(!ask(0xE2, 0x01, "", 0, 0) && !ask(0x01, 0x20, "", 0, 0) && !ask(0x05, 0x20, "", 0, 0));
 
 	/* what is not a whole question is not answered, and not read past its end */

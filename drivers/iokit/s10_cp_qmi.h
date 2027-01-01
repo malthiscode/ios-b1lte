@@ -890,11 +890,7 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 			return false;
 		qmi_value(o, 0x01, (const uint8_t[1]){ 0 }, 1);        /* not locked */
 		return true;
-	case QMI_BSP << 16 | 0xB008:            /* query activation challenge: none needed */
-		if (p->sim == QMI_NO_MODEM)
-			return false;
-		qmi_value(o, 0x01, (const uint8_t[1]){ 0 }, 1);
-		return true;
+	/* 0xB008 is GetPKHash (radio::QMICommandDriverBase::getPkHash): CommCenter aborts on an answer without a hash, so it is refused */
 	case QMI_BSP << 16 | 0xB00C:            /* register for activation indications: OK, the indication follows */
 		t->bsp_client = client;
 		if (p->sim == QMI_NO_MODEM)

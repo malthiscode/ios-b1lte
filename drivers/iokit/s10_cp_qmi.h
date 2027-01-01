@@ -878,10 +878,22 @@ qmi_service(struct qmi_talk *t, struct qmi_out *o, uint8_t service, uint8_t clie
 		return true;
 	case QMI_NAS << 16 | 0x4F:
 		return qmi_signal(o, p->net);
-	case QMI_BSP << 16 | 0xB001:            /* activation status query: chip info only, the state comes in 0xb00c */
+	case QMI_BSP << 16 | 0xB001:            /* activation status query: chip info + provisioning state */
 		if (p->sim == QMI_NO_MODEM)
 			return false;
 		qmi_value(o, 0x01, (const uint8_t[8]){ 0xe1, 0x40, 0x95, 0x00, 0x78, 0x56, 0x34, 0x12 }, 8);
+		qmi_value(o, 0x4F, (const uint8_t[1]){ 2 }, 1);        /* already provisioned */
+		qmi_value(o, 0x50, (const uint8_t[1]){ 2 }, 1);
+		return true;
+	case QMI_BSP << 16 | 0xB004:            /* query activation lock state */
+		if (p->sim == QMI_NO_MODEM)
+			return false;
+		qmi_value(o, 0x01, (const uint8_t[1]){ 0 }, 1);        /* not locked */
+		return true;
+	case QMI_BSP << 16 | 0xB008:            /* query activation challenge: none needed */
+		if (p->sim == QMI_NO_MODEM)
+			return false;
+		qmi_value(o, 0x01, (const uint8_t[1]){ 0 }, 1);
 		return true;
 	case QMI_BSP << 16 | 0xB00C:            /* register for activation indications: OK, the indication follows */
 		t->bsp_client = client;

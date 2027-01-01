@@ -24,7 +24,7 @@
 
 #define CM_SEND_CONFIGURATION_AT        0x1a8787f08UL   /* in CLOrientationNotifier::sendConfiguration(), unslid */
 
-static void
+static inline void
 coremotion_orientation_fix(uintptr_t cache_slide, void (*tell)(const char *format, ...))
 {
 	static const uint32_t was[10] = { 0x52800068, 0xf90023e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x910137e2, 0x910137e4,
@@ -51,4 +51,57 @@ coremotion_orientation_fix(uintptr_t cache_slide, void (*tell)(const char *forma
 	vm_protect(mach_task_self(), page, len, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
 	sys_icache_invalidate(at, sizeof(now));
 	tell("hakios: CoreMotion in %s: CLOrientationNotifier::sendConfiguration sends nothing without a driver interface\n", getprogname());
+}
+
+/*
+ * CoreMotion.framework carries its own in-process copies of CLDeviceMotion and CLCompass (separate from locationd's,
+ * which components/location/inject_locationd_gnss.c patches). Apps using CMMotionManager (Measure/Level, Compass,
+ * games, sensors_probe) run CLDeviceMotion::enableSensorFusionWithMode and the CLCompass factory inside their own
+ * process. Without these patches, CoreMotion sees the iPhone12,1 SPU capability bits and creates
+ * CLSensorFusionService6AxisSPU / 9AxisSPU / CLCompass7, which wait forever for SPU packets that do not exist here
+ * and leave CMDeviceMotion nil. Patching those seven branches routes in-process CoreMotion to
+ * CLSensorFusionServiceLegacy / CLSensorFusionService9Axis / CLCompass6 using the raw HID services ({0xff00, 3/9/0xa}).
+ * Every word is compared first: another build of the shared cache is left alone.
+ */
+static inline void
+coremotion_fusion_fix(uintptr_t cache_slide, void (*tell)(const char *format, ...))
+{
+	static const struct {
+		uintptr_t addr;
+		uint32_t was, now;
+	} patches[] = {
+		{ 0x1a87744bcUL, 0x34000160u, 0x1400000bu },   /* legacycompass: cbz w0, +0x2c -> b +0x2c (CLCompass6) */
+		{ 0x1a87623c0UL, 0x37202960u, 0x14000003u },   /* fusion6: tbnz w0, #4 -> b +0xc (CLSensorFusionServiceLegacy) */
+		{ 0x1a8762420UL, 0x37281100u, 0xd503201fu },   /* fusion9: tbnz w0, #5 -> nop (CLSensorFusionService9Axis) */
+		{ 0x1a876250cUL, 0x374812a0u, 0xd503201fu },   /* gyroonly1: tbnz w0, #9 -> nop */
+		{ 0x1a874daf0UL, 0x374809e0u, 0xd503201fu },   /* gyroonly2: tbnz w0, #9 -> nop */
+		{ 0x1a877a9a4UL, 0x37480d60u, 0xd503201fu },   /* gyroonly3: tbnz w0, #9 -> nop */
+		{ 0x1a892a680UL, 0x37480b40u, 0xd503201fu },   /* gyroonly4: tbnz w0, #9 -> nop */
+	};
+	unsigned applied = 0, already = 0;
+
+	for (size_t i = 0; i < sizeof(patches) / sizeof(patches[0]); i++) {
+		uint32_t *at = (uint32_t *)(patches[i].addr + cache_slide);
+		vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
+
+		if (*at == patches[i].now) {
+			already++;
+			continue;
+		}
+		if (*at != patches[i].was) {
+			continue;
+		}
+		if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+			continue;
+		}
+		*at = patches[i].now;
+		vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+		sys_icache_invalidate(at, sizeof(*at));
+		applied++;
+	}
+	if (tell != NULL && (applied > 0 || already > 0)) {
+		tell("hakios: CoreMotion in %s: legacy fusion/compass (%u applied, %u already, of %zu)\n",
+		    getprogname(), applied, already, sizeof(patches) / sizeof(patches[0]));
+	}
 }

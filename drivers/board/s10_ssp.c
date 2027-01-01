@@ -23,7 +23,7 @@
  * The panel's own light reaches the sensor, so the hub is told the panel's brightness and its AOR as Samsung's driver
  * tells it (MSG2SSP_PANEL_INFORMATION).
  *
- * Any failure puts the hub back in standby for the run and the brightness stays the slider's.
+ * Repeated failures trigger a TL resync and up to three full hub restarts before falling back to standby for the run.
  *
  * Boot-args:
  *   s10_ssp=N   0 (default) nothing read or written; 1 the clocks and pins read, nothing written; 2 the hub powered, its ROM asked
@@ -95,6 +95,18 @@ static const uint16_t cmu_gates[] = { 0x2080, 0x2108, 0x210c };
 #define SSP_AP_INFORMATION      0xb6
 #define SSP_GLASS_TYPE          0xec
 #define SSP_PANEL_INFORMATION   0x91
+#define SSP_PROX_THRESHOLD      0xf2    /* MSG2SSP_AP_SENSOR_PROXTHRESHOLD: 4x BE u16 (hi, lo, detect_hi, detect_lo) */
+#define SSP_MAG_STATIC_MATRIX   0xfd    /* MSG2SSP_AP_SET_MAGNETIC_STATIC_MATRIX: 27-byte ssp-mag-array from beyond1lte DTS */
+/* beyond1lte TMD4910 PROX_AUTOCAL_AMS defaults (Samsung ssp.h:347-354) */
+#define PROX_HI_THRESH          2400u
+#define PROX_LO_THRESH          1600u
+#define PROX_DETECT_HI_THRESH   16368u
+#define PROX_DETECT_LO_THRESH   250u
+/* beyond1lte AK09918C static soft-iron matrix (exynos9820-beyond1lte_eur_open_26.dts) */
+static const uint8_t beyond1lte_mag_matrix[27] = {
+	105, 83, 186, 37, 145, 10, 0, 219, 211, 55, 95, 238, 225, 25,
+	0, 168, 255, 108, 134, 7, 191, 253, 92, 99, 10, 153, 28,
+};
 #define PATCH_ENTRY     0x00800161u     /* the patch's PatchAddress */
 #define PATCH_FILE      "bcm_sensorhub_s10.bin"
 #define LIGHT_MS        250u
@@ -105,6 +117,15 @@ static const uint16_t cmu_gates[] = { 0x2080, 0x2108, 0x210c };
 static volatile uint8_t *spi, *usi, *cmu, *cmu_top, *peric0, *peric1, *alive;
 static bool powered;
 static uint32_t spi_errors;
+
+/* Shared with iokit/Kernel/S10Wifi.cpp: both touch PERIC0 GPG0 (GPG0-2 = NSTDBY, GPG0-5 = WL_EN). */
+static LCK_GRP_DECLARE(s10_gpg0_group, "s10-gpg0");
+static LCK_MTX_DECLARE(s10_gpg0_lock, &s10_gpg0_group);
+
+void hakios_s10_gpg0_lock(void);
+void hakios_s10_gpg0_unlock(void);
+void hakios_s10_gpg0_lock(void) { lck_mtx_lock(&s10_gpg0_lock); }
+void hakios_s10_gpg0_unlock(void) { lck_mtx_unlock(&s10_gpg0_lock); }
 
 static uint64_t
 until_ms(uint32_t ms)
@@ -132,6 +153,14 @@ static bool
 host_req(void)
 {
 	return (s10_rd(alive, GPA1 + 4) >> 7) & 1;
+}
+
+static void
+nstdby_set(bool high)
+{
+	hakios_s10_gpg0_lock();
+	pin_out(peric0, GPG0, 2, high);
+	hakios_s10_gpg0_unlock();
 }
 
 static void
@@ -619,8 +648,8 @@ on_motion(const struct shub_sample *s)
 		num = ssp.accel_range * 980665;
 		den = 32768ull * 100000;
 		break;
-	case SSP_GYRO:                          /* 16400 to a degree a second, as Scion inferred on the S9: not checked by a turn */
-		num = 10642;
+	case SSP_GYRO:                          /* LSM6DSO +-2000 dps: 70 mdps/LSB * 1000 scale (gyro_lsm6dsl.c:38) -> rad/s */
+		num = 12217;
 		den = 10000000000ull;
 		break;
 	case SSP_MAG:                           /* 0.015 microtesla, inferred there too */
@@ -629,7 +658,8 @@ on_motion(const struct shub_sample *s)
 		accuracy = s->data[6];
 		break;
 	default:
-		v[0] = raw[0] != 0;
+		/* Samsung prox_detect: 1 = near, 0 = far, 255 = uncalibrated/init (ssp_input.c:506) */
+		v[0] = raw[0] == 1;
 		v[1] = (uint32_t)raw[1];
 		v[2] = 0;
 		hakios_motion_sample(HAKIOS_MOTION_PROXIMITY, v, accuracy);
@@ -778,6 +808,23 @@ ssp_init(uint32_t steps)
 		(void)ssp_cmd(SSP_GET_ACCEL_RANGE, SSP_AP2HUB_READ, b, 1);
 		ssp.accel_range = b[0] == 2 || b[0] == 4 || b[0] == 16 ? b[0] : 8;
 		hakios_say("s10_ssp: the accelerometer's range: %u g (the hub says %u)\n", ssp.accel_range, b[0]);
+		if ((ssp.found >> SSP_MAG) & 1) {
+			uint8_t mm[sizeof(beyond1lte_mag_matrix)];
+
+			memcpy(mm, beyond1lte_mag_matrix, sizeof(mm));
+			bool mm_ok = ssp_cmd(SSP_MAG_STATIC_MATRIX, SSP_AP2HUB_WRITE, mm, sizeof(mm));
+			hakios_say("s10_ssp: compass static matrix (%s)\n", mm_ok ? "set" : "refused");
+		}
+	}
+	if (steps >= 5 && ((ssp.found >> SSP_PROXIMITY) & 1)) {
+		uint8_t th[8] = {
+			(uint8_t)(PROX_HI_THRESH >> 8), (uint8_t)PROX_HI_THRESH,
+			(uint8_t)(PROX_LO_THRESH >> 8), (uint8_t)PROX_LO_THRESH,
+			(uint8_t)(PROX_DETECT_HI_THRESH >> 8), (uint8_t)PROX_DETECT_HI_THRESH,
+			(uint8_t)(PROX_DETECT_LO_THRESH >> 8), (uint8_t)PROX_DETECT_LO_THRESH,
+		};
+		bool th_ok = ssp_cmd(SSP_PROX_THRESHOLD, SSP_AP2HUB_WRITE, th, sizeof(th));
+		hakios_say("s10_ssp: proximity thresholds %u/%u (%s)\n", PROX_HI_THRESH, PROX_LO_THRESH, th_ok ? "set" : "refused");
 	}
 	return (ssp.found >> SSP_LIGHT) & 1;
 }
@@ -797,7 +844,7 @@ static void
 standby(const char *why)
 {
 	if (powered) {
-		pin_out(peric0, GPG0, 2, false);
+		nstdby_set(false);
 		mcu_req(false);
 		powered = false;
 	}
@@ -850,6 +897,18 @@ follow(uint32_t steps)
 		look = on & ~1u ? 10 : power != 0 ? 100 : 500;
 		pump(MAX(look, 100), NULL, look * 1000);
 		failures = ok && spi_errors == before ? 0 : failures + 1;
+		if (failures == 3) {
+			/* Hub may have slept while all sensors were off (e.g. screen lock/unlock): toggle MCU_REQ and resync TL */
+			mcu_req(false);
+			sleep_ms(2);
+			mcu_req(true);
+			sleep_ms(5);
+			mcu_req(false);
+			if (greet("the firmware (resync)")) {
+				on = 0;
+				told_aor = 0;
+			}
+		}
 	}
 }
 
@@ -876,21 +935,30 @@ s10_ssp_thread(void *argument, __unused wait_result_t result)
 	bits(alive, GPA1 + 8, 0xfu << 28, 1u << 28);    /* HOST_REQ: an input, pulled down */
 	bits(alive, GPA1, 0xfu << 28, 0);
 	pin_out(alive, GPA0, 5, true);
-	pin_out(peric0, GPG0, 2, false);                /* out of standby by an edge: the chip starts in its ROM */
-	powered = true;
-	sleep_ms(20);
-	pin_out(peric0, GPG0, 2, true);
-	sleep_ms(50);
-	(void)exchange(NULL, 0);
-	if (!greet("the ROM")) {
-		standby("its ROM does not answer");
-	} else if (steps < 3) {
-		standby("s10_ssp=2 ends here");
-	} else if (!load_firmware() || !ssp_init(steps)) {
-		standby("it did not start; the brightness stays by hand");
-	} else {
-		follow(steps);
-		standby("it stopped answering; the brightness stays where it is");
+	for (int attempt = 0; attempt < 3; attempt++) {
+		if (attempt > 0) {
+			hakios_say("s10_ssp: restarting the hub (attempt %d)\n", attempt + 1);
+			sleep_ms(100);
+		}
+		nstdby_set(false);                      /* out of standby by an edge: the chip starts in its ROM */
+		powered = true;
+		sleep_ms(20);
+		nstdby_set(true);
+		sleep_ms(50);
+		(void)exchange(NULL, 0);
+		if (!greet("the ROM")) {
+			standby("its ROM does not answer");
+			continue;
+		} else if (steps < 3) {
+			standby("s10_ssp=2 ends here");
+			break;
+		} else if (!load_firmware() || !ssp_init(steps)) {
+			standby("it did not start; the brightness stays by hand");
+			continue;
+		} else {
+			follow(steps);
+			standby("it stopped answering; the brightness stays where it is");
+		}
 	}
 }
 

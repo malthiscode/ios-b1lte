@@ -458,6 +458,7 @@ shub_patch_check(const uint8_t *p, size_t len, struct shub_patch_info *info)
 #define SSP_REC_GYRO_CAL        0x08    /* 12 bytes */
 #define SSP_REC_SCONTEXT        0x0C    /* 72 bytes */
 #define SSP_REC_SENSOR_INIT     0x0A    /* none: the hub's sensors are set up */
+#define SSP_REC_COLLECT_BIGDATA 0x0B    /* [sub][sensor][17 bytes CALDATAFIELDLENGTH]: 19 bytes (ssp_data.c:950) */
 #define SSP_REC_SAMPLE          0x37    /* [sensor][sample][u64 time] */
 #define SSP_REC_VDIS_SAMPLE     0x38    /* the same layout */
 #define SSP_REC_MAG_CAL         0x09    /* 13 bytes (AKM: ssp-mag-type 1) */
@@ -592,6 +593,13 @@ shub_ssp_frame(const uint8_t *p, size_t len, struct shub_frame_counts *c, void *
 			}
 			at += 2;
 			c->meta++;
+			break;
+		case SSP_REC_COLLECT_BIGDATA:
+			if (at + 19 > len) {
+				return SSP_FRAME_SHORT;
+			}
+			at += 19;
+			c->other++;
 			break;
 		case SSP_REC_SCONTEXT:
 			if (at + 72 > len) {
